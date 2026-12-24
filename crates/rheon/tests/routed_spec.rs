@@ -9,13 +9,17 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::parts::AgreementError, decoder::spec::Difference, records::RecordError,
+    testing::rejection,
+};
 use std::{assert_matches, error::Error as _, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
     LayerNames, Result, Sequence, Set, TensorDesc, TensorFile,
     builder::{
-        BuildError, BuildResult, StoreError,
+        BuildError, StoreError,
         composed::FromSpec,
         guesser::Routers,
         parts::ExpertError,
@@ -65,7 +69,6 @@ use rheon::{
     tokens::Tokens,
     transport::inproc,
 };
-use rheon_core::records::RecordError;
 use rheon_testing::cause;
 use rheon_testing::{steps::step, values};
 
@@ -1075,8 +1078,7 @@ impl<const SWAPPED: bool> Specced for SpecOfMadeUp<SWAPPED> {
         options: &Options,
         _: &serde_json::Value,
     ) -> Result<serde_json::Map<String, serde_json::Value>> {
-        let model = serde_json::to_value(options)
-            .map_err(|error| Error::InvalidConfig(error.to_string()))?;
+        let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok([("activations".to_owned(), model)].into_iter().collect())
     }
 }
@@ -1183,14 +1185,6 @@ fn spec_alone(dir: &Path, settings: Settings, source: ConfigSource<Config>) -> V
     ready.finish(Ok(got)).unwrap()
 }
 
-/// Both ranks' errors, as text.
-fn both_refused<T, S>((routing, serving): (BuildResult<T>, BuildResult<S>)) -> [String; 2] {
-    let (Err(routing), Err(serving)) = (routing, serving) else {
-        panic!("both ranks were to be refused");
-    };
-    [routing.to_string(), serving.to_string()]
-}
-
 #[test]
 fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_configs_source() {
     let made = MadeUpRouted::folder();
@@ -1249,7 +1243,7 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     assert!(served.unwrap().answered > 0);
 
     // One rank overridden in a setting the spec it serves reads: both refuse, naming the place.
-    let refused = both_refused(two_ranks!(
+    let refused = rejection(two_ranks!(
         SpecOfMadeUp,
         (&made.0, preset(&[]), ConfigSource::Read),
         (
@@ -1258,23 +1252,16 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
             ConfigSource::Overridden(clamped.clone())
         )
     ));
-    for why in refused {
-        assert!(
-            why.contains("specs differ at") && why.contains("clamp"),
-            "{why}"
-        );
-    }
+    assert_matches!(cause(&refused), Difference { path, .. } if path.rsplit('.').next() == Some("clamp"));
 
     // The same spec, of the routing rank's options and the serving rank's config: both refuse, as its options are shared too, under a
     // name the builder's own share takes (`activations`).
-    let refused = both_refused(two_ranks!(
+    let refused = rejection(two_ranks!(
         SpecOfMadeUp,
         (&made.0, preset(&["model.clamp=0.25"]), ConfigSource::Read),
         (&made.0, preset(&[]), ConfigSource::Overridden(clamped))
     ));
-    for why in refused {
-        assert!(why.contains("settings differ"), "{why}");
-    }
+    assert_matches!(cause(&refused), AgreementError::Setting { key, .. } if key == "settings");
 }
 
 /// A release tells what its model does: ranks overridden alike in what no file says agree, and one overridden alone is refused at the
@@ -1296,17 +1283,12 @@ fn a_release_of_a_model_that_is_its_spec_runs_over_ranks() {
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
 
-    let refused = both_refused(two_ranks!(
+    let refused = rejection(two_ranks!(
         Release<SpecSizes>,
         (&made.0, preset(&[]), ConfigSource::Read),
         (&made.0, preset(&[]), overridden())
     ));
-    for why in refused {
-        assert!(
-            why.contains("specs differ at") && why.contains("clamp"),
-            "{why}"
-        );
-    }
+    assert_matches!(cause(&refused), Difference { path, .. } if path.rsplit('.').next() == Some("clamp"));
 }
 
 #[test]
@@ -1321,14 +1303,12 @@ fn ranks_that_trust_each_other_compare_nothing_and_still_hold_tensors_to_their_s
 
     // Levels that differ are refused, either way, naming both.
     for (lead, helper) in [(trust(), preset(&[])), (preset(&[]), trust())] {
-        let refused = both_refused(two_ranks!(
+        let refused = rejection(two_ranks!(
             SpecOfMadeUp,
             (&made.0, lead, ConfigSource::Read),
             (&made.0, helper, ConfigSource::Read)
         ));
-        for why in refused {
-            assert!(why.contains("validation differ"), "{why}");
-        }
+        assert_matches!(cause(&refused), AgreementError::Level { here, there } if here != there);
     }
 
     // Both trusting: specs that differ aren't compared.
@@ -1351,10 +1331,10 @@ fn ranks_that_trust_each_other_compare_nothing_and_still_hold_tensors_to_their_s
         (&made.0, trust(), ConfigSource::Overridden(wider))
     );
     assert!(got.is_err());
-    let why = served.unwrap_err().to_string();
-    assert!(
-        why.contains(".experts.") && why.contains("not [32, 16]"),
-        "{why}"
+    assert_matches!(
+        cause(&served.unwrap_err()),
+        RecordError::Dimensions { name, rows: 32, cols: 16, .. }
+            if name.contains(".experts.")
     );
 }
 
@@ -1563,7 +1543,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         assert_eq!(got.unwrap(), want, "{held:?}");
     }
     let got = alone(with_records(&c), &with_extra(&file, &[1, 2])).map(drop);
-    let first = format!("layer {extra}'s expert 0");
+
     assert_matches!(
         got, Err(BuildError::Component(Error::Request(cause)))
             if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(RecordError::Gap { layer, expert: 0, .. }) if usize::from(*layer) == extra)
@@ -1595,6 +1575,9 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         served.unwrap();
     }
     let (got, _) = ranks(&[1, 3], &[2]);
-    let why = got.unwrap_err().to_string();
-    assert!(why.contains(&first), "{why}");
+    assert_matches!(
+        cause(&got.unwrap_err()),
+        RecordError::Gap { layer, expert: 0, .. }
+            if usize::from(*layer) == extra
+    );
 }

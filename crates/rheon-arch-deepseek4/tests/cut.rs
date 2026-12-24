@@ -2676,7 +2676,7 @@ fn report_chained(c: &Config, prompts: &[Prompt], ran: &[Ran], bounds: &Bounds, 
             if let Err(e) = logits_within(got, want, bounds.logits) {
                 let traced = traced(&layers, ran, Some(bounds), row);
                 eprintln!("{name}, row {row}: {e}; {traced}");
-                past.push(json!({ "row": row, "error": e, "traced": traced }));
+                past.push(json!({ "row": row, "error": e.to_string(), "traced": traced }));
             }
         }
         let differ: Vec<Json> = (layers.iter().enumerate())

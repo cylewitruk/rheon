@@ -30,6 +30,11 @@ use crate::{
     Template, Tool, ToolChoice, Trim, Typing as _, header_limits, special_tokens,
 };
 
+/// A recoverable execution failure in a scripted decode.
+#[derive(Debug, thiserror::Error)]
+#[error("a device that failed")]
+pub struct DecodeFailed;
+
 /// `<think>`.
 pub const THINK: u32 = 256;
 /// `</think>`.
@@ -283,7 +288,7 @@ impl Scripted {
     /// Fail one decode after `picks` successful picks.
     #[must_use]
     pub fn failing_after(self, picks: usize) -> Self {
-        self.failure_after(picks, EngineError::Shape("a device that failed".into()))
+        self.failure_after(picks, EngineError::backend(DecodeFailed))
     }
 
     /// Lose an upstream peer after `picks` successful picks.
@@ -569,10 +574,14 @@ impl Fixture {
                 want.get("error"),
             ) {
                 (Ok(value), Some(expected), None) => assert_eq!(&value, expected, "{name}"),
-                (Err(error), None, Some(message)) => assert!(
-                    error.to_string().contains(message.as_str().unwrap()),
-                    "{name}: {error}"
-                ),
+                (Err(error), None, Some(message)) => {
+                    // The fixture also specifies the template's public diagnostic.
+                    std::assert_matches!(&error, crate::Error::Template(_), "{name}");
+                    assert!(
+                        error.to_string().contains(message.as_str().unwrap()),
+                        "{name}: {error}"
+                    );
+                }
                 (got, _, _) => panic!("{name}: {got:?} against {want}"),
             }
         }

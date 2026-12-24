@@ -6,6 +6,7 @@ mod common;
 use std::{assert_matches, fs, sync::Arc};
 
 use common::{compare::logits_within, fixtures, format, whole};
+use rheon::decoder::spec::Difference;
 use rheon_arch_deepseek4::{
     Config, ConfigError, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, SpecError,
     token_map,
@@ -335,16 +336,23 @@ fn ranks_compare_its_pieces_by_their_settings() {
     };
     let sparse = |c: &Config, layer| tree::<Sparse>(&SparseSpec::of(c, layer));
     agree(&sparse(&c, 6), &sparse(&c, 6)).unwrap();
-    let differ = |here, there| agree(&here, &there).unwrap_err().to_string();
-    assert!(differ(sparse(&c, 6), sparse(&native, 6)).contains("at `settings.profile`"));
-    assert!(differ(sparse(&c, 6), sparse(&c, 7)).contains("at `settings."));
+    let differ = |here, there| {
+        cause::<Difference>(&agree(&here, &there).unwrap_err())
+            .path
+            .clone()
+    };
+    assert_eq!(
+        differ(sparse(&c, 6), sparse(&native, 6)),
+        "settings.profile"
+    );
+    assert!(differ(sparse(&c, 6), sparse(&c, 7)).starts_with("settings."));
 
     // A token map of another length, whatever else is alike.
     let (map, count) = map();
     let shorter: Arc<[u32]> = map[..map.len() - 1].into();
     let ngrams = |map| tree::<NGrams>(&NGramsSpec::of(&c, (map, count), 1).unwrap().unwrap());
     agree(&ngrams(&map), &ngrams(&map)).unwrap();
-    assert!(differ(ngrams(&map), ngrams(&shorter)).contains("at `settings.map`"));
+    assert_eq!(differ(ngrams(&map), ngrams(&shorter)), "settings.map");
 }
 
 /// A source that no test may read.

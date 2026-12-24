@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, sync::Arc, thread};
 
 use rheon_core::{
     Activations, DType, Dense, Described, Error, Expert, ExpertCatalog, ExpertKey, LayerNames,
-    Layered, QuantFormat, Result, Set, TensorDesc, TensorSource, TensorView,
+    Layered, QuantFormat, Result, Set, TensorDesc, TensorSource, TensorView, TransportError,
+    records::RecordError,
 };
 use rheon_experts::{Stacked, Stacks};
 use rheon_parallel_expert::{
@@ -13,7 +14,19 @@ use rheon_parallel_expert::{
 };
 use rheon_quant_fp::BlockFloat;
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, palette::Palette};
+use rheon_testing::cause;
 use rheon_transport::{Requests as _, inproc};
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The model settings differ.
+    #[error("the model's settings differ")]
+    Settings,
+    /// The requested data is absent.
+    #[error("not on its disks")]
+    Missing,
+}
 
 /// Experts of three matrices: two of `[16, 32]`, then one of `[32, 32]`.
 struct Kind;
@@ -178,7 +191,7 @@ where
             has: &Has::of(&catalog, |_| true)?,
             agree: |theirs: &[u8]| match theirs {
                 b"same" => Ok(()),
-                _ => Err(Error::InvalidConfig("the model's settings differ".into())),
+                _ => Err(Error::request(FixtureError::Settings)),
             },
             ready: |_: &Told| ready.take().unwrap_or(Ok(())),
         };
@@ -262,7 +275,10 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
     // Other settings: the rank that routes fails with the serving rank's reason.
     let (requester, serving) = start(Ok(()));
     let error = agree(&requester, b"other").unwrap_err();
-    assert!(error.to_string().contains("settings differ"), "{error}");
+    std::assert_matches!(
+        error.primary(),
+        Error::Transport(TransportError::Rejected(_))
+    );
     assert!(serving.join().unwrap().is_err());
     // The catalog of all that both have of `names`, whose own rank has `tensors`; the serving rank returns once that rank stops.
     let merged = |tensors: &Source, names: &[LayerNames]| {
@@ -285,9 +301,16 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
             .into(),
     );
     let (learned, got) = merged(&whole, &more);
-    let error = got.whole().unwrap_err().to_string();
+    let error = got.whole().unwrap_err();
     assert_eq!(learned, 0);
-    assert!(error.contains("layer 1's expert 4, l1"), "{error}");
+    std::assert_matches!(
+        cause(&error),
+        RecordError::Gap {
+            layer: 1,
+            expert: 4,
+            ..
+        }
+    );
     // The last expert of the last layer, which the serving rank has.
     let partial = whole.without(|name| name.contains("l1.experts.3."));
     let (learned, got) = merged(&partial, &names);
@@ -310,16 +333,23 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
     got.whole().unwrap();
     extra[2].optional = false;
     let (_, got) = merged(&whole, &extra);
-    let error = got.whole().unwrap_err().to_string();
-    assert!(error.contains("layer 7's expert 0"), "{error}");
+    let error = got.whole().unwrap_err();
+    std::assert_matches!(
+        cause(&error),
+        RecordError::Gap {
+            layer: 7,
+            expert: 0,
+            ..
+        }
+    );
     // A placement that the serving rank can't serve.
-    let (requester, serving) = start(Err(Error::InvalidConfig("not on its disks".into())));
+    let (requester, serving) = start(Err(Error::request(FixtureError::Missing)));
     agree(&requester, b"same").unwrap();
     let error = tell(&to_one(&requester), &placement(2, 4)).unwrap_err();
-    let error = error.to_string();
-    assert!(
-        error.contains("rank 1: ") && error.contains("not on its disks"),
-        "{error}"
+    std::assert_matches!(&error, Error::Rank { rank: 1, .. });
+    std::assert_matches!(
+        error.primary(),
+        Error::Transport(TransportError::Rejected(_))
     );
     assert!(serving.join().unwrap().is_err());
     // A placement before agreeing is out of order.

@@ -380,13 +380,14 @@ mod tests {
     use std::assert_matches;
 
     use rheon::{
-        builder::{BuildError, BuildResult, sections::RoutedSettings},
+        builder::{BuildError, BuildResult, ModelError, sections::RoutedSettings},
         cpu,
         family::Model as _,
-        settings::Layers,
+        settings::{Error as SettingsError, Layers},
     };
 
     use super::*;
+    use rheon_testing::cause;
 
     /// What a build and a migration read of `layers`, and what they leave unread.
     type Read = (
@@ -421,7 +422,13 @@ mod tests {
         assert_eq!(kept.encoding.as_deref(), Some("plain"));
         // The setting that `encoding` replaced is refused, naming it.
         let got = read(with_room().change("migrate.palette=false").unwrap()).map(drop);
-        assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
+        assert_matches!(
+            &got,
+            Err(BuildError::Settings(SettingsError::Removed {
+                path: "migrate.palette",
+                ..
+            }))
+        );
         // GPU times are written only where a host says.
         assert_eq!(build.backend.host.gpu_times, None);
         let timed = with_room().set("host.gpu_times", "/a/file".into()).unwrap();
@@ -501,19 +508,32 @@ mod tests {
             let other = config(&other);
             assert!(Glm5::fits(&other) && !Glm53Flash::fits(&other));
             Glm5::check(&other).unwrap();
-            Glm53Flash::check(&other).unwrap_err().to_string()
+            Glm53Flash::check(&other).unwrap_err()
         };
         let error = refused(&|text| {
             text["n_routed_experts"] = 256.into();
             text["intermediate_size"] = 8192.into();
         });
-        let named = "not GLM-5.3-Flash: its n_routed_experts is 288, and this config's 256";
-        assert!(error.contains(named), "{error}");
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                model: "GLM-5.3-Flash",
+                name: "n_routed_experts",
+                release: 288,
+                config: 256
+            }
+        );
         // So are as many dense layers elsewhere.
         let error = refused(&|text| {
             text["mlp_layer_types"][2] = "sparse".into();
             text["mlp_layer_types"][9] = "dense".into();
         });
-        assert!(error.contains("dense layers before the others"), "{error}");
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                name: "number of dense layers before the others",
+                ..
+            }
+        );
     }
 }

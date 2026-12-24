@@ -193,7 +193,11 @@ shared header limits are a helper and no rule.
 
 ## The server
 
-`rheon_serve::router(config, format, make)` makes the engine on a thread of its own and serves one model.
+`rheon_serve::router(config, format, make)` and `router_with_inspection` return a `Result`. If the OS
+cannot supply a missing reasoning key, they return `SealError` before starting the engine thread.
+The router serves one model. A failure sealing an output or joining a preparation task sends a generic
+execution error to the client. When enabled, local traces record the sealing diagnostic or whether
+the preparation task panicked or was cancelled. Panic payloads stay out of the trace.
 
 | Endpoint | Serves |
 | ---- | ---- |

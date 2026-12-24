@@ -36,7 +36,9 @@ use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
 use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
-pub use routed::{Measured, Measuring, Peer, PeerLink, PeerTimes, Routed, RoutedError, Set};
+pub use routed::{
+    Measured, Measuring, Peer, PeerLink, PeerTimes, RouteConfigError, Routed, RoutedError, Set,
+};
 #[cfg(feature = "fake")]
 pub use routed::{in_process_ranks, in_process_routed};
 pub use zero::{

@@ -5,6 +5,11 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::TextError,
+    chat::{ConfigError as ChatConfigError, Error as ChatError},
+};
+use rheon_testing::cause;
 use std::{
     assert_matches, fs,
     path::{Path, PathBuf},
@@ -132,7 +137,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
                 assert_eq!(report.prompt, ids, "{name}");
             }
             (Err(error), Some(_)) => {
-                assert!(error.to_string().contains("template"), "{name}: {error}");
+                std::assert_matches!(cause(&error), ChatError::Template(_), "{name}");
             }
             (got, _) => panic!("{name}: {got:?} against {want}"),
         }
@@ -223,10 +228,8 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
         .with_text()
         .build()
         .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("no single chat template"), "{refused}");
-    assert!(refused.contains("raw path (`with_tokenizer`)"), "{refused}");
+        .unwrap_err();
+    std::assert_matches!(cause(&refused), ChatConfigError::MissingTemplate);
 
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
@@ -387,8 +390,7 @@ fn text_files_with_other_ends_are_refused() {
         .with_text_from(&text.0)
         .build()
         .map(drop)
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
     let user = id("<|user|>");
-    assert!(refused.contains(&format!("at [{user}]")), "{refused}");
+    std::assert_matches!(cause(&refused), TextError::Ends { format, .. } if format == &[user]);
 }

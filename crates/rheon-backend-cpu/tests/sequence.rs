@@ -36,6 +36,26 @@ use rheon_layers::base::{
 
 type Sequence = rheon_core::Sequence<Kv, Backend>;
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Batch verification failed.
+    #[error("verify failed")]
+    Verify,
+    /// The fixture refused to lower the operation.
+    #[error("lowering failed")]
+    Lower,
+    /// The first operation failed.
+    #[error("first")]
+    First,
+    /// The first dependency failed.
+    #[error("early")]
+    Early,
+    /// Reading a route failed.
+    #[error("route read failed")]
+    Route,
+}
+
 /// A KV cache whose steps hold their pages; `live_pages` counts pages not yet freed.
 #[derive(Debug, Default)]
 struct Kv {
@@ -148,7 +168,7 @@ fn failed_batch_publishes_no_sequence() {
     let (signal, mut step) = gated(&queue, &mut a, 2);
     step.stage(&mut b, 2).unwrap();
     let submitted = step.submit(&queue).unwrap();
-    signal.complete(Err(Error::Backend("verify failed".into())));
+    signal.complete(Err(Error::backend(FixtureError::Verify)));
     assert_matches!(
         submitted.finish(&mut [&mut a, &mut b], &[2, 2]),
         Err(Error::Upstream(_))
@@ -291,7 +311,7 @@ impl Lower<Backend, Kv> for Recorder {
         let mut out = Buffer::from_f32s(&[0.0]);
         cx.batch.write_f32s(&mut out, vec![1.0])?;
         if self.fail {
-            return Err(Error::Backend("lowering failed".into()));
+            return Err(Error::backend(FixtureError::Lower));
         }
         Ok(())
     }
@@ -461,7 +481,10 @@ fn failed_encode_poisons_the_step() {
     let mut seq = Sequence::new(Kv::default());
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
-    assert_matches!(encode(&mut step, &[&seq], 1, true), Err(Error::Backend(_)));
+    assert_matches!(
+        encode(&mut step, &[&seq], 1, true),
+        Err(Error::Operation(_))
+    );
     assert_matches!(step.submit(&queue), Err(Error::Contract(_)));
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
 }
@@ -589,7 +612,7 @@ fn a_step_that_goes_on_fails_if_any_segment_does() {
     let plan = plan(1);
     let (signal, gate) = gate();
     let step = submitted(&queue, &mut seq, &plan, &Gates::new([gate]));
-    signal.complete(Err(Error::Backend("first".into())));
+    signal.complete(Err(Error::backend(FixtureError::First)));
     let running = step.submit(&queue).unwrap();
     assert_matches!(
         running.finish(&mut [&mut seq], &[1]),
@@ -704,7 +727,7 @@ fn early_work_is_part_of_its_step() {
         let running = step.submit(&queue).unwrap();
         assert_eq!(running.completions().count(), 3);
         signal.complete(if fails {
-            Err(Error::Backend("early".into()))
+            Err(Error::backend(FixtureError::Early))
         } else {
             Ok(())
         });
@@ -737,7 +760,7 @@ fn early_work_that_fails_stops_the_step() {
             |at, _| {
                 if landed == 0 {
                     let (signal, gate) = gate();
-                    signal.complete(Err(Error::Backend("early".into())));
+                    signal.complete(Err(Error::backend(FixtureError::Early)));
                     at.early(|batch| {
                         batch.wait(&gate);
                         if recorded {
@@ -807,7 +830,7 @@ fn a_boundary_sees_what_failed_before() {
     let mut seq = Sequence::new(Kv::default());
     let plan = plan_with(1, 3);
     let (signal, failed) = gate();
-    signal.complete(Err(Error::Backend("first".into())));
+    signal.complete(Err(Error::backend(FixtureError::First)));
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
     let outcome = step.encode_segmented(
@@ -879,7 +902,7 @@ fn nobody_lands_after_a_segment_that_failed() {
     let mut seq = Sequence::new(Kv::default());
     let plan = plan_with(1, 3);
     let (signal, failed) = gate();
-    signal.complete(Err(Error::Backend("first".into())));
+    signal.complete(Err(Error::backend(FixtureError::First)));
     let (second, waits) = gate();
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
@@ -995,7 +1018,7 @@ fn continuation_never_runs_after_a_failed_segment_even_on_another_queue() {
         .unwrap();
     let submitted = step.submit(&second).unwrap();
 
-    signal.complete(Err(Error::Backend("route read failed".into())));
+    signal.complete(Err(Error::backend(FixtureError::Route)));
     assert_matches!(
         submitted.finish(&mut [&mut seq], &[1]),
         Err(Error::Upstream(_))

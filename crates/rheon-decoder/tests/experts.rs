@@ -22,8 +22,8 @@ use rheon_core::{
     sequence::Cut,
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, Routed, Scaled,
-    ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
+    Decoder, ExpertError, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part,
+    Routed, Scaled, ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
 };
 use rheon_experts::{Resident, SourceReader, Stacked, Stacks};
 use rheon_layers::{
@@ -37,6 +37,7 @@ use rheon_layers::{
 };
 use rheon_mixers::Attention;
 use rheon_states::States;
+use rheon_testing::cause;
 use rheon_weights_safetensors::Safetensors;
 
 const T: DType = DType::BF16;
@@ -45,6 +46,14 @@ const INNER: usize = 16;
 const SHARED: usize = 24;
 const EXPERTS: usize = 8;
 const VOCAB: usize = 16;
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture has no plan.
+    #[error("an empty plan")]
+    Empty,
+}
 
 /// One layer: the block of experts and the shared expert beside it.
 struct Block;
@@ -315,7 +324,7 @@ fn step_saying(
     done.done().wait_host()?;
     done.finish(&mut [sequence], &[tokens.len()])?;
     let last = plan.stages().last().map(|stage| stage.outputs[0]);
-    let last = last.ok_or_else(|| Error::InvalidConfig("an empty plan".into()))?;
+    let last = last.ok_or_else(|| Error::contract(FixtureError::Empty))?;
     Ok(values.buffer(last)?.to_bytes())
 }
 
@@ -373,8 +382,8 @@ fn a_router_said_to_read_rows_of_another_type_than_it_does_is_refused() {
     // Said as it reads them: the same bytes as said of none.
     assert_eq!(run(Some(rows(T))).unwrap(), run(None).unwrap());
     // Of `f16`, as many bytes as its `bf16`: refused, by their type.
-    let why = run(Some(rows(DType::F16))).unwrap_err().to_string();
-    assert!(why.contains("not the"), "{why}");
+    let error = run(Some(rows(DType::F16))).unwrap_err();
+    assert_matches!(cause(&error), ExpertError::Declared { declared, .. } if *declared == Some(rows(DType::F16)));
 }
 
 #[test]

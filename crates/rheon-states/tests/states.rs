@@ -35,6 +35,20 @@ fn rows_of(n: usize) -> TensorDesc {
     TensorDesc::new(T, [n, WIDTH])
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Read only.
+    #[error("a sum that is only read")]
+    ReadOnly,
+    /// The fixture was stopped.
+    #[error("stopped")]
+    Stopped,
+    /// The fixture refused further work.
+    #[error("more")]
+    More,
+}
+
 /// The sum of all rows. It can't be cut.
 struct Memory;
 
@@ -272,7 +286,7 @@ fn sum(
     let mut at = 0;
     for own in held.iter_mut() {
         let Access::Write(step) = &mut own.step else {
-            return Err(Error::Unsupported("a sum that is only read"));
+            return Err(Error::capability(FixtureError::ReadOnly));
         };
         for r in 0..own.at.rows {
             let row = CacheRows {
@@ -801,7 +815,7 @@ fn a_segment_that_fails_between_writer_and_reader_keeps_nothing() {
             &[Cut::Land(1), Cut::Land(3)],
             |_, _| {
                 if fails {
-                    Err(Error::Backend("stopped".into()))
+                    Err(Error::backend(FixtureError::Stopped))
                 } else {
                     Ok(())
                 }
@@ -895,7 +909,7 @@ impl Lower<Backend, Model> for Misbehaving<'_> {
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, Model>) -> Result<()> {
         if self.1 == Bad::More {
             assert!(cx.sequences.held(1).is_err());
-            return Err(Error::Unsupported("more"));
+            return Err(Error::capability(FixtureError::More));
         }
         self.0.lower(stage, cx)?;
         let mut held: Vec<_> = cx
@@ -953,7 +967,7 @@ fn misbehaved(bad: Bad) -> (Result<Vec<Commit>>, [usize; 2], Option<Writer>) {
 fn a_lowerer_that_misbehaves_publishes_nothing() {
     for bad in [Bad::Steps, Bad::Buffers, Bad::Freed, Bad::More] {
         let (outcome, positions, _) = misbehaved(bad);
-        let refused = matches!(outcome, Err(Error::Contract(_) | Error::Unsupported(_)));
+        let refused = matches!(outcome, Err(Error::Contract(_) | Error::Capability(_)));
         assert!(refused && positions == [0, 0], "{bad:?}");
     }
     let (outcome, positions, writer) = misbehaved(Bad::Writer);

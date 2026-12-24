@@ -6,8 +6,9 @@ a socket.
 
 ## Where it fits
 
-`router(config, format, make)` returns an `axum` `Router` and starts the engine thread: `make` builds the engine there, any
-`rheon_sample::TokenEngine`, and `format` is any `rheon_chat::Format`. What the model sees and says is `rheon-chat`'s runner's; the
+`router(config, format, make)` returns `Result<Router, SealError>`. If the server cannot obtain a missing
+sealing key, it returns before starting the engine thread. On success, `make` builds a
+`rheon_sample::TokenEngine` on that thread and `format` supplies its `rheon_chat::Format`. What the model sees and says is `rheon-chat`'s runner's; the
 server reads requests, refuses what it can't serve, queues, reshapes, counts and sends. It knows no family, backend or builder:
 `rheon-cli` joins it to an engine the builder made. [Text and serving](../../docs/design/text-and-serving.md#the-server) owns the
 subject: endpoints, promises, refusals, the engine thread and the log lines.
@@ -17,7 +18,7 @@ subject: endpoints, promises, refusals, the engine thread and the log lines.
 | `POST /v1/chat/completions` | Whole and streamed, tool calls and every tool choice, log probabilities |
 | `POST /v1/responses` | Whole and streamed, `previous_response_id` from responses held in memory, sealed reasoning |
 | `POST /v1/completions` | A raw prompt, text or ids, plain text out |
-| `GET /v1/models`, `GET /health` | The one model; `starting`, `ready` or `stopped`, and how many requests wait |
+| `GET /v1/models`, `GET /health` | The one model; `starting`, `ready`, `faulted` or `stopped`, and how many requests wait |
 
 ## How it is used
 
@@ -29,7 +30,7 @@ use rheon_serve::{Config, router};
 use tokio::net::TcpListener;
 
 let script = script(text);
-let server = router(Config::new("made"), Made::new(), move || Ok(Scripted::new(script)));
+let server = router(Config::new("made"), Made::new(), move || Ok(Scripted::new(script)))?;
 let listener = TcpListener::bind("127.0.0.1:0").await?;
 axum::serve(listener, server).await?;
 ```

@@ -18,6 +18,119 @@ use rheon_transport::{Request as _, Requests, Serves};
 
 use crate::Placement;
 
+use std::{array::TryFromSliceError, collections::TryReserveError, num::TryFromIntError};
+
+/// A placement or expert description could not be exchanged.
+#[derive(Debug, thiserror::Error)]
+pub enum HandshakeError {
+    /// The response count differs from the request.
+    #[error("answers for {actual} experts, not {expected}")]
+    Count {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Invalid encoded length.
+    #[error("an answer's length that can't be read: {source}")]
+    Length {
+        /// Original failure.
+        source: TryFromSliceError,
+    },
+    /// The answer length cannot be represented.
+    #[error("an answer of {len} bytes: {source}")]
+    Size {
+        /// Requested length.
+        len: u64,
+        /// Original failure.
+        source: TryFromIntError,
+    },
+    /// Storage for the answer was refused.
+    #[error("an answer of {len} bytes: {source}")]
+    Reserve {
+        /// Requested length.
+        len: usize,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// A piece of the response was truncated.
+    #[error("{actual} bytes of a piece of {piece}")]
+    Piece {
+        /// Requested piece length in bytes.
+        piece: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// Two ranks describe different quantization.
+    #[error("layer {layer}'s expert {expert} is {one:?} on rank {a}, {other:?} on rank {b}")]
+    Disagree {
+        /// Layer index.
+        layer: u16,
+        /// Expert index.
+        expert: u16,
+        /// First reporting rank.
+        a: u16,
+        /// Second reporting rank.
+        b: u16,
+        /// Matrix formats reported by the first rank.
+        one: Vec<String>,
+        /// Matrix formats reported by the second rank.
+        other: Vec<String>,
+    },
+    /// Wrong matrix count.
+    #[error("rank {rank} describes {actual} matrices of layer {layer}'s expert {expert}")]
+    Matrices {
+        /// Rank index.
+        rank: u16,
+        /// Expert index.
+        expert: u16,
+        /// Layer index.
+        layer: u16,
+        /// Observed value.
+        actual: usize,
+    },
+    /// Part names disagree with the catalog.
+    #[error("{key:?}'s tensors")]
+    Tensors {
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// Unreadable acknowledgement.
+    #[error("an acknowledgement of {got} bytes that can't be read")]
+    Acknowledgement {
+        /// Observed value.
+        got: usize,
+    },
+    /// Unreadable placement.
+    #[error("a placement that can't be read")]
+    Placement,
+    /// Unexpected message tag.
+    #[error("a message tagged {tag} out of order")]
+    Tag {
+        /// Received message tag.
+        tag: u64,
+    },
+    /// Unreadable expert request.
+    #[error("an ask that can't be read")]
+    Ask,
+    /// Unreadable piece request.
+    #[error("a fetch that can't be read")]
+    Fetch,
+    /// A piece lies outside the answer.
+    #[error("bytes {at}..+{len} of an answer of {available}")]
+    Range {
+        /// Stage index.
+        at: u64,
+        /// Requested length.
+        len: u64,
+        /// Bytes in the answer.
+        available: usize,
+    },
+    /// Unreadable expert description.
+    #[error("an answer that can't be read")]
+    Answer,
+}
+
 /// How long each message may take.
 const PATIENCE: Duration = Duration::from_secs(300);
 
@@ -263,11 +376,10 @@ pub fn ask<L: Requests>(link: &L, layer: u16, experts: &[u16]) -> Result<Vec<Exp
         .collect();
     let answers = decode(&answered(link, ASK, &request)?)?;
     if answers.len() != experts.len() {
-        return Err(Error::Shape(format!(
-            "answers for {} experts, not {}",
-            answers.len(),
-            experts.len()
-        )));
+        return Err(Error::mismatch(HandshakeError::Count {
+            actual: answers.len(),
+            expected: experts.len(),
+        }));
     }
     Ok(answers)
 }
@@ -277,13 +389,19 @@ fn answered<L: Requests>(link: &L, tag: u64, request: &[u8]) -> Result<Vec<u8>> 
     let len = exchange(link, tag, request, 8)?;
     let len = <[u8; 8]>::try_from(len.as_slice())
         .map(u64::from_le_bytes)
-        .map_err(|_| Error::Shape("an answer's length that can't be read".into()))?;
-    let len =
-        usize::try_from(len).map_err(|_| Error::Shape(format!("an answer of {len} bytes")))?;
+        .map_err(|source| Error::mismatch(HandshakeError::Length { source }))?;
+    let len = usize::try_from(len)
+        .map_err(|source| Error::mismatch(HandshakeError::Size { len, source }))?;
     let mut answer = Vec::new();
-    answer
-        .try_reserve_exact(len)
-        .map_err(|e| Error::Shape(format!("an answer of {len} bytes: {e}")))?;
+    answer.try_reserve_exact(len).map_err(|source| {
+        let error = HandshakeError::Reserve { len, source };
+        // A byte vector cannot represent this length even with unlimited memory.
+        if len > isize::MAX as usize {
+            Error::mismatch(error)
+        } else {
+            Error::backend(error)
+        }
+    })?;
     while answer.len() < len {
         let piece = PIECE.min(len - answer.len());
         let at = u64::try_from(answer.len()).unwrap_or(u64::MAX);
@@ -294,10 +412,10 @@ fn answered<L: Requests>(link: &L, tag: u64, request: &[u8]) -> Result<Vec<u8>> 
             .collect();
         let got = exchange(link, FETCH, &place, piece)?;
         if got.len() != piece {
-            return Err(Error::Shape(format!(
-                "{} bytes of a piece of {piece}",
-                got.len()
-            )));
+            return Err(Error::mismatch(HandshakeError::Piece {
+                piece,
+                actual: got.len(),
+            }));
         }
         answer.extend(got);
     }
@@ -310,10 +428,14 @@ pub fn peers_agree(others: &BTreeMap<u16, Has>) -> Result<()> {
     for (a, first) in others {
         for (b, second) in others.range((Bound::Excluded(a), Bound::Unbounded)) {
             if let Some((key, [one, other])) = differing(&first.described, &second.described) {
-                return Err(Error::InvalidConfig(format!(
-                    "layer {}'s expert {} is {one:?} on rank {a}, {other:?} on rank {b}",
-                    key.layer, key.expert
-                )));
+                return Err(Error::request(HandshakeError::Disagree {
+                    layer: key.layer,
+                    expert: key.expert,
+                    a: *a,
+                    b: *b,
+                    one: one.to_vec(),
+                    other: other.to_vec(),
+                }));
             }
         }
     }
@@ -351,11 +473,12 @@ pub fn described<L: Requests>(
                 let matrices = (layer.experts.get(usize::from(expert)))
                     .filter(|matrices| matrices.len() == answer.len())
                     .ok_or_else(|| {
-                        Error::Shape(format!(
-                            "rank {rank} describes {} matrices of layer {}'s expert {expert}",
-                            answer.len(),
-                            layer.layer
-                        ))
+                        Error::mismatch(HandshakeError::Matrices {
+                            rank: *rank,
+                            expert,
+                            layer: layer.layer,
+                            actual: answer.len(),
+                        })
                     })?;
                 for (name, matrix) in matrices.iter().zip(answer) {
                     if !matrix.numbers.is_empty() {
@@ -427,7 +550,7 @@ where
                                         Some((part, raw))
                                     })
                                     .ok_or_else(|| {
-                                        Error::InvalidConfig(format!("{key:?}'s tensors"))
+                                        Error::request(HandshakeError::Tensors { key })
                                     })?;
                                 Ok(PartTensor {
                                     name: part_name.to_owned(),
@@ -477,11 +600,8 @@ fn tell_by<L: Requests>(
         let ticket = link.submit(PLACE, &told, reply.len(), until)?;
         let got = link.wait(ticket, &mut reply, until)?;
         reply.truncate(got);
-        Acknowledged::from_bytes(&reply, &placed).ok_or_else(|| {
-            Error::Shape(format!(
-                "an acknowledgement of {got} bytes that can't be read"
-            ))
-        })
+        Acknowledged::from_bytes(&reply, &placed)
+            .ok_or_else(|| Error::mismatch(HandshakeError::Acknowledgement { got }))
     };
     thread::scope(|scope| {
         let (ended, ends) = mpsc::channel();
@@ -561,11 +681,9 @@ pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<To
                     }
                     Err(error) => Err(error),
                 },
-                None => Err(Error::Shape("a placement that can't be read".into())),
+                None => Err(Error::mismatch(HandshakeError::Placement)),
             },
-            _ => Err(Error::InvalidConfig(format!(
-                "a message tagged {tag} out of order"
-            ))),
+            _ => Err(Error::mismatch(HandshakeError::Tag { tag })),
         };
         match outcome {
             Ok(reply) => link.reply(request, &reply)?,
@@ -591,7 +709,7 @@ fn asked(answers: &impl Answers, bytes: &[u8]) -> Result<Vec<u8>> {
     let (words, rest) = bytes.as_chunks::<2>();
     let mut words = words.iter().map(|w| u16::from_le_bytes(*w));
     let layer = words.next().filter(|_| rest.is_empty());
-    let layer = layer.ok_or_else(|| Error::Shape("an ask that can't be read".into()))?;
+    let layer = layer.ok_or_else(|| Error::mismatch(HandshakeError::Ask))?;
     let experts: Vec<u16> = words.collect();
     Ok(encode(&answers.ask(layer, &experts)?))
 }
@@ -601,15 +719,16 @@ fn piece(answer: &[u8], bytes: &[u8]) -> Result<Vec<u8>> {
     let words = bytes.as_chunks::<8>();
     let [at, len] = match words {
         ([at, len], []) => [*at, *len].map(u64::from_le_bytes),
-        _ => return Err(Error::Shape("a fetch that can't be read".into())),
+        _ => return Err(Error::mismatch(HandshakeError::Fetch)),
     };
     let range = usize::try_from(at).ok().zip(usize::try_from(len).ok());
     let piece = range.and_then(|(at, len)| answer.get(at..at.checked_add(len)?));
     piece.map(<[u8]>::to_vec).ok_or_else(|| {
-        Error::Shape(format!(
-            "bytes {at}..+{len} of an answer of {}",
-            answer.len()
-        ))
+        Error::mismatch(HandshakeError::Range {
+            at,
+            len,
+            available: answer.len(),
+        })
     })
 }
 
@@ -797,7 +916,7 @@ impl<'a> Reader<'a> {
 }
 
 fn unreadable() -> Error {
-    Error::Shape("an answer that can't be read".into())
+    Error::mismatch(HandshakeError::Answer)
 }
 
 /// Reads what [`encode`] wrote.
@@ -1105,7 +1224,7 @@ mod tests {
                     error.primary(),
                     Error::Transport(TransportError::Rejected(_))
                 ),
-                Does::Garbles => assert_matches!(error.primary(), Error::Shape(_)),
+                Does::Garbles => assert_matches!(error.primary(), Error::Mismatch(_)),
                 _ => panic!("unexpected rank failure: {error}"),
             }
             for (rank, link) in &links {

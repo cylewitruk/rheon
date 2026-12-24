@@ -34,6 +34,30 @@ use rheon_mixers::{Attention, Mixer, Passed, UsedStates};
 use rheon_states::{Access, KeptPaired, Paired, Rows, RowsParams, States};
 use rheon_testing::values::floats;
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+pub enum FixtureError {
+    /// The fixture cannot round these inputs.
+    #[error("rounded")]
+    Rounded,
+    /// Invalid probe layout.
+    #[error("a probe of {writes} values given {states} states and {passing:?}")]
+    Probe {
+        /// Number of writes.
+        writes: usize,
+        /// States.
+        states: usize,
+        /// Values passed to later parts.
+        passing: Passing,
+    },
+    /// The probe has no state.
+    #[error("a probe without a state")]
+    State,
+    /// The requested rows are unavailable.
+    #[error("no rows")]
+    Rows,
+}
+
 /// A feed that gives its input.
 pub struct Echo;
 
@@ -59,7 +83,7 @@ impl Feed<Backend, Dense> for Echo {
         (out, _): (&mut Buffer, Option<&mut Keep<Backend>>),
     ) -> Result<()> {
         if arithmetic.at(0) == WeightArithmetic::Rounded {
-            return Err(Error::Unsupported("rounded"));
+            return Err(Error::capability(FixtureError::Rounded));
         }
         copy(b, batch, 4, x, out)
     }
@@ -110,10 +134,11 @@ impl Mixer<Backend, Dense> for Probe {
         passing: Passing,
     ) -> Result<()> {
         if states.is_empty() || passing.writes != writes {
-            return Err(Error::InvalidConfig(format!(
-                "a probe of {writes} values given {} states and {passing:?}",
-                states.len()
-            )));
+            return Err(Error::contract(FixtureError::Probe {
+                writes,
+                states: states.len(),
+                passing,
+            }));
         }
         Ok(())
     }
@@ -131,7 +156,7 @@ impl Mixer<Backend, Dense> for Probe {
     ) -> Result<()> {
         let tensor = (states.first().and_then(|state| state.first()))
             .map(|held| held.params.tensors[0])
-            .ok_or_else(|| Error::InvalidConfig("a probe without a state".into()))?;
+            .ok_or_else(|| Error::contract(FixtureError::State))?;
         let width = tensor.width * tensor.dtype.size_bytes();
         for state in states.iter_mut() {
             let mut start = 0;
@@ -157,7 +182,9 @@ impl Mixer<Backend, Dense> for Probe {
                 let mut from = Vec::new();
                 for held in state {
                     let rows = held.rows(0)?;
-                    let step = rows.last().ok_or_else(|| Error::Shape("no rows".into()))?;
+                    let step = rows
+                        .last()
+                        .ok_or_else(|| Error::mismatch(FixtureError::Rows))?;
                     from.push(CacheRows {
                         buffer: step.buffer,
                         start: step.start,

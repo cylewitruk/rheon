@@ -5,6 +5,14 @@
 
 #![cfg(unix)]
 
+use rheon::sample::SettingsFileError;
+use rheon::{
+    builder::{BuildError, ModelError, tensors::FormatError},
+    quant::QuantError,
+    quant_mlx::MetadataError,
+    sched_single::SettingsError,
+};
+use rheon_testing::cause;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
 
 use rheon::{
@@ -286,7 +294,7 @@ macro_rules! refused {
     };
     ($spec:expr, $tensors:expr) => {{
         let got = built!($spec, $tensors, Settings::default());
-        got.err().expect("refused").to_string()
+        got.err().expect("refused")
     }};
 }
 
@@ -366,8 +374,10 @@ fn the_engine_reads_its_settings() {
 
     // Chunks of no tokens are the engine's to refuse.
     let got = built!(spec(&[]), tensors, settings(&["engine.chunk=0"]));
-    let error = got.err().expect("refused").to_string();
-    assert!(error.contains("chunks of no tokens"), "{error}");
+    std::assert_matches!(
+        got.map(drop),
+        Err(BuildError::Scheduler(SettingsError::ZeroChunk))
+    );
 }
 
 #[test]
@@ -411,7 +421,7 @@ fn a_folders_config_is_read_for_quantization_alone() {
     let made = folder("composed-bad-config", "{not json", &file);
     let tensors = Checkpoint::read(&made.0).unwrap();
     let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Dense>());
-    assert!(error.contains("config.json"), "{error}");
+    std::assert_matches!(cause(&error), SettingsFileError::Json { path, .. } if path.ends_with("config.json"));
 }
 
 #[test]
@@ -419,7 +429,7 @@ fn a_folder_of_experts_is_refused() {
     let (file, made) = (weights(), Made::new("composed-experts"));
     let tensors = Tensors::of(&file).experts_from(&made.0, &file);
     let error = refused!(tensors.stored_as::<Dense>());
-    assert!(error.contains("no folder of experts"), "{error}");
+    std::assert_matches!(cause(&error), ModelError::ExpertFolder(_));
 }
 
 /// `file` with a tensor of words, which no format here holds as a matrix, named `name`.
@@ -458,10 +468,7 @@ fn a_quantized_matrix_it_doesnt_load_doesnt_make_the_model_quantized() {
     let made = folder("composed-extra-quantized", &config(""), &file);
     let tensors = Checkpoint::read(&made.0).unwrap();
     let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
-    assert!(
-        error.contains("isn't quantized, nor any other matrix"),
-        "{error}"
-    );
+    std::assert_matches!(cause(&error), FormatError::Quantization { name, .. } if name == "lm_head");
 }
 
 #[test]
@@ -482,9 +489,10 @@ fn attention_without_keys_of_its_own_holds_none_against_the_format() {
 
     // A layer that makes its own holds them against it.
     let error = refused!(Tensors::of(&words).stored_as::<Dense>());
-    assert!(
-        error.contains("model.layers.1.self_attn.k_proj is stored as weight of U32"),
-        "{error}"
+    std::assert_matches!(
+        cause(&error),
+        FormatError::Matrix { name, .. }
+            if name == "model.layers.1.self_attn.k_proj"
     );
 }
 
@@ -493,13 +501,21 @@ fn a_missing_tensor_or_a_format_the_files_contradict_is_refused() {
     let mut file = weights();
     file.tensors.remove("model.layers.1.mlp.up_proj.weight");
     let error = refused!(Tensors::of(&file).stored_as::<Dense>());
-    assert!(error.contains("model.layers.1.mlp.up_proj"), "{error}");
+    std::assert_matches!(
+        cause(&error),
+        QuantError::MissingWeight { name }
+            if name == "model.layers.1.mlp.up_proj"
+    );
 
     // Quantized matrices, said to be plain.
     let file = weights();
     let [quantized, _] = copies(&file, params(), DType::F32, |name| in_groups(&file, name));
     let error = refused!(Tensors::of(&quantized).stored_as::<Dense>());
-    assert!(error.contains("which isn't dense"), "{error}");
+    std::assert_matches!(
+        cause(&error),
+        FormatError::Matrix { name, expected, .. }
+            if name == "lm_head" && *expected == "dense"
+    );
 }
 
 /// How [`quantized`]'s matrices are.
@@ -566,12 +582,12 @@ fn quantization_is_read_of_a_folders_config_the_files_metadata_or_the_call() {
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
 
     // Metadata of other numbers than the matrices', and a call that the metadata contradicts, are refused.
+    let eight = AffineParams::new(8, 32).unwrap();
     let eights = numbered(&quantized, "8");
     let error = refused!(Tensors::of(&eights).stored_as::<Affine>());
-    assert!(error.contains("said to have 8 bits"), "{error}");
-    let eight = AffineParams::new(8, 32).unwrap();
+    std::assert_matches!(cause(&error), MetadataError::Group { said, .. } if *said == eight);
     let error = refused!(Tensors::of(&described).stored_with(Affine::from(eight)));
-    assert!(error.contains("the call"), "{error}");
+    std::assert_matches!(cause(&error), MetadataError::Conflict { .. });
 }
 
 #[test]
@@ -580,10 +596,7 @@ fn a_config_that_says_more_is_quantized_than_is_is_refused() {
     let made = folder("composed-plain-said-quantized", &config(""), &weights());
     let tensors = Checkpoint::read(&made.0).unwrap();
     let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
-    assert!(
-        error.contains("isn't quantized, nor any other matrix"),
-        "{error}"
-    );
+    std::assert_matches!(cause(&error), FormatError::Quantization { name, .. } if name == "lm_head");
 
     // A plain matrix that it names quantized.
     let q = "model.layers.0.self_attn.q_proj";
@@ -592,7 +605,7 @@ fn a_config_that_says_more_is_quantized_than_is_is_refused() {
     let made = folder("composed-named-quantized", &config(&more), &file);
     let tensors = Checkpoint::read(&made.0).unwrap();
     let error = refused!(Tensors::new(&made.0, &tensors).stored_as::<Affine>());
-    assert!(error.contains(&format!("{q} isn't quantized")), "{error}");
+    std::assert_matches!(cause(&error), MetadataError::Dense { name, .. } if name == q);
 }
 
 /// `source`, whose settings may also call a matrix by the name `alias` gives it, if any, as a checkpoint of its own names may.
@@ -650,7 +663,7 @@ fn a_matrix_is_held_against_what_the_files_say_of_it_by_any_name_the_source_call
     .unwrap();
     picks(ready.engine(), &PROMPT, NEW);
     let error = refused!(Tensors::of(&aliased(&said)).stored_as::<Affine>());
-    assert!(error.contains(&format!("{q} isn't quantized")), "{error}");
+    std::assert_matches!(cause(&error), MetadataError::Dense { name, .. } if name == q);
 }
 
 /// A matrix that lacks a part is refused before any weight is read: here the head, which is read last, of tensors that lack the first
@@ -662,20 +675,28 @@ fn a_quantized_matrix_without_all_its_parts_is_refused_first() {
     file.tensors
         .retain(|name, _| !name.starts_with(&format!("{first}.")));
 
-    for (part, why) in [
-        ("weight", "isn't affine"),
-        ("scales", "isn't affine"),
-        ("biases", "lm_head is quantized, and has no biases"),
-    ] {
+    for part in ["weight", "scales", "biases"] {
         let mut lacking = file.clone();
         lacking.tensors.remove(&format!("lm_head.{part}")).unwrap();
         let error = refused!(Tensors::of(&lacking).stored_as::<Affine>());
-        assert!(error.contains("lm_head") && error.contains(why), "{error}");
+        if part == "biases" {
+            std::assert_matches!(
+                cause(&error),
+                QuantError::MissingPart { name, part, .. }
+                    if name == "lm_head" && part == "biases"
+            );
+        } else {
+            std::assert_matches!(
+                cause(&error),
+                FormatError::Matrix { name, expected, .. }
+                    if name == "lm_head" && *expected == "affine"
+            );
+        }
     }
 
     // With all of them, the first is missed once weights are read.
     let error = refused!(Tensors::of(&file).stored_as::<Affine>());
-    assert!(error.contains(first), "{error}");
+    std::assert_matches!(cause(&error), QuantError::MissingWeight { name } if name == first);
 }
 
 #[test]
@@ -762,11 +783,8 @@ fn a_routed_models_matrices_are_held_against_what_the_files_say_by_any_name_the_
             alias,
         };
         let got = built!(routed(), Tensors::of(&said).stored_as::<Affine>(), room());
-        let error = got.err().expect("refused").to_string();
-        assert!(
-            error.contains(&format!("{plain} isn't quantized")),
-            "{error}"
-        );
+        let error = got.err().expect("refused");
+        std::assert_matches!(cause(&error), MetadataError::Dense { name, .. } if name == plain);
     }
 }
 
@@ -986,8 +1004,7 @@ fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
     assert_eq!(logits!(ready.engine().model()), want);
     assert_eq!(ready.table_reads().gathers, 0);
     let refused = built!(tokened(), tensors, settings(&["tables.on_disk=true"]));
-    let error = refused.err().expect("refused").to_string();
-    assert!(error.contains("tables.on_disk"), "{error}");
+    std::assert_matches!(refused.map(drop), Err(BuildError::TablesWithoutFolder));
 
     // In a folder, their rows are read from its files, of no section or a partial one; said not to be, into memory.
     let made = Made::new("composed-ngrams");

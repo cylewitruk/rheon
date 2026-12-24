@@ -9,6 +9,7 @@ publish = false
 [workspace]
 
 [dependencies]
+thiserror = "2"
 rheon = { path = "../../crates/rheon" }
 
 [dev-dependencies]

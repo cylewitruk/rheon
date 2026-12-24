@@ -32,6 +32,14 @@ use rheon_testing::{
     values::{bits, near, numerical, rounded},
 };
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Writing output failed.
+    #[error("an output that fails")]
+    Output,
+}
+
 /// Tensor `name` of fixture `file`, as `f32`s, read once a thread: numerical gradients ask for it for each value they move.
 fn fixture(file: &str, name: &str) -> Vec<f32> {
     thread_local! {
@@ -1307,7 +1315,7 @@ impl Term<Backend> for LateFail {
     {
         // The output's product reads what the heads read, not a row of the layer's input.
         if usage.inputs != HIDDEN && FAIL.replace(false) {
-            return Err(Error::Unsupported("an output that fails"));
+            return Err(Error::capability(FixtureError::Output));
         }
         <Stacked<LowRank> as Term<Backend>>::product::<Q>(
             backend, batch, usage, matrix, record, x, out,
@@ -1334,7 +1342,7 @@ fn an_attention_that_fails_after_its_keys_group_keeps_nothing_and_its_retry_keep
     let keep = RefCell::new(Keep::wanting(names.clone()));
     FAIL.set(true);
     let failed = forward_as::<Plain, LateFail>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
-    assert_matches!(failed.map(|(out, _)| out), Err(Error::Unsupported(_)));
+    assert_matches!(failed.map(|(out, _)| out), Err(Error::Capability(_)));
     assert!(
         names.iter().all(|n| keep.borrow().get(n).is_none()),
         "kept after a failure"

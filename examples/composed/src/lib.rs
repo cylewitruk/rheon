@@ -54,6 +54,32 @@ use rheon::{
     states::{RowTensor, Rows, RowsParams},
 };
 
+/// The shift state or its access does not match the operation.
+#[derive(Debug, thiserror::Error)]
+pub enum ShiftError {
+    /// Expected one writable state.
+    #[error("a shift requires one state, received {count}")]
+    States {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The state has the wrong layout or access mode.
+    #[error("the shift requires its own state with write access")]
+    Access,
+    /// No row tensor in the state.
+    #[error("a shift's state of no tensor")]
+    Missing,
+    /// The last row was not retained.
+    #[error("a sequence that kept no row")]
+    Empty,
+    /// The shift must write its own state.
+    #[error("a shift that writes a state of its own, run using {uses:?}")]
+    Uses {
+        /// Declared state uses.
+        uses: Vec<StateUse>,
+    },
+}
+
 /// Token shift in its general form: each row's output is one product over the row and the one before it in its sequence,
 /// `out = W · [x_t, x_{t−1}]`, of a `[hidden, 2·hidden]` matrix, the row before a sequence's first being zero. RWKV's time mix starts
 /// so, `Wo · (μ ⊙ x_t + (1 − μ) ⊙ x_{t−1})`, which is `W = [Wo·diag(μ), Wo·diag(1 − μ)]`. It keeps a sequence's last row.
@@ -151,9 +177,10 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
         mixers::passes_nothing(passing)?;
         match states {
             [(state, Effect::Writes)] if **state == params.state() => Ok(()),
-            _ => Err(Error::InvalidConfig(format!(
-                "a shift that writes its last row, given states {states:?}"
-            ))),
+            [_] => Err(Error::contract(ShiftError::Access)),
+            _ => Err(Error::contract(ShiftError::States {
+                count: states.len(),
+            })),
         }
     }
 
@@ -193,7 +220,7 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
             let mut written = held.reborrow().into_written(backend, batch)?;
             let (kept, next) = written
                 .pop()
-                .ok_or_else(|| Error::InvalidConfig("a shift's state of no tensor".into()))?;
+                .ok_or_else(|| Error::contract(ShiftError::Missing))?;
             let step = CacheRows {
                 buffer: x,
                 start,
@@ -205,8 +232,7 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> Mixer<B, Q> for Shift {
             let last = kept.into_iter().rev().find(|kept| kept.rows > 0);
             let before = (last.map(|kept| (kept.buffer, kept.start + kept.rows - 1)))
                 .or_else(|| zero.as_ref().map(|zero| (zero, 0)));
-            let (before, place) =
-                before.ok_or_else(|| Error::InvalidConfig("a sequence that kept no row".into()))?;
+            let (before, place) = before.ok_or_else(|| Error::contract(ShiftError::Empty))?;
             for at in start..start + rows {
                 pairs.push(row(x, at));
                 pairs.push(if at == start {
@@ -234,9 +260,9 @@ impl<B: Linear<Q> + CopyRows, Q: QuantFormat> LoadMixer<B, Q, Shift> for ShiftSp
     ) -> Result<Vec<RowsParams>> {
         match uses {
             [one] if one.effect == Effect::Writes => Ok(vec![params(cx).state()]),
-            _ => Err(Error::InvalidConfig(format!(
-                "a shift that writes a state of its own, run using {uses:?}"
-            ))),
+            _ => Err(Error::contract(ShiftError::Uses {
+                uses: uses.to_vec(),
+            })),
         }
     }
 

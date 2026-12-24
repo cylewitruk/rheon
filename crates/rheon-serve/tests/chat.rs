@@ -462,7 +462,8 @@ async fn refusals_name_their_field_before_the_engine_runs() {
     let server = router(config(), Made::new(), move || {
         let _ = wait.recv();
         Err::<Scripted, _>(Cause::new(ExecutionError::WorkerLost))
-    });
+    })
+    .unwrap();
     for &Refusal {
         what,
         change,
@@ -535,7 +536,8 @@ fn held(text: &str, config: Config) -> (Router, mpsc::Sender<bool>) {
         } else {
             Err(Cause::new(ExecutionError::WorkerLost))
         }
-    });
+    })
+    .unwrap();
     (server, start)
 }
 
@@ -691,7 +693,8 @@ async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
         Made::new(),
         || Ok(Panics(Health::default())),
         move |_| hook.send(()).unwrap(),
-    );
+    )
+    .unwrap();
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     // Its line says its choice failed, and after how long.
@@ -734,7 +737,8 @@ async fn an_engine_that_fails_to_start_is_unhealthy_and_answers_500() {
                 Err::<Scripted, _>(Cause::new(ExecutionError::WorkerLost))
             },
             move |_| hook.send(()).unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(handle.state(), EngineState::Starting);
         start.send(()).unwrap();
         health_until(&server, |body| body["status"] == "stopped").await;
@@ -961,7 +965,8 @@ async fn an_engine_failure_mid_stream_is_an_error_event_with_no_done() {
     let text = script("</think>abcdef<end>");
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).failing_after(3))
-    });
+    })
+    .unwrap();
     let (status, body) = post(&server, &streamed(&asking(&hi()))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let events = events_of(&body);
@@ -988,7 +993,8 @@ async fn a_lost_link_faults_the_engine_and_every_request_fails() {
             .chunked(1, chunks)
             .telling(prompts)
             .losing_after(2))
-    });
+    })
+    .unwrap();
     let post_later = |server: &Router| {
         let server = server.clone();
         tokio::spawn(async move { post(&server, &asking(&hi())).await })
@@ -1041,7 +1047,8 @@ async fn telemetry_times_the_prompts_read_with_no_reply_to_make() {
         Ok(Scripted::new(text)
             .chunked(usize::MAX, chunks)
             .telling(prompts))
-    });
+    })
+    .unwrap();
     // Once the read has begun, its one chunk waits at least as long as the gate is held.
     let held = Duration::from_millis(50);
     let opening = thread::spawn(move || {
@@ -1065,7 +1072,8 @@ async fn an_engine_failure_that_isnt_a_lost_link_leaves_it_serving() {
     let text = script("</think>abcdef<end>");
     let server = router(config(), Made::new(), move || {
         Ok(Scripted::new(text).failing_after(2))
-    });
+    })
+    .unwrap();
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let (status, body) = get(&server, "/health").await;
@@ -1203,7 +1211,8 @@ async fn a_client_gone_during_its_prompt_stops_the_read_between_chunks() {
     let (prompts, read) = mpsc::channel();
     let server = router(config, Made::new(), move || {
         Ok(Scripted::new(text).chunked(1, chunks).telling(prompts))
-    });
+    })
+    .unwrap();
     let request = common::pending_stream(&server);
     common::reading(&read).await;
     gate.send(()).unwrap();

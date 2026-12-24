@@ -16,6 +16,14 @@ use rheon_transport::{
     inproc::{self, Requester},
 };
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The test link failed.
+    #[error("broken")]
+    Broken,
+}
+
 /// A link whose every call fails, or one that works.
 enum Link {
     Broken,
@@ -33,21 +41,21 @@ impl Requests for Link {
         until: Option<Instant>,
     ) -> Result<Self::Ticket> {
         match self {
-            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Broken => Err(Error::backend(FixtureError::Broken)),
             Self::Working(link) => link.submit(tag, request, reply, until),
         }
     }
 
     fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
         match self {
-            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Broken => Err(Error::backend(FixtureError::Broken)),
             Self::Working(link) => link.wait(ticket, into, until),
         }
     }
 
     fn stop(&self, until: Option<Instant>) -> Result<()> {
         match self {
-            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Broken => Err(Error::backend(FixtureError::Broken)),
             Self::Working(link) => link.stop(until),
         }
     }
@@ -60,7 +68,7 @@ fn stopping_tells_every_rank_after_one_fails() {
     let backend = Arc::new(Backend::new());
     let pass: ExpertParallel<Backend, Set<Swiglu, Dense, Own>, Link, ()> =
         ExpertParallel::new(backend, Placement::default(), links, ());
-    assert_matches!(pass.stop(None), Err(Error::Backend(_)));
+    assert_matches!(pass.stop(None), Err(Error::Operation(_)));
     let soon = Instant::now() + Duration::from_secs(5);
     assert_matches!(server.next(Some(soon)), Ok(None));
 }

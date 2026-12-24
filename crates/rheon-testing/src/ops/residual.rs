@@ -894,7 +894,7 @@ pub fn calls_that_do_not_fit_are_refused<D: Residuals, C: Residuals>(pair: &Pair
             let mut next = alloc(next);
             let done =
                 Residual::<Kind>::exit(backend, &mut batch, &params, &streams, &x, &mix, &mut next);
-            assert_matches!(done, Err(Error::Shape(_) | Error::Mismatch(_)));
+            assert_matches!(done, Err(Error::Mismatch(_)));
         }
         for (streams, hidden) in [(0, d), (s, 0), (usize::MAX / 2, d), (s, usize::MAX / 2)] {
             let params = HyperParams {
@@ -904,7 +904,7 @@ pub fn calls_that_do_not_fit_are_refused<D: Residuals, C: Residuals>(pair: &Pair
             };
             let mut out = alloc(good[0]);
             let done = Residual::<Kind>::start(backend, &mut batch, &params, &x, &mut out);
-            assert_matches!(done, Err(Error::Shape(_) | Error::Mismatch(_)));
+            assert_matches!(done, Err(Error::Mismatch(_)));
         }
     }
     check(&pair.device);

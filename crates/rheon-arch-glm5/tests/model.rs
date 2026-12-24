@@ -63,6 +63,20 @@ use rheon_arch_glm5::testing::{
 };
 
 type Store = loaded::Store<Backend>;
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture rejected the operation.
+    #[error("refused")]
+    Refused,
+    /// Another rank owns the expert.
+    #[error("an expert of another rank")]
+    Owner,
+    /// The model settings differ.
+    #[error("other settings")]
+    Settings,
+}
+
 /// The model with terms `T`.
 type Termed<T> = loaded::Termed<Backend, T>;
 type Model = Termed<NoTerm>;
@@ -2737,9 +2751,9 @@ fn a_failure_after_the_head_changes_nothing() {
     guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
     let rows: &[u32] = &[9, 2, 0];
     let failed = decide_mid_step(&model, &mut checked, (rows, &[]), |_| {
-        Err(Error::Backend("refused".into()))
+        Err(Error::backend(FixtureError::Refused))
     });
-    assert_matches!(failed, Err(Error::Backend(_)));
+    assert_matches!(failed, Err(Error::Operation(_)));
     assert_eq!(
         (
             checked.position(),
@@ -2907,8 +2921,9 @@ impl Serves for Serving {
             self.placement.owner(key) != self.rank
         };
         if asked.picks.picks.iter().any(theirs) {
-            self.link.fail(request, "an expert of another rank")?;
-            return Err(Error::InvalidConfig("an expert of another rank".into()));
+            let error = FixtureError::Owner;
+            self.link.fail(request, &error.to_string())?;
+            return Err(Error::request(error));
         }
         Ok(Some(request))
     }
@@ -3022,7 +3037,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
             has: &Has::of(&catalog, |_| true).unwrap(),
             agree: |theirs: &[u8]| match theirs {
                 b"glm" => Ok(()),
-                _ => Err(Error::InvalidConfig("other settings".into())),
+                _ => Err(Error::request(FixtureError::Settings)),
             },
             ready: |_: &rheon_parallel_expert::Told| Ok(()),
         };

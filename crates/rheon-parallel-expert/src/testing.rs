@@ -43,6 +43,14 @@ use rheon_transport::{
 
 use crate::{Copied, Exchange, ExpertParallel, Placement};
 
+/// An invalid test placement.
+#[derive(Debug, thiserror::Error)]
+pub enum PlacementError {
+    /// The expert belongs to another rank.
+    #[error("an expert of another rank")]
+    Owner,
+}
+
 /// A model with routed experts, whose rank that routes asks others for theirs.
 pub trait Routed: Subject<Backend: MoeCombine> {
     /// Its experts.
@@ -378,8 +386,9 @@ impl<V: Serves> Serves for Serving<V> {
             self.placement.owner(key) != self.rank
         };
         if asked.picks.picks.iter().any(theirs) {
-            self.link.fail(request, "an expert of another rank")?;
-            return Err(Error::InvalidConfig("an expert of another rank".into()));
+            let error = PlacementError::Owner;
+            self.link.fail(request, &error.to_string())?;
+            return Err(Error::request(error));
         }
         Ok(Some(request))
     }

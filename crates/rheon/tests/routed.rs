@@ -16,8 +16,12 @@ use std::{
 use jaccl_rs::fake::{Fabric, Stage};
 use rheon::{
     Dense, Engine, Error, Result,
-    builder::{BuildError, BuildResult, Ready, Served, placement::HelperShare},
+    builder::{
+        BuildError, BuildResult, Ready, Served,
+        placement::{HelperShare, PlacementError},
+    },
     cpu,
+    experts_store::PolicyError,
     family::Tensors,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
@@ -28,12 +32,20 @@ use rheon::{
         steps::{Stepped, stepped},
     },
 };
-use rheon_testing::folder::Folder;
+use rheon_testing::{cause, folder::Folder};
 use rheon_transport_jaccl::{
     Routed,
     builder::{OnFabric, RoutedRdma},
     in_process_ranks,
 };
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The caller cancelled execution.
+    #[error("given up on purpose")]
+    Aborted,
+}
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -219,7 +231,7 @@ fn says(step: &mut dyn FnMut(Step) -> Result<Said>, _: &Fabric) -> Result<Said> 
 fn fails(step: &mut dyn FnMut(Step) -> Result<Said>, _: &Fabric) -> Result<Said> {
     step(Step::Read)?;
     step(Step::Decode(1))?;
-    Err(Error::Backend("given up on purpose".into()))
+    Err(Error::backend(FixtureError::Aborted))
 }
 
 /// Reads the prompt and decodes a token, then breaks the fabric's next send and decodes on, which must fail: a link that breaks
@@ -343,21 +355,16 @@ fn the_path_an_exchange_takes_changes_no_byte() {
     }
 }
 
-/// Checks that every rank failed, soon: the rank `failing` with `why`, every other with it or let go.
+/// Checks the initiating failure separately from the peers released by the lost link.
 #[track_caller]
-fn all_fail(began: Instant, came: Vec<BuildResult<Came>>, failing: usize, why: &str) {
+fn all_fail(began: Instant, came: Vec<BuildResult<Came>>, failing: usize, check: fn(&BuildError)) {
     assert!(began.elapsed() < SOON, "took {:?}", began.elapsed());
     for (rank, came) in came.into_iter().enumerate() {
         let error = came.map(drop).unwrap_err();
-        let said = error.to_string().contains(why);
         if rank == failing {
-            assert!(said, "rank {rank}: {error}");
+            check(&error);
         } else {
-            assert!(
-                matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost())
-                    || said,
-                "rank {rank}: {error}"
-            );
+            std::assert_matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost());
         }
     }
 }
@@ -385,7 +392,9 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
         vec![routes(), serves(), unmade, serves()],
         says,
     );
-    all_fail(began, came, 2, "half_lives");
+    all_fail(began, came, 2, |error| {
+        std::assert_matches!(cause(error), PolicyError::Fading { .. });
+    });
 
     // A placement the routing rank refuses once the ranks are linked and have said what they hold: an expert given to a rank whose
     // folder lacks it.
@@ -399,12 +408,12 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
         serves(),
     ];
     let began = Instant::now();
-    all_fail(
-        began,
-        ranks(&fabric, &line, roles, says),
-        0,
-        "isn't among what rank 2 holds",
-    );
+    all_fail(began, ranks(&fabric, &line, roles, says), 0, |error| {
+        std::assert_matches!(
+            error,
+            BuildError::Placement(PlacementError::Missing { rank: 2, .. })
+        );
+    });
 
     // A link that breaks mid-decode, after the first token.
     let fabric = Arc::new(Fabric::default());
@@ -416,13 +425,9 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
         breaks,
     );
     assert!(began.elapsed() < SOON, "took {:?}", began.elapsed());
-    for (rank, came) in came.into_iter().enumerate() {
-        let error = came.map(drop).unwrap_err();
-        assert!(
-            matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost())
-                || error.to_string().contains("injected"),
-            "rank {rank}: {error}"
-        );
+    for result in came {
+        let error = result.map(drop).unwrap_err();
+        std::assert_matches!(error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost());
     }
 
     // The routing rank failing once it has asked: after the first token, its run fails.
@@ -434,5 +439,7 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
         vec![routes(), serves(), serves(), serves()],
         fails,
     );
-    all_fail(began, came, 0, "given up on purpose");
+    all_fail(began, came, 0, |error| {
+        std::assert_matches!(cause(error), FixtureError::Aborted);
+    });
 }

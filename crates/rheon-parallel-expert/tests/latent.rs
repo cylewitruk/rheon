@@ -47,6 +47,17 @@ const ROWS: usize = 2;
 
 // --- An ungated relu² expert: `down · relu(up · x)²`.
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The requested rows are unavailable.
+    #[error("rows of that type")]
+    Rows,
+    /// The request belongs to another model.
+    #[error("not the model's")]
+    Model,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Relu2Params {
     dtype: DType,
@@ -464,7 +475,7 @@ impl Architecture<Backend> for Model {
                     DType::BF16 => (x.as_chunks().0.iter())
                         .map(|&b| bf16::from_le_bytes(b).to_f32())
                         .collect(),
-                    _ => return Err(Error::Unsupported("rows of that type")),
+                    _ => return Err(Error::capability(FixtureError::Rows)),
                 };
                 let router = &self.routers[usize::from(*layer)];
                 let route = Routing {
@@ -521,7 +532,7 @@ impl Architecture<Backend> for Model {
                 b.add(cx.batch, DType::F32, x, y, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
-            _ => Err(Error::Unsupported("not the model's")),
+            _ => Err(Error::capability(FixtureError::Model)),
         }
     }
 }
@@ -762,7 +773,9 @@ fn latent_experts_split_over_ranks_give_one_ranks_bytes() {
 mod guessing {
     use rheon_core::{Need, Observing};
     use rheon_layers::moe::{Best, Sigmoid};
-    use rheon_predict::{Far, Gate, Lookahead, MEASURED};
+    use rheon_parallel_expert::ObservationError;
+    use rheon_predict::{Far, Gate, Lookahead, MEASURED, PredictionError};
+    use rheon_testing::cause;
 
     use super::*;
 
@@ -863,9 +876,15 @@ mod guessing {
             |store| lookahead(&w, LATENT, store, 1),
             (&x, &routes),
         );
-        let why = narrow.map(drop).unwrap_err().to_string();
-        assert!(why.contains("gate scores rows of 8 values"), "{why}");
-        assert!(why.contains("reads rows of 32"), "{why}");
+        let why = narrow.map(drop).unwrap_err();
+        std::assert_matches!(
+            cause(&why),
+            PredictionError::Width {
+                width: 8,
+                actual: 32,
+                ..
+            }
+        );
         // Routes given as inputs: no router whose rows it could be shown.
         let given = on_ranks(
             &w,
@@ -873,11 +892,8 @@ mod guessing {
             |store| lookahead(&w, TRUNK, store, 2),
             (&x, &routes),
         );
-        let why = given.map(drop).unwrap_err().to_string();
-        assert!(
-            why.contains("layer 0's route comes from no router"),
-            "{why}"
-        );
+        let why = given.map(drop).unwrap_err();
+        std::assert_matches!(cause(&why), ObservationError::Undescribed { layer: 0 });
     }
 
     #[test]

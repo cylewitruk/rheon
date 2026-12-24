@@ -761,7 +761,7 @@ mod tests {
             thread::yield_now();
         }
         gate.complete(Ok(()));
-        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Operation(_)));
         assert_eq!(after.to_bytes(), [0, 0]);
 
         let mut batch = queue.batch();

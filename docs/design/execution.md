@@ -57,7 +57,14 @@ follows the earliest failing part in execution order, keeping the first diagnost
 the first observed cause that prevents reuse. An upstream wait preserves both, even when unpinning also fails.
 `Error::request` rejects invalid input. `Error::contract` reports an invariant failure with known committed state.
 A backend can attach a typed source with `Error::backend`, `Error::device_lost` or `Error::integrity`.
-Use the typed distinction for recovery and the source chain for diagnostics.
+Use the typed distinction for recovery and the source chain for diagnostics. Implementations supply a
+concrete error implementing `std::error::Error + Send + Sync + 'static`. The type survives erasure at
+the execution boundary. Use `rheon_testing::cause` to assert its fields in tests. Display text never
+determines whether work can continue.
+
+Routing keeps scheduler configuration errors separate from execution failures. A local placement,
+agreement or handshake failure keeps its typed cause. Across a link, a peer's refusal is protocol data
+in `TransportError::Rejected`. Its contents do not determine whether the link was lost.
 
 An invalid extent, element type or shape returns `Mismatch`. A missing implementation returns `Capability`.
 A plan or binding violation returns `Contract`. The source identifies the specific operand, stage, value or state.

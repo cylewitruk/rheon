@@ -34,6 +34,45 @@ use rheon::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A test TCP frame or connection could not be used.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    /// Message too long.
+    #[error("a message of {len} bytes, of at most {limit}")]
+    Message {
+        /// Requested length.
+        len: usize,
+        /// Upper bound.
+        limit: usize,
+    },
+    /// Reply too long.
+    #[error("a reply of {got} bytes into {room}")]
+    Reply {
+        /// Observed value.
+        got: usize,
+        /// Bytes available in the reply buffer.
+        room: usize,
+    },
+    /// Disconnected peer.
+    #[error("the other end has gone")]
+    Gone,
+    /// Request tag missing.
+    #[error("a request without a tag")]
+    Tag,
+    /// Accept timeout.
+    #[error("nobody connected")]
+    Accept,
+    /// Unexpected end of stream.
+    #[error("no stop came: {source}")]
+    Stop {
+        /// Original failure.
+        source: io::Error,
+    },
+    /// Invalid message type or length.
+    #[error("not a message")]
+    Invalid,
+}
+
 /// What a link over TCP reads of the settings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TcpSettings {
@@ -66,8 +105,8 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lost(why: &(impl ToString + ?Sized)) -> Error {
-    Error::link_lost(io::Error::other(why.to_string()))
+fn lost(why: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::link_lost(why)
 }
 
 /// One end's connection: whoever holds it sends whole messages. It ends with the link.
@@ -111,19 +150,17 @@ impl Connection {
     fn send(&self, kind: Kind, number: u64, parts: &[&[u8]]) -> Result<()> {
         let len: usize = parts.iter().map(|part| part.len()).sum();
         if len > self.most {
-            return Err(Error::Shape(format!(
-                "a message of {len} bytes, of at most {}",
-                self.most
-            )));
+            return Err(Error::mismatch(FrameError::Message {
+                len,
+                limit: self.most,
+            }));
         }
         let mut message = Vec::with_capacity(HEAD + len);
         message.push(kind as u8);
         message.extend(number.to_le_bytes());
         message.extend((len as u64).to_le_bytes());
         message.extend(parts.concat());
-        lock(&self.stream)
-            .write_all(&message)
-            .map_err(|error| lost(&error))
+        lock(&self.stream).write_all(&message).map_err(lost)
     }
 
     /// Counts a use, and goes away if it is time.
@@ -147,7 +184,10 @@ fn receive(from: &mut TcpStream, most: usize) -> io::Result<Message> {
     let word = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
     let len = usize::try_from(word(9)).ok().filter(|len| *len <= most);
     let (Some(kind), Some(len)) = (kinds.get(usize::from(head[0])), len) else {
-        return Err(io::Error::other("not a message"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            FrameError::Invalid,
+        ));
     };
     let mut bytes = vec![0; len];
     from.read_exact(&mut bytes)?;
@@ -179,9 +219,7 @@ impl Requests for Asks {
         let number = self.next.fetch_add(1, Ordering::Relaxed) as u64;
         let (answer, ticket) = mpsc::channel();
         let mut waiting = lock(&self.waiting);
-        let waiting = waiting
-            .as_mut()
-            .ok_or_else(|| lost("the other end has gone"))?;
+        let waiting = waiting.as_mut().ok_or_else(|| lost(FrameError::Gone))?;
         if self.stopped.load(Ordering::Relaxed) {
             return Err(TransportError::Stopped.into());
         }
@@ -198,7 +236,7 @@ impl Requests for Asks {
         into: &mut [u8],
         until: Option<Instant>,
     ) -> Result<usize> {
-        let gone = || lost("the other end has gone");
+        let gone = || lost(FrameError::Gone);
         let answer = match until {
             None => ticket.recv().map_err(|_| gone())?,
             Some(until) => ticket
@@ -211,7 +249,7 @@ impl Requests for Asks {
         let reply = answer.map_err(TransportError::Rejected)?;
         let (got, room) = (reply.len(), into.len());
         let to = into.get_mut(..got);
-        to.ok_or_else(|| Error::Shape(format!("a reply of {got} bytes into {room}")))?
+        to.ok_or_else(|| Error::mismatch(FrameError::Reply { got, room }))?
             .copy_from_slice(&reply);
         Ok(got)
     }
@@ -290,18 +328,23 @@ impl Serves for Answers {
     fn next(&self, until: Option<Instant>) -> Result<Option<Asked>> {
         let requests = lock(&self.requests);
         let next = match until {
-            None => requests.recv().map_err(|error| lost(&error))?,
+            None => requests.recv().map_err(lost)?,
             Some(until) => requests
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .map_err(|error| Error::Backend(format!("no request: {error}")))?,
+                .map_err(|error| match error {
+                    RecvTimeoutError::Timeout => {
+                        Error::from(TransportError::Deadline(Cause::new(error)))
+                    }
+                    RecvTimeoutError::Disconnected => lost(error),
+                })?,
         };
         let (kind, number, mut bytes) =
-            next.map_err(|error| lost(&format!("no stop came: {error}")))?;
+            next.map_err(|error| lost(FrameError::Stop { source: error }))?;
         if kind == Kind::Stop {
             return Ok(None);
         }
         let Some((tag, _)) = bytes.split_first_chunk::<8>() else {
-            return Err(lost("a request without a tag"));
+            return Err(lost(FrameError::Tag));
         };
         let tag = u64::from_le_bytes(*tag);
         bytes.drain(..8);
@@ -400,7 +443,7 @@ impl<B: Backend> MakeServing<B> for At {
                 Ok((stream, _)) => break stream,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() > until {
-                        return Err(Error::Backend("nobody connected".into()));
+                        return Err(TransportError::Deadline(Cause::new(FrameError::Accept)).into());
                     }
                     thread::sleep(Duration::from_millis(1));
                 }

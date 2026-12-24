@@ -35,6 +35,10 @@ use crate::{
 /// The CUDA queue rejected a command.
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
+    /// Failure injected by a queue test.
+    #[cfg(test)]
+    #[error("injected queue failure")]
+    Injected,
     /// A worker exited before the new queue accepted work.
     #[error("CUDA worker exited during queue setup")]
     Startup,
@@ -128,7 +132,7 @@ impl Command {
             #[cfg(test)]
             Self::Hold(gate) => gate.hold(stream),
             #[cfg(test)]
-            Self::Fail => Err(Error::Backend("test command".into())),
+            Self::Fail => Err(Error::backend(QueueError::Injected)),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }
@@ -414,7 +418,7 @@ impl Encoding<'_> {
             .fail_event
             .swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            return Err(Error::Backend("test event".into()));
+            return Err(Error::backend(QueueError::Injected));
         }
         Event::record(self.stream)
     }
@@ -522,7 +526,7 @@ mod tests {
         Error, ExpertKey, Queue as _, Slot, TensorDesc, TensorView,
     };
 
-    use super::{Command, Kept, Step};
+    use super::{Command, Kept, QueueError, Step};
     use crate::{
         Backend, Batch, Buffer,
         device::{DriverOperation, Stream, failed},
@@ -715,7 +719,7 @@ mod tests {
             if abandon {
                 drop(fill);
             } else {
-                fill.finish(Err(Error::Backend("the last copy failed".into())));
+                fill.finish(Err(Error::backend(QueueError::Injected)));
             }
             assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
             assert_eq!(out.to_bytes().unwrap(), [0; 4]);

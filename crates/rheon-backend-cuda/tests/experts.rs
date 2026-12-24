@@ -16,6 +16,14 @@ const KEY: ExpertKey = ExpertKey {
     expert: 3,
 };
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Short read.
+    #[error("short read")]
+    ShortRead,
+}
+
 /// A file holding `bytes`, removed when dropped.
 struct File(std::path::PathBuf);
 
@@ -93,9 +101,9 @@ fn a_failed_load_fails_the_batches_of_every_queue_that_wait_for_it() {
         .collect();
     drop(lease);
     fill.writer().write(0, &[9; 4]).unwrap();
-    fill.finish(Err(Error::Backend("short read".into())));
+    fill.finish(Err(Error::backend(FixtureError::ShortRead)));
     for done in done {
-        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Operation(_)));
     }
     for out in &outs {
         assert_eq!(out.to_bytes().unwrap(), [0; 4]);

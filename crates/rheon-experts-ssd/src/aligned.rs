@@ -480,14 +480,14 @@ mod tests {
                 .broken
                 .is_some_and(|at| (offset..offset + to.len() as u64).contains(&at))
             {
-                return Err(io::Error::other("broken"));
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
             }
             let mut most = to.len();
             match self.faults.lock().unwrap().pop() {
                 Some(Fault::Short(n)) => most = most.min(n),
                 Some(Fault::Interrupted) => return Err(io::ErrorKind::Interrupted.into()),
                 Some(Fault::Invalid) => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
-                Some(Fault::Broken) => return Err(io::Error::other("broken")),
+                Some(Fault::Broken) => return Err(io::Error::from(io::ErrorKind::BrokenPipe)),
                 None => {}
             }
             self.reads.lock().unwrap().push((offset, to.len()));
@@ -709,7 +709,7 @@ mod tests {
         let mut buffer = Buffer::new();
         (shard.read_with(100, first, &counts, &mut buffer)).unwrap();
         let failed = shard.read_with(1100, second, &counts, &mut buffer);
-        assert_eq!(failed.unwrap_err().to_string(), "broken");
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         (shard.read_with(2100, third, &counts, &mut buffer)).unwrap();
         assert!(place.guarded());
         let bytes = place.piece();
@@ -844,6 +844,6 @@ mod tests {
     fn a_genuine_error_fails_the_read() {
         let shard = faked(1 << 16, &[Fault::Broken]);
         let (read, ..) = read_piece(&shard, 1000, 100, 0);
-        assert_eq!(read.unwrap_err().to_string(), "broken");
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }

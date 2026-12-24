@@ -13,10 +13,22 @@ use rheon_core::{
     ir::{Block, Lane, Observed, StepPlan, StepShape, ValueId, ValueKind},
     pass::Pass as _,
 };
-use rheon_parallel_expert::{Acknowledged, ExpertParallel, Peers, Placement};
+use rheon_parallel_expert::{Acknowledged, ExpertParallel, ObservationError, Peers, Placement};
+use rheon_testing::cause;
 use rheon_transport::inproc::{self, Requester, Server};
 
 struct Kind;
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Unsupported gate shape.
+    #[error("no gate of {rows:?}")]
+    Gate {
+        /// Number of rows.
+        rows: Activations,
+    },
+}
 
 impl Expert for Kind {
     type Params = usize;
@@ -71,9 +83,7 @@ impl Guesses for Shown {
 
     fn accepts(&self, layer: u16, rows: Activations) -> Result<()> {
         if self.refuses.contains(&layer) {
-            return Err(rheon_core::Error::InvalidConfig(format!(
-                "no gate of {rows:?}"
-            )));
+            return Err(rheon_core::Error::request(FixtureError::Gate { rows }));
         }
         Ok(())
     }
@@ -239,7 +249,7 @@ fn a_guesser_that_must_be_shown_rows_no_router_describes_is_refused_naming_the_l
     for routed in [Routed::Given, Routed::Undescribed] {
         let (mut given, _, _) = plan(&[Routed::OnTheirRows, routed]);
         let why = split(&mut given, (1, 2), Shown::rows(), None).unwrap_err();
-        assert!(why.to_string().contains("layer 1's route"), "{why}");
+        std::assert_matches!(cause(&why), ObservationError::Undescribed { layer: 1 });
     }
     // Without one, the layer splits as it did.
     let (mut given, _, _) = plan(&[Routed::Given]);
@@ -256,11 +266,11 @@ fn a_guesser_is_held_to_the_rows_it_is_shown_only_once_it_can_be_shown_them() {
     };
     let (mut both, _, _) = plan(&[Routed::OnTheirRows, Routed::OnTheirRows]);
     let why = split(&mut both, (1, 2), refusing(), None).unwrap_err();
-    assert!(why.to_string().contains("no gate"), "{why}");
+    std::assert_matches!(cause(&why), FixtureError::Gate { .. });
     // Where the route is given, being shown nothing comes first.
     let (mut given, _, _) = plan(&[Routed::OnTheirRows, Routed::Given]);
     let why = split(&mut given, (1, 2), refusing(), None).unwrap_err();
-    assert!(why.to_string().contains("layer 1's route"), "{why}");
+    std::assert_matches!(cause(&why), ObservationError::Undescribed { layer: 1 });
 
     // One that guesses nothing is held to nothing, though it would refuse and the second layer's route is given: shown nothing.
     let off = Shown {
@@ -280,12 +290,15 @@ fn a_serving_ranks_guesser_is_checked_layer_by_layer_as_it_acknowledged() {
 
     // Of two layers, only the later refused: refused, naming it.
     let why = split(&mut two(), (2, 2), (), Some(of_rank_1(ROWS, &[1]))).unwrap_err();
-    let why = why.to_string();
-    assert!(
-        why.contains("rank 1's guesser can't score layer 1's"),
-        "{why}"
+    std::assert_matches!(
+        cause(&why),
+        ObservationError::Score {
+            peer: 1,
+            layer: 1,
+            width: 8,
+            ..
+        }
     );
-    assert!(why.contains("8 wide"), "{why}");
 
     // A layer it refuses that the plan doesn't have, as an extra layer that runs only while drafting: no refusal.
     let (mut first, _, _) = plan(&[Routed::OnTheirRows]);
@@ -293,8 +306,7 @@ fn a_serving_ranks_guesser_is_checked_layer_by_layer_as_it_acknowledged() {
 
     // Rows its requests don't carry: refused for that first, though its gates don't fit them either.
     let why = split(&mut latent(), (2, 2), (), Some(of_rank_1(ROWS, &[1]))).unwrap_err();
-    let why = why.to_string();
-    assert!(why.contains("which its requests don't carry"), "{why}");
+    std::assert_matches!(cause(&why), ObservationError::Rows { peer: 1, layer: 1 });
 
     // One that observes nothing, or only optional picks, isn't held to anything.
     let optional = Observing {
@@ -317,7 +329,7 @@ fn a_serving_ranks_guesser_is_checked_layer_by_layer_as_it_acknowledged() {
         picks: Need::Required,
     };
     let why = split(&mut two(), (2, 2), (), Some(of_rank_1(required, &[]))).unwrap_err();
-    assert!(why.to_string().contains("whole route"), "{why}");
+    std::assert_matches!(cause(&why), ObservationError::Whole { peer: 1 });
 
     // Not told: nothing of theirs is checked.
     split(&mut latent(), (2, 2), (), None).unwrap();
@@ -336,8 +348,5 @@ fn the_routers_rows_are_the_experts_where_requests_carry_them() {
         }
     }
     let why = split(&mut plan, (2, 1), (), Some(of_rank_1(ROWS, &[]))).unwrap_err();
-    assert!(
-        why.to_string().contains("which aren't its experts'"),
-        "{why}"
-    );
+    std::assert_matches!(cause(&why), ObservationError::Layout { layer: 0, .. });
 }

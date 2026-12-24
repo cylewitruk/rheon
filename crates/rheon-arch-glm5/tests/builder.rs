@@ -5,6 +5,12 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::{BuildError, ModelError, TextError},
+    ranks::RankError,
+    records::RecordError,
+};
+use rheon_testing::cause;
 use std::{
     collections::BTreeMap,
     fs,
@@ -79,7 +85,7 @@ fn fails_after_linking(
     lead: &Tensors<'_, Checkpoint<Vec<u8>>>,
     text: Option<&Path>,
     settings: impl Fn() -> Settings + Sync,
-) -> String {
+) -> BuildError {
     let (asks, answers) = inproc::link();
     let seen = Arc::new(Seen::default());
     let tensors = Checkpoint::read(helper).unwrap();
@@ -109,9 +115,8 @@ fn fails_after_linking(
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("stopped first"), "{served}");
-    got.unwrap_err().to_string()
+    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+    got.unwrap_err()
 }
 
 /// A folder of experts that GLM-5 doesn't read is refused once the routing rank has linked.
@@ -127,7 +132,7 @@ fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
         layers.settings().unwrap()
     };
     let got = fails_after_linking(&glm5.0, &lead, None, settings);
-    assert!(got.contains("glm5 reads no folder of experts"), "{got}");
+    std::assert_matches!(cause(&got), ModelError::ExpertFolder("glm5"));
 }
 
 /// A routing rank whose text files end at other ids than its engine fails once it has loaded its model, and lets the other go.
@@ -152,7 +157,7 @@ fn a_routing_rank_whose_ends_differ_lets_the_other_go() {
     };
     let lead = Tensors::new(&glm5.0, &tensors);
     let got = fails_after_linking(&glm5.0, &lead, Some(&text.0), settings);
-    assert!(got.contains("the engine ends at"), "{got}");
+    std::assert_matches!(got, BuildError::Text(TextError::Ends { .. }));
 }
 
 /// GLM-5's folder, whose model has a layer that guesses further ahead, without the tensors that `lacks` names.
@@ -273,11 +278,16 @@ fn ranks_that_hold_parts_are_one_and_have_the_extra_layer_between_them() {
     // One expert of it isn't anywhere.
     let some = part(|name| lacks(name, 3, &[1, 2, 4]));
     let (got, served) = ranks(&some.0, &[&lead.0, &some.0], false);
-    let why = got.unwrap_err().to_string();
-    assert!(why.contains("layer 3's expert 0"), "{why}");
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        RecordError::Gap {
+            layer: 3,
+            expert: 0,
+            ..
+        }
+    );
     for served in served {
-        let why = served.unwrap_err().to_string();
-        assert!(why.contains("stopped first"), "{why}");
+        std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
     }
 }
 

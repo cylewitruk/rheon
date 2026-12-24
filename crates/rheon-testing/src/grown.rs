@@ -8,6 +8,26 @@ use rheon_layers::base::{
     TermBack, TermFile, TermGrads, TermRows, TermUse, Unary, Written, check_base,
 };
 
+/// The test term does not match its inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum GrownError {
+    /// Unexpected tensor shape.
+    #[error("a grown term of {shape:?}")]
+    Shape {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// The term lacks its base.
+    #[error("a grown term without its base")]
+    Base,
+    /// The term takes no tensors.
+    #[error("tensors for a grown term, which has none")]
+    Tensors,
+    /// Required operand missing.
+    #[error("a grown term without its c")]
+    Missing,
+}
+
 /// A term made outside `rheon_layers::base` that reads its product's base output: `t = c · base`, of `c` its record, added as
 /// `T(base + T(c · base))`. A value at a time, so each row alone.
 pub struct Grown;
@@ -25,7 +45,11 @@ impl<B: Elementwise + CopyRows> Term<B> for Grown {
     fn scratch(_: &f32, usage: TermUse, rows: usize) -> Result<usize> {
         let desc = TensorDesc::new(usage.dtype, [rows, usage.outputs]);
         let both = desc.checked_byte_len().and_then(|len| len.checked_mul(2));
-        both.ok_or_else(|| Error::Shape(format!("a grown term of {:?}", desc.shape)))
+        both.ok_or_else(|| {
+            Error::mismatch(GrownError::Shape {
+                shape: desc.shape.clone(),
+            })
+        })
     }
 
     fn add(
@@ -92,9 +116,7 @@ where
         asked: TermGrads<'_, B, Self::Grads>,
     ) -> Result<()> {
         check_base::<B, Self>(&rows, asked.dbase.is_some())?;
-        let base = rows
-            .base
-            .ok_or(Error::Unsupported("a grown term without its base"))?;
+        let base = rows.base.ok_or(Error::contract(GrownError::Base))?;
         let count = rows.count(usage)?;
         if let Some(dx) = asked.dx.filter(|dx| !dx.add) {
             let zeros = backend.alloc(&TensorDesc::new(DType::F32, [count, usage.inputs]))?;
@@ -127,9 +149,7 @@ where
         if params.is_empty() {
             Ok(c)
         } else {
-            Err(Error::Shape(
-                "tensors for a grown term, which has none".into(),
-            ))
+            Err(Error::mismatch(GrownError::Tensors))
         }
     }
 
@@ -166,6 +186,6 @@ impl<B: Elementwise + CopyRows> TermFile<B> for Grown {
             .get("c")
             .and_then(|bits| u32::from_str_radix(bits, 16).ok());
         c.map(f32::from_bits)
-            .ok_or_else(|| Error::InvalidConfig("a grown term without its c".into()))
+            .ok_or_else(|| Error::contract(GrownError::Missing))
     }
 }

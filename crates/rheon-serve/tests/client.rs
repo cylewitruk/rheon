@@ -35,7 +35,7 @@ async fn serving(text: &str) -> Client<OpenAIConfig> {
 
 /// A server on a local port of the engine `make` makes, and a client of it.
 async fn on_a_port(make: impl FnOnce() -> Scripted + Send + 'static) -> Client<OpenAIConfig> {
-    let server = router(Config::new("made"), Made::new(), move || Ok(make()));
+    let server = router(Config::new("made"), Made::new(), move || Ok(make())).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });

@@ -7,12 +7,14 @@ use std::{
     assert_matches, collections::BTreeMap, error::Error as _, fs, path::Path, sync::Arc, thread,
 };
 
+use rheon::testing::rejection;
 use rheon::{
     Backend, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Engine, Error, ExpertArithmetic,
     ExpertCatalog, ExpertKey, ExpertStore, Files, FromFiles, LayerNames, Listed, QuantFormat,
     Result, TensorDesc, TensorFile, TensorSource, Unchanged,
     builder::{
         guesser::Routers,
+        parts::AgreementError,
         tensors::{FormatError, VisitForm, find_form},
     },
     cpu,
@@ -35,8 +37,28 @@ use rheon::{
     },
     transport::inproc,
 };
-use rheon_testing::folder::Folder;
+use rheon_testing::{cause, folder::Folder};
 use serde_json::{Value, json};
+
+/// Failure produced by this test fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum FixtureError {
+    /// The foreign model requires another pick count.
+    #[error("odd of top {actual}")]
+    Top {
+        /// Observed value.
+        actual: usize,
+    },
+    /// The fixture refuses expert loading.
+    #[error("odd's experts")]
+    Experts,
+    /// The fixture refuses migration.
+    #[error("odd's migration")]
+    Migrate,
+    /// The fixture refuses verification.
+    #[error("odd's check")]
+    Check,
+}
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -250,12 +272,13 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())
     });
-    for got in [routed, served] {
-        let why = got.unwrap_err().to_string();
-        for part in ["arithmetic differ", "1.5", "2.5"] {
-            assert!(why.contains(part), "{why}: {part}");
-        }
-    }
+    let local = rejection((routed, served));
+    let AgreementError::Setting { key, here, there } = cause(&local) else {
+        panic!("unexpected agreement error: {local:?}");
+    };
+    assert_eq!(key, "arithmetic");
+    assert_eq!(here["model"]["clamp"], 2.5);
+    assert_eq!(there["model"]["clamp"], 1.5);
 }
 
 /// The name of the format it visits.
@@ -411,7 +434,7 @@ impl family::Model for Odd {
         if config.top == 2 {
             return Ok(());
         }
-        Err(Error::InvalidConfig(format!("odd of top {}", config.top)))
+        Err(Error::request(FixtureError::Top { actual: config.top }))
     }
 
     fn options(_: &mut Settings) -> settings::Result<Options> {
@@ -434,7 +457,7 @@ impl Migrate<Dense> for Odd {
         _: Config,
         _: &Options,
     ) -> Result<ExpertCatalog<testing::Experts>> {
-        Err(Error::Unsupported("odd's experts"))
+        Err(Error::capability(FixtureError::Experts))
     }
 
     fn migrate<T: Listed>(
@@ -444,7 +467,7 @@ impl Migrate<Dense> for Odd {
         _: &Path,
         _: Option<fn(Progress)>,
     ) -> Result<Manifest> {
-        Err(Error::Unsupported("odd's migration"))
+        Err(Error::capability(FixtureError::Migrate))
     }
 
     fn verify<T: Listed>(
@@ -453,7 +476,7 @@ impl Migrate<Dense> for Odd {
         _: &MigrateSettings,
         _: &Path,
     ) -> Result<Manifest> {
-        Err(Error::Unsupported("odd's check"))
+        Err(Error::capability(FixtureError::Check))
     }
 }
 
@@ -473,21 +496,39 @@ impl Sizes for OddSizes {
 fn answers<M: Migrate<Dense> + family::Model<Family = MadeUpFamily>>(
     config: &Config,
     dir: &Path,
-) -> Vec<String> {
+    release: bool,
+) {
     let file = TensorFile::default();
     let tensors = Tensors::new(dir, &file).stored_as::<Dense>();
     let options = M::options(&mut Settings::default()).unwrap();
     let settings = MigrateSettings::default();
-    let said = |result: Result<Manifest>| result.unwrap_err().to_string();
-    vec![
-        format!("{}", M::OWN_EXPERTS),
-        format!("{}", M::fits(config)),
-        format!("{:?}", M::check(config).map_err(|error| error.to_string())),
-        format!("{:?}", M::migrating(config, &options).clamp),
-        format!("{:?}", options.clamp),
-        said(M::migrate(&tensors, &options, &settings, dir, None)),
-        said(M::verify(&tensors, &options, &settings, dir)),
-    ]
+    let invalid = (config.top != 2).then_some(FixtureError::Top { actual: config.top });
+
+    assert_eq!(M::OWN_EXPERTS, <Odd as family::Model>::OWN_EXPERTS);
+    assert_eq!(M::fits(config), !release || invalid.is_none());
+    assert_eq!(
+        M::check(config)
+            .err()
+            .map(|error| *cause::<FixtureError>(&error)),
+        invalid
+    );
+    assert_eq!(M::migrating(config, &options).clamp, Some(3.5));
+    assert_eq!(options.clamp, Some(1.5));
+
+    // A release checks its config before delegating migration or verification.
+    let check = |result: Result<Manifest>, operation| {
+        let error = result.expect_err("the fixture refuses migration");
+        let expected = invalid.filter(|_| release).unwrap_or(operation);
+        assert_eq!(cause::<FixtureError>(&error), &expected);
+    };
+    check(
+        M::migrate(&tensors, &options, &settings, dir, None),
+        FixtureError::Migrate,
+    );
+    check(
+        M::verify(&tensors, &options, &settings, dir),
+        FixtureError::Check,
+    );
 }
 
 #[test]
@@ -500,16 +541,7 @@ fn a_release_answers_as_its_model_wherever_a_trait_has_a_default() {
         };
         let document = serde_json::to_string(&config).unwrap();
         fs::write(dir.0.join("config.json"), document).unwrap();
-        let [mut own, release] = [
-            answers::<Odd>(&config, &dir.0),
-            answers::<Release<OddSizes>>(&config, &dir.0),
-        ];
-        if top == 3 {
-            // A release checks its config first, also where its model's answers don't.
-            let refused = "Odd-2: invalid config: odd of top 3".to_owned();
-            own[1] = "false".into();
-            own[5..].fill(refused);
-        }
-        assert_eq!(release, own);
+        answers::<Odd>(&config, &dir.0, false);
+        answers::<Release<OddSizes>>(&config, &dir.0, true);
     }
 }

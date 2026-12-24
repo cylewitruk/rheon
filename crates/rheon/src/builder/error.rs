@@ -2,6 +2,7 @@
 
 use std::{io, path::PathBuf};
 
+use crate::ranks::RoutingError;
 use rheon_core::{Error, error::Cause};
 
 use super::{parts::ExpertError, placement::PlacementError};
@@ -48,6 +49,15 @@ pub enum BuildError {
     /// A component returned an execution error during construction.
     #[error("{0}")]
     Component(#[source] Error),
+}
+
+impl From<RoutingError> for BuildError {
+    fn from(error: RoutingError) -> Self {
+        match error {
+            RoutingError::Scheduler(settings) => Self::Scheduler(settings),
+            RoutingError::Component(error) => error.into(),
+        }
+    }
 }
 
 impl From<Error> for BuildError {

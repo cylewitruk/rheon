@@ -216,9 +216,9 @@ mod tests {
         assert!(second_done.poll().is_none());
         assert_eq!(Arc::strong_count(&pin), 2);
 
-        first.fail_at(0, Arc::new(Error::Backend("first".into())));
+        first.fail_at(0, Arc::new(Error::Unassigned(0)));
         drop(first);
-        assert_matches!(first_done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Backend(_)));
+        assert_matches!(first_done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned(0)));
         // The second one isn't the first one's failure.
         assert_matches!(second_done.poll(), Some(Ok(())));
         assert_eq!(Arc::strong_count(&pin), 1);

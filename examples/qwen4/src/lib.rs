@@ -9,6 +9,35 @@ use rheon::{
 };
 use rheon_arch_qwen4::{Config, FeedKind, names, stacks};
 
+/// An expert feed cannot be quantized.
+#[derive(Debug, thiserror::Error)]
+pub enum FeedError {
+    /// Expected a routed layer.
+    #[error("a Qwen4 without experts")]
+    Dense,
+    /// The leading dimension must span every expert.
+    #[error("{name} is {desc:?}, not of {experts} experts")]
+    Experts {
+        /// Name in the input.
+        name: String,
+        /// Experts.
+        experts: usize,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// An expert matrix must have two dimensions.
+    #[error("{name} is {desc:?}")]
+    Matrix {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// The quantization thread unwound.
+    #[error("a thread quantizing experts panicked")]
+    Panic,
+}
+
 /// Where the authors keep the layer that guesses' feed.
 pub const GUESSES: &str = "mtp.layers.0.mlp";
 
@@ -34,7 +63,7 @@ pub fn quantized_feed(
     params: AffineParams,
 ) -> Result<Vec<Written>> {
     let FeedKind::Experts { experts, .. } = config.feed else {
-        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+        return Err(Error::request(FeedError::Dense));
     };
     let source = Stacked {
         source,
@@ -43,25 +72,25 @@ pub fn quantized_feed(
     // Every expert's slice is there, and no other: the stacked tensors hold exactly `experts`.
     for stored in ["gate_up_proj", "down_proj"] {
         let name = format!("{feed}.experts.{stored}");
-        let view = source
-            .tensor(&name)
-            .ok_or_else(|| Error::InvalidConfig(format!("no {name}")))?;
+        let view = source.require(&name)?;
         if view.desc().shape.first() != Some(&experts) {
-            return Err(Error::Shape(format!(
-                "{name} is {:?}, not of {experts} experts",
-                view.desc()
-            )));
+            return Err(Error::mismatch(FeedError::Experts {
+                name,
+                experts,
+                desc: view.desc().clone(),
+            }));
         }
     }
     let mut tensors = Vec::new();
     for matrix in ["gate_proj", "up_proj", "down_proj"] {
         let done = each_expert(experts, |e| {
             let name = format!("{feed}.experts.{e}.{matrix}.weight");
-            let view = source
-                .tensor(&name)
-                .ok_or_else(|| Error::InvalidConfig(format!("no {name}")))?;
+            let view = source.require(&name)?;
             let &[rows, cols] = view.desc().shape.as_slice() else {
-                return Err(Error::Shape(format!("{name} is {:?}", view.desc())));
+                return Err(Error::mismatch(FeedError::Matrix {
+                    name,
+                    desc: view.desc().clone(),
+                }));
             };
             Ok((params.quantize(&view.to_f32s()?, cols)?, [rows, cols]))
         })?;
@@ -112,9 +141,7 @@ fn each_expert<T: Send>(
             .collect();
         let mut all = Vec::with_capacity(experts);
         for share in shares {
-            let done = share
-                .join()
-                .map_err(|_| Error::Backend("a thread quantizing experts panicked".into()))?;
+            let done = share.join().map_err(|_| Error::backend(FeedError::Panic))?;
             all.extend(done?);
         }
         all.sort_by_key(|(e, _)| *e);

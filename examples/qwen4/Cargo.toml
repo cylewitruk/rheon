@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+thiserror.workspace = true
 clap.workspace = true
 rheon = { workspace = true, features = ["quant-mlx"] }
 rheon-arch-qwen4.workspace = true

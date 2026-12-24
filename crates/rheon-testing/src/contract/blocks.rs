@@ -69,13 +69,10 @@ pub fn parts_hold_their_own_bytes<B: Blocks + ReadBack>(device: &Device<B>) {
         }
         // Only its own.
         let first = parts[0].writer();
-        assert_matches!(
-            first.write(17, &[9; 2]),
-            Err(Error::Shape(_) | Error::Mismatch(_))
-        );
+        assert_matches!(first.write(17, &[9; 2]), Err(Error::Mismatch(_)));
         assert_matches!(
             first.write_with(0, 19, |_| panic!("called")),
-            Err(Error::Shape(_) | Error::Mismatch(_))
+            Err(Error::Mismatch(_))
         );
     }
     assert!(backend.largest_block() >= LEN);
@@ -113,7 +110,7 @@ pub fn a_part_that_cannot_be_is_told_from_one_in_use<B: Blocks + ReadBack>(devic
     drop((held, around));
     assert_matches!(
         device.backend.block(usize::MAX),
-        Err(Error::Backend(_) | Error::Operation(_) | Error::Shape(_))
+        Err(Error::Operation(_) | Error::Mismatch(_))
     );
 }
 
@@ -160,9 +157,7 @@ pub fn pieces_of_a_part_written_at_once_all_stay<B: Blocks + ReadBack>(device: &
                     writer.write_with(piece.start, piece.len(), |to| {
                         // The other may have given up on this one.
                         here.send(()).ok();
-                        there.recv_timeout(SOON).map_err(|_| {
-                            Error::Backend("the other piece isn't written meanwhile".into())
-                        })?;
+                        there.recv_timeout(SOON).map_err(Error::backend)?;
                         to.fill(value);
                         Ok(())
                     })

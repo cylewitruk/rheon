@@ -12,6 +12,11 @@ use rheon_experts_ssd::contiguous::{self, Manifest, Progress, Writing};
 use rheon_settings::{self as settings, Section, Settings};
 use serde::{Deserialize, Serialize};
 
+/// An explicit list and directory both select experts.
+#[derive(Debug, thiserror::Error)]
+#[error("migrate.experts and migrate.experts_of name experts both")]
+pub struct ConflictingSelection;
+
 /// A migration of the model's folder.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -80,9 +85,7 @@ impl MigrateSettings {
         let key = |&[layer, expert]: &[u16; 2]| ExpertKey { layer, expert };
         let experts = match (&self.experts, &self.experts_of) {
             (Some(_), Some(_)) => {
-                return Err(Error::InvalidConfig(
-                    "migrate.experts and migrate.experts_of name experts both".into(),
-                ));
+                return Err(Error::request(ConflictingSelection));
             }
             (Some(listed), None) => Some(listed.iter().map(key).collect()),
             (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, ways)?),
@@ -253,7 +256,7 @@ mod tests {
             ..of
         };
         let got = both.writing(&catalog, &Ways::default(), None);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("both"));
+        assert_matches!(got, Err(Error::Request(_)));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     ApiError, Config, Stamps,
     chat::{self, Spelling},
     fields::{self, Fields, not, sampling},
-    seal::Sealer,
+    seal::{SealError, Sealer},
     store::Store,
 };
 
@@ -743,7 +743,7 @@ impl Outputs {
     }
 
     /// The events of `event`.
-    pub fn event(&mut self, make: &Make<'_>, event: Event) -> Result<Vec<Named>, String> {
+    pub fn event(&mut self, make: &Make<'_>, event: Event) -> Result<Vec<Named>, SealError> {
         let mut out = Vec::new();
         match event {
             Event::Reasoning(text) if !text.is_empty() => {
@@ -788,7 +788,7 @@ impl Outputs {
 
     /// The last events once the reply ended as `finish`: an unfinished call's text, then every open item closed, incomplete if
     /// the limit cut it: a message being written, or reasoning the reader says was cut.
-    pub fn end(&mut self, make: &Make<'_>, finish: Finish) -> Result<Vec<Named>, String> {
+    pub fn end(&mut self, make: &Make<'_>, finish: Finish) -> Result<Vec<Named>, SealError> {
         let mut out = Vec::new();
         if self.unfinished.is_empty() {
             // Reasoning is cut only where the reader says so; a message open at the limit is cut.
@@ -839,7 +839,7 @@ impl Outputs {
         make: &Make<'_>,
         text: &str,
         out: &mut Vec<Named>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SealError> {
         if !matches!(self.open, Some(Open::Message { .. })) {
             self.close(make, false, out)?;
             let id = make.stamps.id("msg_");
@@ -911,7 +911,7 @@ impl Outputs {
     }
 
     /// Closes the open item, `incomplete` if `cut`.
-    fn close(&mut self, make: &Make<'_>, cut: bool, out: &mut Vec<Named>) -> Result<(), String> {
+    fn close(&mut self, make: &Make<'_>, cut: bool, out: &mut Vec<Named>) -> Result<(), SealError> {
         // Sealed before anything is taken, so an item that can't be sealed stays open.
         let sealed = match &self.open {
             Some(Open::Reasoning { text, .. }) if self.sealed => Some(make.sealer.seal(text)?),
@@ -1239,7 +1239,10 @@ mod tests {
         outputs
             .event(&make, Event::Reasoning("why".into()))
             .unwrap();
-        assert!(outputs.event(&make, Event::Content("a".into())).is_err());
+        std::assert_matches!(
+            outputs.event(&make, Event::Content("a".into())).err(),
+            Some(SealError::MissingNonce)
+        );
         outputs.fail(&make);
         let item = &outputs.items()[0];
         assert_eq!(

@@ -888,7 +888,7 @@ fn expert<Q: QuantFormat>(
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, collections::HashMap};
+    use std::{assert_matches, collections::HashMap, error::Error as _};
 
     use super::*;
     use crate::{Dense, DenseLayout, TensorView};
@@ -1074,8 +1074,16 @@ mod tests {
             assert_eq!(catalog.quantized(key(2)).unwrap(), ["not quantized"; 2]);
             assert_matches!(catalog.layout(key(1)), Err(Error::Request(_)));
             assert_matches!(catalog.matrices(key(1)), Err(Error::Request(_)));
-            let why = catalog.whole().unwrap_err().to_string();
-            assert!(why.contains("layer 4's expert 1, 1.a, 1.b"), "{why}");
+            let error = catalog.whole().unwrap_err();
+            let Error::Request(reason) = &error else {
+                panic!("expected a missing matrix: {error:?}")
+            };
+            let record = reason.source().and_then(|e| e.downcast_ref());
+            assert_matches!(
+                record,
+                Some(RecordError::Gap { layer: 4, expert: 1, matrices })
+                    if matrices == &["1.a","1.b"]
+            );
             // Encoded, the gap is one still.
             let encoded = catalog.encoded(|_| None).unwrap();
             assert_eq!(encoded.keys().collect::<Vec<_>>(), [key(0), key(2)]);
@@ -1088,8 +1096,20 @@ mod tests {
         // One of whose matrices some are there is refused, also where the layer may be missing.
         source.0.remove("2.b.weight");
         for optional in [false, true] {
-            let why = held(&source, optional).unwrap_err().to_string();
-            assert!(why.contains("expert 2 has 1 of its 2 matrices"), "{why}");
+            let error = held(&source, optional).unwrap_err();
+            let Error::Request(reason) = &error else {
+                panic!("expected a missing matrix: {error:?}")
+            };
+            let record = reason.source().and_then(|e| e.downcast_ref());
+            assert_matches!(
+                record,
+                Some(RecordError::Incomplete {
+                    expert: 2,
+                    n: 1,
+                    expected: 2,
+                    ..
+                })
+            );
         }
         // A layer of which nothing is there is all gaps, or none if it may be missing.
         let none = Source(HashMap::new());

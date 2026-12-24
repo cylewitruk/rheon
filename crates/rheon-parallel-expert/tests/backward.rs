@@ -400,7 +400,7 @@ fn a_block_of_experts_with_a_state_is_refused_for_training_and_the_plan_left_as_
     });
     plan.validate().unwrap();
     let before = plan.stages().to_vec();
-    assert_matches!(try_split(&mut plan, 2), Err(Error::Unsupported(_)));
+    assert_matches!(try_split(&mut plan, 2), Err(Error::Capability(_)));
     assert_eq!(plan.stages(), before);
     plan.validate().unwrap();
 }

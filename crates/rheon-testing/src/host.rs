@@ -2,6 +2,45 @@
 
 use rheon_core::{DType, Error, GatherRows, Result, TableRows, TensorSource};
 
+use rheon_core::TensorDesc;
+/// A test table or row request is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// Expected a matrix.
+    #[error("{name} is {desc:?}, not rows")]
+    Rows {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// Table rows must share width and element type.
+    #[error("{name} is unlike the tensors before")]
+    Layout {
+        /// Name in the input.
+        name: String,
+    },
+    /// No tensors were provided.
+    #[error("no tensors")]
+    Empty,
+    /// Row index is out of bounds.
+    #[error("row {id} of {rows}")]
+    Row {
+        /// Requested row index.
+        id: u64,
+        /// Number of rows.
+        rows: u64,
+    },
+    /// The destination length differs from the gathered bytes.
+    #[error("{actual} bytes for {expected}")]
+    Bytes {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// Rows `[rows, width]` of values of a type, one after another.
 #[derive(Debug)]
 pub struct HostRows {
@@ -31,14 +70,17 @@ impl HostRows {
             let view = source.require(name)?;
             let desc = view.desc();
             let &[_, width] = desc.shape.as_slice() else {
-                return Err(Error::Shape(format!("{name} is {desc:?}, not rows")));
+                return Err(Error::mismatch(HostError::Rows {
+                    name: name.clone(),
+                    desc: desc.clone(),
+                }));
             };
             if *kind.get_or_insert((desc.dtype, width)) != (desc.dtype, width) {
-                return Err(Error::Shape(format!("{name} is unlike the tensors before")));
+                return Err(Error::mismatch(HostError::Layout { name: name.clone() }));
             }
             bytes.extend_from_slice(view.bytes());
         }
-        let (dtype, width) = kind.ok_or_else(|| Error::InvalidConfig("no tensors".into()))?;
+        let (dtype, width) = kind.ok_or_else(|| Error::mismatch(HostError::Empty))?;
         Ok(Self::new(dtype, width, bytes))
     }
 
@@ -65,7 +107,12 @@ impl TableRows for HostRows {
             let at = usize::try_from(id)
                 .ok()
                 .filter(|_| id < self.rows())
-                .ok_or_else(|| Error::Shape(format!("row {id} of {}", self.rows())))?;
+                .ok_or_else(|| {
+                    Error::mismatch(HostError::Row {
+                        id,
+                        rows: self.rows(),
+                    })
+                })?;
             out.extend_from_slice(&self.bytes[at * row..(at + 1) * row]);
         }
         Ok(Copied(out))
@@ -75,11 +122,10 @@ impl TableRows for HostRows {
 impl GatherRows for Copied {
     fn finish(self, out: &mut [u8]) -> Result<()> {
         if out.len() != self.0.len() {
-            return Err(Error::Shape(format!(
-                "{} bytes for {}",
-                out.len(),
-                self.0.len()
-            )));
+            return Err(Error::mismatch(HostError::Bytes {
+                actual: out.len(),
+                expected: self.0.len(),
+            }));
         }
         out.copy_from_slice(&self.0);
         Ok(())

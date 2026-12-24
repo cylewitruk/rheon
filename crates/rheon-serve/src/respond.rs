@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::{
-    Answering, ApiError, Queued, Shared, StreamOutput, Trace,
+    Answering, ApiError, Queued, SealError, Shared, StreamOutput, Trace,
     chat::Counts,
     engine::Out,
     enqueue, held, json_body,
@@ -117,7 +117,7 @@ struct Making {
 
 impl Making {
     /// The events of `out`.
-    fn take<F: Format>(&mut self, shared: &Shared<F>, out: Out) -> Result<Vec<Named>, String> {
+    fn take<F: Format>(&mut self, shared: &Shared<F>, out: Out) -> Result<Vec<Named>, SealError> {
         let make = Make {
             stamps: &shared.config.stamps,
             sealer: &shared.sealer,
@@ -197,7 +197,11 @@ async fn whole<F: Format>(
         }
     }
     let unfinished = answering.outcome().await;
-    if let Some(error) = sealing.map(ApiError::engine).or(unfinished) {
+    if let Some(error) = sealing
+        .as_ref()
+        .map(|error| answering.trace.seal_error(error))
+        .or(unfinished)
+    {
         answering.trace.refused(&error);
         return error.into_response();
     }
@@ -240,7 +244,8 @@ impl<F: Format> Streaming<F> {
             self.making.take(&self.shared, out).unwrap_or_else(|error| {
                 self.over = true;
                 self.answering.stop.0.set();
-                self.fail(&ApiError::engine(error))
+                let public = self.answering.trace.seal_error(&error);
+                self.fail(&public)
             })
         } else {
             self.over = true;

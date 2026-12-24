@@ -1266,6 +1266,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-transport",
+ "thiserror",
 ]
 
 [[package]]
@@ -1305,6 +1306,7 @@ name = "rheon-queue"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "thiserror",
 ]
 
 [[package]]

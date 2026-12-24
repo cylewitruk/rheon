@@ -3,6 +3,13 @@
 
 #![cfg(unix)]
 
+use rheon::{
+    builder::{parts::AgreementError, tensors::FormatError},
+    quant::QuantError,
+    quant_mlx::MetadataError,
+    testing::rejection,
+};
+use rheon_testing::cause;
 use std::{collections::BTreeMap, path::Path, thread};
 
 #[cfg(all(target_os = "macos", feature = "backend-metal"))]
@@ -111,15 +118,6 @@ fn dense_folder(file: &TensorFile, more: &Value) -> Folder {
     folder("forms", &config, file)
 }
 
-/// Checks that `got` is refused, saying each of `parts`.
-#[track_caller]
-fn refused<T, E: ToString>(got: Result<T, E>, parts: &[&str]) {
-    let why = got.map(drop).unwrap_err().to_string();
-    for part in parts {
-        assert!(why.contains(part), "{why}: {part}");
-    }
-}
-
 #[test]
 fn a_quantized_folder_says_what_its_values_say_plain() {
     let widths = [(3, 32), (6, 64)].map(|(bits, group)| AffineParams::new(bits, group).unwrap());
@@ -193,38 +191,39 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     let whole = dense_folder(&quantized, &json!({}));
     // Quantized, read as if it weren't: the first matrix by name.
     let got = says!(MadeUp, &whole.0, plain, Settings::default());
-    refused(
-        got,
-        &[
-            "embed",
-            "biases of F32",
-            "scales of F32",
-            "weight of U32",
-            "isn't dense",
-        ],
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        FormatError::Matrix { name, expected: "dense", .. }
+            if name == "embed"
     );
     // Other numbers than the tensors have: both are named.
     let eight = json!({"quantization": {"bits": 8, "group_size": 32}});
     let got = dense_affine(&dense_folder(&quantized, &eight).0);
-    refused(
-        got,
-        &["embed", "128 bits a group", "8 bits in groups of 32"],
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        MetadataError::Group { name, got: 128, said, .. }
+            if name == "embed" && *said == AffineParams::new(8, 32).unwrap()
     );
     // Two sources that differ: the config and its twin, the config and the files, the config and the call.
     let block = json!({"bits": 4, "group_size": 32});
     let twins =
         json!({"quantization": block, "quantization_config": {"bits": 4, "group_size": 64}});
     let got = dense_affine(&dense_folder(&quantized, &twins).0);
-    let both = ["4 bits in groups of 32", "4 bits in groups of 64"];
-    refused(got, &[&both[..], &["quantization_config"]].concat());
+    std::assert_matches!(
+        cause(&got.map(drop).unwrap_err()),
+        MetadataError::Conflict { previous: Some(a), incoming: Some(b), .. }
+            if a != b
+    );
     let mut told = quantized.clone();
     for (name, number) in [("bits", "4"), ("group_size", "64")] {
         told.metadata.insert(name.into(), number.into());
     }
     let folder = dense_folder(&told, &json!({"quantization": block}));
-    refused(
-        dense_affine(&folder.0),
-        &[&both[..], &["metadata"]].concat(),
+    let got = dense_affine(&folder.0);
+    std::assert_matches!(
+        cause(&got.map(drop).unwrap_err()),
+        MetadataError::Conflict { previous: Some(a), incoming: Some(b), .. }
+            if a != b
     );
     let folder = dense_folder(&quantized, &json!({"quantization": block}));
     let tensors = Checkpoint::read(&folder.0).unwrap();
@@ -233,7 +232,11 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
         .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
         .using_backend(Backend::new())
         .build();
-    refused(got.map(drop), &[&both[..], &["the call"]].concat());
+    std::assert_matches!(
+        cause(&got.map(drop).unwrap_err()),
+        MetadataError::Conflict { previous: Some(a), incoming: Some(b), .. }
+            if a != b
+    );
     // Given its config in code, the same.
     let (read, _) = Tensors::new(&folder.0, &tensors)
         .config::<MadeUp>()
@@ -246,7 +249,11 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said.clone()))
             .using_backend(Backend::new());
         let got = sourced(builder, source).build();
-        refused(got.map(drop), &[&both[..], &["the call"]].concat());
+        std::assert_matches!(
+            cause(&got.map(drop).unwrap_err()),
+            MetadataError::Conflict { previous: Some(a), incoming: Some(b), .. }
+                if a != b
+        );
     }
     // A config that describes another quantization than the tensors are in, whatever they are read as: as one left by a conversion.
     let fp8 = json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}});
@@ -256,11 +263,19 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
         plain,
         Settings::default()
     );
-    refused(got, &["quantization_config", "embed isn't quantized"]);
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        FormatError::Quantization { name, section, .. }
+            if name == "embed" && *section == "quantization_config"
+    );
     let got = dense_affine(&dense_folder(&quantized, &fp8).0);
-    refused(got, &["quantization_config doesn't describe MLX's affine"]);
+    std::assert_matches!(cause(&got.unwrap_err()), MetadataError::Block { .. });
     let got = dense_affine(&dense_folder(&values, &json!({"quantization": block})).0);
-    refused(got, &["quantization", "embed isn't quantized"]);
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        FormatError::Quantization { name, section, .. }
+            if name == "embed" && *section == "quantization"
+    );
 }
 
 #[test]
@@ -285,9 +300,13 @@ fn a_matrix_left_plain_is_plain_unless_the_config_names_it() {
     }
     let named = json!({"head": {"bits": 4, "group_size": 32}});
     let got = dense_affine(&dense_folder(&quantized, &block(named)).0);
-    refused(got, &["head isn't quantized", "4 bits in groups of 32"]);
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        MetadataError::Dense { name, params }
+            if name == "head" && *params == four()
+    );
     let got = dense_affine(&dense_folder(&quantized, &block(json!({"embed": false}))).0);
-    refused(got, &["embed is quantized, and said not to be"]);
+    std::assert_matches!(cause(&got.unwrap_err()), MetadataError::Quantized { name, .. } if name == "embed");
 }
 
 /// A matrix that lacks a part is refused before any weight is read: here the last that is read, of a folder that lacks the first too.
@@ -305,21 +324,28 @@ fn a_quantized_matrix_without_all_its_parts_is_refused_first() {
         (&quantized, "scales", "biases"),
         (&palettes, "palette", "indices"),
     ] {
-        for (part, why) in [
-            ("weight", "isn't affine"),
-            (first, "isn't affine"),
-            (second, &*format!("head is quantized, and has no {second}")),
-        ] {
+        for part in ["weight", first, second] {
             let mut lacking = file.clone();
             lacking.tensors.remove(&format!("head.{part}")).unwrap();
             let got = dense_affine(&dense_folder(&lacking, &block).0);
-            refused(got, &["head", why]);
+            let error = got.unwrap_err();
+            if part == second {
+                std::assert_matches!(
+                    cause(&error),
+                    QuantError::MissingPart { name, part, .. }
+                        if name == "head" && part == second
+                );
+            } else {
+                std::assert_matches!(
+                    cause(&error),
+                    FormatError::Matrix { name, expected: "affine", .. }
+                        if name == "head"
+                );
+            }
         }
         // With all of them, the first is missed once weights are read.
-        refused(
-            dense_affine(&dense_folder(file, &block).0),
-            &["embed.weight"],
-        );
+        let error = dense_affine(&dense_folder(file, &block).0).unwrap_err();
+        std::assert_matches!(cause(&error), QuantError::MissingWeight { name } if name == "embed");
     }
 }
 
@@ -328,11 +354,14 @@ fn a_quantized_matrix_without_all_its_parts_is_refused_first() {
 #[test]
 fn other_numbers_of_as_many_bits_a_group_are_refused_by_a_matrixs_columns() {
     let eight = json!({"quantization": {"bits": 8, "group_size": 32}});
-    let sides = ["4 bits in groups of 64", "8 bits in groups of 32"];
     let wider = AffineParams::new(4, 64).unwrap();
     let [quantized, _] = both(&wide(Config::dense()), wider);
     let got = dense_affine(&dense_folder(&quantized, &eight).0);
-    refused(got, &[&["layers.0.attn.q"][..], &sides].concat());
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        MetadataError::Parameters { name, stored, .. }
+            if name == "layers.0.attn.q" && *stored == wider
+    );
     // Only the experts are quantized, and the embedding isn't there.
     let config = wide(Config::routed());
     let file = weights(&config);
@@ -341,7 +370,11 @@ fn other_numbers_of_as_many_bits_a_group_are_refused_by_a_matrixs_columns() {
     quantized.tensors.remove("embed.weight").unwrap();
     let dir = folder("forms", &document(&config, ROUTED, &eight), &quantized);
     let got = says!(MadeUpRouted, &dir.0, affine, settings());
-    refused(got, &[&["layers.0.experts.0.gate"][..], &sides].concat());
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        MetadataError::Parameters { name, stored, .. }
+            if name == "layers.0.experts.0.gate" && *stored == wider
+    );
 }
 
 /// Runs a routing rank over `lead` and a serving rank over `helper`, both in affine, in one process: what the routing rank says, or why
@@ -406,11 +439,11 @@ fn quantized_experts_of_one_rank_run_for_another_that_has_none() {
         .tensors
         .extend(experts.map(|(name, held)| (name.clone(), held.clone())));
     let (got, served) = two_ranks(&of(&unlike).0, &whole.0);
-    for got in [got.map(drop), served] {
-        let why = got.unwrap_err().to_string();
-        assert!(why.contains("experts of layer 0 differ"), "{why}");
-        assert!(why.contains("affine of bits 4, group_size 32"), "{why}");
-    }
+    std::assert_matches!(
+        cause(&rejection((got, served))),
+        AgreementError::Expert { key, here, there }
+            if key.layer == 0 && here != there
+    );
 }
 
 /// The name of the format it visits.
@@ -446,7 +479,11 @@ fn a_folders_form_is_the_first_of_a_list_that_holds_it() {
         ["dense"; 2]
     );
     for got in find(&values, Some("block-float")) {
-        refused(got, &["block-float", "--stored-as", "dense", "affine"]);
+        std::assert_matches!(
+            cause(&got.map(drop).unwrap_err()),
+            FormatError::Unknown { name, .. }
+                if name == "block-float"
+        );
     }
     // A matrix in no form of the list.
     let got = find_form::<MadeUp, (Dense,), _, _>(
@@ -455,8 +492,9 @@ fn a_folders_form_is_the_first_of_a_list_that_holds_it() {
         None,
         Name,
     );
-    refused(
-        got,
-        &["weight of U32", "no form built in for made-up: dense"],
+    std::assert_matches!(
+        cause(&got.map(drop).unwrap_err()),
+        FormatError::Incompatible { name, .. }
+            if name == "embed"
     );
 }

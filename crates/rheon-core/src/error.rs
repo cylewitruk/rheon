@@ -98,15 +98,6 @@ pub enum Error {
     /// The requested capability is unavailable.
     #[error("unsupported: {0}")]
     Capability(#[source] Cause),
-    /// The backend or model does not support the requested operation.
-    #[error("unsupported: {0}")]
-    Unsupported(&'static str),
-    /// Invalid model or engine configuration.
-    #[error("invalid config: {0}")]
-    InvalidConfig(String),
-    /// Buffer sizes or shapes don't fit the operation.
-    #[error("shape mismatch: {0}")]
-    Shape(String),
     /// A slot has no expert assigned.
     #[error("slot {0} has no expert assigned")]
     Unassigned(u32),
@@ -122,11 +113,8 @@ pub enum Error {
     /// Work this depended on failed.
     #[error("upstream failure: {0}")]
     Upstream(#[source] Arc<Error>),
-    /// A backend failure, described by the backend.
-    #[error("backend error: {0}")]
-    Backend(String),
     /// A request, channel or collective failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Transport(#[from] TransportError),
     /// A failure in a numbered layer.
     #[error("layer {layer}: {source}")]
@@ -241,14 +229,10 @@ impl Error {
             | Self::Contract(_)
             | Self::Mismatch(_)
             | Self::Capability(_)
-            | Self::Unsupported(_)
-            | Self::InvalidConfig(_)
-            | Self::Shape(_)
             | Self::Unassigned(_)
             | Self::Pinned(_)
             | Self::Busy
             | Self::Abandoned
-            | Self::Backend(_)
             | Self::Io(_)
             | Self::Operation(_) => None,
             Self::Transport(error) => error.is_lost().then_some(self),

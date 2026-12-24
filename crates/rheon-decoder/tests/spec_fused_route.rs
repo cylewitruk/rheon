@@ -6,6 +6,7 @@
 use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer};
+use rheon_core::tensor::TensorError;
 use rheon_core::{
     CombineOrder, DType, Dense, ExpertCatalog, ExpertStore, Result, TensorDesc, TensorFile,
     capability::ExactOn,
@@ -367,8 +368,8 @@ fn a_fused_route_refuses_what_its_kernel_does_not_do() {
     let mut lacking = tensors();
     lacking.tensors.remove("norm.weight").unwrap();
     let lacks = built_of::<OnHost, Resident<Backend>>(described(Some("bias")), lacking.clone());
-    let lacks = lacks.map(drop).unwrap_err().to_string();
-    assert!(lacks.contains("norm.weight"), "{lacks}");
+    let error = lacks.map(drop).unwrap_err();
+    assert_matches!(cause(&error), TensorError::Missing { name } if name == "norm.weight");
     let got = built_of::<OnHost, Resident<Backend>>(rounded(), lacking).map(drop);
     assert_matches!(
         cause::<ExpertSpecError>(&got.unwrap_err()),
