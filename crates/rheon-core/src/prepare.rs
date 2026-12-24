@@ -23,7 +23,8 @@ pub enum BudgetError {
 
 /// A backend the builder prepares, once its settings are read: what it keeps while it runs, such as a hold that keeps it awake.
 pub trait Prepare: Backend + Sized {
-    /// What it keeps, finished where the engine ends.
+    /// What it keeps, finished where the engine ends. It has no handle of the backend that [`prepare`](Self::prepare) gives, as it may end
+    /// only once nobody has one.
     type Hold: Hold + Send + 'static;
     /// Its settings.
     type Settings;

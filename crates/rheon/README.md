@@ -75,6 +75,21 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
     .build()?;
 ```
 
+Two devices of one host, which share the experts (`tests/pool.rs`):
+
+```rust,ignore
+let desk = Host::local("desk").memory_gib(40);
+let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let cores = desk.device("cores").driven_by(Cpu).host_memory();
+
+let mut ready = Engine::for_model::<MadeUpRouted>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .on(&gpu)
+    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
+    .with_settings(settings)
+    .build()?;
+```
+
 `with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
 
 A model composed in code, over tensors in memory (`tests/composed.rs`):

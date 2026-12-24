@@ -20,7 +20,7 @@ pub fn cores() -> Device<Cpu, InMemory> {
 
 /// A device that runs on `backend`, which a test made itself.
 pub fn device_of<B: Prepare>(backend: B) -> Device<Given<B>, InMemory> {
-    let driver = Given(Arc::new(Mutex::new(Some(backend))));
+    let driver = Given::new(backend);
     Host::local("host")
         .device("given")
         .driven_by(driver)
@@ -29,6 +29,13 @@ pub fn device_of<B: Prepare>(backend: B) -> Device<Given<B>, InMemory> {
 
 /// Opens a device once, on the backend that it was given.
 pub struct Given<B>(Arc<Mutex<Option<B>>>);
+
+impl<B> Given<B> {
+    /// Gives `backend`.
+    pub fn new(backend: B) -> Self {
+        Self(Arc::new(Mutex::new(Some(backend))))
+    }
+}
 
 impl<B> Clone for Given<B> {
     fn clone(&self) -> Self {

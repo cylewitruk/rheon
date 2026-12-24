@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, fs, path::Path};
 use foreign_expert::halves::Halves;
 use rheon::{
     Dense, Engine, ExpertKey, Sequence, TensorDesc, TensorSource as _, TensorView,
+    builder::ExpertPool,
+    cluster::{Cpu, Host},
     cpu::Backend,
     family::Tensors,
     safetensors::{Checkpoint, write},
@@ -109,6 +111,34 @@ fn experts_shared_by_two_devices_give_one_devices_tokens() {
                 experts.without_guesses().provided_by(halves)
             });
             assert_eq!(got, want);
+        },
+    );
+}
+
+/// In a pool beside the model's device and another, it is one more target, which needs both of its devices, and borrows the model's.
+#[test]
+fn halves_are_one_of_a_pool() {
+    on_folder(
+        |_, _| false,
+        |dir| {
+            let want = said!(dir, |experts| experts);
+            let desk = Host::local("desk");
+            let [gpu, beside] =
+                ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+            let tensors = Checkpoint::read(dir).unwrap();
+            let halves = Halves::beside(Backend::new());
+            let weights = "placement.weights={\"desk.beside\": 1, \"halves\": 2}";
+            let mut ready = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+                .on(&gpu)
+                .with_experts(|experts| {
+                    experts.provided_by(ExpertPool::over(&beside).and(&gpu).and(halves))
+                })
+                .with_settings(routed_settings(&["placement.helper_share=0.7", weights]))
+                .build()
+                .unwrap();
+            assert_eq!(picks(ready.engine(), &PROMPT, NEW), want.1);
+            ready.finish(Ok(())).unwrap();
         },
     );
 }

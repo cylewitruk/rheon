@@ -196,7 +196,7 @@ impl<B: Backend, L: Requests, M: Exchange<B, L>> Peer<B, L, M> {
         let sent = Sent {
             step: share.step,
             layer: share.layer,
-            peer: share.target,
+            peer: share.placed,
             rows,
             request,
             at,
@@ -210,7 +210,7 @@ impl<B: Backend, L: Requests, M: Exchange<B, L>> Peer<B, L, M> {
         };
         (self.waiting.lock().unwrap_or_else(PoisonError::into_inner))
             .send(waiting)
-            .map_err(|_| of_rank(usize::from(share.target), RECEIVING, Error::WorkerLost))
+            .map_err(|_| of_rank(usize::from(share.placed), RECEIVING, Error::WorkerLost))
     }
 }
 

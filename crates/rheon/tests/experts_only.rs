@@ -12,7 +12,8 @@ use rheon::{
     ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
     builder::Served,
-    builder::{BuildResult, LinkedExperts},
+    builder::{BuildResult, ExpertPool, LinkedExperts},
+    cluster::{Cpu, Host},
     cpu,
     family::Tensors,
     layers::{
@@ -23,7 +24,10 @@ use rheon::{
     prepare::{BackendSettings, Hold, Prepare},
     safetensors::Checkpoint,
     settings::{self, Layers, Settings},
-    testing::{MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, serves_experts},
+    testing::{
+        Given, MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, routed_settings,
+        serves_experts,
+    },
     transport::inproc,
 };
 
@@ -303,6 +307,39 @@ fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
     assert!(served.answered > 0, "{served:?}");
+}
+
+/// Beside the model's device, a device whose backend has the experts' ops alone runs some: their bytes are the CPU's, as its kernels are.
+#[test]
+fn a_device_beside_needs_only_the_experts_ops() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let want = alone(dir);
+    let tensors = Checkpoint::read(dir).unwrap();
+
+    for (share, fails) in [("1.0", None), ("0.5", None), ("0.5", Some(LaunchFailed))] {
+        let desk = Host::local("desk");
+        let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+        let driver = Given::new(ExpertsOnly(cpu::Backend::new(), fails));
+        let only = desk.device("only").driven_by(driver).own_memory();
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .on(&gpu)
+            .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&only)))
+            .with_settings(routed_settings(&[&format!(
+                "placement.helper_share={share}"
+            )]))
+            .build()
+            .unwrap();
+        assert_eq!(picks(ready.engine(), &PROMPT, NEW), want, "{share}");
+
+        // What its backend kept ends with the engine, and says how that went.
+        let ended = ready.finish(Ok(()));
+        match fails {
+            None => ended.unwrap(),
+            Some(_) => drop(cause::<LaunchFailed>(&ended.unwrap_err()).to_string()),
+        }
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Expert records: the bytes of one expert, and the catalog of a model's experts.
 
 use std::{
-    collections::{BTreeMap, TryReserveError, btree_map::Entry},
+    collections::{BTreeMap, TryReserveError, btree_map, btree_map::Entry},
     fmt,
     marker::PhantomData,
     ops::Range,
@@ -594,6 +594,33 @@ impl<X: Experts> ExpertCatalog<X> {
             }
             Entry::Occupied(_) => Err(Error::request(RecordError::Duplicate { layer })),
         }
+    }
+
+    /// The same, its gaps, and the layers it lacks, filled by what `other` describes of the same model.
+    #[must_use]
+    pub fn filled_by(mut self, other: Self) -> Self {
+        for (layer, theirs) in other.layers {
+            let ours = match self.layers.entry(layer) {
+                btree_map::Entry::Vacant(entry) => {
+                    entry.insert(theirs);
+                    continue;
+                }
+                btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            };
+            let first = ours.layouts.len();
+            let mut filled = false;
+            for (own, their) in ours.experts.iter_mut().zip(theirs.experts) {
+                if let (None, Some(mut stored)) = (&own.stored, their.stored) {
+                    stored.layout += first;
+                    own.stored = Some(stored);
+                    filled = true;
+                }
+            }
+            if filled {
+                ours.layouts.extend(theirs.layouts);
+            }
+        }
+        self
     }
 
     /// Fails if it has a gap, naming the first.

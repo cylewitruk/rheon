@@ -23,8 +23,10 @@ pub struct Share<'a, B: Backend> {
     pub step: u64,
     /// The layer.
     pub layer: u16,
-    /// The target, by the number the placement gives it.
+    /// The target, by the number that the provider which has it gives it: the placement's, but within a provider made of others.
     pub target: u16,
+    /// The target, by the number that the placement gives it, as reports and failures name it.
+    pub placed: u16,
     /// The weights that the experts' products use.
     pub arithmetic: &'a RecordArithmetic,
     /// What it is given, in expert order: never empty.

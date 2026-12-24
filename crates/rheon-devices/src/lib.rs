@@ -9,7 +9,13 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
-use std::{any::Any, fmt, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use rheon_core::{
     Error, Result,
@@ -49,6 +55,9 @@ pub enum DevicesError {
     /// It was opened by a driver with another backend.
     #[error("device {0} is open on another backend")]
     Backend(String),
+    /// Somebody still works there.
+    #[error("device {0} is still used as its host's devices end")]
+    Used(String),
     /// What its backend kept panicked as it ended.
     #[error("what device {0} kept panicked as it ended")]
     Panicked(String),
@@ -56,16 +65,101 @@ pub enum DevicesError {
 
 /// The open devices of one host. What a backend keeps while it runs is here, not with who runs on it: it ends with these, the device
 /// opened last first, when they are [finished](Hold::finish), which says how that went, or else dropped. Whoever has a backend of
-/// [`open`](Self::open) ends their work on it before.
+/// [`open`](Self::open) ends their work on it before; one whose work may go on longer has the device [outlast](Self::outlast) it.
 #[derive(Default)]
 pub struct Devices(Vec<Open>);
+
+/// How long finishing waits for a device that is still used, such as by a read that nobody waits for any more.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// How often it looks.
+const LOOKS: Duration = Duration::from_millis(1);
+
+/// A backend's [`Arc`], whatever its type.
+type Erased = Box<dyn Any + Send + Sync>;
 
 /// An open device.
 struct Open {
     device: DeviceId,
     /// Its backend, an [`Arc`] of the type that its driver says.
-    backend: Box<dyn Any + Send + Sync>,
+    backend: Erased,
+    /// Drops that if nobody else has it, and gives it back otherwise.
+    let_go: fn(Erased) -> std::result::Result<(), Erased>,
+    /// Whether what it keeps waits for that.
+    waits: bool,
     hold: Box<dyn Kept>,
+}
+
+/// Drops `backend`, an [`Arc`] of a `B`, if nobody else has one, nor can get one any more; given back otherwise.
+fn let_go<B: Send + Sync + 'static>(backend: Erased) -> std::result::Result<(), Erased> {
+    match Arc::try_unwrap(*backend.downcast::<Arc<B>>()?) {
+        Ok(backend) => {
+            drop(backend);
+            Ok(())
+        }
+        Err(shared) => Err(Box::new(shared)),
+    }
+}
+
+impl Open {
+    fn new<B: Send + Sync + 'static>(
+        device: &DeviceId,
+        backend: Arc<B>,
+        hold: impl Hold + Send + 'static,
+    ) -> Self {
+        Self {
+            device: device.clone(),
+            backend: Box::new(backend),
+            let_go: let_go::<B>,
+            waits: false,
+            hold: Box::new(hold),
+        }
+    }
+
+    /// Ends what its backend kept, if it needn't wait or nobody else has the backend; given back otherwise.
+    fn try_end(mut self) -> std::result::Result<Result<()>, Self> {
+        if self.waits {
+            match (self.let_go)(self.backend) {
+                Ok(()) => {}
+                Err(backend) => {
+                    self.backend = backend;
+                    return Err(self);
+                }
+            }
+        } else {
+            drop(self.backend);
+        }
+
+        let mut ended = Err(Error::backend(DevicesError::Panicked(self.device.name())));
+        unwind::contain(|| ended = self.hold.finish());
+        Ok(ended)
+    }
+
+    /// The same, waiting `patience` at most. If it still can't end then, this fails, and it is ended when it can.
+    fn end_within(mut self, patience: Duration) -> Result<()> {
+        let until = Instant::now() + patience;
+        loop {
+            self = match self.try_end() {
+                Ok(ended) => return ended,
+                Err(used) => used,
+            };
+            if Instant::now() >= until {
+                break;
+            }
+            thread::sleep(LOOKS);
+        }
+
+        let used = Err(Error::request(DevicesError::Used(self.device.name())));
+        thread::spawn(move || {
+            let mut open = self;
+            // Nobody hears how that goes.
+            while let Err(used) = open.try_end() {
+                open = used;
+                thread::sleep(LOOKS);
+            }
+        });
+        used
+    }
 }
 
 /// A [`Hold`], whatever its type.
@@ -110,56 +204,54 @@ impl Devices {
 
         id.described().map_err(Error::request)?;
         let (backend, hold) = device.driver().open()?.prepare(settings)?;
-        self.0.push(Open {
-            device: id.clone(),
-            backend: Box::new(Arc::clone(&backend)),
-            hold: Box::new(hold),
-        });
+        self.0.push(Open::new(id, Arc::clone(&backend), hold));
         Ok(backend)
     }
 }
 
 impl Devices {
-    /// Ends what each backend kept that hasn't been, all of them also if one fails or panics. The first failure is given.
-    fn end(&mut self) -> Result<()> {
+    /// Has what the backend of `device` keeps end only once nobody else has that backend: for work there that may outlast an engine, such as
+    /// that of a thread. Does nothing for a device that isn't open.
+    pub fn outlast(&mut self, device: &DeviceId) {
+        for open in &mut self.0 {
+            open.waits |= open.device == *device;
+        }
+    }
+
+    /// Ends what each backend kept that hasn't been, waiting `patience` for each that is still used. All of them, also if one fails or
+    /// panics; the first failure is given.
+    fn end(&mut self, patience: Duration) -> Result<()> {
         let mut outcome = Ok(());
         while let Some(open) = self.0.pop() {
-            let Open {
-                device,
-                backend,
-                hold,
-            } = open;
-            // Only what it keeps has the device any more.
-            drop(backend);
-
-            let mut ended = Err(Error::backend(DevicesError::Panicked(device.name())));
-            unwind::contain(|| ended = hold.finish());
-            outcome = outcome.and(ended);
+            outcome = outcome.and(open.end_within(patience));
         }
         outcome
     }
 
-    /// Has `hold` beside `device`, as if its backend kept it: for tests of when it ends.
+    /// Has `hold` beside `device`, as if its backend, which this gives, kept it: for tests of when it ends.
     #[cfg(any(test, feature = "testing"))]
-    pub fn keeping<D>(&mut self, device: &DeviceRef<D>, hold: impl Hold + Send + 'static) {
-        self.0.push(Open {
-            device: device.id().clone(),
-            backend: Box::new(()),
-            hold: Box::new(hold),
-        });
+    pub fn keeping<D>(
+        &mut self,
+        device: &DeviceRef<D>,
+        hold: impl Hold + Send + 'static,
+    ) -> Arc<()> {
+        let backend = Arc::new(());
+        self.0
+            .push(Open::new(device.id(), Arc::clone(&backend), hold));
+        backend
     }
 }
 
 impl Hold for Devices {
     fn finish(mut self) -> Result<()> {
-        self.end()
+        self.end(PATIENCE)
     }
 }
 
-/// A start that failed says why itself.
+/// A start that failed says why itself, and waits for nobody.
 impl Drop for Devices {
     fn drop(&mut self) {
-        drop(self.end());
+        drop(self.end(Duration::ZERO));
     }
 }
 
@@ -173,7 +265,7 @@ impl fmt::Debug for Devices {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches,
+        assert_matches, mem,
         sync::{
             Mutex, PoisonError,
             atomic::{AtomicUsize, Ordering},
@@ -297,7 +389,7 @@ mod tests {
         let mut devices = Devices::new();
         for &name in names {
             let device = device(&desk, name, &Counting::default());
-            devices.keeping(&device.reference(), Told(Arc::clone(&told), name));
+            drop(devices.keeping(&device.reference(), Told(Arc::clone(&told), name)));
         }
         (devices, told)
     }
@@ -312,6 +404,53 @@ mod tests {
         let (devices, told) = keeping(&["one", "two"]);
         drop(devices);
         assert_eq!(*told.lock().unwrap(), ["two", "one"]);
+    }
+
+    /// What a device keeps outlasts whoever has its backend, also past the devices.
+    #[test]
+    fn what_a_used_device_keeps_ends_after_its_last_use() {
+        let (desk, told) = (Host::local("desk"), Arc::<Mutex<Vec<_>>>::default());
+        let device = device(&desk, "one", &Counting::default()).reference();
+        let open = || {
+            let mut devices = Devices::new();
+            let used = devices.keeping(&device, Told(Arc::clone(&told), "one"));
+            devices.outlast(device.id());
+            (devices, used)
+        };
+        let ended = || mem::take(&mut *told.lock().unwrap());
+        let until_ended = || {
+            while told.lock().unwrap().is_empty() {
+                thread::yield_now();
+            }
+            ended()
+        };
+
+        // Finishing waits for a use that ends meanwhile.
+        let (devices, used) = open();
+        let (seen, busy) = (Arc::clone(&told), used);
+        let using = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let still = seen.lock().unwrap().is_empty();
+            drop(busy);
+            still
+        });
+        devices.finish().unwrap();
+        assert!(using.join().unwrap());
+        assert_eq!(ended(), ["one"]);
+
+        // One that doesn't end in time fails it, or outlasts devices that are dropped, and it ends all the same.
+        let (mut devices, used) = open();
+        let error = devices.end(Duration::from_millis(5)).unwrap_err();
+        assert_matches!(cause(&error), DevicesError::Used(name) if name == "one");
+        assert_eq!(ended(), [""; 0]);
+        drop(used);
+        assert_eq!(until_ended(), ["one"]);
+
+        let (devices, used) = open();
+        drop(devices);
+        assert_eq!(ended(), [""; 0]);
+        drop(used);
+        assert_eq!(until_ended(), ["one"]);
     }
 
     /// The first failure is told, and one that panics keeps none from ending.

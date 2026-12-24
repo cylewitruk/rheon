@@ -198,7 +198,7 @@ pub enum ModelError {
 pub enum StoreError {
     /// A disk store has no folder.
     #[error(
-        "experts read from disks need a folder. Use `OnDemand::reading(Given)` to read the supplied tensors"
+        "experts read from disks need a folder. Use `OnDemand::default().reading(Given)` to read the supplied tensors"
     )]
     Folder,
     /// Issued loads have not settled.
