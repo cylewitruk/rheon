@@ -28,7 +28,7 @@ use std::{
 use rheon_core::{
     Error, ExpertCatalog, ExpertKey, Experts, QuantFormat as _, RecordLayout, Result, TensorDesc,
 };
-use rheon_experts::{Reader, Stacks, Ways};
+use rheon_experts::{AccessError, Reader, Stacks, Ways};
 use rheon_weights_safetensors::{Laid, Places, value_size};
 
 mod aligned;
@@ -40,7 +40,70 @@ pub use aligned::Reads;
 use aligned::{Counts, Shard};
 use contiguous::Manifest;
 pub use sources::{Contiguous, Origin, Safetensors, Source};
-pub use tables::{DiskRows, Gather, Reading, RowReads};
+pub use tables::{DiskRows, Gather, GatherError, Reading, RowReads, TableError};
+
+/// A disk source does not describe the requested record.
+#[derive(Debug, thiserror::Error)]
+pub enum SourceError {
+    /// A part refers to an absent file.
+    #[error("no file {file} in {path:?}")]
+    Shard {
+        /// Shard index.
+        file: usize,
+        /// Source path.
+        path: PathBuf,
+    },
+    /// A read extends beyond a part.
+    #[error("{bytes} bytes at {at} of part {part} of {key:?}")]
+    Bounds {
+        /// Requested key.
+        key: ExpertKey,
+        /// Tensor part.
+        part: usize,
+        /// Offset within the record piece.
+        at: usize,
+        /// Byte count.
+        bytes: usize,
+    },
+    /// The run or requested range is absent.
+    #[error("{bytes} bytes at {at} of run {run} of {key:?}")]
+    Run {
+        /// Requested key.
+        key: ExpertKey,
+        /// Run index.
+        run: usize,
+        /// Offset within the record piece.
+        at: usize,
+        /// Byte count.
+        bytes: usize,
+    },
+    /// A whole record has no first part.
+    #[error("no part of {key:?}")]
+    Empty {
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// The tensor's byte count cannot represent whole values.
+    #[error("{name}, {desc:?}, isn't of whole values of {raw_type}")]
+    Scalar {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// Scalar name.
+        raw_type: String,
+    },
+    /// The checkpoint holds only some tensors of an expert.
+    #[error("{key:?} has only some of its tensors in {path:?}, and no {name}")]
+    Incomplete {
+        /// Requested key.
+        key: ExpertKey,
+        /// Name in the input.
+        name: String,
+        /// Source path.
+        path: PathBuf,
+    },
+}
 
 /// Reads the experts of a catalog from the sources added to it: folders of safetensors files, and contiguous copies.
 pub struct Disks<X: Experts> {
@@ -67,6 +130,8 @@ struct Part {
 struct Added {
     /// Its folder.
     dir: PathBuf,
+    /// Shard names indexed like the open files.
+    names: Box<[String]>,
     files: Box<[Shard<File>]>,
     /// How it has the experts.
     stacks: Stacks,
@@ -80,12 +145,70 @@ struct Added {
     counts: Counts,
 }
 
+/// A physical read that failed at one source.
+#[derive(Debug, thiserror::Error)]
+#[error("{path:?}, {bytes} bytes at {offset}: {source}")]
+pub struct FileRead {
+    /// Path of the open shard.
+    pub path: PathBuf,
+    /// Absolute offset in the shard.
+    pub offset: u64,
+    /// Requested bytes.
+    pub bytes: usize,
+    /// Original operating system error.
+    #[source]
+    pub source: io::Error,
+}
+
+/// Every available source failed to serve an expert.
+#[derive(Debug, thiserror::Error)]
+pub struct ReadFailure {
+    /// Requested expert.
+    pub key: ExpertKey,
+    /// First failure, also available through the error chain.
+    #[source]
+    pub first: FileRead,
+    /// Remaining failures in retry order.
+    pub others: Vec<FileRead>,
+}
+
+impl fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "reading {:?}: {}", self.key, self.first)?;
+        for error in &self.others {
+            write!(f, "; {error}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Only failed file reads are retried on another source.
+enum Attempt {
+    /// Another source cannot fix the request.
+    Rejected(Error),
+    /// Reading this shard failed.
+    Failed(FileRead),
+}
+
 impl Added {
     /// Reads `to.len()` bytes from `start` of file `file` into `to`.
-    fn read(&self, file: usize, start: u64, to: &mut [u8]) -> Result<()> {
+    fn read(&self, file: usize, start: u64, to: &mut [u8]) -> std::result::Result<(), Attempt> {
         let shard = (self.files.get(file))
-            .ok_or_else(|| Error::InvalidConfig(format!("no file {file}")))?;
-        shard.read(start, to, &self.counts)?;
+            .ok_or_else(|| {
+                Error::contract(SourceError::Shard {
+                    file,
+                    path: self.dir.clone(),
+                })
+            })
+            .map_err(Attempt::Rejected)?;
+        shard.read(start, to, &self.counts).map_err(|source| {
+            Attempt::Failed(FileRead {
+                path: self.dir.join(&self.names[file]),
+                offset: start,
+                bytes: to.len(),
+                source,
+            })
+        })?;
         self.bytes.fetch_add(to.len() as u64, Ordering::Relaxed);
         Ok(())
     }
@@ -181,39 +304,40 @@ impl<X: Experts> Disks<X> {
         }
     }
 
-    /// Reads `what` of `key` by `read` from the least busy source holding it, and on an I/O error from the least busy of the others
-    /// not yet tried, each once. Any other error is the request's, the same at every source, and is returned as it is. With every source
-    /// failed, fails with the one source's error, or with each one's folder and cause.
+    /// Retries a failed read on the least busy remaining source, breaking ties by insertion order.
+    /// Returns `AccessError::Missing` if none holds the expert or `ReadFailure` if every read failed.
+    /// Invalid requests fail immediately.
     fn read_from_any(
         &self,
         key: ExpertKey,
-        what: impl Fn() -> String,
-        mut read: impl FnMut(&Added, &[Part]) -> Result<()>,
+        mut read: impl FnMut(&Added, &[Part]) -> std::result::Result<(), Attempt>,
     ) -> Result<()> {
-        let (mut tried, mut causes) = (Vec::new(), Vec::new());
+        let mut tried = Vec::new();
+        let mut failure: Option<ReadFailure> = None;
         while let Some((n, busy, parts)) = self.least_busy(key, &tried) {
             match read(busy.0, parts) {
-                Err(Error::Io(cause)) => {
+                Ok(()) => return Ok(()),
+                Err(Attempt::Rejected(error)) => return Err(error),
+                Err(Attempt::Failed(cause)) => {
                     busy.0.counts.failed();
                     tried.push(n);
-                    causes.push(cause);
+                    if let Some(previous) = &mut failure {
+                        previous.others.push(cause);
+                    } else {
+                        failure = Some(ReadFailure {
+                            key,
+                            first: cause,
+                            others: Vec::new(),
+                        });
+                    }
                 }
-                outcome => return outcome,
             }
         }
 
-        let Some(first) = causes.first() else {
-            return Err(Error::InvalidConfig(format!("no {key:?} here")));
-        };
-        if let [_] = &*causes {
-            return Err(Error::Io(causes.swap_remove(0)));
-        }
-        let each = (tried.iter().zip(&causes))
-            .map(|(&n, cause)| format!("{}: {cause}", self.sources[n].dir.display()))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message = format!("{} failed at every source: {each}", what());
-        Err(Error::Io(io::Error::new(first.kind(), message)))
+        Err(match failure {
+            Some(failure) => Error::backend(failure),
+            None => Error::request(AccessError::Missing { key }),
+        })
     }
 
     /// Bytes read from each source, in the order added.
@@ -253,7 +377,7 @@ impl<X: Experts> Reader for Disks<X> {
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
         if !self.has(key) {
-            return Err(Error::InvalidConfig(format!("no {key:?} here")));
+            return Err(Error::request(AccessError::Missing { key }));
         }
         let layout = self.catalog.layout(key)?;
         Ok(layout.parts().map(|p| p.range.clone()).collect())
@@ -261,7 +385,7 @@ impl<X: Experts> Reader for Disks<X> {
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
         let len = (self.parts(key)?.get(part).map(ExactSizeIterator::len))
-            .ok_or_else(|| Error::InvalidConfig(format!("no part {part} of {key:?}")))?;
+            .ok_or_else(|| Error::request(AccessError::Part { key, part }))?;
         let mut bytes = vec![0; len];
         self.read_into(key, part, 0, &mut bytes)?;
         Ok(Cow::Owned(bytes))
@@ -269,10 +393,12 @@ impl<X: Experts> Reader for Disks<X> {
 
     fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
         let len = to.len();
-        let what = || format!("{len} bytes at {at} of part {part} of {key:?}");
-        self.read_from_any(key, what, |source, parts| {
+        self.read_from_any(key, |source, parts| {
             let Some(Part { file, range }) = parts.get(part) else {
-                return Err(Error::InvalidConfig(format!("no part {part} of {key:?}")));
+                return Err(Attempt::Rejected(Error::request(AccessError::Part {
+                    key,
+                    part,
+                })));
             };
             let start = (range.start.checked_add(at as u64)).filter(|start| {
                 start
@@ -280,7 +406,12 @@ impl<X: Experts> Reader for Disks<X> {
                     .is_some_and(|end| end <= range.end)
             });
             let Some(start) = start else {
-                return Err(Error::Shape(what()));
+                return Err(Attempt::Rejected(Error::mismatch(SourceError::Bounds {
+                    key,
+                    part,
+                    at,
+                    bytes: len,
+                })));
             };
             source.read(*file, start, to)
         })
@@ -312,22 +443,25 @@ impl<X: Experts> Reader for Disks<X> {
             Some(start..end)
         });
         let Some(piece) = piece else {
-            return Err(Error::Shape(format!(
-                "{} bytes at {at} of run {run} of {key:?}",
-                to.len()
-            )));
+            return Err(Error::mismatch(SourceError::Run {
+                key,
+                run,
+                at,
+                bytes: to.len(),
+            }));
         };
         let layout = self.catalog.layout(key)?;
-        let what = || format!("{} bytes at {at} of run {run} of {key:?}", piece.len());
 
         // One source for the whole piece, counted busy until its last read.
-        self.read_from_any(key, what, |source, parts| {
+        self.read_from_any(key, |source, parts| {
             // A source holding the record in one run reads the piece whole, gaps included, from where its first part lies.
             if source.in_one.contains(&key) {
                 let first = (layout.parts().map(|part| part.range.start).zip(parts))
                     .min_by_key(|(slot, _)| *slot);
                 let Some((slot, Part { file, range })) = first else {
-                    return Err(Error::InvalidConfig(format!("no part of {key:?}")));
+                    return Err(Attempt::Rejected(Error::request(SourceError::Empty {
+                        key,
+                    })));
                 };
                 return source.read(*file, range.start + (piece.start - slot) as u64, to);
             }
@@ -501,9 +635,11 @@ fn laid(name: &str, desc: &TensorDesc, raw_type: Option<&str>, range: Range<u64>
         match (value_size(raw_type), laid.shape.last_mut()) {
             (Some(size), Some(last)) if last.is_multiple_of(size) => *last /= size,
             _ => {
-                return Err(Error::Shape(format!(
-                    "{name}, {desc:?}, isn't of whole values of {raw_type}"
-                )));
+                return Err(Error::mismatch(SourceError::Scalar {
+                    name: name.into(),
+                    desc: desc.clone(),
+                    raw_type: raw_type.into(),
+                }));
             }
         }
         raw_type.clone_into(&mut laid.dtype);
@@ -552,11 +688,12 @@ mod tests {
 
     use rheon_core::{DType, Error, ExpertCatalog, Result, TensorDesc, TensorView};
     use rheon_experts::{Reader as _, Ways};
+    use rheon_testing::cause;
     use rheon_weights_safetensors::{Laid, header, write as safetensors_write};
 
     use super::{
-        Contiguous, Disks, Places, Reads, Safetensors, Source,
-        contiguous::{self, Writing},
+        Contiguous, Disks, Places, ReadFailure, Reads, Safetensors, Source,
+        contiguous::{self, ManifestError, VerificationError, Writing},
         laid, located,
     };
 
@@ -586,7 +723,7 @@ mod tests {
         let bytes = TensorDesc::new(DType::U8, [2, 10]);
         for raw_type in ["I64", "X3"] {
             let got = laid("x", &bytes, Some(raw_type), 0..20);
-            assert_matches!(got, Err(Error::Shape(_)), "{raw_type}");
+            assert_matches!(got, Err(Error::Mismatch(_)), "{raw_type}");
         }
     }
 
@@ -711,14 +848,20 @@ mod tests {
             other.path(),
             std::slice::from_ref(&copy),
         );
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
+        assert_matches!(
+            cause::<VerificationError>(&got.unwrap_err()),
+            VerificationError::OriginFile { .. }
+        );
         // A manifest whose shard length isn't the shard's.
         let path = copy.join(contiguous::MANIFEST);
         let mut manifest = contiguous::manifest(&copy).unwrap();
         manifest.shards[0].len += 1;
         fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let got = opened(Arc::clone(&catalog), source.path(), &[copy]);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't as its manifest says"));
+        assert_matches!(
+            cause::<VerificationError>(&got.unwrap_err()),
+            VerificationError::Shard { .. }
+        );
     }
 
     #[test]
@@ -743,7 +886,7 @@ mod tests {
         .unwrap();
         assert_matches!(
             contiguous::verify(&copy, &catalog, source.path(), &Ways::default()),
-            Err(Error::InvalidConfig(m)) if m.contains("has changed")
+            Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Changed {..})
         );
         // The same of the source's: put the copy's byte back, change the checkpoint's last.
         file.write_all_at(&record(&catalog, 0)[..1], held.start)
@@ -767,7 +910,7 @@ mod tests {
         .unwrap();
         assert_matches!(
             contiguous::verify(&copy, &catalog, source.path(), &Ways::default()),
-            Err(Error::InvalidConfig(m)) if m.contains("has changed")
+            Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::Changed {..})
         );
     }
 
@@ -1001,36 +1144,38 @@ mod tests {
         let whole = disks.runs(key(1)).unwrap()[0].clone();
         let mut slot = vec![0; whole.len()];
         let read = disks.read_run_into(key(1), 0, 0, &mut slot);
-        let Err(Error::Io(error)) = read else {
-            panic!("{read:?}");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        let message = error.to_string();
-        assert!(message.contains("of run 0 of"), "{message}");
-        for added in &disks.sources {
-            let named = format!(
-                "{}: {}",
-                added.dir.display(),
-                io::Error::from(io::ErrorKind::UnexpectedEof)
-            );
-            assert!(message.contains(&named), "{message}");
+        let error = read.unwrap_err();
+        let failure = cause::<ReadFailure>(&error);
+        assert_eq!(failure.key, key(1));
+        assert_eq!(failure.others.len(), 1);
+        let attempts = [&failure.first, &failure.others[0]];
+        for (attempt, added) in attempts.into_iter().zip(&disks.sources) {
+            assert!(attempt.path.starts_with(&added.dir));
+            assert_eq!(attempt.source.kind(), io::ErrorKind::UnexpectedEof);
         }
         assert_eq!(failed(&disks), [1, 1]);
 
         // With one source holding it, that source's own error.
         let mut last = vec![0; tensor(1, 1).2.len()];
         let read = alone.read_into(key(1), 1, 0, &mut last);
-        let Err(Error::Io(error)) = read else {
-            panic!("{read:?}");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        assert!(!error.to_string().contains("every source"), "{error}");
+        let error = read.unwrap_err();
+        let failure = cause::<ReadFailure>(&error);
+        assert!(failure.others.is_empty());
+        assert_eq!(failure.first.bytes, last.len());
+        assert_eq!(
+            failure.first.offset,
+            alone.sources[0].parts[&key(1)][1].range.start
+        );
+        assert_eq!(
+            cause::<io::Error>(&error).kind(),
+            io::ErrorKind::UnexpectedEof
+        );
 
         // A range outside its part is the request's own error: no source is counted failed.
         let mut piece = [0; 2];
         assert_matches!(
             disks.read_into(key(0), 0, 5, &mut piece),
-            Err(Error::Shape(_))
+            Err(Error::Mismatch(_))
         );
         assert_eq!(failed(&disks), [1, 1]);
     }
@@ -1089,7 +1234,7 @@ mod tests {
             .unwrap();
         // Expert 1 is only in the checkpoint, which isn't added.
         assert_eq!([0, 1].map(|e| disks.has(key(e))), [true, false]);
-        assert_matches!(disks.runs(key(1)), Err(Error::InvalidConfig(_)));
+        assert_matches!(disks.runs(key(1)), Err(Error::Request(_)));
         assert_eq!(read_busy(&disks, &[0], 0), record(&catalog, 0));
         // Disjoint copies hold both together; a plain mirror reads at its own places.
         let other = TempDir::new("ssd-only-other");
@@ -1139,7 +1284,10 @@ mod tests {
         // A file named as the checkpoint's but holding something else does.
         resharded.put("a.safetensors", &[(2, 0, None)]);
         let checked = Safetensors::open(resharded.path()).unwrap().of(&model);
-        assert_matches!(checked, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
+        assert_matches!(
+            cause::<VerificationError>(&checked.unwrap_err()),
+            VerificationError::OriginFile { .. }
+        );
     }
 
     #[test]
@@ -1176,7 +1324,7 @@ mod tests {
         let rank_model = Safetensors::open(rank.path()).unwrap();
         assert_matches!(
             Contiguous::open(&copy).unwrap().of(&rank_model),
-            Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names")
+            Err(ref error) if matches!(cause::<VerificationError>(error), VerificationError::OriginFile {..})
         );
     }
 
@@ -1264,7 +1412,7 @@ mod tests {
         // Refused on opening, so with `of` or without.
         assert_matches!(
             Contiguous::open(&copy),
-            Err(Error::InvalidConfig(m)) if m.contains("twice")
+            Err(ref error) if matches!(cause::<ManifestError>(error), ManifestError::DuplicateSource {..})
         );
         // A manifest that is a link to nothing is there: the folder is taken for a contiguous copy, and refused as its manifest
         // can't be read.

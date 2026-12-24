@@ -10,7 +10,7 @@ use rheon_core::{
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Slot, TensorDesc, TensorView,
     WeightArithmetic,
 };
-use rheon_experts::{Keep, MemoryReader, OnDemand, Resident};
+use rheon_experts::{AccessError, Keep, MemoryReader, OnDemand, Resident};
 use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{
@@ -18,6 +18,7 @@ use rheon_layers::{
         swiglu_shapes,
     },
 };
+use rheon_testing::cause;
 
 const EXPERTS: usize = 5;
 const TOP: usize = 3;
@@ -371,7 +372,8 @@ fn resident_experts_are_there_by_number() {
     let size = one.buffer().byte_len();
     assert_eq!(one.buffer().to_bytes(), other.buffer().to_bytes()[..size]);
     let again = Resident::load(&backend, &reader(DType::F32), [key(1), key(1)]);
-    assert_matches!(again.err(), Some(Error::InvalidConfig(_)));
+    let error = again.unwrap_err();
+    assert_matches!(cause::<AccessError>(&error), AccessError::Duplicate{key:duplicate} if *duplicate==key(1));
     assert!(Resident::load(&backend, &reader(DType::F32), [key(9)]).is_err());
 }
 

@@ -5,9 +5,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::File,
+    ops::Range,
     os::unix::fs::FileExt as _,
     panic::{self, AssertUnwindSafe},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -17,10 +18,122 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_core::{DType, Error, GatherRows, Result, TableRows};
+use rheon_core::{DType, Error, GatherRows, Result, TableRows, TensorDesc};
 use rheon_weights_safetensors::Places;
 
-use crate::{Located, located, skip_cache};
+use crate::{FileRead, Located, located, skip_cache};
+
+/// The table shards or reader settings are invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum TableError {
+    /// A named shard is absent.
+    #[error("no {name} in {path:?}")]
+    Missing {
+        /// Name in the input.
+        name: String,
+        /// Source path.
+        path: PathBuf,
+    },
+    /// The shard is not a matrix.
+    #[error("{name} is {desc:?}, not rows")]
+    Dimensions {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// Type or width differs from earlier shards.
+    #[error("{name} is {desc:?}, unlike the shards before")]
+    Incompatible {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// Stored scalar name.
+        raw: Option<String>,
+    },
+    /// The cumulative row count overflows.
+    #[error("rows past 2^64 at {name}")]
+    Rows {
+        /// Name in the input.
+        name: String,
+    },
+    /// The table has no shards.
+    #[error("a table of no shards")]
+    Empty,
+    /// Rows must have a representable, non-zero byte count.
+    #[error("rows of {width} values of {dtype:?}")]
+    Width {
+        /// Row width.
+        width: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The window cannot fit the scratch space.
+    #[error("windows of {bytes} bytes")]
+    Scratch {
+        /// Byte count.
+        bytes: usize,
+    },
+}
+
+/// A row gather failed.
+#[derive(Debug, thiserror::Error)]
+pub enum GatherError {
+    /// A reader panicked while gathering rows.
+    #[error("a reader of table rows failed")]
+    Panicked,
+    /// The row is outside the table.
+    #[error("row {row} of {rows}")]
+    Row {
+        /// Row index.
+        row: u64,
+        /// Number of rows.
+        rows: u64,
+    },
+    /// The gathered byte count overflows.
+    #[error("{rows} rows")]
+    Size {
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The output length differs from the requested size.
+    #[error("{bytes} bytes for {rows} rows of {row_bytes}")]
+    Output {
+        /// Byte count.
+        bytes: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Row bytes.
+        row_bytes: usize,
+    },
+    /// No reader or cache provided the requested row.
+    #[error("row {id}, neither read nor held")]
+    Missing {
+        /// Identifier.
+        id: u64,
+    },
+    /// The physical range cannot be addressed.
+    #[error("window {range:?} exceeds usize")]
+    Range {
+        /// Requested range.
+        range: Range<u64>,
+    },
+    /// The read exceeds the scratch buffer.
+    #[error("a window of {len} bytes")]
+    Window {
+        /// Requested length.
+        len: usize,
+    },
+    /// Reading a row from its shard failed.
+    #[error("row {row}: {source}")]
+    Read {
+        /// Row index.
+        row: u64,
+        /// Original failure.
+        source: FileRead,
+    },
+}
 
 /// The most bytes that a reader keeps for its windows.
 const MOST_SCRATCH: usize = 1 << 30;
@@ -82,6 +195,8 @@ struct Shared {
 
 /// A file, and its length.
 struct Shard {
+    /// Shard path for read diagnostics.
+    path: PathBuf,
     file: File,
     len: u64,
 }
@@ -110,39 +225,53 @@ impl DiskRows {
                 desc,
                 range,
                 raw,
-            } = located(&places, name)
-                .ok_or_else(|| Error::InvalidConfig(format!("no {name} in {}", dir.display())))?;
+            } = located(&places, name).ok_or_else(|| {
+                Error::request(TableError::Missing {
+                    name: name.clone(),
+                    path: dir.into(),
+                })
+            })?;
             let &[rows, width] = desc.shape.as_slice() else {
-                return Err(Error::Shape(format!("{name} is {desc:?}, not rows")));
+                return Err(Error::mismatch(TableError::Dimensions {
+                    name: name.clone(),
+                    desc: desc.into_owned(),
+                }));
             };
             let this = (desc.dtype, width, raw);
             if *kind.get_or_insert(this) != this {
-                return Err(Error::Shape(format!(
-                    "{name} is {desc:?}, unlike the shards before"
-                )));
+                return Err(Error::mismatch(TableError::Incompatible {
+                    name: name.clone(),
+                    desc: desc.into_owned(),
+                    raw: raw.map(str::to_owned),
+                }));
             }
             let rows = u64::try_from(rows).ok();
             end = rows
                 .and_then(|rows| end.checked_add(rows))
-                .ok_or_else(|| Error::Shape("rows past 2^64".into()))?;
+                .ok_or_else(|| Error::mismatch(TableError::Rows { name: name.clone() }))?;
             table.push((file, range.start, end));
         }
-        let (dtype, width, _) =
-            kind.ok_or_else(|| Error::InvalidConfig("a table of no shards".into()))?;
+        let (dtype, width, _) = kind.ok_or_else(|| Error::request(TableError::Empty))?;
         let row_bytes = width
             .checked_mul(dtype.size_bytes())
             .filter(|&n| n > 0)
-            .ok_or_else(|| Error::Shape(format!("rows of {width} values of {dtype:?}")))?;
+            .ok_or_else(|| Error::mismatch(TableError::Width { width, dtype }))?;
         // A reader's scratch holds a window, or a row, and the part of another that it may reach.
         let scratch = (reading.window.max(row_bytes).checked_mul(2))
             .filter(|&n| n <= MOST_SCRATCH)
-            .ok_or_else(|| Error::InvalidConfig(format!("windows of {} bytes", reading.window)))?;
+            .ok_or_else(|| {
+                Error::request(TableError::Scratch {
+                    bytes: reading.window,
+                })
+            })?;
         let files = files
             .into_iter()
-            .map(|file| {
+            .zip(places.files())
+            .map(|(file, name)| {
                 skip_cache(&file)?;
                 let len = file.metadata()?.len();
-                Ok(Shard { file, len })
+                let path = dir.join(name);
+                Ok(Shard { path, file, len })
             })
             .collect::<Result<_>>()?;
         let shared = Arc::new(Shared {
@@ -169,9 +298,7 @@ impl DiskRows {
                         if worked.is_err() {
                             let mut failed =
                                 job.failed.lock().unwrap_or_else(PoisonError::into_inner);
-                            failed.get_or_insert_with(|| {
-                                Error::Backend("a reader of table rows failed".into())
-                            });
+                            failed.get_or_insert_with(|| Error::backend(GatherError::Panicked));
                         }
                         drop(done);
                     }
@@ -232,12 +359,15 @@ impl TableRows for DiskRows {
 
     fn gather(&self, ids: &[u64]) -> Result<Gather> {
         if let Some(&past) = ids.iter().find(|&&id| id >= self.rows()) {
-            return Err(Error::Shape(format!("row {past} of {}", self.rows())));
+            return Err(Error::mismatch(GatherError::Row {
+                row: past,
+                rows: self.rows(),
+            }));
         }
         let bytes = ids
             .len()
             .checked_mul(self.row_bytes())
-            .ok_or_else(|| Error::Shape(format!("{} rows", ids.len())))?;
+            .ok_or_else(|| Error::mismatch(GatherError::Size { rows: ids.len() }))?;
         // Rows in memory are copied now: others may drop them before this gather finishes.
         let mut cache = self.0.cache.lock().unwrap_or_else(PoisonError::into_inner);
         let mut held = HashMap::new();
@@ -274,7 +404,7 @@ impl TableRows for DiskRows {
             for worker in &self.0.workers {
                 worker
                     .send(Arc::clone(&job))
-                    .map_err(|_| Error::Backend("a reader of table rows is gone".into()))?;
+                    .map_err(|_| Error::WorkerLost)?;
             }
         }
         Ok(Gather {
@@ -315,11 +445,11 @@ impl GatherRows for Gather {
             self.rows.0.waited_ns.fetch_add(waited, Ordering::Relaxed);
         }
         if out.len() != self.bytes {
-            return Err(Error::Shape(format!(
-                "{} bytes for {} rows of {row}",
-                out.len(),
-                self.ids.len()
-            )));
+            return Err(Error::mismatch(GatherError::Output {
+                bytes: out.len(),
+                rows: self.ids.len(),
+                row_bytes: row,
+            }));
         }
         if let Some(failed) = self
             .job
@@ -345,7 +475,7 @@ impl GatherRows for Gather {
             .map(|id| {
                 own(id)
                     .or_else(|| self.held.get(id).map(|bytes| &bytes[..]))
-                    .ok_or_else(|| Error::Backend(format!("row {id}, neither read nor held")))
+                    .ok_or_else(|| Error::contract(GatherError::Missing { id: *id }))
             })
             .collect::<Result<Vec<_>>>()?;
         // The rows in the order asked, each last where it last was, kept again if others dropped them meanwhile.
@@ -425,12 +555,23 @@ impl Shared {
             (at / window * window, (at + row).div_ceil(window) * window)
         };
         let to = to.min(self.files[file].len).max(at + row);
-        let len =
-            usize::try_from(to - from).map_err(|_| Error::Shape("a window past usize".into()))?;
+        let len = usize::try_from(to - from)
+            .map_err(|_| Error::contract(GatherError::Range { range: from..to }))?;
         let window = buffer
             .get_mut(..len)
-            .ok_or_else(|| Error::Shape(format!("a window of {len} bytes")))?;
-        self.files[file].file.read_exact_at(window, from)?;
+            .ok_or_else(|| Error::contract(GatherError::Window { len }))?;
+        let shard = &self.files[file];
+        shard.file.read_exact_at(window, from).map_err(|source| {
+            Error::backend(GatherError::Read {
+                row: id,
+                source: FileRead {
+                    path: shard.path.clone(),
+                    offset: from,
+                    bytes: len,
+                    source,
+                },
+            })
+        })?;
         self.read.fetch_add(len as u64, Ordering::Relaxed);
         let offset = usize::try_from(at - from).unwrap_or(0);
         Ok(&buffer[offset..offset + self.row_bytes])

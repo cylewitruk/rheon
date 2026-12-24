@@ -483,7 +483,8 @@ mod tests {
 
     use rheon_core::TensorFile;
     use rheon_experts::Stacks;
-    use rheon_experts_ssd::contiguous::{self, Writing};
+    use rheon_experts_ssd::contiguous::{self, VerificationError, Writing};
+    use rheon_testing::cause;
     use serde_json::json;
 
     use super::*;
@@ -582,7 +583,7 @@ mod tests {
         .unwrap();
         for named in [&other.0, &other_copy] {
             let got = opened(&[named]);
-            assert_matches!(got, Err(Error::InvalidConfig(_)), "{named:?}");
+            assert_matches!(got, Err(ref error) if matches!(cause::<VerificationError>(error),VerificationError::OriginFile {..}), "{named:?}");
         }
         // The experts' folder is opened as what it is, named or not: a manifest there that can't be read fails.
         fs::write(experts.0.join(contiguous::MANIFEST), b"not json").unwrap();
@@ -603,7 +604,7 @@ mod tests {
             opened(&[named]).unwrap();
         }
         let both = opened(&[&one.0, &two.0]);
-        assert_matches!(both, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
+        assert_matches!(both, Err(ref error) if matches!(cause::<VerificationError>(error),VerificationError::OriginFile {..}));
         // `copies` is refused, naming its replacement.
         let got = serde_json::from_value::<SourceSettings>(json!({"copies": [copy]}));
         let got = got.unwrap_err().to_string();

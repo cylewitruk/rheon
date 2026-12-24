@@ -9,6 +9,7 @@ use std::{
     assert_matches,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
+    io,
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,8 +22,9 @@ use rheon_core::{
     encode_record,
 };
 use rheon_experts::{Home, Ways};
-use rheon_experts_ssd::contiguous::{self, Writing};
+use rheon_experts_ssd::contiguous::{self, CopyError, VerificationError, Writing};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, Paletting};
+use rheon_testing::cause;
 use rheon_weights_safetensors::{Checkpoint, Places, write};
 
 /// Two quantized matrices, of four rows and two, 64 inputs each.
@@ -374,7 +376,10 @@ fn verify_refuses_matrices_in_encodings_the_format_hasnt() {
     )
     .unwrap();
     let got = contiguous::verify(&dest, &theirs, &source, &stacks);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("neither"));
+    assert_matches!(
+        cause::<VerificationError>(&got.unwrap_err()),
+        VerificationError::MatrixLayout { .. }
+    );
     contiguous::verify_with(&dest, &theirs, &source, &stacks, &Zeroed).unwrap();
 }
 
@@ -445,11 +450,11 @@ fn a_manifests_version_must_match_its_encodings() {
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
     };
     change(&dest, &|json| json["version"] = 3.into());
-    assert_matches!(contiguous::manifest(&dest), Err(Error::InvalidConfig(_)));
+    assert_matches!(contiguous::manifest(&dest), Err(Error::Request(_)));
     change(&dest, &|json| json["version"] = 1.into());
-    assert_matches!(contiguous::manifest(&dest), Err(Error::InvalidConfig(_)));
+    assert_matches!(contiguous::manifest(&dest), Err(Error::Request(_)));
     change(&plain, &|json| json["version"] = 2.into());
-    assert_matches!(contiguous::manifest(&plain), Err(Error::InvalidConfig(_)));
+    assert_matches!(contiguous::manifest(&plain), Err(Error::Request(_)));
     // Encodings that aren't the records'.
     change(&plain, &|json| {
         json["version"] = 2.into();
@@ -457,7 +462,7 @@ fn a_manifests_version_must_match_its_encodings() {
     });
     assert_matches!(
         contiguous::check(&plain, &catalog(&source)),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
@@ -472,7 +477,9 @@ impl Encoding<Affine> for NotOne {
         parts: &[TensorView<'_>],
     ) -> Result<Option<Encoded<AffineLayout>>> {
         if parts[0].bytes()[0] == 1 {
-            return Err(Error::Unsupported("this matrix"));
+            return Err(Error::capability(io::Error::from(
+                io::ErrorKind::Unsupported,
+            )));
         }
         Ok(None)
     }
@@ -493,7 +500,7 @@ fn an_expert_the_encoding_cant_store_fails_the_copy_naming_it_unless_left_out() 
         )
     };
     let failed = write("all", &Writing::default());
-    assert_matches!(&failed, Err(Error::InvalidConfig(why)) if why.contains(&format!("{:?}", key(1))));
+    assert_matches!(failed, Err(ref e) if matches!(cause::<CopyError>(e),CopyError::Encoding {key:k,..} if *k==key(1)));
     assert!(!dir.path().join("all").exists());
     let writing = Writing {
         exclude: vec![key(1)],
@@ -643,16 +650,22 @@ fn a_paletted_copy_holds_the_experts_its_manifest_names() {
 
     // A manifest naming one the catalog hasn't, or others than the shards hold, is refused.
     let original = fs::read(dest.join(contiguous::MANIFEST)).unwrap();
-    for (experts, reason) in [
-        (vec![[0, 0], [0, 2], [0, 9]], "the catalog hasn't"),
-        (vec![[0, 0], [0, 1]], "than its shards hold"),
-        (vec![[0, 0]], "than its shards hold"),
+    for (experts, outside_catalog) in [
+        (vec![[0, 0], [0, 2], [0, 9]], true),
+        (vec![[0, 0], [0, 1]], false),
+        (vec![[0, 0]], false),
     ] {
         let mut manifest: contiguous::Manifest = serde_json::from_slice(&original).unwrap();
         manifest.experts = experts;
         let json = serde_json::to_vec(&manifest).unwrap();
         fs::write(dest.join(contiguous::MANIFEST), json).unwrap();
         let got = contiguous::experts_of(&catalog(&source), &dest, &Ways::default());
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(reason), "{reason}");
+        let error = got.unwrap_err();
+        let why = cause::<VerificationError>(&error);
+        if outside_catalog {
+            assert_matches!(why, VerificationError::Catalog);
+        } else {
+            assert_matches!(why, VerificationError::Experts);
+        }
     }
 }

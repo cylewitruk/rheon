@@ -20,13 +20,14 @@ use rheon_core::{
     QuantFormat as _, Queue as _, Result, Set, TableRows as _, TensorDesc, TensorSource as _,
     TensorView, WeightArithmetic,
 };
-use rheon_experts::{Reader as _, SourceReader, Ways};
+use rheon_experts::{AccessError, Reader as _, SourceReader, Ways};
 use rheon_experts_ssd::{
     DiskRows, Disks, Reading, Safetensors, Source,
-    contiguous::{self, MANIFEST, Writing},
+    contiguous::{self, MANIFEST, VerificationError, Writing},
 };
 use rheon_layers::base::Linear;
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, ScaledRows, testing};
+use rheon_testing::cause;
 use rheon_weights_safetensors::{Checkpoint, Laid, header};
 use sha2::{Digest as _, Sha256};
 
@@ -172,7 +173,7 @@ fn table_shards_of_different_types_of_one_byte_are_refused() {
     let one = DiskRows::open(dir.path(), &["table.0".into()], reading).unwrap();
     assert_eq!(one.values(), (DType::U8, 8));
     let mixed = DiskRows::open(dir.path(), &["table.0".into(), "table.1".into()], reading);
-    assert_matches!(mixed, Err(Error::Shape(_)));
+    assert_matches!(mixed, Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -220,7 +221,7 @@ fn a_mirror_whose_raw_types_differ_from_the_catalogs_is_refused() {
     file.extend(data);
     fs::write(mirror.path().join("model.safetensors"), file).unwrap();
     let added = Disks::new(Arc::clone(&catalog)).with(Safetensors::open(mirror.path()).unwrap());
-    assert_matches!(added, Err(Error::Shape(m)) if m.contains("w1.scale"));
+    assert_matches!(cause::<AccessError>(&added.unwrap_err()), AccessError::Layout { name,.. } if name.ends_with("w1.scale"));
     // Read in memory, it is refused as well; its other parts are read.
     let in_memory = SourceReader::new(
         Arc::clone(&catalog),
@@ -230,7 +231,7 @@ fn a_mirror_whose_raw_types_differ_from_the_catalogs_is_refused() {
         layer: 0,
         expert: 0,
     };
-    assert_matches!(in_memory.read(key, 1), Err(Error::Shape(m)) if m.contains("w1.scale"));
+    assert_matches!(in_memory.read(key, 1), Err(ref error) if matches!(cause::<AccessError>(error), AccessError::Layout { name,.. } if name.ends_with("w1.scale")));
     assert!(in_memory.read(key, 0).is_ok());
     // The checkpoint itself binds.
     assert!(
@@ -545,7 +546,7 @@ fn a_copy_of_another_type_or_shape_over_the_same_bytes_is_refused() {
             .map(drop);
         let verified = contiguous::verify(&copy, &catalog, &source, &ways).map(drop);
         for (what, got) in [("check", checked), ("with", added), ("verify", verified)] {
-            assert_matches!(got, Err(Error::InvalidConfig(_)), "{what}: {tensor} {to}");
+            assert_matches!(got, Err(Error::Request(_)), "{what}: {tensor} {to}");
         }
     }
 }
@@ -601,5 +602,5 @@ fn matrices_that_an_encoding_keeps_keep_their_types() {
     change_header(&copy, kept, "\"F8_E8M0\"", "\"F8_E4M3\"");
     contiguous::manifest(&copy).unwrap();
     let got = contiguous::verify_with(&copy, &catalog, &source, &ways, &Decoded);
-    assert_matches!(got, Err(Error::InvalidConfig(reason)) if reason.contains("laid out"));
+    assert_matches!(got, Err(ref e) if matches!(cause::<VerificationError>(e), VerificationError::Layout {key} if key.expert == 4));
 }

@@ -9,6 +9,23 @@ use rheon_core::{Error, ExpertKey, Priority, Result};
 
 use crate::counts::{Counts, Fading};
 
+/// Invalid retention policy settings.
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    /// The refresh interval or retention margin is invalid.
+    #[error("{by:?}")]
+    Popularity {
+        /// Selection interval and margin.
+        by: Popularity,
+    },
+    /// Invalid half-life or weight.
+    #[error("{settings:?}")]
+    Fading {
+        /// Half-lives and weight.
+        settings: Fading,
+    },
+}
+
 /// A rule for which experts a store keeps. It changes how often experts are read, and never an answer. The same calls give the same
 /// answers. The store asks it under its lock.
 #[diagnostic::on_unimplemented(
@@ -243,7 +260,7 @@ impl<K: Keep> Popular<K> {
     /// [means nothing](Fading::check), for a number of steps of zero, and for a margin below one or without end.
     pub fn new(by: Popularity, others: K) -> Result<Self> {
         if by.every == 0 || !(1.0..f64::INFINITY).contains(&by.margin) {
-            return Err(Error::InvalidConfig(format!("{by:?}")));
+            return Err(Error::request(PolicyError::Popularity { by }));
         }
         Ok(Self {
             uses: Counts::new(by.fading)?,
@@ -675,7 +692,7 @@ mod tests {
             Popularity { margin: nan, ..BY },
         ] {
             let got = Popular::new(by, Recent::default());
-            assert_matches!(got, Err(Error::InvalidConfig(_)), "{by:?}");
+            assert_matches!(got, Err(Error::Request(_)), "{by:?}");
         }
     }
 }

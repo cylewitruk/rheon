@@ -1218,6 +1218,7 @@ dependencies = [
  "rheon-core",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1231,6 +1232,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
