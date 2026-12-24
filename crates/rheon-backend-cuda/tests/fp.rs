@@ -465,7 +465,7 @@ fn products_that_arent_computed_are_refused() {
         .unwrap();
     let stored = WeightArithmetic::Stored;
     let refused = |got: Result<Vec<u8>>, what: &str| {
-        assert_matches!(got, Err(Error::Unsupported(_)), "{what}");
+        assert_matches!(got, Err(Error::Capability(_)), "{what}");
     };
     let desc = |n: usize| TensorDesc::new(DType::BF16, [n]);
     refused(

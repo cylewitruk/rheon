@@ -27,10 +27,29 @@ use rheon_queue::{
 use crate::{
     Backend, Batch, Buffer, Completion, Signal,
     base::Check,
-    device::{Device, Event, Stream, failed},
+    device::{Device, DriverOperation, Event, Stream, failed},
     kernels::Launch,
     memory::{Allocation, Grant, Wanted},
 };
+
+/// The CUDA queue rejected a command.
+#[derive(Debug, thiserror::Error)]
+pub enum QueueError {
+    /// A worker exited before the new queue accepted work.
+    #[error("CUDA worker exited during queue setup")]
+    Startup,
+    /// Source and destination sizes differ.
+    #[error("copy of {actual} bytes to {expected}")]
+    Copy {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// A command or operand belongs to another device.
+    #[error("a command is for another CUDA device")]
+    Device,
+}
 
 /// The batch's leases, pinned until it resolves.
 pub type Leases = Vec<Lease<Backend>>;
@@ -101,7 +120,7 @@ impl Command {
                         stream.raw(),
                     )
                 }
-                .map_err(|e| failed("copy", e))?;
+                .map_err(|e| failed(DriverOperation::Copy, e))?;
                 from.device().copied(*len);
                 Ok(())
             }
@@ -127,11 +146,10 @@ impl Batch {
     /// If their sizes differ.
     pub fn copy(&mut self, from: &Buffer, to: &mut Buffer) -> Result<()> {
         if from.byte_len() != to.byte_len() {
-            return Err(Error::Shape(format!(
-                "a copy of {} bytes to {}",
-                from.byte_len(),
-                to.byte_len()
-            )));
+            return Err(Error::mismatch(QueueError::Copy {
+                actual: from.byte_len(),
+                expected: to.byte_len(),
+            }));
         }
         copy(&mut self.steps, from, 0, to, 0, from.byte_len());
         Ok(())
@@ -252,7 +270,7 @@ pub fn spawn(device: &Arc<Device>) -> Result<Queue> {
     for _ in 0..2 {
         starting
             .recv()
-            .map_err(|_| Error::Backend("a CUDA queue thread stopped".into()))??;
+            .map_err(|_| Error::backend(QueueError::Startup))??;
     }
     Ok(Queue {
         id: QueueId::unique(),
@@ -422,9 +440,7 @@ impl Parts<Command> for Encoding<'_> {
             .iter()
             .any(|(allocation, _)| !Arc::ptr_eq(allocation.device(), device));
         if elsewhere || !part.iter().all(|command| command.is_for(device)) {
-            return Err(Error::Backend(
-                "a command is for another CUDA device".into(),
-            ));
+            return Err(Error::contract(QueueError::Device));
         }
         Ok(Prepared {
             wanted: Wanted::new(self.user, uses),
@@ -456,10 +472,19 @@ impl Parts<Command> for Encoding<'_> {
                 .try_for_each(|command| command.encode(self.stream));
             (enqueued, self.record())
         };
+        // Publishing loss takes the submission gate exclusively. An earlier launch
+        // failure remains the diagnostic even if recording the event lost the context.
+        let device = self.stream.device();
+        let enqueued = enqueued.map_err(|error| device.observe(error));
         let event = match event {
             Ok(event) => event,
-            // Then nothing tells when the part is done: `retiring` waits for the stream.
-            Err(error) => return Err(enqueued.err().unwrap_or(error)),
+            Err(error) => {
+                let error = device.observe(error);
+                return Err(match enqueued {
+                    Ok(()) => error,
+                    Err(first) => first.followed_by(error),
+                });
+            }
         };
         let (signal, done) = Signal::new();
         let submitted = Submitted {
@@ -500,7 +525,7 @@ mod tests {
     use super::{Command, Kept, Step};
     use crate::{
         Backend, Batch, Buffer,
-        device::{Stream, failed},
+        device::{DriverOperation, Stream, failed},
     };
 
     /// A gate that holds a stream from a host function until it opens, and tells when the stream has reached it.
@@ -553,7 +578,7 @@ mod tests {
             unsafe {
                 cudarc::driver::result::stream::launch_host_function(stream.raw(), wait, gate)
             }
-            .map_err(|e| failed("host function", e))
+            .map_err(|e| failed(DriverOperation::Callback, e))
         }
     }
 

@@ -6,9 +6,9 @@ use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers::{
     attn::{
         Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, CacheRows, Combining,
-        KeyedRows, MaskBlocks, PickBest, PickOrder, PickParams, PickedReads, PickedSource,
-        PoolGated, PoolParams, Rotate, RotateBack, RotateParams, Rounding, ScoreStep, Sources,
-        Span, UNPICKED, Unrotate, Weighting, best_blocks, check_attend, check_attend_back,
+        KeyedRows, MaskBlocks, PickBest, PickError, PickOrder, PickParams, PickedReads,
+        PickedSource, PoolGated, PoolParams, Rotate, RotateBack, RotateParams, Rounding, ScoreStep,
+        Sources, Span, UNPICKED, Unrotate, Weighting, best_blocks, check_attend, check_attend_back,
         check_attend_picked, check_mask_blocks, check_pick_best, check_pool_gated, check_rotate,
     },
     base::{Contribution, Unary},
@@ -22,49 +22,6 @@ use crate::{
     element::{Element, decode},
     math::{self, dot, maximum, unary},
 };
-
-/// A sparse attention row has invalid picks.
-#[derive(Debug, thiserror::Error)]
-pub enum AttentionError {
-    /// The row length disagrees with its picks.
-    #[error("row {place} reads {length} of {actual} picks")]
-    Length {
-        /// Query row.
-        place: usize,
-        /// Length in elements.
-        length: usize,
-        /// Observed value.
-        actual: usize,
-    },
-    /// The key is absent or in the future.
-    #[error("row {place} picks {pick} with {held} keys starting at {first}")]
-    Pick {
-        /// Query row.
-        place: usize,
-        /// Selected key.
-        pick: u32,
-        /// First retained key.
-        first: usize,
-        /// Number of retained keys.
-        held: usize,
-    },
-    /// A pick follows the end marker.
-    #[error("row {place} picks after its last")]
-    Trailing {
-        /// Query row.
-        place: usize,
-    },
-    /// Picks violate the required order or contain duplicates.
-    #[error("row {place} picks {places:?}, not each once in {order:?}")]
-    Order {
-        /// Query row.
-        place: usize,
-        /// Keys in pick order.
-        places: Vec<usize>,
-        /// Required pick order.
-        order: PickOrder,
-    },
-}
 
 pub enum Op {
     /// Turned by each angle, or by its opposite for a `sign` of `-1`.
@@ -295,7 +252,7 @@ impl Op {
                                         let at = row_picks(words, place, s, *order)?;
                                         match lengths.next() {
                                             Some(&length) if length != at.len() => {
-                                                Err(Error::mismatch(AttentionError::Length {
+                                                Err(Error::mismatch(PickError::Length {
                                                     place,
                                                     length,
                                                     actual: at.len(),
@@ -1247,31 +1204,8 @@ fn steps(combining: &Combining<'_, Backend>, uses: &mut Uses) -> Vec<Step> {
 /// The keys that a row at `place` of `s` reads, from its row of picks, `u32` places: their indices among the sequence's keys, from its first
 /// key through the row's own place, in `order`, then [`UNPICKED`]. Fails if it names another place, or isn't in `order`.
 fn row_picks(words: &[u8], place: usize, s: &Keyed, order: PickOrder) -> Result<Vec<usize>> {
-    let mut words = words.as_chunks().0.iter().map(|&w| u32::from_le_bytes(w));
-    let mut places: Vec<usize> = Vec::new();
-    for pick in words.by_ref().take_while(|&p| p != UNPICKED) {
-        let at = usize::try_from(pick).ok();
-        let fits = |p: &usize| p.checked_sub(s.first).is_some_and(|i| i < s.held) && *p <= place;
-        let Some(at) = at.filter(fits) else {
-            return Err(Error::mismatch(AttentionError::Pick {
-                place,
-                pick,
-                first: s.first,
-                held: s.held,
-            }));
-        };
-        places.push(at);
-    }
-    if words.any(|p| p != UNPICKED) {
-        return Err(Error::mismatch(AttentionError::Trailing { place }));
-    }
-    if !order.holds(&places, place) {
-        return Err(Error::mismatch(AttentionError::Order {
-            place,
-            places,
-            order,
-        }));
-    }
+    let words = words.as_chunks().0.iter().map(|&w| u32::from_le_bytes(w));
+    let places = order.validate_row(words, place, s.first, s.held)?;
     Ok(places.into_iter().map(|p| p - s.first).collect())
 }
 

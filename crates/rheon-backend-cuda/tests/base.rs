@@ -228,7 +228,7 @@ fn embeddings_equal_the_cpus_bytes_and_unknown_tokens_fail() {
     let mut out = zeros(&cuda, DType::F32, 9);
     let mut batch = queue.batch();
     Embedding::<Dense>::embed(&cuda, &mut batch, DType::F32, &matrix, &ids, &mut out).unwrap();
-    assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+    assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Mismatch(_)));
     assert_eq!(floats(DType::F32, &cuda.read_back(&out).unwrap()), [0.0; 9]);
 }
 
@@ -450,11 +450,11 @@ fn operations_check_their_types_and_sizes() {
     let mut out = zeros(&cuda, DType::F32, 4);
     assert_matches!(
         cuda.add(&mut batch, DType::F32, &a, &b, &mut out),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         cuda.add(&mut batch, DType::F16, &a, &a, &mut out),
-        Err(Error::Unsupported(_))
+        Err(Error::Capability(_))
     );
 
     // A single rounding permits complete weight groups. Two roundings take one weight row.
@@ -465,11 +465,11 @@ fn operations_check_their_types_and_sizes() {
     };
     assert_matches!(
         cuda.rms_norm_once(&mut batch, &norm, Some(&b), &a, &mut out),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         cuda.rms_norm(&mut batch, &norm, &a, &a, &mut out),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 
     let matrix = matrix(&cuda, [2, 3], 1);
@@ -483,7 +483,7 @@ fn operations_check_their_types_and_sizes() {
             &a,
             &mut out
         ),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
     queue.commit(batch).wait_host().unwrap();
 }

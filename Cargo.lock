@@ -1949,6 +1949,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "serde",
+ "thiserror",
 ]
 
 [[package]]

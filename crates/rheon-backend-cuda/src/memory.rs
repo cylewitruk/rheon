@@ -10,7 +10,38 @@ use rheon_queue::{
     grant::Claimed,
 };
 
-use crate::device::{Device, failed};
+use crate::device::{Device, DriverOperation, failed};
+
+/// The requested CUDA buffer or range is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum AllocationError {
+    /// The padded allocation size overflows.
+    #[error("can't allocate {len} and {room} bytes")]
+    Room {
+        /// Requested length.
+        len: usize,
+        /// Additional capacity in bytes.
+        room: usize,
+    },
+    /// The requested range exceeds the allocation.
+    #[error("{len} bytes at {offset} of {held}")]
+    Range {
+        /// Offset in bytes.
+        offset: usize,
+        /// Requested length.
+        len: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The supplied bytes must fill the destination.
+    #[error("{actual} bytes into a {expected}-byte buffer")]
+    Write {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
 
 /// What the device's memory is counted in: allocations are this many bytes at least, and kernels may use whole ones.
 pub const WORD: usize = 4;
@@ -28,7 +59,7 @@ impl Raw {
         device.bind()?;
         // SAFETY: allocates; `len` is at least a word.
         let address = unsafe { result::malloc_sync(len) }
-            .map_err(|e| failed(&format!("allocating {len} bytes"), e))?;
+            .map_err(|e| device.observe(failed(DriverOperation::Allocate { bytes: len }, e)))?;
         Ok(Self {
             device: Arc::clone(device),
             address,
@@ -40,7 +71,7 @@ impl Raw {
 impl Drop for Raw {
     fn drop(&mut self) {
         // A failure leaks the memory: nothing may panic out of a drop.
-        if self.device.bind().is_ok() {
+        if self.device.bind_thread().is_ok() {
             // SAFETY: the memory came from `malloc_sync`, and nothing uses it any more: see `Memory`'s drop.
             let _ = unsafe { result::free_sync(self.address) };
         }
@@ -80,7 +111,7 @@ impl Memory {
             device.zero(|| {
                 // SAFETY: `zeros` bytes of device memory that no one else has yet.
                 unsafe { result::memset_d8_sync(raw.address, 0, zeros) }
-                    .map_err(|e| failed("zeroing", e))
+                    .map_err(|e| failed(DriverOperation::Zero, e))
             })?;
         }
         Ok(Self {
@@ -141,7 +172,7 @@ impl Allocation {
         (len, room): (usize, usize),
         zeroed: bool,
     ) -> Result<Self> {
-        let failed = || Error::Backend(format!("can't allocate {len} and {room} bytes"));
+        let failed = || Error::backend(AllocationError::Room { len, room });
         let own = padded(len).ok_or_else(failed)?;
         let all = own.checked_add(room).and_then(padded).ok_or_else(failed)?;
         let memory = Memory::new(device, freed, all, if zeroed { own } else { 0 })?;
@@ -223,7 +254,7 @@ impl Allocation {
             self.device().transfer(false, || {
                 // SAFETY: `len` bytes of device memory, which the host's read access keeps writers out of.
                 unsafe { result::memcpy_dtoh_sync(&mut bytes, self.address()) }
-                    .map_err(|e| failed("reading", e))
+                    .map_err(|e| failed(DriverOperation::Read, e))
             })?;
         }
         Ok(bytes)
@@ -240,7 +271,7 @@ impl Allocation {
         self.device().transfer(true, || {
             // SAFETY: the range is within the allocation, and the host's write access keeps everyone else out of it.
             unsafe { result::memcpy_htod_sync(self.address() + offset as u64, bytes) }
-                .map_err(|e| failed("writing", e))
+                .map_err(|e| failed(DriverOperation::Write, e))
         })
     }
 
@@ -264,7 +295,7 @@ impl Allocation {
         let copied = device.try_transfer(false, || {
             // SAFETY: as in `write`; a copy from pinned memory is synchronous, so the staging bytes may be used again after it.
             unsafe { result::memcpy_htod_sync(self.address() + offset as u64, staging.bytes()) }
-                .map_err(|e| failed("writing", e))
+                .map_err(|e| failed(DriverOperation::Write, e))
         });
         match copied {
             Ok(()) => {
@@ -291,10 +322,11 @@ impl Allocation {
 
     fn fits(&self, offset: usize, len: usize) -> Result<()> {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
-            return Err(Error::Shape(format!(
-                "{len} bytes at {offset} of {}",
-                self.len
-            )));
+            return Err(Error::mismatch(AllocationError::Range {
+                offset,
+                len,
+                held: self.len,
+            }));
         }
         Ok(())
     }
@@ -340,7 +372,12 @@ impl Block {
     /// A block of `len` bytes that hold anything, from a multiple of [`COPY_BLOCK`] on.
     pub fn new(device: &Arc<Device>, freed: &Arc<Freed<Raw>>, len: usize) -> Result<Self> {
         let all = len.checked_add(COPY_BLOCK).and_then(padded);
-        let all = all.ok_or_else(|| Error::Backend(format!("can't allocate {len} bytes")))?;
+        let all = all.ok_or_else(|| {
+            Error::backend(AllocationError::Room {
+                len,
+                room: COPY_BLOCK,
+            })
+        })?;
         let mut memory = Memory::new(device, freed, all, 0)?;
         let past = memory.raw().address % COPY_BLOCK as u64;
         // Less than a block.

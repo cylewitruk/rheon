@@ -22,12 +22,112 @@ use std::slice;
 
 use crate::{
     Backend, Batch, Buffer, Candidate,
-    kernels::{Arg, Launch},
+    kernels::{Arg, Function, Launch},
     matrix::{self, Matrix, Values},
     memory::Allocation,
     projections,
     queue::{Command, Step},
 };
+
+/// An operand does not fit the CUDA operation.
+#[derive(Debug, thiserror::Error)]
+pub enum OperandError {
+    /// Only f32 and bf16 activations are supported.
+    #[error("unsupported activation type {dtype:?}")]
+    Element {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Wide products need dense weights.
+    #[error("products with f32 outputs of quantized matrices, on CUDA")]
+    Wide,
+    /// The requested rows exceed their buffer.
+    #[error("{rows} rows of {width} bytes at row {start} exceed {held} bytes")]
+    Slice {
+        /// Starting offset.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Row width.
+        width: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The copy must fill the output.
+    #[error("{actual} bytes into {expected}")]
+    Copy {
+        /// Supplied value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// An expert pick is absent from the list.
+    #[error("a pick of an unlisted expert")]
+    Unlisted,
+    /// The token width exceeds 32 bits.
+    #[error("rows of {width} tokens")]
+    Tokens {
+        /// Row width.
+        width: usize,
+    },
+    /// Operand sizes must agree.
+    #[error("buffer has {actual} bytes, expected {expected}")]
+    Size {
+        /// Supplied value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The byte count does not represent whole elements.
+    #[error("{len} bytes of {dtype:?}")]
+    Length {
+        /// Requested length.
+        len: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// Grouped products require at least one matrix.
+    #[error("grouped products of no groups")]
+    EmptyGroup,
+    /// Grouped matrices must have equal dimensions.
+    #[error("shape {actual:?} differs from {expected:?}")]
+    Group {
+        /// Supplied value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+    /// The grouped width exceeds the address space.
+    #[error("width {width} times {groups} groups overflows")]
+    Width {
+        /// Number of weight groups.
+        groups: usize,
+        /// Row width.
+        width: usize,
+    },
+    /// The kernel needs contiguous rows.
+    #[error("rows apart in this product, on CUDA")]
+    Disjoint,
+    /// The weight groups do not fit the rows.
+    #[error("{rows} rows of {groups} weight groups (twice: {twice})")]
+    Groups {
+        /// Number of rows.
+        rows: usize,
+        /// Number of weight groups.
+        groups: usize,
+        /// Whether the weights are applied twice.
+        twice: bool,
+    },
+    /// The product requires a decoded matrix.
+    #[error("an escaped matrix read as stored")]
+    Escaped,
+    /// The kernel requires native attention arithmetic.
+    #[error("replaying latent attention rounding on CUDA")]
+    ReplayAttention,
+    /// The kernel requires native recurrent arithmetic.
+    #[error("replaying recurrent layer rounding on CUDA")]
+    ReplayRecurrent,
+}
 
 /// The activation types the kernels have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +142,7 @@ impl Element {
         match dtype {
             DType::F32 => Ok(Self::F32),
             DType::BF16 => Ok(Self::Bf16),
-            _ => Err(Error::Unsupported("activations other than f32 or bf16")),
+            _ => Err(Error::capability(OperandError::Element { dtype })),
         }
     }
 
@@ -115,10 +215,10 @@ pub fn record(batch: &mut Batch, launch: Launch) {
 }
 
 /// Require Native for an operation without a Replay implementation.
-pub fn native(profile: Profile, what: &'static str) -> Result<()> {
+pub fn native(profile: Profile, what: OperandError) -> Result<()> {
     match profile {
         Profile::Native => Ok(()),
-        Profile::Replay => Err(Error::Unsupported(what)),
+        Profile::Replay => Err(Error::capability(what)),
     }
 }
 
@@ -178,9 +278,7 @@ impl Backend {
         batch.atomically(|batch| {
             let matrix = matrix::read(self, batch, usage, matrix)?;
             let Values::Dense { weight, kind } = matrix.values() else {
-                return Err(Error::Unsupported(
-                    "products with f32 outputs of quantized matrices, on CUDA",
-                ));
+                return Err(Error::capability(OperandError::Wide));
             };
             let mut args = vec![
                 Arg::In(Arc::clone(&x.0)),
@@ -414,7 +512,12 @@ impl CopyRows for Backend {
             let part =
                 part.filter(|part| part.end <= rheon_core::DeviceBuffer::byte_len(rows.buffer));
             let part = part.ok_or_else(|| {
-                Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
+                Error::mismatch(OperandError::Slice {
+                    start: rows.start,
+                    rows: rows.rows,
+                    width,
+                    held: rows.buffer.byte_len(),
+                })
             })?;
             if !part.is_empty() {
                 copies.push(Command::Copy {
@@ -428,10 +531,10 @@ impl CopyRows for Backend {
             total = total.saturating_add(part.len());
         }
         if total != out.byte_len() {
-            return Err(Error::Shape(format!(
-                "{total} bytes into {}",
-                out.byte_len()
-            )));
+            return Err(Error::mismatch(OperandError::Copy {
+                actual: total,
+                expected: out.byte_len(),
+            }));
         }
         batch.steps.extend(copies.into_iter().map(Step::Run));
         Ok(())
@@ -455,7 +558,7 @@ impl HostCheck for Check {
                 if flag.read()? == [0; 4] {
                     Ok(())
                 } else {
-                    Err(Error::Backend("a pick of an unlisted expert".into()))
+                    Err(Error::contract(OperandError::Unlisted))
                 }
             }
             Self::Picked(picked) => picked.run(),
@@ -505,7 +608,7 @@ impl BestTokens for Backend {
         let t = Element::new(dtype)?;
         // A token is a `u32`, below the one that says there is none.
         if u32::try_from(width).is_err() {
-            return Err(Error::Shape(format!("rows of {width} tokens")));
+            return Err(Error::mismatch(OperandError::Tokens { width }));
         }
         let rows = t.rows(scores, width)?;
         TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
@@ -663,14 +766,20 @@ pub fn unary_args(t: Element, op: Unary) -> (u32, f32, f32, f32, u32) {
 /// Fails unless the buffers all have one size.
 fn same_size(t: Element, buffers: &[&Buffer]) -> Result<usize> {
     let len = buffers[0].byte_len();
-    if buffers.iter().any(|b| b.byte_len() != len) {
-        return Err(Error::Shape("buffers of different sizes".into()));
+    if let Some(other) = buffers.iter().find(|b| b.byte_len() != len) {
+        return Err(Error::mismatch(OperandError::Size {
+            actual: other.byte_len(),
+            expected: len,
+        }));
     }
     TensorDesc::count_rows(t.dtype(), 1, len).or_else(|_| {
         if len == 0 {
             Ok(0)
         } else {
-            Err(Error::Shape(format!("{len} bytes of {:?}", t.dtype())))
+            Err(Error::mismatch(OperandError::Length {
+                len,
+                dtype: t.dtype(),
+            }))
         }
     })
 }
@@ -771,7 +880,7 @@ impl Elementwise for Backend {
 }
 
 /// Kernel `name`.
-pub fn kernel(backend: &Backend, name: &'static str) -> Result<cudarc::driver::CudaFunction> {
+pub fn kernel(backend: &Backend, name: &'static str) -> Result<Function> {
     backend.kernels.function(&backend.device, name)
 }
 
@@ -815,11 +924,14 @@ pub fn grouped(
 ) -> Result<()> {
     let t = Element::new(dtype)?;
     let Some(first) = matrices.first() else {
-        return Err(Error::Shape("grouped products of no groups".into()));
+        return Err(Error::mismatch(OperandError::EmptyGroup));
     };
     let shape = [first.rows(), first.cols()];
-    if matrices.iter().any(|m| [m.rows(), m.cols()] != shape) {
-        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+    if let Some(other) = matrices.iter().find(|m| [m.rows(), m.cols()] != shape) {
+        return Err(Error::mismatch(OperandError::Group {
+            actual: [other.rows(), other.cols()],
+            expected: shape,
+        }));
     }
     let ends @ [inputs, outputs] = if transposed {
         shape
@@ -830,7 +942,7 @@ pub fn grouped(
     let stride = |width| {
         groups
             .checked_mul(width)
-            .ok_or_else(|| Error::Shape("grouped width overflow".into()))
+            .ok_or_else(|| Error::mismatch(OperandError::Width { groups, width }))
     };
     let strides = [stride(inputs)?, stride(outputs)?];
     let rows = t.rows(x, strides[0])?;
@@ -1198,8 +1310,8 @@ const fn takes_strides(values: &Values) -> bool {
 }
 
 /// Rows that don't follow each other, in a product whose kernel takes only those that do.
-const fn rows_apart() -> Error {
-    Error::Unsupported("rows apart in this product, on CUDA")
+fn rows_apart() -> Error {
+    Error::capability(OperandError::Disjoint)
 }
 
 /// Records the RMS norm of each row of `x` into `out`: `T(weight · T(x · r))`, or with one rounding unless `twice`.
@@ -1218,9 +1330,11 @@ pub fn record_norm(
         Some(weight) => {
             let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
             if (twice && groups != 1) || !rows.is_multiple_of(groups) {
-                return Err(Error::Shape(format!(
-                    "{rows} rows of {groups} weight groups (twice: {twice})"
-                )));
+                return Err(Error::mismatch(OperandError::Groups {
+                    rows,
+                    groups,
+                    twice,
+                }));
             }
             (Arg::In(Arc::clone(&weight.0)), groups)
         }
@@ -1248,7 +1362,7 @@ pub fn record_norm(
 
 /// An escaped matrix where one is read as stored: products decode it first.
 pub fn stored_escaped() -> Error {
-    Error::Shape("an escaped matrix read as stored".into())
+    Error::mismatch(OperandError::Escaped)
 }
 
 /// An unquantized matrix: an escaped one decoded on the host.

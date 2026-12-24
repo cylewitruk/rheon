@@ -14,6 +14,23 @@ use crate::{
     kernels::{Arg, Launch},
 };
 
+/// The requested CUDA token selection is unsupported.
+#[derive(Debug, thiserror::Error)]
+pub enum ChoiceError {
+    /// The selected mode or score layout is unsupported.
+    #[error("cannot choose from {rows} rows of {width} {dtype:?} scores with {chooser:?}")]
+    Choice {
+        /// Score element type.
+        dtype: DType,
+        /// Requested sampling settings.
+        chooser: Chooser,
+        /// Row width.
+        width: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// The most tokens the kernel keeps after top-k: its block sorts them.
 const CHOSEN_MOST: u32 = 1024;
 
@@ -40,7 +57,12 @@ impl ChooseTokens for Backend {
         let t = Element::new(dtype)?;
         let rows = TensorDesc::count_rows(dtype, width, scores.byte_len())?;
         if rows == 0 || !self.chooses(choosing.chooser, dtype, width) {
-            return Err(Error::Unsupported("that choice on CUDA"));
+            return Err(Error::capability(ChoiceError::Choice {
+                width,
+                rows,
+                dtype,
+                chooser: choosing.chooser.clone(),
+            }));
         }
         TensorDesc::new(DType::U32, [2]).check_bytes(out.byte_len())?;
         let words = |words: &[u32]| -> Result<Buffer> {

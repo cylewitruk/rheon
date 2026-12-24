@@ -605,7 +605,87 @@ pub enum PickOrder {
     },
 }
 
+/// A sparse attention row has invalid picks.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PickError {
+    /// The row length disagrees with its picks.
+    #[error("row {place} reads {length} of {actual} picks")]
+    Length {
+        /// Query row.
+        place: usize,
+        /// Length in elements.
+        length: usize,
+        /// Observed value.
+        actual: usize,
+    },
+    /// The key is absent or in the future.
+    #[error("row {place} picks {pick} with {held} keys starting at {first}")]
+    Pick {
+        /// Query row.
+        place: usize,
+        /// Selected key.
+        pick: u32,
+        /// First retained key.
+        first: usize,
+        /// Number of retained keys.
+        held: usize,
+    },
+    /// A pick follows the end marker.
+    #[error("row {place} picks after its last")]
+    Trailing {
+        /// Query row.
+        place: usize,
+    },
+    /// Picks violate the required order or contain duplicates.
+    #[error("row {place} picks {places:?}, not each once in {order:?}")]
+    Order {
+        /// Query row.
+        place: usize,
+        /// Keys in pick order.
+        places: Vec<usize>,
+        /// Required pick order.
+        order: PickOrder,
+    },
+}
+
 impl PickOrder {
+    /// Validates one padded row and returns the absolute key positions in pick order.
+    pub fn validate_row(
+        self,
+        mut words: impl Iterator<Item = u32>,
+        place: usize,
+        first: usize,
+        held: usize,
+    ) -> Result<Vec<usize>> {
+        let mut places: Vec<usize> = Vec::new();
+        for pick in words.by_ref().take_while(|&p| p != UNPICKED) {
+            let at = usize::try_from(pick).ok();
+            let fits = |p: &usize| p.checked_sub(first).is_some_and(|i| i < held) && *p <= place;
+            let Some(at) = at.filter(fits) else {
+                return Err(Error::mismatch(PickError::Pick {
+                    place,
+                    pick,
+                    first,
+                    held,
+                }));
+            };
+            places.push(at);
+        }
+
+        if words.any(|p| p != UNPICKED) {
+            return Err(Error::mismatch(PickError::Trailing { place }));
+        }
+        if !self.holds(&places, place) {
+            return Err(Error::mismatch(PickError::Order {
+                place,
+                places,
+                order: self,
+            }));
+        }
+
+        Ok(places)
+    }
+
     /// Whether `places`, a row's picks before its first [`UNPICKED`], none after the row's `place`, are in this order, each once. Blocks'
     /// ids are compared pairwise.
     pub fn holds(self, places: &[usize], place: usize) -> bool {

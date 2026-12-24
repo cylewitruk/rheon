@@ -67,7 +67,6 @@ mod term;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use attend::AttentionError;
 pub use back::{Fold, GradientError};
 pub use base::{Matrix, MatrixError, RowsError, StorageError, Stored};
 pub use moe::ExpertError;

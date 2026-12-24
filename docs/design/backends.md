@@ -342,6 +342,11 @@ runs on a CPU. Only device tests can establish numerical agreement and runtime b
 
 `backend-cuda` runs on a GPU with memory of its own, mainly to test which contracts hold off shared memory.
 
+The module cache shares its first failure with each caller. NVRTC diagnostics retain the target,
+options and compiler log when available. Driver errors identify the operation and native result.
+An invalid launch can fail one batch. Loss of the context, or failure to prove submitted work has
+retired, faults the engine and leaves its first cause available for inspection.
+
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
   on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles
   every kernel at once, so a missing compiler fails at start.

@@ -26,6 +26,34 @@ use crate::{
     tables::table,
 };
 
+/// A warp expert launch cannot use these settings.
+#[derive(Debug, thiserror::Error)]
+pub enum WarpError {
+    /// All three projections must be fused.
+    #[error("warp experts need three fused products")]
+    Arithmetic,
+    /// The shared scratch space must hold an input and a pick.
+    #[error("one pick needs {bytes} bytes, budget is {budget}")]
+    Scratch {
+        /// Byte count.
+        bytes: usize,
+        /// Available scratch bytes.
+        budget: usize,
+    },
+    /// The operands must use whole bf16 tiles.
+    #[error(
+        "warp experts require bf16 tiles of 256, got {dtype:?} widths {hidden} and {intermediate}"
+    )]
+    Tiles {
+        /// Input width.
+        hidden: usize,
+        /// Intermediate width.
+        intermediate: usize,
+        /// Element type.
+        dtype: DType,
+    },
+}
+
 /// Experimental BF16 SwiGLU runner. Group up to four picks per expert and/or fuse
 /// activation into gate and up. Every combination uses the same fused sum order.
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +67,7 @@ impl<const GROUPED: bool, const FUSE: bool> WarpExperts<GROUPED, FUSE> {
     /// Returns an error if any projection has a different sum order.
     pub fn check_arithmetic(arithmetic: &RecordArithmetic) -> Result<()> {
         if (0..3).any(|i| arithmetic.at(i) != WeightArithmetic::Fused) {
-            return Err(Error::Unsupported("warp experts need three fused products"));
+            return Err(Error::capability(WarpError::Arithmetic));
         }
         Ok(())
     }
@@ -68,10 +96,10 @@ fn capacity(
     let input = terms(params.hidden);
     let pick = terms(params.intermediate) + if fused { 0 } else { 8 * params.intermediate };
     if bytes < input + pick {
-        return Err(Error::Shape(format!(
-            "one expert pick needs {} scratch bytes",
-            input + pick
-        )));
+        return Err(Error::mismatch(WarpError::Scratch {
+            bytes: input + pick,
+            budget: bytes,
+        }));
     }
     let n = rows.min(((bytes - pick).min(bytes / 2) / input).max(1));
     let m = picks.min((bytes - n * input) / pick);
@@ -369,9 +397,11 @@ where
                 .iter()
                 .any(|&n| n == 0 || !n.is_multiple_of(fused::BLOCK))
         {
-            return Err(Error::Unsupported(
-                "warp experts need whole 256-input BF16 tiles",
-            ));
+            return Err(Error::capability(WarpError::Tiles {
+                hidden: params.hidden,
+                intermediate: params.intermediate,
+                dtype: params.dtype,
+            }));
         }
         word(params.hidden)?;
         word(params.intermediate)?;

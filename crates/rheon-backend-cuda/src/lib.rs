@@ -56,14 +56,27 @@ use rheon_core::{
 use rheon_queue::freed::Freed;
 use serde::{Deserialize, Serialize};
 
-pub use device::Traffic;
-pub use matrix::{Matrix, Stored};
-pub use memory::Block;
-pub use prepare::CudaSettings;
-pub use queue::Queue;
-pub use rheon_core::host::{Completion, Signal};
 #[cfg(feature = "quant-mlx")]
-pub use warp::WarpExperts;
+pub use affine::AffineError;
+pub use attn::AttentionError;
+pub use base::OperandError;
+pub use choose::ChoiceError;
+pub use device::{DeviceError, DriverFailure, DriverOperation, Traffic};
+pub use escaped::EscapeError;
+#[cfg(feature = "quant-fp")]
+pub use fp::BlockError;
+pub use kernels::LaunchError;
+pub use matrix::{Matrix, MatrixError, Stored};
+pub use memory::{AllocationError, Block};
+pub use moe::ExpertError;
+pub use prepare::CudaSettings;
+pub use ptx::CompileError;
+pub use queue::{Queue, QueueError};
+pub use rheon_core::host::{Completion, Signal};
+pub use routed::RouteError;
+pub use ssm::RecurrentError;
+#[cfg(feature = "quant-mlx")]
+pub use warp::{WarpError, WarpExperts};
 
 /// One family of kernels to compare with the default on the same device.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -283,11 +296,10 @@ impl Buffer {
     /// If `bytes` don't fill the buffer, or the copy to the device fails.
     pub fn overwrite(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.0.len() {
-            return Err(Error::Shape(format!(
-                "{} bytes into a {}-byte buffer",
-                bytes.len(),
-                self.0.len()
-            )));
+            return Err(Error::mismatch(AllocationError::Write {
+                actual: bytes.len(),
+                expected: self.0.len(),
+            }));
         }
         self.0.write(0, bytes)
     }
