@@ -19,10 +19,11 @@ use std::{
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
-        DenseEngine, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine, RoutedModel, Slot,
-        Unlinked,
+        DenseEngine, LinkedExperts, MakeRequesting, MakeServing, RoutedBackend, RoutedEngine,
+        RoutedModel, Slot, Unlinked,
         detect::{self, Visit},
         placement::ByUse,
+        provider::LinkedTo,
         sections::{DenseSettings, LinkSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
@@ -616,9 +617,9 @@ macro_rules! routed {
             <<Self as ExpertSource<Q>>::Experts as Experts>::By:
                 RunsExperts<B, <Self as ExpertSource<Q>>::Experts>,
             Slot: ChoosingOn<B>,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, Unlinked>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, <B::Link as MakeRequesting<B>>::Link>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, RoutedOf<K>>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, ()>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, <B::Link as MakeRequesting<B>>::Link>>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, RoutedOf<K>>>: Timing,
         {
             fn run(
                 run: &Run,
@@ -636,11 +637,13 @@ macro_rules! routed {
                     (Role::Alone, _) => paths!(builder, run, head, io, chat),
                     (Role::Lead, Some((routed, connects))) => {
                         let links = RoutedRdma::peers_by(routed, connects);
-                        let builder = builder.routing_over(links, |ranks| ranks.placed_by(ByUse));
+                        let provider = LinkedExperts::over(links).placed_by(ByUse);
+                        let builder = builder.with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
-                        let builder = builder.routing_over(linked::<B>(run.role)?, |ranks| ranks.placed_by(ByUse));
+                        let provider = LinkedExperts::over(linked::<B>(run.role)?).placed_by(ByUse);
+                        let builder = builder.with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, connects))) => {
@@ -677,7 +680,9 @@ macro_rules! routed {
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
                                 .using_backend(B::make()?)
                                 .with_settings(settings)
-                                .routing_over(links, |ranks| ranks.placed_by(ByUse))
+                                .with_experts(|experts| {
+                                    experts.provided_by(LinkedExperts::over(links).placed_by(ByUse))
+                                })
                                 .build()?)
                         })
                     });
@@ -690,7 +695,9 @@ macro_rules! routed {
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
                                 .using_backend(B::make()?)
                                 .with_settings(settings)
-                                .routing_over(link, |ranks| ranks.placed_by(ByUse))
+                                .with_experts(|experts| {
+                                    experts.provided_by(LinkedExperts::over(link).placed_by(ByUse))
+                                })
                                 .build()?)
                         })
                     }),

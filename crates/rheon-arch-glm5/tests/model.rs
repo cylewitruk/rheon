@@ -43,7 +43,9 @@ use rheon_layers::{
         boundaries,
     },
 };
-use rheon_parallel_expert::{Copied, Exchange, ExpertParallel, FromCatalog, Has, Placement, hear};
+use rheon_parallel_expert::{
+    Copied, Exchange, ExpertParallel, FromCatalog, Has, Linked, Placement, hear,
+};
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
 use rheon_testing::cause;
@@ -2882,7 +2884,7 @@ type SharedModel = Glm5<Backend, Preset<Dense>, Arc<Store>>;
 type SplitEngine<L = Requester, G = (), M = Copied> = rheon_sched_single::Engine<
     Backend,
     SharedModel,
-    ExpertParallel<Backend, Routed, L, Arc<Store>, G, M>,
+    ExpertParallel<Backend, Routed, Linked<Backend, L, M>, Arc<Store>, G>,
     <Backend as rheon_core::Backend>::Queue,
 >;
 
@@ -3094,7 +3096,8 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
         (Arc::new(learned), Arc::clone(&store)),
     )
     .unwrap();
-    let pass = ExpertParallel::new(Arc::clone(&backend), placement, links, store);
+    let provider = Arc::new(Linked::new(links));
+    let pass = ExpertParallel::new(Arc::clone(&backend), placement, provider, store);
     let state = model.state().unwrap();
     let queue = backend.new_queue().unwrap();
     let mut engine: SplitEngine =
@@ -3525,7 +3528,7 @@ mod terms {
             let pass = ExpertParallel::new(
                 Arc::new(Backend::new()),
                 placement,
-                links,
+                Arc::new(Linked::new(links)),
                 loaded::experts::<Backend>(),
             );
             let got = read_passing(&adapted(), &pass);
@@ -3953,12 +3956,15 @@ mod escaped {
         }
 
         /// The pass that asks the peers for theirs, rank 0's own from `experts`.
-        fn pass<S>(&mut self, experts: S) -> ExpertParallel<Backend, Routed, Requester, S> {
+        fn pass<S>(
+            &mut self,
+            experts: S,
+        ) -> ExpertParallel<Backend, Routed, Linked<Backend, Requester>, S> {
             let links = mem::take(&mut self.links);
             ExpertParallel::new(
                 Arc::new(Backend::new()),
                 self.placement.clone(),
-                links,
+                Arc::new(Linked::new(links)),
                 experts,
             )
         }

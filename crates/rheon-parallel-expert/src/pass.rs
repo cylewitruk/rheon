@@ -1,21 +1,19 @@
 //! The pass that splits layers of experts between ranks, and its lowering on the rank that routes.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     marker::PhantomData,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use rheon_core::{
-    Activations, Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer as _, Error,
-    Expert as _, ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, Need,
-    ParamUse, PickId, Picks, ReadBack, Result, SequenceState, Signal as _, TensorDesc,
+    Activations, Backend, DType, DeviceBuffer as _, Error, Expert as _, ExpertCatalog, ExpertKey,
+    ExpertStore, Experts, Guesses, LayerExperts, Need, ParamUse, PickId, Picks, ReadBack,
+    RecordArithmetic, Result, SequenceState, TensorDesc,
     ir::{
         Back, Block, Bound, Fragment, FragmentInput, FragmentOutput, FragmentStage, Lane, Observed,
         Operands, Signature, Stage, StepPlan, ValueId, ValueKind,
@@ -25,13 +23,11 @@ use rheon_core::{
     pass::{Pass, Takes},
 };
 use rheon_layers::moe::{MoeCombine, PickRows, RunsExperts, Sum};
-use rheon_transport::{Lengths, Requests};
 
 use crate::{
-    Acknowledged, Mark, Marks, Placement, Sent,
-    landing::{Copied, Exchange},
-    of_rank,
-    request::{counted, needed, pack, pack_into, packed_len},
+    Acknowledged, Marks, Placement, of_rank,
+    provider::{Placed as _, Provides, Share, Underway as _},
+    request::{counted, needed},
 };
 
 /// A serving rank cannot observe the inputs its guesser requires.
@@ -128,6 +124,40 @@ pub enum SplitError {
     /// The sum has no inputs.
     #[error("a sum of experts")]
     Sum,
+    /// No provider runs what was given to a target.
+    #[error("nothing runs the experts given to target {target}")]
+    Target {
+        /// The target.
+        target: u16,
+    },
+    /// A provider landed a second share of a layer.
+    #[error(
+        "target {target}'s rows of layer {layer} land beside another's: one share a layer does"
+    )]
+    Landed {
+        /// Layer index.
+        layer: u16,
+        /// The target.
+        target: u16,
+    },
+    /// A target's rows aren't as many as its picks.
+    #[error("{got} bytes of rows of layer {layer} where its picks make {expected}")]
+    Rows {
+        /// Layer index.
+        layer: u16,
+        /// Bytes that the provider left.
+        got: usize,
+        /// Bytes that its picks make.
+        expected: usize,
+    },
+    /// What a provider has for this host didn't run before the combine.
+    #[error("layer {layer} is combined before target {target}'s work here has run")]
+    Early {
+        /// Layer index.
+        layer: u16,
+        /// The target.
+        target: u16,
+    },
     /// The block belongs to another rank.
     #[error("a block of somebody else's")]
     Foreign,
@@ -161,61 +191,21 @@ pub enum ExchangeError {
     Packing,
 }
 
-/// How long a rank waits for another's reply.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// A reply to wait for until when, where to write it, and what to tell then.
-struct Copy<B: Backend, L: Requests> {
-    ticket: L::Ticket,
-    sent: Sent,
-    until: Instant,
-    writer: <B::Buffer as rheon_core::DeviceBuffer>::Writer,
-    len: usize,
-    signal: B::Signal,
-}
-
-/// Where a link's thread hears of the replies to wait for.
-type Replies<B, L, M> = Mutex<mpsc::Sender<Job<B, L, M>>>;
-
-/// Of an exchange whose reply lands: its layer, the peer, and where the reply lands.
-type Placed<P> = (u16, u16, P);
-
-/// A reply to wait for: copied, or landing where the device reads it.
-enum Job<B: Backend, L: Requests, M: Exchange<B, L>> {
-    Copied(Copy<B, L>),
-    Landed {
-        landing: M::Landing,
-        sent: Sent,
-        /// The reply's bytes.
-        reply: usize,
-        until: Instant,
-    },
-}
-
-/// Splits each layer of experts by `placement`: this rank runs its own with `store`, and asks each other rank that runs any of them
-/// over its link. A layer whose experts are all here stays one block. `M` says how replies come back: copied ([`Copied`]), or landing
-/// where the device reads them ([`Landing`](crate::Landing)).
-pub struct ExpertParallel<
-    B: Backend,
-    X: Experts,
-    L: Requests,
-    S,
-    G = (),
-    M: Exchange<B, L> = Copied,
-> {
+/// Splits each layer of experts by `placement`: this rank runs its own with `store`, and `P` has the others run by the targets that they
+/// are given to ([`Provides`]). A layer whose experts are all here stays one block.
+///
+/// A layer's stages are lowered in the order that the pass puts them in: every share is sent, then this rank's own part runs, and with it
+/// what a provider has for this host, then the rows are combined.
+pub struct ExpertParallel<B: Backend, X: Experts, P: Provides<B>, S, G = ()> {
     backend: Arc<B>,
     placement: Placement,
-    links: Arc<BTreeMap<u16, L>>,
+    provider: Arc<P>,
     store: S,
-    /// To each link's thread, which waits for its replies.
-    replies: BTreeMap<u16, Replies<B, L, M>>,
     marks: Arc<Marks>,
     /// Steps lowered so far.
     steps: AtomicU64,
     guesses: G,
-    /// Exchanges that could have landed, but were copied as another peer's reply of the layer landed.
-    policy: AtomicU64,
-    /// What the other ranks acknowledged of their guessers, once they are told the placement.
+    /// What the targets acknowledged of their guessers, once they are told the placement.
     peers: OnceLock<Peers>,
     experts: PhantomData<fn() -> X>,
 }
@@ -230,135 +220,43 @@ pub struct Peers {
     pub rows: BTreeMap<u16, Activations>,
 }
 
-impl<B, X, L, S> ExpertParallel<B, X, L, S>
-where
-    B: Backend,
-    X: Experts,
-    L: Requests + 'static,
-{
-    /// The pass on the rank that routes: `links` to the other ranks by their number, and this rank's `store`.
-    pub fn new(backend: Arc<B>, placement: Placement, links: BTreeMap<u16, L>, store: S) -> Self {
-        Self::exchanging(backend, placement, links, store)
-    }
-}
-
-impl<B, X, L, S, M> ExpertParallel<B, X, L, S, (), M>
-where
-    B: Backend,
-    X: Experts,
-    L: Requests + 'static,
-    M: Exchange<B, L>,
-{
-    /// As [`new`](ExpertParallel::new), its replies coming back as `M` says.
-    pub fn exchanging(
-        backend: Arc<B>,
-        placement: Placement,
-        links: BTreeMap<u16, L>,
-        store: S,
-    ) -> Self {
-        let links = Arc::new(links);
-        let marks = Arc::new(Marks::default());
-        let replies = links.keys().map(|&peer| {
-            let (replies, waiting) = mpsc::channel::<Job<B, L, M>>();
-            let (links, marks) = (Arc::clone(&links), Arc::clone(&marks));
-            // Takes each reply of `peer`, writes it where the step reads it (or lets it land), and lets the step go on. Every
-            // reply is claimed, also one whose step went away.
-            thread::spawn(move || {
-                for job in waiting {
-                    let job = match job {
-                        Job::Copied(job) => job,
-                        Job::Landed {
-                            landing,
-                            sent,
-                            reply,
-                            until,
-                        } => {
-                            // The combine waits for the reply to land, which is marked first; a failure fails it.
-                            let landed = || marks.answered(sent, reply, true);
-                            drop(M::wait(&links[&peer], landing, Some(until), landed));
-                            continue;
-                        }
-                    };
-                    let (link, mut ticket) = (&links[&peer], Some(job.ticket));
-                    // Straight into the rows the step reads.
-                    let outcome = job.writer.write_with(0, job.len, |into| {
-                        let ticket = ticket.take().ok_or(Error::contract(ExchangeError::Claim))?;
-                        let got = link.wait(ticket, into, Some(job.until))?;
-                        if got == into.len() {
-                            Ok(())
-                        } else {
-                            let len = into.len();
-                            Err(Error::mismatch(ExchangeError::Reply { got, len }))
-                        }
-                    });
-                    // Every ticket is claimed, even one whose rows couldn't be written.
-                    if let Some(ticket) = ticket {
-                        drop(link.wait(ticket, &mut vec![0; job.len], Some(job.until)));
-                    }
-                    // Marked before the step goes on, so that a step that ended has all its answers.
-                    let whole = outcome.is_ok();
-                    if whole {
-                        marks.answered(job.sent, job.len, false);
-                    }
-
-                    let signalling = Instant::now();
-                    job.signal.complete(outcome);
-                    if whole {
-                        marks.add(Mark::Signal, job.sent.rows, signalling);
-                    }
-                }
-            });
-            (peer, Mutex::new(replies))
-        });
+impl<B: Backend, X: Experts, P: Provides<B>, S> ExpertParallel<B, X, P, S> {
+    /// The pass on the rank that routes, which runs its own experts from `store`, the others by `provider`.
+    pub fn new(backend: Arc<B>, placement: Placement, provider: Arc<P>, store: S) -> Self {
         Self {
             backend,
             placement,
-            replies: replies.collect(),
-            links,
+            provider,
             store,
-            marks,
+            marks: Arc::default(),
             steps: AtomicU64::new(0),
             guesses: (),
-            policy: AtomicU64::new(0),
             peers: OnceLock::new(),
             experts: PhantomData,
         }
     }
 }
 
-impl<B, X, L, S, G, M> ExpertParallel<B, X, L, S, G, M>
-where
-    B: Backend,
-    X: Experts,
-    L: Requests,
-    M: Exchange<B, L>,
-{
+impl<B: Backend, X: Experts, P: Provides<B>, S, G> ExpertParallel<B, X, P, S, G> {
     /// The same, telling `guesses` what each layer asked for and what its router saw: every layer is split, so that each is told.
-    pub fn guessing<H: Guesses>(self, guesses: H) -> ExpertParallel<B, X, L, S, H, M> {
+    pub fn guessing<H: Guesses>(self, guesses: H) -> ExpertParallel<B, X, P, S, H> {
         ExpertParallel {
             backend: self.backend,
             placement: self.placement,
-            links: self.links,
+            provider: self.provider,
             store: self.store,
-            replies: self.replies,
             marks: self.marks,
             steps: self.steps,
             guesses,
-            policy: self.policy,
             peers: self.peers,
             experts: PhantomData,
         }
     }
 
-    /// Keeps what the other ranks acknowledged of their guessers, and what each layer's experts read: each plan's layers are checked
-    /// against them from now on. Before, no other rank's guesser is checked. Only once.
+    /// Keeps what the targets acknowledged of their guessers, and what each layer's experts read: each plan's layers are checked
+    /// against them from now on. Before, no other guesser is checked. Only once.
     pub fn told(&self, peers: Peers) -> Result<()> {
         (self.peers.set(peers)).map_err(|_| Error::contract(ObservationError::Repeated))
-    }
-
-    /// Exchanges that could have landed, but were copied as another peer's reply of the same layer landed: one lands a combine.
-    pub fn copied_by_policy(&self) -> u64 {
-        self.policy.load(Ordering::Relaxed)
     }
 
     /// Where its exchanges spent their time, as they go on.
@@ -366,23 +264,21 @@ where
         Arc::clone(&self.marks)
     }
 
-    /// Tells every other rank that no more requests come, by `until` if given. Every link is told; the first failure is returned.
-    pub fn stop(&self, until: Option<Instant>) -> Result<()> {
-        let stopped = self.links.values().map(|link| link.stop(until));
-        stopped.fold(Ok(()), Result::and)
+    /// What runs the experts that aren't this rank's own.
+    pub fn provider(&self) -> &P {
+        &self.provider
     }
 }
 
-impl<B, X, L, S, G, M> Pass<B> for ExpertParallel<B, X, L, S, G, M>
+impl<B, X, P, S, G> Pass<B> for ExpertParallel<B, X, P, S, G>
 where
     B: Backend,
     X: Experts,
-    L: Requests,
+    P: Provides<B>,
     G: Guesses,
-    M: Exchange<B, L>,
 {
     type Lower<'a, Y: Experts>
-        = Lowerer<'a, B, X, Y, L, S, G, M>
+        = Lowerer<'a, B, X, Y, P, S, G>
     where
         Self: 'a;
 
@@ -429,10 +325,10 @@ where
                 vec![route],
                 picks.clone(),
             )];
-            for (i, &peer) in peers.iter().enumerate() {
+            for (i, &target) in peers.iter().enumerate() {
                 let exchange = Block::Exchange {
                     layer,
-                    peer,
+                    target,
                     arithmetic: arithmetic.clone(),
                 };
                 stages.push(stage(
@@ -489,24 +385,22 @@ where
     fn lowerer<'a, Y: Experts>(
         &'a self,
         experts: Option<&'a ExpertCatalog<Y>>,
-    ) -> Lowerer<'a, B, X, Y, L, S, G, M> {
+    ) -> Lowerer<'a, B, X, Y, P, S, G> {
         Lowerer {
             pass: self,
             step: 1 + self.steps.fetch_add(1, Ordering::Relaxed),
             experts,
-            waits: Mutex::default(),
-            landed: Mutex::default(),
+            flights: Mutex::default(),
         }
     }
 }
 
-impl<B, X, L, S, G, M> ExpertParallel<B, X, L, S, G, M>
+impl<B, X, P, S, G> ExpertParallel<B, X, P, S, G>
 where
     B: Backend,
     X: Experts,
-    L: Requests,
+    P: Provides<B>,
     G: Guesses,
-    M: Exchange<B, L>,
 {
     /// What this rank's experts of `layer`, the block at `at` in `plan`, which read `x` and are routed by `route`, show its guesser of
     /// the router's rows, and those rows where they aren't `x`; failing unless every guesser that is to be shown them can be, and can
@@ -772,44 +666,69 @@ fn fragment(
     })
 }
 
+/// A target's share of a layer that was sent, from its exchange to the combine. Its rows are the exchange's output.
+struct Flying<U> {
+    layer: u16,
+    target: u16,
+    /// The share's picks, as the plan has them.
+    picks: ValueId,
+    /// Its rows' bytes.
+    bytes: usize,
+    begun: Instant,
+    underway: U,
+    /// Whether what of it is for this host has run.
+    ran: bool,
+}
+
+/// Rows of a layer that land where the device reads them. Their exchange's output, `out`, is only a name.
+struct Landing<R> {
+    target: u16,
+    out: ValueId,
+    rows: R,
+}
+
+/// The shares of a step that are under way. Whatever a failed step leaves of them is dropped with it, which finishes it.
+struct Flights<'a, B: Backend, P: Provides<B>> {
+    /// Those sent, by the value that each one's exchange makes.
+    sent: BTreeMap<ValueId, Flying<P::Underway<'a>>>,
+    /// Those that land, one a layer.
+    landing: BTreeMap<u16, Landing<P::Landed>>,
+}
+
+impl<B: Backend, P: Provides<B>> Default for Flights<'_, B, P> {
+    fn default() -> Self {
+        Self {
+            sent: BTreeMap::new(),
+            landing: BTreeMap::new(),
+        }
+    }
+}
+
 /// Lowers the blocks that [`ExpertParallel`] puts in a plan, for a model's experts `Y`, which have to be `X`.
-pub struct Lowerer<
-    'a,
-    B: Backend,
-    X: Experts,
-    Y: Experts,
-    L: Requests,
-    S,
-    G = (),
-    M: Exchange<B, L> = Copied,
-> {
-    pass: &'a ExpertParallel<B, X, L, S, G, M>,
+pub struct Lowerer<'a, B: Backend, X: Experts, Y: Experts, P: Provides<B>, S, G = ()> {
+    pass: &'a ExpertParallel<B, X, P, S, G>,
     /// Which step it lowers, for its marks.
     step: u64,
     experts: Option<&'a ExpertCatalog<Y>>,
-    /// The completion of each exchange's reply, by the value it is bound to.
-    waits: Mutex<HashMap<ValueId, B::Completion>>,
-    /// Of each exchange whose reply lands, by the value its output is bound to: its layer, the peer, and where the reply lands, for
-    /// the combine to read.
-    landed: Mutex<HashMap<ValueId, Placed<M::Landed>>>,
+    flights: Mutex<Flights<'a, B, P>>,
 }
 
-impl<B: Backend, E: Experts, L: Requests, S, G, M: Exchange<B, L>> Takes<E>
-    for Lowerer<'_, B, E, E, L, S, G, M>
-{
-}
+impl<B: Backend, E: Experts, P: Provides<B>, S, G> Takes<E> for Lowerer<'_, B, E, E, P, S, G> {}
 
-impl<B, X, Y, L, S, G, M> Lowerer<'_, B, X, Y, L, S, G, M>
+impl<'a, B, X, Y, P, S, G> Lowerer<'a, B, X, Y, P, S, G>
 where
     B: MoeCombine + ReadBack,
     X: Experts,
     Y: Experts,
-    L: Requests,
+    P: Provides<B>,
     S: ExpertStore<B>,
     G: Guesses,
-    M: Exchange<B, L>,
     Y::By: RunsExperts<B, Y>,
 {
+    fn flights(&self) -> MutexGuard<'_, Flights<'a, B, P>> {
+        self.flights.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn layer(&self, layer: u16) -> Result<&LayerExperts<Y>> {
         let experts = self.experts.ok_or(Error::capability(SplitError::Empty))?;
         experts.layer(layer)
@@ -863,7 +782,7 @@ where
     fn local<T: SequenceState>(
         &self,
         (layer, observed): (u16, Observed),
-        arithmetic: &rheon_core::RecordArithmetic,
+        arithmetic: &RecordArithmetic,
         stage: &Stage,
         cx: &mut LowerCx<'_, B, T>,
     ) -> Result<()> {
@@ -929,152 +848,112 @@ where
                 &mut rows,
             )?;
         }
-        cx.values.bind(stage.outputs[0], Bound::Buffer(rows))
+        cx.values.bind(stage.outputs[0], Bound::Buffer(rows))?;
+        self.run_here((layer, stage.inputs[0]), arithmetic, cx)
     }
 
+    /// The share of `layer` that `target` is given: `picks`, of the rows `x`.
+    fn share<'s>(
+        &'s self,
+        (layer, target): (u16, u16),
+        arithmetic: &'s RecordArithmetic,
+        (picks, x): (&'s Picks, &'s B::Buffer),
+        begun: Instant,
+    ) -> Result<Share<'s, B>> {
+        Ok(Share {
+            backend: &self.pass.backend,
+            step: self.step,
+            layer,
+            target,
+            arithmetic,
+            picks,
+            x,
+            activations: Y::Kind::activations(self.layer(layer)?.params()),
+            marks: &self.pass.marks,
+            begun,
+        })
+    }
+
+    /// Sends `target` its share of `layer`.
     fn exchange<T: SequenceState>(
         &self,
-        (layer, peer): (u16, u16),
-        arithmetic: &rheon_core::RecordArithmetic,
+        (layer, target): (u16, u16),
+        arithmetic: &RecordArithmetic,
         stage: &Stage,
         cx: &mut LowerCx<'_, B, T>,
     ) -> Result<()> {
-        let [x, picks] = stage.inputs[..] else {
+        let [x, set] = stage.inputs[..] else {
             return Err(Error::contract(SplitError::Exchange));
         };
-        let picks = cx.values.picks(picks)?;
+        let (picks, x) = (cx.values.picks(set)?, cx.values.buffer(x)?);
         let activations = Y::Kind::activations(self.layer(layer)?.params());
-        activations
-            .rows(picks.rows)
-            .check_bytes(cx.values.buffer(x)?.byte_len())?;
+        activations.rows(picks.rows).check_bytes(x.byte_len())?;
         let desc = activations.rows(picks.picks.len());
+
         // Nothing to ask for.
+        let out = stage.outputs[0];
         if picks.picks.is_empty() {
             let rows = self.pass.backend.alloc_unset(&desc)?;
-            return cx.values.bind(stage.outputs[0], Bound::Buffer(rows));
+            return cx.values.bind(out, Bound::Buffer(rows));
         }
-        let (Some(link), Some(replies)) =
-            (self.pass.links.get(&peer), self.pass.replies.get(&peer))
-        else {
-            return Err(Error::contract(ExchangeError::Link { peer }));
-        };
-        let begun = Instant::now();
-        if M::LANDS {
-            let to = (layer, peer, stage.outputs[0]);
-            let x = cx.values.buffer(x)?;
-            if let Some(place) = self.land(to, arithmetic, (picks, x), (link, replies), begun)? {
-                return cx.values.bind(stage.outputs[0], Bound::Buffer(place));
-            }
-        }
-        let mut rows = self.pass.backend.alloc_unset(&desc)?;
+
         // The route is on the host, so the rows it was made from are done.
-        let pack = |x: &[u8]| pack(layer, arithmetic, picks, x);
-        let asked = (self.pass.backend.read_with(cx.values.buffer(x)?, pack)?)
-            .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
-        let (signal, completion) = self.pass.backend.host_completion()?;
-        let writer = rows.writer();
-        let until = Instant::now() + PATIENCE;
-        let ticket = link.submit(u64::from(layer), &asked, desc.byte_len(), Some(until))?;
-        let at = self.pass.marks.add(Mark::Pack, picks.rows, begun);
-        let sent = Sent {
-            step: self.step,
+        let share = self.share((layer, target), arithmetic, (picks, x), Instant::now())?;
+        let provider = &self.pass.provider;
+        let failed = |error| of_rank(usize::from(target), "send its experts' share", error);
+
+        // One share's rows land a layer.
+        let mut flights = self.flights();
+        let first = !flights.landing.contains_key(&layer);
+        if let Some(rows) = provider.land(&share, first).map_err(failed)? {
+            if !first {
+                return Err(failed(Error::contract(SplitError::Landed {
+                    layer,
+                    target,
+                })));
+            }
+            let landing = Landing { target, out, rows };
+            flights.landing.insert(layer, landing);
+            let name = TensorDesc::new(DType::U32, [1]);
+            let name = self.pass.backend.alloc_unset(&name)?;
+            return cx.values.bind(out, Bound::Buffer(name));
+        }
+
+        let mut rows = self.pass.backend.alloc_unset(&desc)?;
+        let flying = Flying {
             layer,
-            peer,
-            rows: picks.rows,
-            request: asked.len(),
-            at,
+            target,
+            picks: set,
+            bytes: desc.byte_len(),
+            begun: share.begun,
+            underway: provider.send(&share, &mut rows).map_err(failed)?,
+            ran: false,
         };
-        let job = Copy {
-            ticket,
-            sent,
-            until,
-            writer,
-            len: desc.byte_len(),
-            signal,
-        };
-        (replies.lock().unwrap_or_else(PoisonError::into_inner))
-            .send(Job::Copied(job))
-            .map_err(|_| {
-                of_rank(
-                    usize::from(peer),
-                    "receive expert replies",
-                    Error::WorkerLost,
-                )
-            })?;
-        (self.waits.lock().unwrap_or_else(PoisonError::into_inner))
-            .insert(stage.outputs[0], completion);
-        cx.values.bind(stage.outputs[0], Bound::Buffer(rows))
+        flights.sent.insert(out, flying);
+        cx.values.bind(out, Bound::Buffer(rows))
     }
 
-    /// Sends the request for `picks` of `x` so that its reply lands where the device reads it, if it can, for the exchange whose output
-    /// is `out`: returns the place to bind there, whose word says where the reply is once it is in. `None` to copy instead: it can't
-    /// land, or another peer's reply of the layer lands already (one lands a combine).
-    fn land(
+    /// Runs what of the shares of `layer`, which reads `x`, is for this host.
+    fn run_here<T: SequenceState>(
         &self,
-        (layer, peer, out): (u16, u16, ValueId),
-        arithmetic: &rheon_core::RecordArithmetic,
-        (picks, x): (&Picks, &B::Buffer),
-        (link, replies): (&L, &Replies<B, L, M>),
-        begun: Instant,
-    ) -> Result<Option<B::Buffer>> {
-        let activations = Y::Kind::activations(self.layer(layer)?.params());
-        let request = packed_len(arithmetic, picks.picks.len(), x.byte_len())
-            .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
-        let lengths = Lengths {
-            request,
-            reply: activations.rows(picks.picks.len()).byte_len(),
-            value: activations.dtype.size_bytes(),
-        };
-        let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
-        if landed.values().any(|&(at, _, _)| at == layer) {
-            if M::fits(link, lengths) {
-                self.pass.policy.fetch_add(1, Ordering::Relaxed);
-            }
-            return Ok(None);
-        }
-        let until = Instant::now() + PATIENCE;
-        // The route is on the host, so the rows it was made from are done.
-        let submitted = self.pass.backend.read_with(x, |x| {
-            let pack = |into: &mut [u8]| {
-                pack_into(into, layer, arithmetic, picks, x)
-                    .ok_or_else(|| Error::contract(ExchangeError::Packing))
-            };
-            M::submit(link, u64::from(layer), lengths, pack, Some(until))
-        })??;
-        let Some((landing, placed)) = submitted else {
-            return Ok(None);
-        };
-        let at = self.pass.marks.add(Mark::Pack, picks.rows, begun);
-        let sent = Sent {
-            step: self.step,
-            layer,
-            peer,
-            rows: picks.rows,
-            request: lengths.request,
-            at,
-        };
-        let job = Job::Landed {
-            landing,
-            sent,
-            reply: lengths.reply,
-            until,
-        };
-        (replies.lock().unwrap_or_else(PoisonError::into_inner))
-            .send(job)
-            .map_err(|_| {
-                of_rank(
-                    usize::from(peer),
-                    "receive expert replies",
-                    Error::WorkerLost,
-                )
+        (layer, x): (u16, ValueId),
+        arithmetic: &RecordArithmetic,
+        cx: &mut LowerCx<'_, B, T>,
+    ) -> Result<()> {
+        let mut flights = self.flights();
+        let of_layer = (flights.sent.iter_mut()).filter(|(_, flying)| flying.layer == layer);
+        for (&out, flying) in of_layer {
+            let target = flying.target;
+            let mut rows = cx.values.take_buffer(out)?;
+            let given = (cx.values.picks(flying.picks)?, cx.values.buffer(x)?);
+            let share = self.share((layer, target), arithmetic, given, flying.begun)?;
+            (flying.underway.run_here(&share, cx.batch, &mut rows)).map_err(|error| {
+                of_rank(usize::from(target), "run its experts' share here", error)
             })?;
-        landed.insert(out, (layer, peer, placed));
-        // The exchange's output is only a name here: the combine reads what landed.
-        Ok(Some(
-            self.pass
-                .backend
-                .alloc_unset(&TensorDesc::new(DType::U32, [1]))?,
-        ))
+            flying.ran = true;
+            cx.values.bind(out, Bound::Buffer(rows))?;
+        }
+        Ok(())
     }
 
     fn combine<T: SequenceState>(
@@ -1099,23 +978,38 @@ where
         };
         let sets = &sets[..sets.len() - usize::from(shared.is_some())];
         let (sets, _) = sets.as_chunks::<2>();
-        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
-        for [_, rows] in sets {
-            if let Some(wait) = waits.remove(rows) {
-                cx.batch.wait(&wait);
+
+        // What was sent comes into its rows, but for the set whose rows land, if one's do.
+        let landing = self.flights().landing.remove(&layer);
+        for &[_, out] in sets {
+            let Some(flying) = self.flights().sent.remove(&out) else {
+                continue;
+            };
+            let target = flying.target;
+            if !flying.ran {
+                return Err(Error::contract(SplitError::Early { layer, target }));
             }
+
+            let failed = |error| of_rank(usize::from(target), "receive its experts' rows", error);
+            let mut rows = cx.values.take_buffer(out)?;
+            (flying.underway)
+                .receive(&self.pass.backend, cx.batch, &mut rows)
+                .map_err(failed)?;
+            let (got, expected) = (rows.byte_len(), flying.bytes);
+            if got != expected {
+                return Err(failed(Error::mismatch(SplitError::Rows {
+                    layer,
+                    got,
+                    expected,
+                })));
+            }
+            cx.values.bind(out, Bound::Buffer(rows))?;
         }
-        drop(waits);
-        // The set whose reply landed, if one did.
-        let placed = {
-            let mut landed = self.landed.lock().unwrap_or_else(PoisonError::into_inner);
-            sets.iter()
-                .find_map(|&[picks, rows]| Some((picks, rows, landed.remove(&rows)?)))
-        };
+
         let v = &*cx.values;
         let route = v.route(route)?;
         let answered: Vec<(Vec<PickId>, &B::Buffer)> = (sets.iter())
-            .filter(|&&[_, rows]| placed.as_ref().is_none_or(|&(_, at, _)| at != rows))
+            .filter(|&&[_, rows]| landing.as_ref().is_none_or(|landing| landing.out != rows))
             .map(|&[picks, rows]| {
                 let picks = v.picks(picks)?.picks.iter().map(|&(pick, _)| pick);
                 Ok((picks.collect(), v.buffer(rows)?))
@@ -1133,27 +1027,31 @@ where
             .pass
             .backend
             .alloc_unset(&activations.rows(route.rows.len()))?;
-        match placed {
-            Some((picks, _, (_, _, landed))) => {
-                let picks: Vec<_> = v
-                    .picks(picks)?
-                    .picks
-                    .iter()
-                    .map(|&(pick, _)| pick)
-                    .collect();
+        match landing {
+            Some(Landing {
+                target,
+                out: name,
+                rows: landed,
+            }) => {
+                let landing = sets.iter().find(|[_, rows]| *rows == name);
+                let &[picks, _] = landing.ok_or_else(|| Error::contract(SplitError::Sum))?;
+                let picks = v.picks(picks)?.picks.iter().map(|&(pick, _)| pick);
+                let picks: Vec<_> = picks.collect();
                 let backend = &*self.pass.backend;
                 // The batch keeps the reply where it landed until it has read it.
-                M::combine(
+                let combined = landed.combine(
                     backend,
                     cx.batch,
                     &activations,
                     route,
                     &parts,
                     &picks,
-                    &landed,
                     sum,
                     &mut out,
-                )?;
+                );
+                combined.map_err(|error| {
+                    of_rank(usize::from(target), "combine its experts' rows", error)
+                })?;
             }
             None => {
                 self.pass.backend.moe_combine(
@@ -1170,15 +1068,14 @@ where
     }
 }
 
-impl<B, X, Y, L, S, G, M, T> Lower<B, T> for Lowerer<'_, B, X, Y, L, S, G, M>
+impl<B, X, Y, P, S, G, T> Lower<B, T> for Lowerer<'_, B, X, Y, P, S, G>
 where
     B: MoeCombine + ReadBack,
     X: Experts,
     Y: Experts,
-    L: Requests,
+    P: Provides<B>,
     S: ExpertStore<B>,
     G: Guesses,
-    M: Exchange<B, L>,
     Y::By: RunsExperts<B, Y>,
     T: SequenceState,
 {
@@ -1202,9 +1099,9 @@ where
             } => self.local((*layer, *observed), arithmetic, stage, cx),
             Block::Exchange {
                 layer,
-                peer,
+                target,
                 arithmetic,
-            } => self.exchange((*layer, *peer), arithmetic, stage, cx),
+            } => self.exchange((*layer, *target), arithmetic, stage, cx),
             Block::Combine { layer, .. } => self.combine(*layer, stage, cx),
             _ => Err(Error::capability(SplitError::Foreign)),
         }

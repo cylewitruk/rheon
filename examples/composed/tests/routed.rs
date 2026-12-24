@@ -10,7 +10,7 @@ use std::{sync::Arc, thread};
 use composed::{Shift, ShiftSpec};
 use rheon::{
     CombineOrder, DType, Dense, Engine, Sequence, TensorFile,
-    builder::{BuildResult, Served},
+    builder::{BuildResult, LinkedExperts, Served},
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table,
@@ -340,7 +340,7 @@ macro_rules! over_ranks {
             let routing = Engine::composed(spec)
                 .with_tensors(Tensors::of(&file).stored_as::<Dense>())
                 .using_backend(Backend::new())
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .with_settings(settings)
                 .build()
                 .and_then(|mut ready| {

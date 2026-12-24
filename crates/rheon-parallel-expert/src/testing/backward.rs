@@ -12,10 +12,10 @@ use rheon_core::{
     pass::Pass as _,
 };
 use rheon_sched_single::testing::Loaded;
-use rheon_transport::inproc::{self, Requester};
+use rheon_transport::inproc;
 
 use super::{Trained, layers};
-use crate::{ExpertParallel, Placement};
+use crate::{ExpertParallel, Linked, Placement};
 
 /// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
 fn sums<B: Backend>(derived: &Backward<B>) -> BTreeMap<ValueId, Vec<u32>> {
@@ -113,13 +113,13 @@ pub fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several<S:
 
             let placement = Placement::new(0, owners.clone());
             let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
-            let pass: ExpertParallel<_, _, Requester, ()> =
-                ExpertParallel::<_, <S::Model as Architecture<_>>::Experts, _, _>::new(
-                    Arc::clone(&backend),
-                    placement,
-                    links,
-                    (),
-                );
+            let provider = Arc::new(Linked::new(links));
+            let pass = ExpertParallel::<_, <S::Model as Architecture<_>>::Experts, _, _>::new(
+                Arc::clone(&backend),
+                placement,
+                provider,
+                (),
+            );
             pass.run(&mut plan).unwrap();
 
             // Each split layer is dispatched to as many parts as ranks own its experts, its backward the pass's fragment.

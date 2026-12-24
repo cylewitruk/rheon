@@ -9,7 +9,10 @@ use std::{collections::BTreeMap, fs, path::Path, thread};
 
 use rheon::{
     DType, Dense, Engine, Listed as _, TensorFile,
-    builder::tensors::{VisitForm, find_form},
+    builder::{
+        LinkedExperts,
+        tensors::{VisitForm, find_form},
+    },
     cpu::Backend,
     family::{Migrate as _, Tensors},
     quant_mlx::{Affine, AffineParams},
@@ -174,7 +177,7 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
                 .with_tensors(Tensors::new(&lead.0, &lead_tensors).stored_as::<Dense>())
                 .using_backend(Backend::new())
                 .with_settings(settings())
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()
                 .unwrap();
             let got = picks(ready.engine(), &PROMPT, 8);
@@ -207,7 +210,7 @@ macro_rules! two_say {
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .using_backend(Backend::new())
                 .with_settings(settings())
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, 8);

@@ -9,6 +9,7 @@
 
 pub mod backward;
 pub mod drafting;
+pub mod failing;
 pub mod landing;
 pub mod needed;
 pub mod ranks;
@@ -41,7 +42,7 @@ use rheon_transport::{
     inproc::{self, Requester, Server},
 };
 
-use crate::{Copied, Exchange, ExpertParallel, Placement};
+use crate::{Copied, Exchange, ExpertParallel, Linked, Placement, Provides};
 
 /// An invalid test placement.
 #[derive(Debug, thiserror::Error)]
@@ -163,19 +164,51 @@ fn plain_engine_with<S: Subject>(
 }
 
 /// An engine whose experts are split by a pass over links `L`, guessed by `G`, its replies coming back as `M` says.
-type Split<S, L, G = (), M = Copied> = Engine<
+type Split<S, L, G = (), M = Copied> = SplitOver<S, Linked<<S as Subject>::Backend, L, M>, G>;
+
+/// An engine whose experts are split by a pass over the provider `P`, guessed by `G`.
+type SplitOver<S, P, G = ()> = Engine<
     <S as Subject>::Backend,
     <S as Routed>::Shared,
     ExpertParallel<
         <S as Subject>::Backend,
         <S as Routed>::Experts,
-        L,
+        P,
         Arc<<S as Routed>::Store>,
         G,
-        M,
     >,
     <<S as Subject>::Backend as Backend>::Queue,
 >;
+
+/// An engine of `sharing` on the rank that routes, whose experts `placement` gives to `provider`'s targets.
+fn engine_over<S: Routed, P: Provides<S::Backend>>(
+    sharing: Sharing<S>,
+    placement: &Placement,
+    provider: P,
+) -> SplitOver<S, P> {
+    let parts = (placement, Arc::new(provider));
+    engine_guessing::<S, P, ()>(sharing, parts, |_| (), settings())
+}
+
+/// The same, guessed by what `guesses` makes of its store, with `settings`.
+fn engine_guessing<S: Routed, P: Provides<S::Backend>, G: Guesses + 'static>(
+    (loaded, store): Sharing<S>,
+    (placement, provider): (&Placement, Arc<P>),
+    guesses: impl FnOnce(Arc<S::Store>) -> G,
+    settings: Settings,
+) -> SplitOver<S, P, G> {
+    let Loaded {
+        backend,
+        model,
+        config,
+        state,
+    } = loaded;
+    let guesses = guesses(Arc::clone(&store));
+    let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), provider, store)
+        .guessing(guesses);
+    let queue = backend.new_queue().unwrap();
+    Engine::new(backend, model, config, state, queue, pass, settings, ()).unwrap()
+}
 
 /// An engine of `shared` on the rank that routes, whose experts `placement` splits over `links`, guessed by what `guesses` makes
 /// of its store, its replies coming back as `M` says.
@@ -196,7 +229,7 @@ where
 
 /// The same, with `settings`.
 fn split_with<S, L, G, M>(
-    (loaded, store): Sharing<S>,
+    sharing: Sharing<S>,
     (placement, links): (&Placement, BTreeMap<u16, L>),
     guesses: impl FnOnce(Arc<S::Store>) -> G,
     settings: Settings,
@@ -207,17 +240,8 @@ where
     G: Guesses + 'static,
     M: Exchange<S::Backend, L>,
 {
-    let Loaded {
-        backend,
-        model,
-        config,
-        state,
-    } = loaded;
-    let guesses = guesses(Arc::clone(&store));
-    let pass = ExpertParallel::exchanging(Arc::clone(&backend), placement.clone(), links, store)
-        .guessing(guesses);
-    let queue = backend.new_queue().unwrap();
-    Engine::new(backend, model, config, state, queue, pass, settings, ()).unwrap()
+    let parts = (placement, Arc::new(Linked::exchanging(links)));
+    engine_guessing::<S, _, G>(sharing, parts, guesses, settings)
 }
 
 /// The same, as a token engine.
@@ -528,6 +552,7 @@ macro_rules! links_suite {
             a_whole_prompt_then_decoding_split_over_ranks_gives_one_ranks_tokens,
             replies_that_come_late_are_waited_for,
             a_failed_reply_fails_the_read_and_a_retry_gives_the_same,
+            a_step_that_fails_after_sending_leaves_nothing_behind,
             one_rank_without_a_guesser_plans_as_the_plain_engine,
             each_layers_gate_picks_what_its_route_picks,
             experts_guessed_ahead_on_both_ranks_change_no_tokens,
@@ -585,6 +610,7 @@ macro_rules! landing_suite {
         $crate::testing::tests_on! {
             [$(#[$attr])*] $crate::testing::Over($subject, $links), [$crate::testing::landing]:
             replies_that_land_give_the_single_ranks_tokens,
+            a_step_that_fails_after_sending_leaves_no_reply_that_lands_behind,
         }
     };
 }

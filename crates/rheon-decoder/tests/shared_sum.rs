@@ -37,7 +37,7 @@ use rheon_layers::{
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
 use rheon_mixers::Attention;
-use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_parallel_expert::{ExpertParallel, Linked, Placement};
 use rheon_testing::cause;
 use rheon_transport::inproc;
 
@@ -348,7 +348,7 @@ fn over_two_ranks<A: Fresh<Experts = Experts>>(
     let pass = ExpertParallel::<Backend, Experts, _, _>::new(
         Arc::new(Backend::new()),
         placement,
-        BTreeMap::from([(1, requester)]),
+        Arc::new(Linked::new(BTreeMap::from([(1, requester)]))),
         held(catalog),
     );
 
@@ -447,7 +447,7 @@ fn split(toy: &Toy, mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
     let pass = ExpertParallel::<Backend, Experts, _, _>::new(
         Arc::new(Backend::new()),
         placement,
-        BTreeMap::from([(1, requester)]),
+        Arc::new(Linked::new(BTreeMap::from([(1, requester)]))),
         store(&catalog, COUNT),
     );
     pass.run(&mut plan).unwrap();

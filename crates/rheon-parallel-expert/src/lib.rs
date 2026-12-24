@@ -1,15 +1,18 @@
 //! Expert parallelism: ranks run the experts that the placement gives them, and the rank that routes asks the others for theirs.
 //!
-//! [`ExpertParallel`] is a plan pass. It splits each layer of experts into this rank's part and a request to each other rank that runs
-//! some of them, and combines the replies in the route's order. [`serve`] is the loop of a rank that answers them.
+//! [`ExpertParallel`] is a plan pass. It splits each layer of experts into this rank's part and a share for each other target that runs
+//! some of them, and combines the results in the route's order. What gets a share run is a provider ([`Provides`]): [`Linked`] asks other
+//! ranks over links, and [`serve`] is the loop of a rank that answers.
 
 #![forbid(unsafe_code)]
 
 mod hello;
 mod landing;
+mod linked;
 mod marks;
 mod pass;
 mod placement;
+mod provider;
 mod request;
 mod serve;
 #[cfg(feature = "testing")]
@@ -21,8 +24,10 @@ pub use hello::{
     quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
+pub use linked::Linked;
 pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
 pub use pass::{ExchangeError, ExpertParallel, Lowerer, ObservationError, Peers, SplitError};
 pub use placement::Placement;
+pub use provider::{Placed, Provides, Share, StillUsed, Underway, finish_when_free, give_up};
 pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
 pub use serve::{ServeError, serve, serve_by, serve_in_place, serve_with};

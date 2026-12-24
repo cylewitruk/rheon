@@ -1,4 +1,4 @@
-//! What assigns experts to ranks, for the builder's [`placed_by`](super::RankChoices::placed_by): [`AssignExperts`],
+//! What assigns experts to ranks, for [`LinkedExperts::placed_by`](super::LinkedExperts::placed_by): [`AssignExperts`],
 //! [`HelperShare`], the one a builder takes unless told otherwise, and [`ByUse`], the most used first.
 
 use std::{
@@ -66,7 +66,7 @@ pub enum PlacementError {
 /// The experts that a rank holds, in what its store reads from.
 pub type Held = HashSet<ExpertKey>;
 
-/// The rank that runs each expert, by layer and number.
+/// The target that runs each expert, by layer and number: a rank, of [`LinkedExperts`](super::LinkedExperts).
 pub type Owners = BTreeMap<u16, Vec<u16>>;
 
 /// What says which rank runs which expert, once it is known which experts each rank holds.
@@ -79,8 +79,9 @@ pub trait AssignExperts {
     /// What it reads of the settings.
     type Settings: Sections;
 
-    /// An owner for every expert of `catalog`, one of the ranks that `held` lists by their number, each with what it holds, as it
-    /// says; rank 0 is the one that routes. Building fails if an expert has no owner or one that isn't there, or a rank lacks one it is given.
+    /// An owner for every expert of `catalog`, one of the targets that `held` lists by their number, each with what it holds, as it
+    /// says; 0 is the model's own device, and the others are ranks. Building fails if an expert has no owner or one that isn't there, or a
+    /// target lacks one it is given.
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,

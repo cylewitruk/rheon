@@ -20,7 +20,7 @@ use std::{
 
 pub use group::{Group, SumType};
 pub use rheon_core::TransportError;
-use rheon_core::{DeviceBuffer, Frozen, Landed, Pins, Result};
+use rheon_core::{DeviceBuffer, Error, Frozen, Landed, Pins, Result};
 
 /// The end of a link that sends requests.
 pub trait Requests: Send + Sync {
@@ -164,13 +164,14 @@ pub trait Lands<B: Pins>: Requests {
     ) -> Result<Option<Sending<B, Self>>>;
 
     /// Waits for `landing`'s reply by `until` if given, checks it, keeps it where it landed and says where, calls `landed`, then lets
-    /// what reads it go on. Fails, without calling it, and fails what reads it, if the reply isn't the length asked for, didn't land in the arena, or is a failure;
-    /// the request isn't sent again.
+    /// what reads it go on. Fails, without calling it, and fails what reads it, if the reply isn't the length asked for, didn't land in the
+    /// arena, or is a failure, each with what `failed` makes of the error; the request isn't sent again.
     fn wait_landed(
         &self,
         landing: Self::Landing,
         until: Option<Instant>,
         landed: impl FnOnce(),
+        failed: impl FnOnce(Error) -> Error,
     ) -> Result<()>;
 }
 
@@ -205,7 +206,8 @@ impl<B: Pins, R: Lands<B> + ?Sized> Lands<B> for Arc<R> {
         landing: Self::Landing,
         until: Option<Instant>,
         landed: impl FnOnce(),
+        failed: impl FnOnce(Error) -> Error,
     ) -> Result<()> {
-        (**self).wait_landed(landing, until, landed)
+        (**self).wait_landed(landing, until, landed, failed)
     }
 }

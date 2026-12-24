@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{parts::AgreementError, tensors::FormatError},
+    builder::{LinkedExperts, parts::AgreementError, tensors::FormatError},
     quant::QuantError,
     quant_mlx::MetadataError,
     testing::rejection,
@@ -399,7 +399,7 @@ fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>)
             .with_tensors(affine(Tensors::new(lead, &lead_tensors)))
             .using_backend(Backend::new())
             .with_settings(settings())
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);

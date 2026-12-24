@@ -20,6 +20,7 @@ use std::{
 
 use rheon::{
     DType, Drive as _, Engine, Sequence, TensorDesc, TensorFile,
+    builder::LinkedExperts,
     family::Tensors,
     metal,
     quant_mlx::Affine,
@@ -79,7 +80,9 @@ fn logits_of_each_step_are_written() {
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
         .using_backend(backend.clone())
         .with_settings(layers().settings().unwrap())
-        .routing_over(ThunderboltRdma::from_env(), |ranks| ranks)
+        .with_experts(|experts| {
+            experts.provided_by(LinkedExperts::over(ThunderboltRdma::from_env()))
+        })
         .build()
         .unwrap();
 

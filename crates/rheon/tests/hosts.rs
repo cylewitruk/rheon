@@ -20,8 +20,8 @@ use jaccl_rs::fake::{Fabric, FakeLink};
 use rheon::{
     Dense, Engine, Error, ExpertKey, PickId, Result, Routing, TransportError,
     builder::{
-        BuildError, BuildResult, Ready, RoutedEngine, Unlinked, sections::LinkSettings,
-        store::OnDemand,
+        BuildError, BuildResult, LinkedExperts, Ready, RoutedEngine, provider::LinkedTo,
+        sections::LinkSettings, store::OnDemand,
     },
     cpu,
     family::Tensors,
@@ -149,13 +149,13 @@ type Split<B, P> = RoutedEngine<
     MadeUpRouted,
     Dense,
     Checkpoint<Vec<u8>>,
-    Recorded<PeerLink<P>>,
+    LinkedTo<B, Recorded<PeerLink<P>>>,
     OnDemand,
     RouteRecorder,
 >;
 
 /// The engine of one rank alone on backend `B`.
-type Alone<B> = RoutedEngine<B, MadeUpRouted, Dense, Checkpoint<Vec<u8>>, Unlinked>;
+type Alone<B> = RoutedEngine<B, MadeUpRouted, Dense, Checkpoint<Vec<u8>>, ()>;
 
 gives!(
     Split<cpu::Backend, FakeLink>,
@@ -249,7 +249,7 @@ macro_rules! rank {
                         let (placed, recorder) = (placed(), RouteRecorder::default());
                         let mut ready = builder
                             .with_experts(|experts| experts.guessed_by(recorder.clone()))
-                            .routing_over(links, |ranks| ranks.placed_by(placed))
+                            .with_experts(|experts| experts.provided_by(LinkedExperts::over(links).placed_by(placed)))
                             .build()?;
                         let gave = gave(ready.engine(), steps);
                         let (gave, _) = Ready::finish(ready, gave)?;

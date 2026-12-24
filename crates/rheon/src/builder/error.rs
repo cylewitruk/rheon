@@ -40,8 +40,8 @@ pub enum BuildError {
     /// An exchange during setup failed with its peer context.
     #[error("{0}")]
     Rank(#[source] Error),
-    /// Routing requires at least one peer.
-    #[error("`routing_over` was given no link: a rank that runs alone leaves that step out")]
+    /// Other ranks provide experts only over links to them.
+    #[error("`LinkedExperts::over` was given no link: a rank that runs alone has no `provided_by`")]
     NoLinks,
     /// Tables on disk need a model folder.
     #[error("tables.on_disk is true, but these tensors have no folder to read rows from")]

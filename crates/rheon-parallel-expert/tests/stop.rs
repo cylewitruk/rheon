@@ -10,9 +10,10 @@ use std::{
 use rheon_backend_cpu::Backend;
 use rheon_core::{Dense, Error, Result, Set};
 use rheon_layers::moe::{Own, Swiglu};
-use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_parallel_expert::{ExpertParallel, Linked, Placement, Provides, StillUsed, give_up};
+use rheon_testing::cause;
 use rheon_transport::{
-    Requests, Serves as _,
+    Requests, Serves as _, TransportError,
     inproc::{self, Requester},
 };
 
@@ -66,9 +67,59 @@ fn stopping_tells_every_rank_after_one_fails() {
     let (requester, server) = inproc::link();
     let links = BTreeMap::from([(1, Link::Broken), (2, Link::Working(requester))]);
     let backend = Arc::new(Backend::new());
-    let pass: ExpertParallel<Backend, Set<Swiglu, Dense, Own>, Link, ()> =
-        ExpertParallel::new(backend, Placement::default(), links, ());
-    assert_matches!(pass.stop(None), Err(Error::Operation(_)));
+    let pass: ExpertParallel<Backend, Set<Swiglu, Dense, Own>, Linked<Backend, Link>, ()> =
+        ExpertParallel::new(
+            backend,
+            Placement::default(),
+            Arc::new(Linked::new(links)),
+            (),
+        );
+    assert_matches!(pass.provider().stop(None), Err(Error::Operation(_)));
     let soon = Instant::now() + Duration::from_secs(5);
     assert_matches!(server.next(Some(soon)), Ok(None));
+}
+
+/// A link that something still uses when its provider is to end is given up at the deadline, not waited for beyond it, and the others are
+/// closed.
+#[test]
+fn a_link_still_used_is_given_up_at_the_deadline() {
+    let (first, held) = inproc::link();
+    let (second, other) = inproc::link();
+    let links = BTreeMap::from([(1, Link::Working(first)), (2, Link::Working(second))]);
+    let provider: Linked<Backend, Link> = Linked::new(links);
+    let mut used = provider.links();
+    used.remove(&2);
+
+    let begun = Instant::now();
+    let ended = Provides::<Backend>::finish(provider, Some(begun + Duration::from_millis(50)));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    let failed = ended.unwrap_err();
+    assert_matches!(failed, Error::Transport(TransportError::DeadlineLost(_)));
+    assert_eq!(cause::<StillUsed>(&failed), &StillUsed);
+
+    // The other rank's link is gone; the one still used isn't.
+    let soon = || Some(Instant::now() + Duration::from_millis(50));
+    assert!(other.next(soon()).is_ok_and(|next| next.is_none()));
+    assert_matches!(held.next(soon()), Err(_));
+    drop(used);
+}
+
+/// Giving a provider up ends in the time it is given, though something still uses it.
+#[test]
+fn a_provider_still_used_is_given_up_in_time() {
+    let (requester, server) = inproc::link();
+    let links = BTreeMap::from([(1, Link::Working(requester))]);
+    let provider: Arc<Linked<Backend, Link>> = Arc::new(Linked::new(links));
+    let used = Arc::clone(&provider);
+
+    let begun = Instant::now();
+    give_up::<Backend, _>(provider, "on purpose", Duration::from_millis(50));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+
+    // It was told to stop all the same.
+    assert_matches!(
+        server.next(Some(Instant::now() + Duration::from_secs(5))),
+        Ok(None)
+    );
+    drop(used);
 }

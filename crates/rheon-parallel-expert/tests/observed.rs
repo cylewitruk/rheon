@@ -13,7 +13,9 @@ use rheon_core::{
     ir::{Block, Lane, Observed, StepPlan, StepShape, ValueId, ValueKind},
     pass::Pass as _,
 };
-use rheon_parallel_expert::{Acknowledged, ExpertParallel, ObservationError, Peers, Placement};
+use rheon_parallel_expert::{
+    Acknowledged, ExpertParallel, Linked, ObservationError, Peers, Placement,
+};
 use rheon_testing::cause;
 use rheon_transport::inproc::{self, Requester, Server};
 
@@ -170,7 +172,7 @@ fn split<G: Guesses>(
     let pass = ExpertParallel::<Backend, Experts, _, ()>::new(
         Arc::new(Backend::new()),
         placement,
-        links,
+        Arc::new(Linked::new(links)),
         (),
     )
     .guessing(guesses);

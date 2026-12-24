@@ -361,6 +361,7 @@ dependencies = [
  "rheon-decoder",
  "rheon-experts",
  "rheon-layers",
+ "rheon-testing",
  "serde_json",
 ]
 
@@ -1083,6 +1084,7 @@ dependencies = [
  "rheon-predict",
  "rheon-sample",
  "rheon-sched-single",
+ "rheon-testing",
  "rheon-transport",
  "thiserror",
 ]

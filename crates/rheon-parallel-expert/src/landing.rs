@@ -3,7 +3,7 @@
 
 use std::{ops::Range, time::Instant};
 
-use rheon_core::{Activations, Backend, Frozen, Landed, PickId, Pins, Result, Routing};
+use rheon_core::{Activations, Backend, Error, Frozen, Landed, PickId, Pins, Result, Routing};
 use rheon_layers::moe::{MoeCombinePlaced, PickRows, Sum};
 use rheon_transport::{Lands, Lengths, Requests, Serves, ServesInPlace};
 
@@ -47,6 +47,7 @@ pub trait Exchange<B: Backend, L: Requests>: Send + Sync + 'static {
         landing: Self::Landing,
         until: Option<Instant>,
         landed: impl FnOnce(),
+        failed: impl FnOnce(Error) -> Error,
     ) -> Result<()>;
 
     /// Combines `parts`, and the outputs of `picks` that `landed` holds, which the batch waits for and keeps.
@@ -83,7 +84,13 @@ impl<B: Backend, L: Requests> Exchange<B, L> for Copied {
         Ok(None)
     }
 
-    fn wait(_: &L, landing: Never, _: Option<Instant>, _: impl FnOnce()) -> Result<()> {
+    fn wait(
+        _: &L,
+        landing: Never,
+        _: Option<Instant>,
+        _: impl FnOnce(),
+        _: impl FnOnce(Error) -> Error,
+    ) -> Result<()> {
         match landing {}
     }
 
@@ -126,8 +133,9 @@ impl<B: MoeCombinePlaced, L: Lands<B>> Exchange<B, L> for Landing {
         landing: L::Landing,
         until: Option<Instant>,
         landed: impl FnOnce(),
+        failed: impl FnOnce(Error) -> Error,
     ) -> Result<()> {
-        link.wait_landed(landing, until, landed)
+        link.wait_landed(landing, until, landed, failed)
     }
 
     fn combine(

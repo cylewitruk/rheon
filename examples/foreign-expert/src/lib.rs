@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+pub mod halves;
+
 use std::{
     marker::PhantomData,
     sync::{

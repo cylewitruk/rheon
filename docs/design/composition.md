@@ -11,7 +11,7 @@ or configuration is checked when the engine is made, and numerical promises are 
 | Capability | Compile time (trait bounds) | Runtime (when made, or before a step) |
 | ---- | ---- | ---- |
 | Any plan pass | `Pass<B>` names its lowerer (`Pass::Lower`), which must lower the model's state (`Lower<B, A::State>`) and take its experts (`Takes<A::Experts>`); `rheon_core::pass::lowerer` checks both | Before each step, `lower::check` validates the plan and confirms that some lowerer owns every stage and knows the states it uses |
-| `ExpertParallel` (`rheon-parallel-expert`): experts run on the rank that owns them; activations travel | links that send requests (`L: Requests`), a store for this rank's experts (`S: ExpertStore<B>`), a backend that combines (`MoeCombine`) and runs the model's experts; its lowerer takes only the experts it was made for | the model has experts; a link to every rank the placement names |
+| `ExpertParallel` (`rheon-parallel-expert`): experts run by the target that is given them; activations travel | what provides the other targets' (`P: Provides<B>`, as `Linked` over links that send requests), a store for this rank's experts (`S: ExpertStore<B>`), a backend that combines (`MoeCombine`) and runs the model's experts; its lowerer takes only the experts it was made for | the model has experts; every target that the placement names is the provider's |
 | `Lookahead` (`rheon-predict`): guesses later layers' experts | a store (`S: ExpertStore<B>`) | the routers of the layers it guesses |
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
 | Exact arithmetic | the model is exact on this backend (`A: ExactOn<B>`), which whoever composes it implements where its pieces and the exact forms of `B`'s families it uses claim it | |
@@ -285,7 +285,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
 format of (`with_tensors`), a backend (`using_backend`), what makes the parts of a model with routed experts (`with_experts`), a rank's
-role (`routing_over` links or `serving_over` one), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
+role if it only serves experts (`serving_over` a link), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
 and the engine takes ids), its config if not its folder's (`with_config`, `override_config`) and settings (`with_settings`), in any order
 that no step's bound forbids; `build` (or `serve_experts`) does
 the work, in order:
@@ -354,7 +354,7 @@ once it is.
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
-its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts`, `routing_over` and `serving_over`
+its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts` and `serving_over`
 are a routed spec's too (by its kind, `Kinded`). Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
 folder's `config.json`, if it has one, is read only for what it says of quantization. The matrices that are held against the format are
 exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
@@ -417,8 +417,8 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 // the rank that routes
     .with_experts(|experts| experts
         .cached_in(OnDemand::keeping(Faded))
-        .guessed_by(Lookahead))
-    .routing_over(ThunderboltRdma::from_env(), |ranks| ranks.placed_by(HelperShare))
+        .guessed_by(Lookahead)
+        .provided_by(LinkedExperts::over(ThunderboltRdma::from_env()).placed_by(HelperShare)))
 // the rank that serves
     .serving_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
 ```
@@ -427,8 +427,16 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, a family's; or `Given`, a composed model's) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
+| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`) | Its own: `LinkedExperts`' are its links' and its placement's |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | `link` |
-| Who runs which expert | `placement::AssignExperts`, on the rank that routes | `HelperShare` | `placement` |
+| Which rank runs which expert | `placement::AssignExperts`, of `LinkedExperts` | `HelperShare` | `placement` |
+
+**A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
+built by them. Whatever can't work whatever the model is is refused first (`check`). Once the backend is prepared the provider starts,
+before the model's files are read, so that files that can't be read let whoever waits elsewhere go. Then it says what each of its targets
+holds and describes the experts that this rank's files lack (`targets`), assigns every expert (`assign`), and once the placement is
+checked is set to work (`run`); the engine is made over it, and it tells its targets the placement (`Provides::placed`). If a step fails, or
+the builder does between two, what was started is ended: links by one deadline.
 
 A store is made in two phases. Its sources are opened first, which says what experts the rank holds. Once the placement is known, the
 store is made for the experts the rank runs: those to be loaded first are, and whether they stay is told to the guesser. So a store that
@@ -437,7 +445,7 @@ one, and of their tensors as the model reads them (`ExpertFiles`): `Disks` reads
 tensors the builder is given, slices of
 stacks among them, which it holds for as long as the store lives (an `Arc` of them shares them, where a bare `TensorFile` is copied whole); it has an
 expert if they hold its record, and its slots are as large as the largest of those. A rank that serves makes its store and its guesser when it hears its
-number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each rank holds, and gives each expert an owner;
+number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each target holds, and gives each expert an owner;
 the builder refuses a placement that leaves an expert out, names a rank that isn't there, or gives a rank one it lacks.
 
 **What a guesser observes** is its own (`Guesses::observing`), as made: none for one that isn't, as when guessing is off or a rank's
@@ -459,7 +467,8 @@ in its own crate: the CPU's, Metal's and CUDA's, each under its feature of `rheo
 its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
 crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
 its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
-`rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store and link, and the builder over them.
+`rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store, provider and link, and the builder over
+them.
 What preparing a backend keeps while it runs (`Prepare::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the
 GPU awake) is finished where the engine ends, by its `finish` or by `serve_experts` once it has served, after the engine and its store
 are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure. Every backend here

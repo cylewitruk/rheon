@@ -1,0 +1,126 @@
+//! A provider of this crate's own through the builder: each expert shared by two backends gives one backend's tokens, logits
+//! and log probabilities, whichever experts are shared, and each half makes some of them.
+
+#![cfg(unix)]
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use foreign_expert::halves::Halves;
+use rheon::{
+    Dense, Engine, ExpertKey, Sequence, TensorDesc, TensorSource as _, TensorView,
+    cpu::Backend,
+    family::Tensors,
+    safetensors::{Checkpoint, write},
+    testing::{Config, MadeUpRouted, picks, routed_settings},
+};
+use rheon_testing::steps::step_passed;
+
+/// The prompt every run reads.
+const PROMPT: [u32; 6] = [3, 1, 4, 1, 5, 2];
+/// Tokens decoded after it, at most.
+const NEW: usize = 8;
+
+/// What `run` gives of the folder of the made-up routed model, but for its experts' down projections, of which each output reads one inner
+/// value alone, and none where `lacks` says so of that value's place and how many there are.
+///
+/// So one half of an expert makes an output's value and the other makes zero, and adding them rounds nothing: how the products are parted
+/// changes no byte. Of other weights the halves' sums would round apart from the whole's.
+fn on_folder<R>(lacks: fn(usize, usize) -> bool, run: impl FnOnce(&Path) -> R) -> R {
+    let made = MadeUpRouted::folder();
+    let read = Checkpoint::read(&made.0).unwrap();
+    let mut tensors = BTreeMap::<String, (TensorDesc, Vec<u8>)>::new();
+    for name in read.names() {
+        let view = read.require(name).unwrap();
+        let (desc, mut bytes) = (view.desc().clone(), view.bytes().to_vec());
+        if name.contains(".experts.") && name.ends_with(".down.weight") {
+            let (inner, size) = (desc.shape[1], desc.dtype.size_bytes());
+            for (output, row) in bytes.chunks_exact_mut(inner * size).enumerate() {
+                // Spread over both halves.
+                let reads = (output * 7 + 3) % inner;
+                for (at, value) in row.chunks_exact_mut(size).enumerate() {
+                    if at != reads || lacks(at, inner) {
+                        value.fill(0);
+                    }
+                }
+            }
+        }
+        tensors.insert(name.to_owned(), (desc, bytes));
+    }
+
+    let views = tensors.iter().map(|(name, (desc, bytes))| {
+        let view = TensorView::new(desc.clone(), bytes).unwrap();
+        (name.as_str(), view)
+    });
+    let file = write(views, &BTreeMap::new()).unwrap();
+    fs::write(made.0.join("model.safetensors"), file).unwrap();
+    run(&made.0)
+}
+
+/// What the model of the folder `$dir` says, its experts chosen as `$choose` says: the bits of every logit of a step that reads the prompt
+/// and of one that decodes a token, and what it picks after the prompt, with log probabilities.
+macro_rules! said {
+    ($dir:expr, $choose:expr) => {{
+        let dir: &Path = $dir;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_experts($choose)
+            .with_settings(routed_settings(&[]))
+            .build()
+            .unwrap();
+
+        let engine = ready.engine();
+        let model = (engine.model(), engine.model().config());
+        let mut sequence = Sequence::new(engine.model().state().unwrap());
+        let logits: Vec<Vec<u32>> = [&PROMPT[..], &[4]]
+            .map(|tokens| {
+                let passes = engine.passes();
+                let logits = step_passed(engine.backend(), model, passes, &mut sequence, tokens);
+                logits.iter().map(|logit| logit.to_bits()).collect()
+            })
+            .into();
+        assert_eq!(logits[0].len(), PROMPT.len() * Config::routed().vocab);
+
+        let got = (logits, picks(ready.engine(), &PROMPT, NEW));
+        ready.finish(Ok(got)).unwrap()
+    }};
+}
+
+#[test]
+fn experts_shared_by_two_devices_give_one_devices_tokens() {
+    on_folder(
+        |_, _| false,
+        |dir| {
+            let want = said!(dir, |experts| experts);
+
+            // Every expert shared; every second one, the others whole on the model's device; and none of a layer.
+            let rules: [fn(ExpertKey) -> bool; 3] =
+                [|_| true, |key| key.expert % 2 == 1, |key| key.layer == 1];
+            for takes in rules {
+                let halves = Halves::beside(Backend::new()).taking(takes);
+                let got = said!(dir, |experts| experts.provided_by(halves));
+                assert_eq!(got, want);
+            }
+
+            // Beside a guesser and a store of the model's device's own choosing.
+            let halves = Halves::beside(Backend::new()).taking(|key| key.expert < 3);
+            let got = said!(dir, |experts| {
+                experts.without_guesses().provided_by(halves)
+            });
+            assert_eq!(got, want);
+        },
+    );
+}
+
+/// The model says something else without what either half makes, so a half that made nothing would be noticed.
+#[test]
+fn both_halves_make_some_of_what_the_model_says() {
+    let whole = on_folder(|_, _| false, |dir| said!(dir, |experts| experts));
+    let lacks: [fn(usize, usize) -> bool; 2] =
+        [|at, inner| at < inner / 2, |at, inner| at >= inner / 2];
+    for lacks in lacks {
+        let part = on_folder(lacks, |dir| said!(dir, |experts| experts));
+        assert_ne!(part, whole);
+    }
+}

@@ -6,8 +6,11 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::parts::AgreementError, experts_ssd::contiguous::CopyError, quant_mlx::MetadataError,
-    records::RecordError, testing::rejection,
+    builder::{LinkedExperts, parts::AgreementError},
+    experts_ssd::contiguous::CopyError,
+    quant_mlx::MetadataError,
+    records::RecordError,
+    testing::rejection,
 };
 use rheon_testing::cause;
 use std::{assert_matches, error::Error as _, fs, path::Path, sync::Arc, thread};
@@ -455,7 +458,7 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, Bu
             serving.serve_experts().map(drop)
         });
         let routing = of(lead, &lead_experts)
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
@@ -623,7 +626,7 @@ macro_rules! two_folders {
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .using_backend(Backend::new())
                 .with_settings(settings())
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);

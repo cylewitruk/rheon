@@ -5,7 +5,7 @@
 
 use rheon::{
     Dense, Engine,
-    builder::BuildResult,
+    builder::{BuildResult, LinkedExperts},
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
@@ -79,7 +79,7 @@ macro_rules! routed_builds_on {
                 .with_tensors(folder.stored_as::<$form>())
                 .using_backend(backend.clone())
                 .with_text()
-                .routing_over(asks, |ranks| ranks)
+                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             Engine::for_model::<Qwen4Moe>()

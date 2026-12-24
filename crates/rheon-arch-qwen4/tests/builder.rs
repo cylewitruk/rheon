@@ -6,7 +6,12 @@
 #![cfg(unix)]
 
 use rheon::Error;
-use rheon::{builder::ModelError, decoder::spec::Difference, ranks::RankError, testing::rejection};
+use rheon::{
+    builder::{LinkedExperts, ModelError},
+    decoder::spec::Difference,
+    ranks::RankError,
+    testing::rejection,
+};
 use rheon_testing::cause;
 use std::{
     collections::BTreeMap,
@@ -195,7 +200,7 @@ fn two_ranks_reading(
             .with_tensors(lead_folder.stored_as::<Affine>())
             .using_backend(Backend::new())
             .with_settings(lead_settings)
-            .routing_over(requester, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -272,8 +277,10 @@ fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
     let (requester, server) = inproc::link();
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| built().serving_over(server).serve_experts().map(drop));
-        let routing = (built().routing_over(requester, |ranks| ranks).build())
-            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
+        let routing = (built()
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+            .build())
+        .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routing, serving.join().unwrap())
     });
     for got in [routing, serving] {
@@ -357,7 +364,9 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Affine>())
             .using_backend(Backend::new())
             .with_settings(qwen4_settings(&[]))
-            .routing_over(Watched(asks, Arc::clone(&seen)), |ranks| ranks)
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(Watched(asks, Arc::clone(&seen))))
+            })
             .build();
         (routing.map(drop), serving.join().unwrap())
     });
@@ -498,7 +507,7 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
             .with_tensors(Tensors::new(&lead.0, &tensors).stored_as::<Affine>())
             .using_backend(Backend::new())
             .with_settings(qwen4_settings(&["placement.helper_share=0.0"]))
-            .routing_over(asks, |ranks| ranks)
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
