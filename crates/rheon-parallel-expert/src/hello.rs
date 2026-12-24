@@ -4,7 +4,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io,
     ops::Bound,
     sync::mpsc,
     thread,
@@ -346,7 +345,8 @@ pub fn described<L: Requests>(
             if asked.is_empty() {
                 continue;
             }
-            let answers = ask(link, layer.layer, &asked).map_err(|error| of_rank(*rank, error))?;
+            let answers = ask(link, layer.layer, &asked)
+                .map_err(|error| of_rank(usize::from(*rank), "describe experts", error))?;
             for (&expert, answer) in asked.iter().zip(answers) {
                 let matrices = (layer.experts.get(usize::from(expert)))
                     .filter(|matrices| matrices.len() == answer.len())
@@ -501,7 +501,7 @@ fn tell_by<L: Requests>(
                     acknowledged.insert(rank, one);
                 }
                 (Ok(_), Err(error)) => {
-                    let error = of_rank(rank, error);
+                    let error = of_rank(usize::from(rank), "send placement", error);
                     let why = error.to_string();
                     // Every rank ends at once; then each is told to stop, which one that has gone can't be.
                     for link in links.values() {
@@ -519,17 +519,12 @@ fn tell_by<L: Requests>(
     })
 }
 
-/// `error`, of an exchange with rank `rank`, naming it.
-pub fn of_rank(rank: u16, error: Error) -> Error {
-    let named = |why: String| format!("rank {rank}: {why}");
-    match error {
-        Error::InvalidConfig(why) => Error::InvalidConfig(named(why)),
-        Error::Shape(why) => Error::Shape(named(why)),
-        Error::Backend(why) => Error::Backend(named(why)),
-        Error::Lost(why) => Error::Lost(named(why)),
-        Error::Io(why) => Error::Io(io::Error::new(why.kind(), named(why.to_string()))),
-        other if other.is_lost() => Error::Lost(named(other.to_string())),
-        other => Error::Backend(named(other.to_string())),
+/// Attaches the peer and operation while preserving the local cause and its effect on the engine.
+pub fn of_rank(rank: usize, operation: &'static str, source: Error) -> Error {
+    Error::Rank {
+        rank,
+        operation,
+        source: Box::new(source),
     }
 }
 
@@ -813,14 +808,14 @@ fn decode(bytes: &[u8]) -> Result<Vec<ExpertTensors>> {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches,
+        assert_matches, io,
         sync::{
-            Condvar, Mutex, MutexGuard,
+            Arc, Condvar, Mutex, MutexGuard,
             atomic::{AtomicUsize, Ordering},
         },
     };
 
-    use rheon_core::Need;
+    use rheon_core::{Faults, Need, TransportError};
     use rheon_transport::inproc;
 
     use super::*;
@@ -980,10 +975,10 @@ mod tests {
 
         fn submit(&self, _: u64, _: &[u8], _: usize, _: Option<Instant>) -> Result<()> {
             match self.does {
-                Does::Refuses => return Err(Error::Backend("not sent".into())),
+                Does::Refuses => return Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
                 Does::Blocks(most) => {
                     self.loads(most);
-                    return Err(Error::Backend("no room in time".into()));
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
                 }
                 _ => {}
             }
@@ -995,11 +990,11 @@ mod tests {
         fn wait(&self, (): (), into: &mut [u8], until: Option<Instant>) -> Result<usize> {
             self.out.fetch_sub(1, Ordering::Relaxed);
             match self.does {
-                Does::Fails => return Err(Error::Backend("not ready".into())),
+                Does::Fails => return Err(TransportError::Rejected("not ready".into()).into()),
                 Does::Loads(most) => self.loads(most),
                 Does::Silent => {
                     thread::sleep(until.unwrap().saturating_duration_since(Instant::now()));
-                    return Err(Error::Backend("too late".into()));
+                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
                 }
                 Does::Garbles => return Ok(into.len() - 1),
                 Does::Ready | Does::Refuses | Does::Blocks(_) => {}
@@ -1039,18 +1034,39 @@ mod tests {
 
     #[test]
     fn every_failure_of_a_rank_names_it() {
-        let full = || io::Error::from(io::ErrorKind::WouldBlock);
-        for error in [
-            Error::Io(full()),
-            Error::Unsupported("that"),
-            Error::Lost("gone".into()),
-        ] {
-            let why = error.to_string();
-            let of = of_rank(3, error);
-            assert!(of.to_string().contains("rank 3: "), "{of}: {why}");
-        }
-        assert_matches!(of_rank(3, Error::Io(full())), Error::Io(e) if e.kind() == full().kind());
-        assert!(of_rank(3, Error::Lost("gone".into())).is_lost());
+        let original = io::Error::from_raw_os_error(42);
+        let error = of_rank(3, "connect", Error::Io(original));
+        let Error::Rank {
+            rank: 3,
+            operation: "connect",
+            source,
+        } = error
+        else {
+            panic!("expected a rank and operation")
+        };
+        assert_matches!(*source, Error::Io(e) if e.raw_os_error() == Some(42));
+
+        let faults = Faults::default();
+        let rejected = Error::from(TransportError::Rejected("gone".into()));
+        let lost = Error::link_lost(io::Error::other("gone"));
+        let wrapped =
+            |error: Error| Arc::new(Error::Upstream(Arc::new(of_rank(3, "connect", error))));
+
+        faults.record(&wrapped(rejected));
+        faults.health().check().unwrap();
+
+        faults.record(&wrapped(lost));
+        let fault = faults.health().fault().unwrap();
+        assert!(fault.is_lost());
+        assert!(faults.health().check().unwrap_err().is_lost());
+        assert_matches!(
+            fault.as_ref(),
+            Error::Rank {
+                rank: 3,
+                operation: "connect",
+                ..
+            }
+        );
     }
 
     /// Less than a rank loads if nobody stops it.
@@ -1061,43 +1077,52 @@ mod tests {
         let placement = Placement::by_rule(0, [(0, 4)], |_| 0);
         let (long, ready) = (Duration::from_secs(30), Does::Ready);
         let (loads, blocks) = (Does::Loads(long), Does::Blocks(long));
-        for (ranks, why) in [
+        for (ranks, expected) in [
             // Sending to the second fails, which leaves the third untold.
-            (
-                [Does::Ready, Does::Refuses, Does::Ready],
-                "rank 2: not sent",
-            ),
-            ([loads, Does::Refuses, Does::Ready], "rank 2: not sent"),
-            ([Does::Fails, Does::Ready, Does::Ready], "rank 1: not ready"),
+            ([Does::Ready, Does::Refuses, Does::Ready], 2),
+            ([loads, Does::Refuses, Does::Ready], 2),
+            ([Does::Fails, Does::Ready, Does::Ready], 1),
             // A later one fails while those before it load.
-            ([loads, Does::Fails, Does::Ready], "rank 2: not ready"),
-            ([loads, loads, Does::Fails], "rank 3: not ready"),
+            ([loads, Does::Fails, Does::Ready], 2),
+            ([loads, loads, Does::Fails], 3),
             // One fails while another is still being told, which stopping it makes fail too.
-            ([Does::Fails, blocks, ready], "rank 1: not ready"),
-            ([blocks, ready, Does::Fails], "rank 3: not ready"),
-            ([blocks, Does::Refuses, loads], "rank 2: not sent"),
+            ([Does::Fails, blocks, ready], 1),
+            ([blocks, ready, Does::Fails], 3),
+            ([blocks, Does::Refuses, loads], 2),
             // One whose acknowledgement can't be read fails as one that isn't ready.
-            (
-                [Does::Garbles, blocks, ready],
-                "rank 1: an acknowledgement of 0 bytes",
-            ),
+            ([Does::Garbles, blocks, ready], 1),
         ] {
             let links: BTreeMap<u16, To> = (1..).zip(ranks.map(To::new)).collect();
             let begun = Instant::now();
-            let error = tell(&links, &placement).unwrap_err().to_string();
-            assert!(begun.elapsed() < PROMPT, "{why}: {:?}", begun.elapsed());
-            assert!(error.contains(why), "{error}");
+            let error = tell(&links, &placement).unwrap_err();
+            assert!(begun.elapsed() < PROMPT, "{error}: {:?}", begun.elapsed());
+            assert_matches!(&error, Error::Rank { rank, operation: "send placement", .. } if *rank == expected);
+            match ranks[expected - 1] {
+                Does::Refuses => {
+                    assert_matches!(error.primary(), Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe);
+                }
+                Does::Fails => assert_matches!(
+                    error.primary(),
+                    Error::Transport(TransportError::Rejected(_))
+                ),
+                Does::Garbles => assert_matches!(error.primary(), Error::Shape(_)),
+                _ => panic!("unexpected rank failure: {error}"),
+            }
             for (rank, link) in &links {
-                assert_eq!(link.out.load(Ordering::Relaxed), 0, "{why}: rank {rank}");
-                assert_eq!(*link.stops(), 1, "{why}: rank {rank}");
+                assert_eq!(link.out.load(Ordering::Relaxed), 0, "{error}: rank {rank}");
+                assert_eq!(*link.stops(), 1, "{error}: rank {rank}");
             }
         }
         // One that never answers is waited for until the deadline, and no longer; the first reason stays.
         let links = BTreeMap::from([(1, To::new(Does::Fails)), (2, To::new(Does::Silent))]);
         let begun = Instant::now();
         let error = tell_by(&links, &placement, begun + Duration::from_millis(50));
-        let error = error.unwrap_err().to_string();
-        assert!(error.contains("rank 1: not ready"), "{error}");
+        let error = error.unwrap_err();
+        assert_matches!(&error, Error::Rank { rank: 1, .. });
+        assert_matches!(
+            error.primary(),
+            Error::Transport(TransportError::Rejected(_))
+        );
         assert!(begun.elapsed() < PROMPT);
         // None fails: none is stopped.
         let links = BTreeMap::from([(1, To::new(Does::Ready)), (2, To::new(Does::Ready))]);

@@ -11,7 +11,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct Cause(#[source] Box<dyn error::Error + Send + Sync>);
 
 impl Cause {
-    fn new(source: impl error::Error + Send + Sync + 'static) -> Self {
+    /// Keep the original typed error at an execution boundary.
+    pub fn new(source: impl error::Error + Send + Sync + 'static) -> Self {
         Self(Box::new(source))
     }
 }
@@ -23,6 +24,36 @@ pub struct Combined {
     #[source]
     first: Arc<Error>,
     fault: Arc<Error>,
+}
+
+/// Failure of one exchange or of the link required for subsequent work.
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    /// Only this request failed. The peer's diagnostic is opaque.
+    #[error("peer refused the request: {0}")]
+    Rejected(String),
+    /// The transport isolates any late reply.
+    #[error("deadline passed: {0}")]
+    Deadline(#[source] Cause),
+    /// The endpoint was deliberately stopped.
+    #[error("the link was stopped")]
+    Stopped,
+    /// A deadline ended the required channel or group.
+    #[error("link lost on deadline: {0}")]
+    DeadlineLost(#[source] Cause),
+    /// The peer or a required channel is permanently unavailable.
+    #[error("lost the link to a peer: {0}")]
+    Lost(#[source] Cause),
+}
+
+impl TransportError {
+    /// Whether this link can no longer carry another exchange.
+    pub const fn is_lost(&self) -> bool {
+        match self {
+            Self::Rejected(_) | Self::Deadline(_) => false,
+            Self::Stopped | Self::DeadlineLost(_) | Self::Lost(_) => true,
+        }
+    }
 }
 
 /// Errors raised by rheon crates.
@@ -61,9 +92,20 @@ pub enum Error {
     /// A backend failure, described by the backend.
     #[error("backend error: {0}")]
     Backend(String),
-    /// A required peer link has stopped for good.
-    #[error("lost the link to a peer: {0}")]
-    Lost(String),
+    /// A request, channel or collective failed.
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+    /// A failure involving a particular rank.
+    #[error("rank {rank}: {operation}: {source}")]
+    Rank {
+        /// The other end of the exchange.
+        rank: usize,
+        /// Which operation failed, for diagnostics.
+        operation: &'static str,
+        /// The original failure, including any permanent fault.
+        #[source]
+        source: Box<Error>,
+    },
     /// An I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -116,10 +158,16 @@ impl Error {
         Self::Integrity(Cause::new(source))
     }
 
+    /// Permanent loss of a required link.
+    pub fn link_lost(source: impl error::Error + Send + Sync + 'static) -> Self {
+        TransportError::Lost(Cause::new(source)).into()
+    }
+
     /// The operation error, irrespective of upstream and aggregation wrappers.
     pub fn primary(&self) -> &Self {
         match self {
             Self::Upstream(error) => error.primary(),
+            Self::Rank { source, .. } => source.primary(),
             Self::Combined(errors) => errors.first.primary(),
             _ => self,
         }
@@ -140,14 +188,14 @@ impl Error {
             | Self::Backend(_)
             | Self::Io(_)
             | Self::Operation(_) => None,
-            Self::Lost(_)
-            | Self::WorkerLost
-            | Self::DeviceLost(_)
-            | Self::UnpinPanic
-            | Self::Integrity(_) => Some(self),
+            Self::Transport(error) => error.is_lost().then_some(self),
+            Self::Rank { source, .. } => source.fault(),
+            Self::WorkerLost | Self::DeviceLost(_) | Self::UnpinPanic | Self::Integrity(_) => {
+                Some(self)
+            }
             Self::Upstream(error) => error.fault(),
-            Self::Combined(errors) => Some(&errors.fault),
-            Self::Faulted(error) => Some(error),
+            Self::Combined(errors) => errors.fault.fault(),
+            Self::Faulted(error) => Some(error.fault().unwrap_or(error)),
         }
     }
 
@@ -177,7 +225,8 @@ impl Error {
 
     /// Whether a required link was lost, including upstream.
     pub fn is_lost(&self) -> bool {
-        matches!(self.primary(), Self::Lost(_)) || matches!(self.fault(), Some(Self::Lost(_)))
+        matches!(self.primary(), Self::Transport(error) if error.is_lost())
+            || matches!(self.fault(), Some(Self::Transport(error)) if error.is_lost())
     }
 }
 
@@ -225,7 +274,7 @@ mod tests {
     fn primary_link_loss_survives_an_earlier_observed_worker_fault() {
         let mut failures = Failures::default();
         failures.record(1, Arc::new(Error::WorkerLost));
-        failures.record(0, Arc::new(Error::Lost("gone".into())));
+        failures.record(0, Arc::new(Error::link_lost(io::Error::other("gone"))));
         let result = Error::Upstream(failures.into_error().unwrap());
         assert!(result.is_lost());
         std::assert_matches!(result.fault(), Some(Error::WorkerLost));
@@ -233,8 +282,10 @@ mod tests {
 
     #[test]
     fn a_lost_peer_is_seen_through_the_failures_it_caused() {
-        let lost = Arc::new(Error::Lost("gone".into()));
+        let lost = Arc::new(Error::link_lost(io::Error::other("gone")));
         assert!(Error::Upstream(Arc::new(Error::Upstream(lost))).is_lost());
-        assert!(!Error::Upstream(Arc::new(Error::Backend("gone".into()))).is_lost());
+        assert!(
+            !Error::Upstream(Arc::new(TransportError::Rejected("gone".into()).into())).is_lost()
+        );
     }
 }

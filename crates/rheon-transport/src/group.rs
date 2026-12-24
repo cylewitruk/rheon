@@ -4,10 +4,20 @@ use std::time::Instant;
 
 use rheon_core::{DType, Error, Result};
 
+/// A sum requested an unsupported element type.
+#[derive(Debug, thiserror::Error)]
+#[error("rank {rank} wants a sum as {dtype:?}")]
+pub struct SumType {
+    /// The rank requesting the sum.
+    pub rank: usize,
+    /// Requested output type.
+    pub dtype: DType,
+}
+
 /// A rank's end of a group: ranks that gather each other's bytes, and make sums of that. How they are connected, as a ring or a
 /// mesh, is the transport's.
 ///
-/// A group fails as one. Every error ends it, on every rank, and is [`Error::Lost`] with the reason: a rank that fails or runs out of
+/// A group fails as one. Every error ends it, on every rank, and reports permanent link loss with the reason: a rank that fails or runs out of
 /// time fails every ticket not yet waited for, and one that leaves, by dropping its end, fails those that still lack a rank's part.
 /// So a rank may leave once it has waited for its own tickets. Nothing is submitted to a group that has ended.
 pub trait Group: Send + Sync {
@@ -54,9 +64,12 @@ pub trait Group: Send + Sync {
         until: Instant,
     ) -> Result<()> {
         if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            let why = format!("rank {} wants a sum as {dtype:?}", self.rank());
-            self.fail(&why);
-            return Err(Error::Lost(why));
+            let error = SumType {
+                rank: self.rank(),
+                dtype,
+            };
+            self.fail(&error.to_string());
+            return Err(Error::link_lost(error));
         }
         let mut parts = vec![0; self.ranks() * size_of_val(into)];
         self.wait(ticket, &mut parts, until)?;

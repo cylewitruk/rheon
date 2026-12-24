@@ -2260,6 +2260,7 @@ name = "rheon-transport"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -2274,6 +2275,7 @@ dependencies = [
  "rheon-transport",
  "rheon-transport-jaccl",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]

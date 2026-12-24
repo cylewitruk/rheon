@@ -11,6 +11,7 @@ repository.workspace = true
 jaccl-rs.workspace = true
 rheon.workspace = true
 rheon-core.workspace = true
+thiserror.workspace = true
 rheon-transport.workspace = true
 serde_json.workspace = true
 

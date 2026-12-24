@@ -48,7 +48,7 @@ pub use blocks::{BlockEncoding, Minifloat, ScaleRule};
 pub use drive::{Draft, Drive, Scoring};
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId, token_ids};
-pub use error::{Error, Result};
+pub use error::{Error, Result, TransportError};
 pub use experts::{
     ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Need, Observing, Priority, Released,
     RequestScope, Slot, SlotStatus, observed_by,

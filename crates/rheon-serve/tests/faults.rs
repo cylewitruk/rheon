@@ -161,7 +161,7 @@ async fn private_causes_never_reach_a_json_or_streaming_response() {
             (streamed(&body), 4),
         ] {
             let server = router(config(), Made::new(), move || {
-                let failure = Error::Lost("private-sentinel".into());
+                let failure = Error::link_lost(io::Error::other("private-sentinel"));
                 let (signal, done) = Signal::new();
                 signal.complete(Err(Error::Upstream(Arc::new(failure))));
                 Ok(Scripted::new(script("</think>abcdef<end>"))

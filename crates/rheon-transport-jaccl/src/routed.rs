@@ -18,10 +18,36 @@ use jaccl_rs::{
     RoutedChannels, RoutedLink, SetupContext,
     wire::{MAX_POSTED_FRAMES, MAX_RECV_WR},
 };
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Result, TransportError, error::Cause};
 use rheon_transport::once_free;
 
-use crate::{Copies, Holds, Link, failed, options};
+use crate::{Copies, Holds, Link, lost, options};
+
+/// Routed channel set failures.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutedError {
+    /// A link was held through the close deadline.
+    #[error("a routed link still held when its set was to close")]
+    Held,
+    /// There is no channel for this peer.
+    #[error("no channel to rank {0}")]
+    Missing(usize),
+    /// The set has already closed.
+    #[error("a set that was closed")]
+    Closed,
+    /// The relay failed to close normally.
+    #[error("a relay's close panicked")]
+    RelayPanic,
+    /// An unexpected message arrived during measurement.
+    #[error("measuring: a message tagged {0}")]
+    UnexpectedTag(u64),
+    /// An earlier connection attempt failed.
+    #[error("the routed set failed to connect")]
+    ConnectionFailed,
+    /// Connection did not yield a routed set.
+    #[error("no routed set")]
+    NoSet,
+}
 
 /// How many slots of `frames` frames a routed link's end keeps posted: as many as the provider's posted frames hold, up to its most.
 fn slots(frames: usize) -> usize {
@@ -74,7 +100,7 @@ impl Routed {
     /// As JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`, `JACCL_COORDINATOR`), with the peers and generation of
     /// `RHEON_ROUTED_PEERS` (ranks, by commas; none if unset, as a rank that only forwards has) and `RHEON_ROUTED_GENERATION`.
     pub fn from_env() -> Result<Self> {
-        let config = Config::from_env().map_err(failed)?;
+        let config = Config::from_env().map_err(Error::backend)?;
         let var = |name: &str| {
             env::var(name).map_err(|_| Error::InvalidConfig(format!("{name} isn't set")))
         };
@@ -139,7 +165,7 @@ impl Routed {
     /// Connects over Thunderbolt RDMA, with every other rank of the graph.
     pub fn connect(self) -> Result<Set<RdmaLink>> {
         let [receives, staging] = self.mapped;
-        let backend = RdmaBackend::new().map_err(failed)?;
+        let backend = RdmaBackend::new().map_err(Error::backend)?;
         let mut backend = backend
             .with_mapped_buffers(receives)
             .with_mapped_staging(staging);
@@ -170,7 +196,8 @@ impl Routed {
                 builder.connect_routed_with_init(backend, &cx, move || pin(cpu, &read))
             }
         };
-        let set = set.map_err(|error| Error::Lost(format!("rank {rank}'s routed set: {error}")))?;
+        // Set construction has no single remote peer to blame.
+        let set = set.map_err(lost)?;
         let shared = Arc::new(Shared {
             set,
             domain,
@@ -244,13 +271,10 @@ impl<P: JacclLink> Shared<P> {
             return Ok(());
         }
         match once_free(self, until) {
-            Ok(Self { set, .. }) => set
-                .close(until)
-                .map_err(|error| Error::Lost(error.to_string())),
+            Ok(Self { set, .. }) => set.close(until).map_err(lost),
             Err(held) => {
-                let why = "a routed link still held when its set was to close";
-                held.domain.abort(why);
-                Err(Error::Lost(why.into()))
+                held.domain.abort(&RoutedError::Held.to_string());
+                Err(TransportError::DeadlineLost(Cause::new(RoutedError::Held)).into())
             }
         }
     }
@@ -299,7 +323,7 @@ impl<P: JacclLink + 'static> Set<P> {
     pub fn link(&self, peer: usize) -> Result<PeerLink<P>> {
         let shared = self.shared();
         // A set that has failed gives no more links.
-        (shared.domain.check()).map_err(|error| Error::Lost(error.to_string()))?;
+        (shared.domain.check()).map_err(lost)?;
         if !self.peers.contains(&peer) {
             return Err(Error::InvalidConfig(format!(
                 "rank {peer} isn't a peer of rank {}",
@@ -319,7 +343,7 @@ impl<P: JacclLink + 'static> Set<P> {
         shared
             .set
             .channel(peer as u64)
-            .ok_or_else(|| failed(format!("no channel to rank {peer}")))?;
+            .ok_or_else(|| Error::contract(RoutedError::Missing(peer)))?;
         shared.open.fetch_add(1, Ordering::AcqRel);
         let measured = (self.measured.iter())
             .flat_map(|measured| &measured.peers)
@@ -358,21 +382,19 @@ impl<P: JacclLink + 'static> Set<P> {
     where
         P: Send,
     {
-        let shared = (self.shared.take()).ok_or_else(|| failed("a set that was closed"))?;
+        let shared = (self.shared.take()).ok_or_else(|| Error::contract(RoutedError::Closed))?;
         let domain = shared.domain.clone();
         let closing = thread::Builder::new()
             .name("rheon-relay-close".into())
             .spawn(move || shared.release(None))
-            .map_err(failed)?;
+            .map_err(Error::backend)?;
         loop {
             if closing.is_finished() {
                 return closing
                     .join()
-                    .map_err(|_| failed("a relay's close panicked"))?;
+                    .map_err(|_| Error::link_lost(RoutedError::RelayPanic))?;
             }
-            domain
-                .check()
-                .map_err(|error| Error::Lost(error.to_string()))?;
+            domain.check().map_err(lost)?;
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -386,7 +408,7 @@ impl<P: JacclLink + 'static> Set<P> {
         let mut peers = Vec::with_capacity(pairs.len());
         for peer in pairs {
             let channel = (self.shared().set.channel(peer as u64))
-                .ok_or_else(|| failed(format!("no channel to rank {peer}")))?;
+                .ok_or_else(|| Error::contract(RoutedError::Missing(peer)))?;
             let started = began.elapsed();
             let times = if self.rank < peer {
                 let times = measuring.ask(channel, until)?;
@@ -513,12 +535,6 @@ impl Default for Measuring {
     }
 }
 
-/// A fault while measuring, as the set's.
-#[expect(clippy::needless_pass_by_value, reason = "as `map_err` gives it")]
-fn measuring(error: jaccl_rs::Error) -> Error {
-    Error::Lost(format!("measuring a routed link: {error}"))
-}
-
 impl Measuring {
     /// Asks `channel`'s peer for round trips, then streams to it until it acknowledges.
     fn ask(self, channel: &Channel<RoutedLink>, until: Instant) -> Result<PeerTimes> {
@@ -528,8 +544,8 @@ impl Measuring {
         let mut rounds = Vec::with_capacity(self.rounds);
         for round in 0..self.warmups + self.rounds {
             let sent = Instant::now();
-            let ticket = channel.submit(PROBE, &small, until).map_err(measuring)?;
-            channel.wait(ticket, &mut back, until).map_err(measuring)?;
+            let ticket = channel.submit(PROBE, &small, until).map_err(lost)?;
+            channel.wait(ticket, &mut back, until).map_err(lost)?;
             if round >= self.warmups {
                 rounds.push(sent.elapsed());
             }
@@ -544,14 +560,11 @@ impl Measuring {
         let message = vec![0xa5; self.size.max(1)];
         let sent = Instant::now();
         for _ in 0..self.messages {
-            channel.send(BULK, &message, until).map_err(measuring)?;
+            channel.send(BULK, &message, until).map_err(lost)?;
         }
-        let came = channel.serve(&mut [0], until).map_err(measuring)?;
+        let came = channel.serve(&mut [0], until).map_err(lost)?;
         if (came.tag, came.request) != (ACK, None) {
-            return Err(Error::Lost(format!(
-                "measuring: a message tagged {} for the acknowledgement",
-                came.tag
-            )));
+            return Err(Error::link_lost(RoutedError::UnexpectedTag(came.tag)));
         }
         let took = sent.elapsed();
         #[expect(clippy::cast_precision_loss, reason = "bytes far below 2^52")]
@@ -571,20 +584,18 @@ impl Measuring {
         let mut bytes = vec![0; self.size.max(self.small).max(1)];
         let (mut rounds, mut streamed) = (0, 0);
         while rounds < self.warmups + self.rounds || streamed < self.messages {
-            let came = channel.serve(&mut bytes, until).map_err(measuring)?;
+            let came = channel.serve(&mut bytes, until).map_err(lost)?;
             match (came.tag, came.request) {
                 (BULK, None) => streamed += 1,
                 (PROBE, Some(request)) => {
                     rounds += 1;
                     let reply = &bytes[..came.len];
-                    channel
-                        .reply(request, PROBE, reply, until)
-                        .map_err(measuring)?;
+                    channel.reply(request, PROBE, reply, until).map_err(lost)?;
                 }
-                (tag, _) => return Err(Error::Lost(format!("measuring: a message tagged {tag}"))),
+                (tag, _) => return Err(Error::link_lost(RoutedError::UnexpectedTag(tag))),
             }
         }
-        channel.send(ACK, &[0], until).map_err(measuring)
+        channel.send(ACK, &[0], until).map_err(lost)
     }
 }
 
@@ -923,9 +934,14 @@ mod tests {
                     let got = link.wait(ticket, &mut [0; 3], soon());
                     match (peer, round) {
                         (2, 0) => {
-                            assert_matches!(got, Err(Error::Backend(why)) if why == "not this one");
+                            assert_matches!(got, Err(Error::Transport(TransportError::Rejected(why))) if why == "not this one");
                         }
-                        (3, 0) => assert_matches!(got, Err(Error::Backend(_))),
+                        (3, 0) => {
+                            assert_matches!(
+                                got,
+                                Err(Error::Transport(TransportError::Rejected(_)))
+                            );
+                        }
                         _ => assert_eq!(got.unwrap(), 3, "rank {peer}, round {round}"),
                     }
                 }
@@ -1077,7 +1093,10 @@ mod tests {
             let waited = link
                 .submit(1, &[1; 64], 64, soon())
                 .and_then(|ticket| link.wait(ticket, &mut [0; 64], until));
-            assert_matches!(&waited, Err(error) if error.is_lost());
+            assert_matches!(
+                &waited,
+                Err(Error::Transport(TransportError::DeadlineLost(_)))
+            );
             let waited = began.elapsed();
             assert!(
                 waited >= Duration::from_secs(2) && waited < Duration::from_secs(10),
@@ -1105,7 +1124,7 @@ mod tests {
             Routed::new(config, 1, peers).setup(Duration::from_secs(20))
         });
         for (rank, set) in made.unwrap().into_iter().enumerate() {
-            assert_matches!(set.map(drop), Err(Error::Lost(_)), "rank {rank}");
+            assert_matches!(set.map(drop), Err(error) if error.is_lost(), "rank {rank}");
         }
     }
 
@@ -1125,7 +1144,7 @@ mod tests {
         });
         let made = made.unwrap();
         for (rank, set) in made.into_iter().enumerate() {
-            assert_matches!(set.map(drop), Err(Error::Lost(_)), "rank {rank}");
+            assert_matches!(set.map(drop), Err(error) if error.is_lost(), "rank {rank}");
         }
         assert!(
             began.elapsed() < Duration::from_secs(12),
@@ -1284,7 +1303,7 @@ mod tests {
             }
         });
         let mut made = made.unwrap().into_iter();
-        assert_matches!(made.next().unwrap().map(drop), Err(Error::Lost(_)));
+        assert_matches!(made.next().unwrap().map(drop), Err(error) if error.is_lost());
         // The other's set ends with it: it gives no link once it has, or its link ends.
         let other = made.next().unwrap().unwrap();
         let next = (other.link(0)).and_then(|link| link.next(soon()).map(|next| next.is_some()));

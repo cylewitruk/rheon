@@ -1184,7 +1184,7 @@ fn over_links<B: Prepare, L: MakeRequesting<B>, R>(
     let mut linked = BTreeMap::new();
     let all = (1..).zip(links).try_for_each(|(rank, link)| {
         let link = link.requesting(&made.0, settings);
-        let link = link.map_err(|error| parallel::of_rank(rank, error))?;
+        let link = link.map_err(|error| parallel::of_rank(usize::from(rank), "connect", error))?;
         linked.insert(rank, Arc::new(link));
         Ok(())
     });
@@ -1266,8 +1266,11 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
         };
         let mut others = BTreeMap::new();
         for (&rank, link) in links {
-            let has = parallel::agree(link, &agreed).and_then(|()| parallel::has(link));
-            others.insert(rank, has.map_err(|error| parallel::of_rank(rank, error))?);
+            parallel::agree(link, &agreed)
+                .map_err(|error| parallel::of_rank(usize::from(rank), "agree on model", error))?;
+            let has = parallel::has(link)
+                .map_err(|error| parallel::of_rank(usize::from(rank), "list experts", error))?;
+            others.insert(rank, has);
         }
         // Ranks that trust each other may describe an expert otherwise: the first that has it describes it, held to this rank's format.
         if validation == Validation::Strict {
