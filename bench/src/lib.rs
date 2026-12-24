@@ -12,6 +12,7 @@
 mod check;
 pub mod copies;
 mod engine;
+mod error;
 mod files;
 #[cfg(target_os = "macos")]
 mod flags;
@@ -31,6 +32,7 @@ use serde::Deserialize;
 
 pub use check::check;
 pub use engine::{BenchProducts, RheonExperts, Timed};
+pub use error::{CaseError, Error, Result, RunError, TableError};
 pub use files::{Stacked, Trace};
 #[cfg(target_os = "macos")]
 pub use flags::{Flags, end_awake};

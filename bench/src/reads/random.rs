@@ -3,10 +3,15 @@
 use std::{collections::BTreeMap, time::Instant};
 
 use rheon_bench::stats::Draws;
-use rheon_core::{Backend, Completion as _, ExpertKey, ExpertStore, Priority, Result};
+use rheon_core::{Backend, Completion as _, Error, ExpertKey, ExpertStore, Priority, Result};
 use serde::Serialize;
 
 use super::analysis::percentiles;
+
+/// No layer can supply a random request of this many experts.
+#[derive(Debug, thiserror::Error)]
+#[error("no layer holds {0} experts")]
+pub struct Insufficient(pub usize);
 
 /// How random requests went.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -45,9 +50,7 @@ pub fn random<B: Backend, S: ExpertStore<B>>(
         .map(|(&layer, experts)| (layer, experts))
         .collect();
     if layers.is_empty() {
-        return Err(rheon_core::Error::InvalidConfig(format!(
-            "no layer holds {per_token} experts"
-        )));
+        return Err(Error::request(Insufficient(per_token)));
     }
     let (mut waits, mut found) = (Vec::with_capacity(count), 0);
     let start = Instant::now();

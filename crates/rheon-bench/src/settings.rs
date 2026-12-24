@@ -6,7 +6,7 @@ use rheon_settings::{Layers, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{Error, Result, protocol::Samples};
+use crate::{ConfigError, Result, protocol::Samples};
 
 /// Everything that a run needs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -136,11 +136,11 @@ impl Settings {
     fn validate(&self) -> Result<()> {
         let mut named = self.compare.iter().flatten();
         if let Some(name) = named.find(|name| !self.engines.contains_key(*name)) {
-            return Err(Error::new(format!("no engine is called {name:?}")));
+            return Err(ConfigError::Engine(name.clone()).into());
         }
         let worth = self.run.worth;
         if !(0.0..1.0).contains(&worth) {
-            return Err(Error::new(format!("{worth} isn't a share of the time")));
+            return Err(ConfigError::Worth(worth).into());
         }
         Ok(())
     }
@@ -167,23 +167,29 @@ impl Settings {
         for case in &all {
             let samples = case.samples;
             let total = samples.warm_up.checked_add(samples.timed);
-            let total = total.filter(|_| samples.timed > 0).ok_or_else(|| {
-                Error::new(format!("case {:?} can't have {samples:?}", case.name))
-            })?;
+            let total =
+                total
+                    .filter(|_| samples.timed > 0)
+                    .ok_or_else(|| ConfigError::Samples {
+                        case: case.name.clone(),
+                        samples,
+                    })?;
             let mut ids = self.keep(case);
             ids.sort_unstable();
             let twice = ids.windows(2).any(|w| w[0] == w[1]);
             if twice || ids.last().is_some_and(|id| *id >= total) {
-                return Err(Error::new(format!(
-                    "case {:?} can't keep samples {ids:?} of {total}",
-                    case.name
-                )));
+                return Err(ConfigError::Keep {
+                    case: case.name.clone(),
+                    ids,
+                    total,
+                }
+                .into());
             }
         }
         let mut names: Vec<_> = all.iter().map(|c| &c.name).collect();
         names.sort();
         match names.windows(2).find(|w| w[0] == w[1]) {
-            Some(twice) => Err(Error::new(format!("two cases are called {:?}", twice[0]))),
+            Some(twice) => Err(ConfigError::Duplicate(twice[0].clone()).into()),
             None => Ok(all),
         }
     }
@@ -214,17 +220,27 @@ fn changed(case: &CaseSettings, path: &str, value: &Value) -> Result<CaseSetting
         at = at
             .as_object_mut()
             .and_then(|table: &mut Map<_, _>| table.get_mut(step))
-            .ok_or_else(|| Error::new(format!("case {:?} has no {path}", case.name)))?;
+            .ok_or_else(|| ConfigError::Missing {
+                case: case.name.clone(),
+                path: path.into(),
+            })?;
     }
     *at = value.clone();
-    let mut changed: CaseSettings = serde_json::from_value(document)
-        .map_err(|e| Error::from(e).during(format!("{path} = {value}")))?;
+    let mut changed: CaseSettings =
+        serde_json::from_value(document).map_err(|source| ConfigError::Override {
+            path: path.into(),
+            value: Box::new(value.clone()),
+            source,
+        })?;
     changed.name = format!("{} {path}={value}", case.name);
     Ok(changed)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::Error;
+    use rheon_settings::Error as SettingsError;
+    use std::assert_matches;
     use std::fs;
 
     use super::*;
@@ -288,8 +304,7 @@ mod tests {
     #[test]
     fn a_wrong_setting_is_named_and_an_unread_one_listed() {
         let wrong = DOCUMENT.replace("timed = 5", "timed = 5.7");
-        let error = read(&wrong, &[]).unwrap_err().to_string();
-        assert!(error.contains("case[0].samples.timed"), "{error}");
+        assert_matches!(read(&wrong, &[]), Err(Error::Settings(SettingsError::Setting { path, .. })) if path == "case[0].samples.timed");
         let more = DOCUMENT.replace("compare =", "colour = 1\ncompare =");
         assert_eq!(read(&more, &[]).unwrap().1, ["colour"]);
         assert_eq!(read(DOCUMENT, &["run.bloks=3"]).unwrap().1, ["run.bloks"]);

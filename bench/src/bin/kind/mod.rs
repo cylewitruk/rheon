@@ -6,8 +6,9 @@ use std::{
     process::ExitCode,
 };
 
+use bench_experts::{CaseError, Error, Result};
 use clap::Parser;
-use rheon_bench::{Error, Result, protocol};
+use rheon_bench::{Error as BenchError, protocol};
 use serde::de::DeserializeOwned;
 use serde_json::{from_slice, from_value};
 
@@ -42,8 +43,20 @@ pub fn generated<C: DeserializeOwned>(case: &protocol::Case) -> Result<(C, usize
         .and_then(|s| usize::try_from(s).ok());
     Ok((
         said,
-        samples.ok_or_else(|| Error::new("no number of samples"))?,
+        samples.ok_or_else(|| Error::Case(CaseError::Samples))?,
     ))
+}
+
+/// Read one of the protocol files with path and source intact.
+fn document<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).map_err(|source| BenchError::File {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok(from_slice(&bytes).map_err(|source| BenchError::Document {
+        path: path.to_owned(),
+        source,
+    })?)
 }
 
 /// Dispatch the two operations, leaving standard output to the protocol.
@@ -53,14 +66,14 @@ pub fn run(
 ) -> ExitCode {
     let execute = || -> Result<()> {
         match Command::parse() {
-            Command::Generate { case, folder } => generate(&from_slice(&fs::read(case)?)?, &folder),
+            Command::Generate { case, folder } => generate(&document(&case)?, &folder),
             Command::Check {
                 limit,
                 case,
                 outputs,
             } => {
-                let case = from_slice(&fs::read(case)?)?;
-                let list: Vec<protocol::Output> = from_slice(&fs::read(outputs)?)?;
+                let case = document(&case)?;
+                let list: Vec<protocol::Output> = document(&outputs)?;
                 let verdict = check(case, limit, &list)?;
                 println!("{}", serde_json::to_string(&verdict)?);
                 Ok(())

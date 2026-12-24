@@ -2,12 +2,12 @@
 
 use std::{fmt::Write as _, fs, path::Path};
 
-use crate::Failure;
+use crate::{Failure, InputError};
 
 /// The ids in `path`.
 pub fn read(path: &Path) -> Result<Vec<u32>, Failure> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    parse(&text).map_err(|error| format!("{}: {error}", path.display()).into())
+    let text = fs::read_to_string(path).map_err(|error| Failure::at(path, error))?;
+    parse(&text).map_err(|error| Failure::at(path, error))
 }
 
 /// The ids in `text`.
@@ -18,7 +18,7 @@ pub fn parse(text: &str) -> Result<Vec<u32>, Failure> {
     (text.split_whitespace())
         .map(|id| {
             id.parse()
-                .map_err(|error| format!("an id {id:?}: {error}").into())
+                .map_err(|error| InputError::Id(id.to_owned(), error).into())
         })
         .collect()
 }
@@ -33,7 +33,7 @@ pub fn written(ids: &[u32]) -> String {
 
 /// Writes `ids` to `path`.
 pub fn write(path: &Path, ids: &[u32]) -> Result<(), Failure> {
-    fs::write(path, written(ids)).map_err(|error| format!("{}: {error}", path.display()).into())
+    fs::write(path, written(ids)).map_err(|error| Failure::at(path, error))
 }
 
 #[cfg(test)]

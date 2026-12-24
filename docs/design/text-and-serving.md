@@ -266,6 +266,11 @@ It listens on this host unless told otherwise, over plain HTTP, and checks no to
 `rheon --help` lists commands and `rheon <command> --help` lists their options. The command line is parsed before opening
 files or selecting a device. Each `--set` applies in order after the settings file. A relay takes only these settings options.
 
+Clap handles help and usage errors. Command execution returns `rheon_cli::Failure`, retaining file paths and causes from
+configuration, loading, execution and serving. The program renders the diagnostic once on standard error and exits with
+status 1. Invalid arguments exit with status 2. Engine startup errors stay available to the command while HTTP clients
+receive a fixed response.
+
 `rheon run` takes one of three paths, by its input:
 
 | Path | Input | Needs | Standard output |

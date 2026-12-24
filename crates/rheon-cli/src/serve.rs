@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
 };
 
@@ -15,14 +15,16 @@ use rheon::{
     Error,
     builder::{Ready, text::ends_agree},
     chat::Format,
+    error::Cause,
     sample::{Chooser, Health, Limit, Pick, Read, Reading, TokenEngine},
 };
 use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
 
 use crate::{
-    Failure, Head, Io, Mapped,
+    Failure, Head, Io, Mapped, OutputError, ServeError,
     args::Serve,
+    error::Aborted,
     run::{context_of, open_outputs},
 };
 
@@ -32,7 +34,7 @@ impl Serve {
         let id = match &self.id {
             Some(id) => id.clone(),
             None => (text.file_name())
-                .ok_or("--id, as the text folder has no name")?
+                .ok_or(ServeError::Id)?
                 .to_string_lossy()
                 .into_owned(),
         };
@@ -81,14 +83,17 @@ fn trace_file(
 
 /// The key in `file`: 64 hexadecimal digits.
 fn sealing_key(file: &Path) -> Result<SealingKey, Failure> {
-    let text = fs::read_to_string(file)?;
+    let text = fs::read_to_string(file).map_err(|error| Failure::at(file, error))?;
     let digits = text.trim();
     if digits.len() != 64 {
-        return Err(format!("{}: 64 hexadecimal digits", file.display()).into());
+        return Err(Failure::at(file, ServeError::Key));
     }
     let mut key = [0; 32];
     for (byte, pair) in key.iter_mut().zip(digits.as_bytes().chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
+        let pair =
+            std::str::from_utf8(pair).map_err(|e| Failure::at(file, ServeError::Encoding(e)))?;
+        *byte =
+            u8::from_str_radix(pair, 16).map_err(|e| Failure::at(file, ServeError::Digit(e)))?;
     }
     Ok(SealingKey(key))
 }
@@ -104,7 +109,7 @@ pub fn made<R: Ready>(
     let agreed = ends_agree(ready.engine().ends(), ends, text);
     if let Err(error) = agreed {
         // Finished as failed, so that other ranks are let go at once; this failure is what it returns.
-        drop(ready.finish(Err::<(), _>(Error::InvalidConfig(error.to_string()))));
+        drop(ready.finish(Err::<(), _>(Error::request(Aborted))));
         return Err(error.into());
     }
     Ok((ready, tensors))
@@ -141,7 +146,8 @@ where
     let read: Vec<&Path> = (read.map(PathBuf::as_path)).chain([text]).collect();
     let opened = open_outputs(&[], &read, &head.files.kept())?;
     let traces = (args.traces.as_deref()).map(|path| {
-        trace_file(path).map_err(|error| format!("--traces {}: {error}", path.display()).into())
+        trace_file(path)
+            .map_err(|error| OutputError::Open("--traces", path.to_owned(), error).into())
     });
     let writer = match traces
         .transpose()
@@ -176,9 +182,9 @@ where
                 _tensors: tensors,
             }),
             Err(error) => {
-                let error = error.to_string();
-                let _ = finished.send(Err(error.clone().into()));
-                Err(error)
+                let error = Arc::new(error);
+                let _ = finished.send(Err(ServeError::Startup(Arc::clone(&error)).into()));
+                Err(Cause::new(error))
             }
         },
         Served::release_peers,
@@ -201,12 +207,12 @@ where
             .await?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
-        let link = outcome.map_err(|_| "the engine stopped before it was made")??;
+        let link = outcome.map_err(ServeError::Stopped)??;
         Ok::<_, Failure>(link)
     });
     // Every trace line sent is written before the program ends: the writer ends once the engine thread has let go of its sender.
     if let Some(writer) = writer {
-        writer.join().map_err(|_| "the trace writer panicked")??;
+        writer.join().map_err(|_| ServeError::Writer)??;
     }
     // What its links counted once they ended, such as the CPUs a routed set's router ran on.
     let link = served?;
@@ -270,22 +276,17 @@ impl<R: Ready> TokenEngine for Served<R> {
     }
 }
 
-/// The serving thread is unwinding, independently of any queue worker.
-#[derive(Debug, thiserror::Error)]
-#[error("the engine panicked")]
-struct EnginePanicked;
-
 impl<R: Ready> Drop for Served<R> {
     fn drop(&mut self) {
         if let Some(ready) = self.ready.take() {
             let ran = match self.health.fault() {
                 Some(cause) => Err(Error::Upstream(cause.clone())),
-                None if thread::panicking() => Err(Error::backend(EnginePanicked)),
+                None if thread::panicking() => Err(Error::backend(ServeError::Panicked)),
                 None => Ok(()),
             };
             let finished = ready.finish(ran);
             let outcome = if thread::panicking() && self.health.fault().is_none() {
-                Err(EnginePanicked.into())
+                Err(ServeError::Panicked.into())
             } else {
                 finished.map(|((), link)| link).map_err(Into::into)
             };

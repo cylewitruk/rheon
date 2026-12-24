@@ -41,6 +41,7 @@ use axum::{
 };
 use futures_util::{StreamExt as _, stream};
 use rheon_chat::{Format, Prepared, Request, prepare, prepare_raw};
+use rheon_core::error::Cause;
 use rheon_sample::{Mode, TokenEngine};
 use serde_json::{Value, json};
 use tokio::{
@@ -154,7 +155,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     E: TokenEngine + 'static,
-    M: FnOnce() -> Result<E, String> + Send + 'static,
+    M: FnOnce() -> Result<E, Cause> + Send + 'static,
 {
     router_with_inspection(config, format, make, |_| {}).0
 }
@@ -176,7 +177,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     E: TokenEngine + 'static,
-    M: FnOnce() -> Result<E, String> + Send + 'static,
+    M: FnOnce() -> Result<E, Cause> + Send + 'static,
 {
     let format = Arc::new(format);
     let (queue, inbox) = engine::queue(config.queue);

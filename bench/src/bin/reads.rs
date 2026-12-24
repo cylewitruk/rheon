@@ -127,6 +127,20 @@ mod macos {
     use rheon_bench::stats::Draws;
     use serde_json::{Value, json};
 
+    /// The replay could not complete.
+    #[derive(Debug, thiserror::Error)]
+    enum ReplayError {
+        /// Missing input recording.
+        #[error("--recording, or --random")]
+        Recording,
+        /// The checker thread unwound.
+        #[error("the checker panicked")]
+        Check,
+        /// Pending loads prevent reporting a measurement.
+        #[error("loads were still under way after the replay, so its numbers are not counted")]
+        Unsettled,
+    }
+
     /// The store, as the engine makes it.
     type Kept = Store<Backend, glm5::Experts<Affine>, Checkpoint<Mmap>>;
     /// The experts of the model, in that store.
@@ -175,7 +189,7 @@ mod macos {
 
     /// Ends keeping the GPU `awake`, once what is timed has run: a launch that failed is said in `report`, and fails the run, whose
     /// times then aren't what was asked for.
-    fn awake_ended(awake: Option<Awake>, report: &mut Value) -> rheon_bench::Result<()> {
+    fn awake_ended(awake: Option<Awake>, report: &mut Value) -> bench_experts::Result<()> {
         let ended = end_awake(awake);
         if let Err(why) = &ended {
             report["awake_failed"] = json!(why.to_string());
@@ -188,7 +202,7 @@ mod macos {
         if let Some(random) = args.random {
             return asked_at_random(stored, (random, args.warm, args.timed), awake);
         }
-        let recorded = args.recording.as_ref().ok_or("--recording, or --random")?;
+        let recorded = args.recording.as_ref().ok_or(ReplayError::Recording)?;
         let live: Vec<Line> = recording::read(BufReader::new(File::open(recorded)?))?;
         let mut report = json!({
             "live": reads::stats(&live), "live_tokens": reads::tokens(&live), "check": args.check, "react": args.react,
@@ -218,13 +232,13 @@ mod macos {
                 (replayed, settled, checking.join())
             });
             let awake = awake_ended(awake, &mut report);
-            let checked = checked.map_err(|_| "the checker panicked")?;
+            let checked = checked.map_err(|_| ReplayError::Check)?;
             let verdict = reads::verdict(&checked?, &recording.lines());
             report["divergence"] = json!(replayed.divergence);
             report["settled"] = json!(settled);
             report["checked"] = match &verdict {
                 Ok(count) => json!({"loads": count}),
-                Err(why) => json!({"failed": why}),
+                Err(why) => json!({"failed": why.to_string()}),
             };
             println!("{report}");
             awake?;
@@ -258,9 +272,7 @@ mod macos {
         if !settled || awake.is_err() {
             println!("{report}");
             awake?;
-            return Err(
-                "loads were still under way after the replay; its numbers aren't counted".into(),
-            );
+            return Err(ReplayError::Unsettled.into());
         }
         if let Some(save) = &args.save {
             recording.write(BufWriter::new(File::create(save)?))?;

@@ -10,7 +10,7 @@ use rheon::{
 };
 use serde_json::{Map, Value};
 
-use crate::Failure;
+use crate::{Failure, InputError};
 
 /// The request of a conversation file, and the messages of its later turns.
 pub fn read(file: &Value) -> Result<(Request, Vec<Vec<Message>>), Failure> {
@@ -66,10 +66,10 @@ pub fn read(file: &Value) -> Result<(Request, Vec<Vec<Message>>), Failure> {
                 let required = choice.bool("required")?.unwrap_or(false);
                 ToolChoice::Allowed { names, required }
             } else {
-                return Err(format!("a tool_choice {other}").into());
+                return Err(InputError::Tool(Box::new(other.clone())).into());
             }
         }
-        Some(other) => return Err(format!("a tool_choice {other}").into()),
+        Some(other) => return Err(InputError::Tool(Box::new(other.clone())).into()),
     };
     let stop = match file.get("stop") {
         None => Vec::new(),
@@ -88,7 +88,7 @@ pub fn read(file: &Value) -> Result<(Request, Vec<Vec<Message>>), Failure> {
                 .as_array()
                 .ok_or_else(|| file.not(&format!("then[{n}]"), "a list of messages"))?;
             let read = Conversation::from_openai(messages, &[])
-                .map_err(|error| format!("then[{n}]: {error}"))?;
+                .map_err(|error| InputError::Turn(n, error))?;
             Ok(read.messages)
         })
         .collect::<Result<_, Failure>>()?;
@@ -122,7 +122,10 @@ impl<'a> Fields<'a> {
     fn of(value: &'a Value, path: &'static str) -> Result<Self, Failure> {
         let object = value.as_object().ok_or_else(|| {
             let what = path.strip_suffix('.').unwrap_or("the file");
-            format!("{what} isn't an object")
+            InputError::Field {
+                path: what.to_owned(),
+                expected: "an object",
+            }
         })?;
         Ok(Self {
             object: Some(object),
@@ -135,15 +138,19 @@ impl<'a> Fields<'a> {
     }
 
     /// Why field `key` is refused: it isn't `what`.
-    fn not(&self, key: &str, what: &str) -> Failure {
-        format!("{}{key} isn't {what}", self.path).into()
+    fn not(&self, key: &str, what: &'static str) -> Failure {
+        InputError::Field {
+            path: format!("{}{key}", self.path),
+            expected: what,
+        }
+        .into()
     }
 
     /// Field `key` as `read` gives it, refused if it doesn't.
     fn field<T>(
         &self,
         key: &str,
-        what: &str,
+        what: &'static str,
         read: impl FnOnce(&'a Value) -> Option<T>,
     ) -> Result<Option<T>, Failure> {
         self.get(key)

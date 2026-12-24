@@ -14,7 +14,7 @@ use std::{
 };
 
 use rheon_chat::{Error, Event, Finish, Format, Listen, Prepared, Report, run_prepared};
-use rheon_core::{Error as ExecutionError, Health};
+use rheon_core::{Error as ExecutionError, Health, error::Cause};
 use rheon_sample::{Pick, TokenEngine};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -290,14 +290,14 @@ pub fn spawn<F, E, M>(
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     E: TokenEngine + 'static,
-    M: FnOnce() -> Result<E, String> + Send + 'static,
+    M: FnOnce() -> Result<E, Cause> + Send + 'static,
 {
     thread::spawn(move || {
         let served = panic::catch_unwind(AssertUnwindSafe(|| {
             let runtime = runtime::Builder::new_current_thread()
                 .enable_time()
                 .build()
-                .map_err(|error| error.to_string())?;
+                .map_err(Cause::new)?;
             let mut engine = make()?;
             let health = engine.health().clone();
             let alert = Arc::new(Alert::default());
@@ -342,12 +342,12 @@ pub fn spawn<F, E, M>(
                 on_fault(&mut engine);
                 let _ = inbox.shutdown.blocking_recv();
             }
-            Ok::<_, String>(())
+            Ok::<_, Cause>(())
         }));
         status.stopped.store(true, Ordering::Release);
         let error = match served {
             Ok(Ok(())) => return,
-            Ok(Err(error)) => error,
+            Ok(Err(error)) => error.to_string(),
             Err(_) => "the engine panicked".to_owned(),
         };
         log.line(json!({"engine": "stopped", "error": error}));

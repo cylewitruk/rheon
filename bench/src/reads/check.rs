@@ -82,9 +82,23 @@ pub fn check<B: Backend>(
 /// Threads that check.
 const CHECKERS: usize = 4;
 
+/// A replay did not verify its successful loads.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// Some loads returned different data.
+    #[error("loads holding other bytes: {0:?}")]
+    Mismatch(BTreeSet<u64>),
+    /// No loads were observed.
+    #[error("nothing was loaded, so nothing was checked")]
+    Empty,
+    /// The checked loads do not match the successful loads.
+    #[error("{0} loads that succeeded weren't checked, and {1} checked didn't succeed")]
+    Coverage(usize, usize),
+}
+
 /// Whether `checked` covers what `lines` say was loaded, exactly: every load that succeeded was checked and held what it should, and
 /// at least one was. The reason if not.
-pub fn verdict(checked: &Checked, lines: &[Line]) -> std::result::Result<usize, String> {
+pub fn verdict(checked: &Checked, lines: &[Line]) -> std::result::Result<usize, CheckError> {
     let loaded: BTreeSet<u64> = (lines.iter())
         .filter_map(|line| match line.event {
             Event::Ended {
@@ -95,21 +109,15 @@ pub fn verdict(checked: &Checked, lines: &[Line]) -> std::result::Result<usize, 
         })
         .collect();
     if !checked.mismatched.is_empty() {
-        return Err(format!(
-            "{} loads hold other bytes: {:?}",
-            checked.mismatched.len(),
-            checked.mismatched
-        ));
+        return Err(CheckError::Mismatch(checked.mismatched.clone()));
     }
     if loaded.is_empty() {
-        return Err("nothing was loaded, so nothing was checked".into());
+        return Err(CheckError::Empty);
     }
     if checked.matched != loaded {
         let missed = loaded.difference(&checked.matched).count();
         let extra = checked.matched.difference(&loaded).count();
-        return Err(format!(
-            "{missed} loads that succeeded weren't checked, and {extra} checked didn't succeed"
-        ));
+        return Err(CheckError::Coverage(missed, extra));
     }
     Ok(loaded.len())
 }

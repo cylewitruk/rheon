@@ -2,8 +2,8 @@
 
 use std::process::ExitCode;
 
+use bench_experts::{CaseError, Error};
 use bench_experts::{check, generate};
-use rheon_bench::Error;
 use serde_json::from_value;
 
 mod kind;
@@ -15,7 +15,7 @@ fn main() -> ExitCode {
             generate(&parameters, samples, folder)
         },
         |case, limit, outputs| {
-            let inputs = case.inputs.ok_or_else(|| Error::new("no inputs"))?;
+            let inputs = case.inputs.ok_or(Error::Case(CaseError::Inputs))?;
             check(&from_value(case.with)?, &inputs, outputs, limit)
         },
     )

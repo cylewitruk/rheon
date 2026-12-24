@@ -21,7 +21,6 @@ use std::{
 
 use half::bf16;
 use rheon_bench::{
-    Error, Result,
     protocol::{Output, Verdict},
     stats::Draws,
 };
@@ -29,7 +28,7 @@ use rheon_core::DType;
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result, RunError,
     parts::{BATCHES, Named, bytes, evens, open, save},
 };
 
@@ -140,7 +139,7 @@ impl Case {
             && index.block > 0
             && index.topk.is_multiple_of(index.block);
         fits.then_some(())
-            .ok_or_else(|| Error::new(format!("a latent layer of {self:?}")))
+            .ok_or_else(|| Error::Case(CaseError::Latent(Box::new(self.clone()))))
     }
 }
 
@@ -181,7 +180,7 @@ pub fn check(outputs: &[Output]) -> Result<Verdict> {
         let file = open(&output.file)?;
         let out = file
             .get("out")
-            .ok_or_else(|| Error::new(format!("no out in output {}", output.id)))?;
+            .ok_or_else(|| Error::Run(RunError::Missing(output.id, "out".into())))?;
         let values: Vec<f32> = (out.bytes().as_chunks().0.iter())
             .map(|&b| bf16::from_le_bytes(b).to_f32())
             .collect();
@@ -231,14 +230,14 @@ fn earlier(outputs: &[Output]) -> Result<Vec<PathBuf>> {
         return Ok(Vec::new());
     };
     let own = (first.file.parent().and_then(Path::parent))
-        .ok_or_else(|| Error::new(format!("{} isn't kept", first.file.display())))?;
+        .ok_or_else(|| Error::Run(RunError::Kept(first.file.clone())))?;
     let name = own.file_name().map(|n| n.to_string_lossy().into_owned());
     let case = name
         .as_deref()
         .and_then(|n| n.split_once('-'))
         .map(|(case, _)| case);
     let (Some(case), Some(all)) = (case, own.parent()) else {
-        return Err(Error::new(format!("{} isn't an engine's", own.display())));
+        return Err(Error::Run(RunError::Owner(own.to_owned())));
     };
     let mut found = Vec::new();
     for entry in fs::read_dir(all)? {
@@ -262,8 +261,8 @@ mod metal {
     use rheon_arch_glm5::{Choices, Config};
     use rheon_backend_metal::{Awake, Backend, Buffer, Queue, host_time};
     use rheon_bench::{
-        Engine, Error, Result, Times,
-        protocol::{self, Hello, NotRun, Prepared},
+        Engine, Times,
+        protocol::{self, Hello, Prepared},
         stats::Draws,
     };
     use rheon_core::{
@@ -283,11 +282,10 @@ mod metal {
 
     use super::{Case, KIND, Layout, Rounds, Stored};
     use crate::{
-        Flags, Float,
+        CaseError, Error, Flags, Float, Result, RunError,
         engine::{device, phases},
-        files::told,
         flags,
-        parts::{BATCHES, Named, bytes, evens, open, said, save},
+        parts::{BATCHES, Named, bytes, case_of, evens, open, save},
     };
 
     type Matrix<Q> = <Backend as Linear<Q>>::Matrix;
@@ -349,9 +347,9 @@ mod metal {
         /// counted, the GPU's times, and the host's phases around them).
         pub fn new(flags: Flags) -> Result<Self> {
             if flags.apart {
-                return Err(Error::new("a latent layer's launches go together"));
+                return Err(Error::Case(CaseError::Timing));
             }
-            let backend = Backend::new().map_err(told)?;
+            let backend = Backend::new()?;
             if flags.kept {
                 backend.keep_freed(1 << 30);
             }
@@ -366,8 +364,8 @@ mod metal {
         }
 
         fn upload(&self, dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Buffer> {
-            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes).map_err(told)?;
-            self.backend.upload(&view).map_err(told)
+            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes)?;
+            self.backend.upload(&view).map_err(Error::from)
         }
 
         /// A sequence's held rows of one tensor, `width` wide, from `bytes`, and where the step's `step` rows go, if it has any: as
@@ -384,16 +382,14 @@ mod metal {
             let desc = |rows| TensorDesc::new(DType::BF16, [rows, width]);
             let apart = || -> Result<Option<Buffer>> {
                 let next = (step > 0).then(|| self.backend.alloc(&desc(step)));
-                next.transpose().map_err(told)
+                next.transpose().map_err(Error::from)
             };
             // One memory with room for the step's rows, which are written right behind.
             if layout == Layout::Adjacent && rows > 0 && step > 0 {
-                let mut held = (self.backend)
-                    .alloc_with_room(&desc(rows), step * row)
-                    .map_err(told)?;
-                held.writer().write(0, bytes).map_err(told)?;
-                let next = self.backend.alloc_after(&held, &desc(step)).map_err(told)?;
-                let next = next.ok_or_else(|| Error::new("no room behind the held rows"))?;
+                let mut held = (self.backend).alloc_with_room(&desc(rows), step * row)?;
+                held.writer().write(0, bytes)?;
+                let next = self.backend.alloc_after(&held, &desc(step))?;
+                let next = next.ok_or(Error::Case(CaseError::Held))?;
                 return Ok((vec![(held, rows)], Some(next)));
             }
             let segment = match layout {
@@ -412,9 +408,7 @@ mod metal {
         fn load(&self, case: &Case, folder: &Path) -> Result<Ready> {
             let config = config(case)?;
             let params = config.latent;
-            let index = params
-                .index
-                .ok_or_else(|| Error::new("a layer without an index"))?;
+            let index = params.index.ok_or(Error::Case(CaseError::Index))?;
             let (shape, start) = (shape(case)?, case.history);
             let arithmetic = Choices::new(&config).latent();
 
@@ -426,7 +420,7 @@ mod metal {
                 }
                 let view = file
                     .get(name)
-                    .ok_or_else(|| Error::new(format!("no {name}")))?;
+                    .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))?;
                 let bytes = rows * width * DType::BF16.size_bytes();
                 Ok(&view.bytes()[s * bytes..(s + 1) * bytes])
             };
@@ -458,7 +452,7 @@ mod metal {
                     gates,
                     pooled,
                 });
-                let room = || Error::new("a step of no rows");
+                let room = || Error::Case(CaseError::Empty);
                 next.push(Next {
                     latents: next_latents.ok_or_else(room)?,
                     keys: next_keys.ok_or_else(room)?,
@@ -469,7 +463,9 @@ mod metal {
 
             // The step's rows, a buffer for each set.
             let rows = open(&folder.join("rows.safetensors"))?;
-            let x = rows.get("x").ok_or_else(|| Error::new("no x"))?;
+            let x = rows
+                .get("x")
+                .ok_or_else(|| Error::Case(CaseError::Tensor("x".into())))?;
             let set = case.total() * case.hidden * DType::BF16.size_bytes();
             let sets = (0..BATCHES)
                 .map(|b| {
@@ -484,10 +480,7 @@ mod metal {
                 })?),
                 Stored::Affine4 => Weights::Affine(made::<Affine>(self, case, quantized)?),
             };
-            let out = self
-                .backend
-                .alloc(&params.rows(case.total()))
-                .map_err(told)?;
+            let out = self.backend.alloc(&params.rows(case.total()))?;
             Ok(Ready {
                 params,
                 arithmetic,
@@ -501,8 +494,7 @@ mod metal {
                     self.backend.new_timed_queue()
                 } else {
                     self.backend.new_queue()
-                }
-                .map_err(told)?,
+                }?,
             })
         }
     }
@@ -534,7 +526,7 @@ mod metal {
         match (case.sequences, case.rows) {
             (sequences, 1) => Ok(StepShape::Decode { sequences }),
             (1, tokens) => Ok(StepShape::Prefill { tokens }),
-            _ => Err(Error::new("a step of several rows of several sequences")),
+            _ => Err(Error::Case(CaseError::Batch)),
         }
     }
 
@@ -574,8 +566,8 @@ mod metal {
         let values = evens(draws, rows * cols, (3.0 / cols as f32).sqrt());
         let bytes = bytes(Float::Bf16, &values);
         let view = TensorView::new(TensorDesc::new(DType::BF16, [rows, cols]), &bytes);
-        let matrix = DenseMatrix::new(view.map_err(told)?).map_err(told)?;
-        Linear::<Q>::matrix(b, &Q::unquantized(matrix)).map_err(told)
+        let matrix = DenseMatrix::new(view?)?;
+        Linear::<Q>::matrix(b, &Q::unquantized(matrix)).map_err(Error::from)
     }
 
     /// A matrix of `shape` in MLX's affine format, 4 bits in groups of 64 with `bf16` scales and biases: made-up values whose rows
@@ -601,16 +593,16 @@ mod metal {
         let biases: Vec<f32> = (scales.iter()).map(|s| -s * highest * 0.5).collect();
         let (scales, biases) = (bytes(Float::Bf16, &scales), bytes(Float::Bf16, &biases));
         let view = |dtype, shape: [usize; 2], bytes| {
-            TensorView::new(TensorDesc::new(dtype, shape), bytes).map_err(told)
+            TensorView::new(TensorDesc::new(dtype, shape), bytes).map_err(Error::from)
         };
         let tensors = AffineTensors::Quantized {
             shape: [rows, cols],
             weight: view(DType::U32, [rows, cols / 8], &words)?,
             scales: view(DType::BF16, [rows, cols / GROUP], &scales)?,
             biases: view(DType::BF16, [rows, cols / GROUP], &biases)?,
-            params: AffineParams::new(BITS, GROUP).map_err(told)?,
+            params: AffineParams::new(BITS, GROUP)?,
         };
-        Linear::<Affine>::matrix(b, &tensors).map_err(told)
+        Linear::<Affine>::matrix(b, &tensors).map_err(Error::from)
     }
 
     /// The weights of `case`'s layer, from its seed: each matrix by `matrix`, but the index's gate, which is `bf16`; norms' weights
@@ -698,6 +690,8 @@ mod metal {
     }
 
     impl Engine for RheonLatent {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             Hello {
                 name: "rheon-latent-parts".into(),
@@ -706,17 +700,12 @@ mod metal {
             }
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
-            let not = |why: String| NotRun { why };
-            if case.kind != KIND {
-                return Err(not(format!("this engine runs {KIND}, not {}", case.kind)));
-            }
-            let folder = case.inputs.clone().ok_or_else(|| not("no inputs".into()))?;
-            let said: Case = said(case).map_err(|e| not(e.to_string()))?;
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
+            let (said, folder): (Case, _) = case_of(case, KIND)?;
             // The case before's buffers go first.
             self.ready = None;
             self.launched.clear();
-            let ready = self.load(&said, &folder).map_err(|e| not(e.to_string()))?;
+            let ready = self.load(&said, folder)?;
             let chunks: Vec<String> = (ready.held.iter())
                 .map(|held| format!("{:?}", held.chunks))
                 .collect();
@@ -737,7 +726,7 @@ mod metal {
 
         fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
             let b = &self.backend;
-            let ready = self.ready.as_mut().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_mut().ok_or(Error::Run(RunError::NotReady))?;
             let Ready {
                 params,
                 arithmetic,
@@ -775,9 +764,8 @@ mod metal {
                     &mut states,
                     out,
                 ),
-            }
-            .map_err(told)?;
-            queue.commit(batch).wait_host().map_err(told)?;
+            }?;
+            queue.commit(batch).wait_host()?;
             let done = self.flags.timed.then(host_time);
 
             // What it launched, by kernel, and in how many command buffers; the GPU's times, and the host's around them.
@@ -801,7 +789,7 @@ mod metal {
         }
 
         fn output(&mut self, _: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let shape = [ready.total, ready.params.hidden];
             let mut tensors = vec![Named::new("out", DType::BF16, &shape, ready.out.to_bytes())];
             for (s, next) in ready.next.iter().enumerate() {

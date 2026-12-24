@@ -11,8 +11,8 @@
 
 use std::path::Path;
 
+use crate::{CaseError, Error, Result, RunError};
 use rheon_bench::{
-    Error, Result,
     protocol::{Output, Verdict},
     stats::Draws,
 };
@@ -72,7 +72,7 @@ impl Case {
     fn check(&self) -> Result<()> {
         let fits = self.rows > 0 && self.width > 0 && self.width.is_multiple_of(2);
         fits.then_some(())
-            .ok_or_else(|| Error::new(format!("row copies of {self:?}")))
+            .ok_or_else(|| Error::Case(CaseError::Copies(Box::new(self.clone()))))
     }
 }
 
@@ -102,7 +102,7 @@ fn wanted(case: &Case, folder: &Path) -> Result<Vec<u8>> {
     let get = |name: &str| {
         (file.get(name))
             .map(|view| view.bytes().to_vec())
-            .ok_or_else(|| Error::new(format!("no {name}")))
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
     };
     let a = get(SOURCES[0])?;
     match case.pattern {
@@ -123,7 +123,7 @@ pub fn check(case: &Case, folder: &Path, outputs: &[Output]) -> Result<Verdict> 
         let file = open(&output.file)?;
         let got = file
             .get("out")
-            .ok_or_else(|| Error::new(format!("no out in output {}", output.id)))?;
+            .ok_or_else(|| Error::Run(RunError::Missing(output.id, "out".into())))?;
         if got.bytes() != want {
             notes.push(format!("sample {} isn't its rows' bytes", output.id));
         }
@@ -145,8 +145,8 @@ mod metal {
 
     use rheon_backend_metal::{Awake, Backend, Batch, Buffer, Queue, host_time};
     use rheon_bench::{
-        Engine, Error, Result, Times,
-        protocol::{self, Hello, NotRun, Prepared},
+        Engine, Times,
+        protocol::{self, Hello, Prepared},
     };
     use rheon_core::{
         Backend as _, Batch as _, CacheRows, Completion as _, DType, Queue as _, TensorDesc,
@@ -157,11 +157,10 @@ mod metal {
 
     use super::{Case, KIND, Pattern, SOURCES};
     use crate::{
-        Flags,
+        CaseError, Error, Flags, Result, RunError,
         engine::{device, phases},
-        files::told,
         flags,
-        parts::{Named, open, said, save},
+        parts::{Named, case_of, open, save},
     };
 
     /// Width of the launch before the copies.
@@ -191,9 +190,9 @@ mod metal {
         /// host's phases around them noted, and launches and steps counted).
         pub fn new(flags: Flags) -> Result<Self> {
             if flags.apart {
-                return Err(Error::new("copies are timed as they go together"));
+                return Err(Error::Case(CaseError::Timing));
             }
-            let backend = Backend::new().map_err(told)?;
+            let backend = Backend::new()?;
             if flags.kept {
                 backend.keep_freed(1 << 30);
             }
@@ -208,8 +207,8 @@ mod metal {
         }
 
         fn upload(&self, dtype: DType, shape: &[usize], bytes: &[u8]) -> Result<Buffer> {
-            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes).map_err(told)?;
-            self.backend.upload(&view).map_err(told)
+            let view = TensorView::new(TensorDesc::new(dtype, shape), bytes)?;
+            self.backend.upload(&view).map_err(Error::from)
         }
 
         fn load(&self, case: &Case, folder: &Path) -> Result<Ready> {
@@ -218,14 +217,12 @@ mod metal {
                 .map(|&name| {
                     let view = file
                         .get(name)
-                        .ok_or_else(|| Error::new(format!("no {name}")))?;
+                        .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))?;
                     self.upload(DType::U8, &[view.bytes().len()], view.bytes())
                 })
                 .collect::<Result<_>>()?;
             let all = case.sources() * case.rows * case.width;
-            let out = (self.backend)
-                .alloc(&TensorDesc::new(DType::U8, [all]))
-                .map_err(told)?;
+            let out = (self.backend).alloc(&TensorDesc::new(DType::U8, [all]))?;
             let ones = vec![1.0_f32; LAUNCHED];
             let ones: Vec<u8> = ones.iter().flat_map(|v| v.to_le_bytes()).collect();
             let norm = [
@@ -243,7 +240,7 @@ mod metal {
                 from,
                 out,
                 norm,
-                queue: queue.map_err(told)?,
+                queue: queue?,
             })
         }
     }
@@ -282,6 +279,8 @@ mod metal {
     }
 
     impl Engine for RheonCopies {
+        type Error = Error;
+
         fn hello(&self) -> Hello {
             Hello {
                 name: "rheon-copies".into(),
@@ -290,17 +289,12 @@ mod metal {
             }
         }
 
-        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
-            let not = |why: String| NotRun { why };
-            if case.kind != KIND {
-                return Err(not(format!("this engine runs {KIND}, not {}", case.kind)));
-            }
-            let folder = case.inputs.clone().ok_or_else(|| not("no inputs".into()))?;
-            let said: Case = said(case).map_err(|e| not(e.to_string()))?;
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared> {
+            let (said, folder): (Case, _) = case_of(case, KIND)?;
             // The case before's buffers go first.
             self.ready = None;
             self.counted.clear();
-            let ready = self.load(&said, &folder).map_err(|e| not(e.to_string()))?;
+            let ready = self.load(&said, folder)?;
             let what = json!({
                 "pattern": format!("{:?}", said.pattern),
                 "copies": said.copies(),
@@ -318,12 +312,12 @@ mod metal {
 
         fn sample(&mut self, _: usize, times: &mut Times) -> Result<()> {
             let b = &self.backend;
-            let ready = self.ready.as_mut().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_mut().ok_or(Error::Run(RunError::NotReady))?;
             let started = self.flags.timed.then(host_time);
             let mut batch = ready.queue.batch();
             let id = batch.id();
-            record(b, &mut batch, ready).map_err(told)?;
-            ready.queue.commit(batch).wait_host().map_err(told)?;
+            record(b, &mut batch, ready)?;
+            ready.queue.commit(batch).wait_host()?;
             let done = self.flags.timed.then(host_time);
 
             // The GPU's times and the host's phases around them, and what ran.
@@ -346,7 +340,7 @@ mod metal {
         }
 
         fn output(&mut self, _: usize, to: &Path) -> Result<()> {
-            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let ready = self.ready.as_ref().ok_or(Error::Run(RunError::NotReady))?;
             let bytes = ready.out.to_bytes();
             save(to, &[Named::new("out", DType::U8, &[bytes.len()], bytes)])
         }

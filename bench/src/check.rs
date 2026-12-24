@@ -3,17 +3,11 @@
 use std::path::Path;
 
 use half::bf16;
-use rheon_bench::{
-    Error, Result,
-    protocol::{Output, Verdict},
-};
+use rheon_bench::protocol::{Output, Verdict};
 use rheon_core::{DType, TensorDesc};
 use rheon_weights_safetensors::Safetensors;
 
-use crate::{
-    Case, Float, PARTS, Trace,
-    files::{Stacked, told},
-};
+use crate::{Case, CaseError, Error, Float, PARTS, Result, RunError, Trace, files::Stacked};
 
 /// One projection of an expert, as exact numbers.
 struct Matrix {
@@ -43,7 +37,7 @@ fn floats(dtype: DType, bytes: &[u8]) -> Result<Vec<f64>> {
             let values = bytes.as_chunks().0.iter();
             values.map(|&b| f64::from(f32::from_le_bytes(b))).collect()
         }
-        other => return Err(Error::new(format!("values of type {other:?}"))),
+        other => return Err(Error::Case(CaseError::Type(other))),
     })
 }
 
@@ -57,7 +51,7 @@ fn matrix<S: AsRef<[u8]>>(
     let [rows, cols] = case.sizes.shape(part);
     let find = |of: &str| {
         let name = format!("{expert}.{}.{of}", PARTS[part]);
-        source.require(&name).map_err(told)
+        source.require(&name).map_err(Error::from)
     };
     let (weight, scales, biases) = (find("weight")?, find("scales")?, find("biases")?);
     let scales = floats(scales.desc().dtype, scales.bytes())?;
@@ -65,9 +59,7 @@ fn matrix<S: AsRef<[u8]>>(
     let (bits, group) = (usize::from(case.weights.bits), case.weights.group);
     let whole = scales.len() == rows * (cols / group) && biases.len() == scales.len();
     if !whole || weight.bytes().len() != rows * cols * bits / 8 {
-        return Err(Error::new(format!(
-            "expert {expert} isn't as the case says"
-        )));
+        return Err(Error::Case(CaseError::Expert(expert)));
     }
     let each = 8 / bits;
     let packed = weight.bytes();
@@ -142,18 +134,18 @@ fn exact<S: AsRef<[u8]>>(
 /// value.
 pub fn check(case: &Case, folder: &Path, outputs: &[Output], limit: f64) -> Result<Verdict> {
     if !limit.is_finite() || limit < 0.0 {
-        return Err(Error::new(format!("{limit} is no limit")));
+        return Err(Error::Case(CaseError::Limit(limit)));
     }
     let path = folder.join("weights.safetensors");
     // SAFETY: the inputs are put in place whole, and nobody changes them.
-    let source = Stacked(unsafe { Safetensors::map(&path) }.map_err(told)?);
+    let source = Stacked(unsafe { Safetensors::map(&path) }?);
     let trace = Trace::read(folder)?;
     let (mut worst, mut notes) = (0.0_f64, Vec::new());
     for Output { id, file } in outputs {
-        let made = Safetensors::read(file).map_err(told)?;
+        let made = Safetensors::read(file)?;
         let want = exact(case, &source, &trace, *id)?;
         if want.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(Error::new(format!("sample {id} has no finite answer")));
+            return Err(Error::Run(RunError::NonFinite(*id)));
         }
         let shape = TensorDesc::new(case.activations.dtype(), [trace.rows, case.sizes.hidden]);
         let got = made.get("out").filter(|out| *out.desc() == shape);

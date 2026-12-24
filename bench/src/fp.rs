@@ -9,12 +9,12 @@
 
 use std::path::Path;
 
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use rheon_core::{BlockEncoding, DType, Minifloat, ScaleRule};
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result,
     parts::{BATCHES, Named, bytes, evens, floats, open, save},
 };
 
@@ -173,7 +173,7 @@ pub fn check(
     let file = open(&folder.join("product.safetensors"))?;
     let get = |name: &str| {
         file.get(name)
-            .ok_or_else(|| Error::new(format!("no {name}")))
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
     };
     let (codes, scales, x) = (get("codes")?, get("scales")?, get("x")?);
     let dtype = case.activations.dtype();
@@ -189,7 +189,9 @@ pub fn check(
     let mut worst = 0;
     for output in outputs {
         let file = open(&output.file)?;
-        let view = file.get("y").ok_or_else(|| Error::new("no y"))?;
+        let view = file
+            .get("y")
+            .ok_or_else(|| Error::Case(CaseError::Tensor("y".into())))?;
         if view.desc().dtype != dtype || view.desc().shape != [case.rows, all] {
             return Ok(Verdict {
                 right: false,
@@ -212,9 +214,7 @@ pub fn check(
             let row: Vec<f32> = row.iter().map(|&v| v as f32).collect();
             let (mut elements, mut run_scales) =
                 (vec![0.0; case.inputs], vec![0.0; case.inputs / RUN]);
-            encoding
-                .split(&row, &mut elements, &mut run_scales)
-                .map_err(|e| Error::new(e.to_string()))?;
+            encoding.split(&row, &mut elements, &mut run_scales)?;
             let own = g * case.outputs..(g + 1) * case.outputs;
             for (&o, w) in checked
                 .iter()

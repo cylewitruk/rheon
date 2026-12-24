@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Error, Result,
+    Result, RunError,
     driver::{Entered, Half, InCase, Run, Standing},
+    error,
     protocol::Ran,
     stats::{Answer, Block, Draws, Interval, answer, pooled, quantile, ratio},
 };
@@ -22,24 +23,34 @@ pub const VERSION: u32 = 1;
 
 /// Reads a run's files, whatever else is in `folder`.
 fn read(folder: &Path) -> Result<(Run, Vec<Half>)> {
-    let bytes = fs::read(folder.join("run.json"))?;
-    let version = serde_json::from_slice::<Value>(&bytes)?;
+    let path = folder.join("run.json");
+    let bytes = fs::read(&path).map_err(error::file(&path))?;
+    let version = serde_json::from_slice::<Value>(&bytes).map_err(error::document(&path))?;
     if version["version"] != VERSION {
-        return Err(Error::new(format!(
-            "files of version {}, not {VERSION}",
-            version["version"]
-        )));
+        return Err(RunError::Version {
+            actual: version["version"].clone(),
+            expected: VERSION,
+        }
+        .into());
     }
-    let halves = fs::read_to_string(folder.join("blocks.jsonl"))?;
-    let halves: Result<_, _> = halves.lines().map(serde_json::from_str).collect();
-    Ok((serde_json::from_slice(&bytes)?, halves?))
+    let blocks = folder.join("blocks.jsonl");
+    let halves = fs::read_to_string(&blocks).map_err(error::file(&blocks))?;
+    let halves = halves
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(error::document(&blocks))?;
+    Ok((
+        serde_json::from_slice(&bytes).map_err(error::document(&path))?,
+        halves,
+    ))
 }
 
 /// The report of the run in `folder`, in Markdown.
 pub fn report(folder: &Path) -> Result<String> {
     let (run, halves) = read(folder)?;
     let mut out = String::new();
-    write(&mut out, &run, &halves).map_err(|e| Error::new(e.to_string()))?;
+    write(&mut out, &run, &halves)?;
     Ok(out)
 }
 
