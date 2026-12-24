@@ -20,7 +20,7 @@ pub mod palette;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, iter, ops::Range, slice};
+use std::{borrow::Cow, collections::BTreeMap, fmt, iter, num::ParseIntError, ops::Range, slice};
 
 use half::bf16;
 
@@ -32,7 +32,370 @@ use rheon_core::{
 
 use crate::palette::Palette;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Error as JsonError, Map, Value, json};
+
+/// MLX affine settings in a quantization block.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Invalid quantization document.
+    #[error("invalid affine document: {0}")]
+    Document(#[from] JsonError),
+    /// The dimensions fit their fields but the format cannot encode them.
+    #[error("{} has {bits} bits in groups of {group}: {source}", .matrix.as_deref().unwrap_or("the default"))]
+    Unsupported {
+        /// Tensor stem, or None for defaults.
+        matrix: Option<String>,
+        /// Bits per value.
+        bits: u8,
+        /// Values per group.
+        group: usize,
+        /// Unsupported dimension.
+        source: ParamsError,
+    },
+    /// The named entry uses a different quantization mode.
+    #[error("{} is in mode {mode}, not affine", .matrix.as_deref().unwrap_or("the default"))]
+    Mode {
+        /// Tensor stem, or None for defaults.
+        matrix: Option<String>,
+        /// Requested quantization mode.
+        mode: String,
+    },
+    /// The encoded parameters cannot be represented.
+    #[error("{} has {bits} bits in groups of {group}", .matrix.as_deref().unwrap_or("the default"))]
+    Parameters {
+        /// Tensor stem, or None for defaults.
+        matrix: Option<String>,
+        /// Bits per value.
+        bits: u64,
+        /// Values per group.
+        group: u64,
+    },
+    /// Expected a flag or a matrix description.
+    #[error("quantization entry {name}")]
+    Entry {
+        /// Name in the input.
+        name: String,
+    },
+    /// Incomplete defaults.
+    #[error("quantization without bits and group_size ({bits:?}, {group:?})")]
+    Missing {
+        /// Bits per value.
+        bits: Option<u64>,
+        /// Values per group.
+        group: Option<u64>,
+    },
+}
+
+/// Affine declarations and their agreement with stored tensors.
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataError {
+    /// The parsed metadata describes an unsupported packing.
+    #[error("affine settings in {from}: {source}")]
+    Unsupported {
+        /// Matrix or file metadata containing the declaration.
+        from: String,
+        /// Bits per weight.
+        bits: u8,
+        /// Values per group.
+        group: usize,
+        /// Invalid parameter.
+        source: ParamsError,
+    },
+    /// A field cannot be parsed.
+    #[error("invalid affine {name} {value:?}: {source}")]
+    Number {
+        /// Name in the input.
+        name: &'static str,
+        /// Supplied value.
+        value: String,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// Missing bit width or group size.
+    #[error("affine numbers that can't be read: bits {bits:?}, group_size {group:?}")]
+    MissingNumbers {
+        /// Bits per value.
+        bits: Option<String>,
+        /// Values per group.
+        group: Option<String>,
+    },
+    /// The declaration excludes a packed tensor.
+    #[error("{name} is quantized, and said not to be{}", .stored.map_or_default(|p| format!(", with {p}")))]
+    Quantized {
+        /// Name in the input.
+        name: String,
+        /// Stored parameters.
+        stored: Option<AffineParams>,
+    },
+    /// Declared and observed parameters differ.
+    #[error("{name} is stored with {stored}, and said to have {said}")]
+    Parameters {
+        /// Name in the input.
+        name: String,
+        /// Stored parameters.
+        stored: AffineParams,
+        /// Declared settings.
+        said: AffineParams,
+    },
+    /// The packed group size differs.
+    #[error("{name} is stored with {got} bits a group, and said to have {said}, {of_said} a group")]
+    Group {
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        got: usize,
+        /// Declared settings.
+        said: AffineParams,
+        /// Bits per group implied by the declaration.
+        of_said: usize,
+    },
+    /// The bit widths differ.
+    #[error("{name} is stored with {bits} bits a value, and said to have {said}")]
+    Width {
+        /// Name in the input.
+        name: String,
+        /// Bits per value.
+        bits: usize,
+        /// Declared settings.
+        said: AffineParams,
+    },
+    /// Declarations disagree.
+    #[error("{}: {} by {}, {} by {from}", .matrix.as_deref().unwrap_or("quantized matrices"),
+        declaration(*.previous), .sources.join(" and "), declaration(*.incoming))]
+    Conflict {
+        /// Tensor stem, or None for defaults.
+        matrix: Option<String>,
+        /// Earlier parameters, absent for an unquantized matrix.
+        previous: Option<AffineParams>,
+        /// Conflicting parameters.
+        incoming: Option<AffineParams>,
+        /// Prior configuration sources.
+        sources: Vec<String>,
+        /// Origin of the declaration.
+        from: String,
+    },
+    /// A palette requires explicit parameters.
+    #[error(
+        "{name} has a palette, and nothing says its bits and group size: not config.json, its files' metadata or the call"
+    )]
+    Palette {
+        /// Name in the input.
+        name: String,
+    },
+    /// No unique parameters fit the tensors.
+    #[error(
+        "{name}'s tensors don't tell its bits and group size: {per_group} bits a group (columns {cols:?})"
+    )]
+    Ambiguous {
+        /// Name in the input.
+        name: String,
+        /// Bits stored per group.
+        per_group: usize,
+        /// Number of columns.
+        cols: Option<usize>,
+    },
+    /// Packed words cannot be split into groups.
+    #[error("{name} has {words} packed words a row for {groups} groups")]
+    Packed {
+        /// Name in the input.
+        name: String,
+        /// Packed words per row.
+        words: usize,
+        /// Number of groups.
+        groups: usize,
+    },
+    /// An invalid quantization block.
+    #[error("{from} doesn't describe MLX's affine: {source}")]
+    Block {
+        /// Origin of the declaration.
+        from: String,
+        /// Original failure.
+        source: ConfigError,
+    },
+    /// Invalid embedded JSON.
+    #[error("{from}: {source}")]
+    Json {
+        /// Origin of the declaration.
+        from: String,
+        /// Original failure.
+        source: JsonError,
+    },
+    /// An unquantized matrix was declared quantized.
+    #[error("{name} isn't quantized, and is said to have {params}")]
+    Dense {
+        /// Name in the input.
+        name: String,
+        /// Operation settings.
+        params: AffineParams,
+    },
+}
+
+/// Unsupported MLX affine dimensions.
+#[derive(Debug, thiserror::Error)]
+pub enum ParamsError {
+    /// Unsupported bit width.
+    #[error("MLX affine quantization with {bits} bits (expected 1, 2, 3, 4, 5, 6 or 8)")]
+    Bits {
+        /// Bits per value.
+        bits: u8,
+    },
+    /// Unsupported group size.
+    #[error("MLX affine quantization with group size {group_size} (expected 32, 64 or 128)")]
+    Group {
+        /// Values per group.
+        group_size: usize,
+    },
+}
+
+/// Shape and element type requirements of an MLX matrix.
+#[derive(Debug, thiserror::Error)]
+pub enum LayoutError {
+    /// Incomplete groups.
+    #[error("{cols} columns aren't whole groups of {group}")]
+    Groups {
+        /// Number of columns.
+        cols: usize,
+        /// Values per group.
+        group: usize,
+    },
+    /// The tensor size overflows.
+    #[error("{rows} × {cols}")]
+    Overflow {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The weights must be a matrix of words.
+    #[error("quantized weight must be U32 [rows, words], not {weight:?}")]
+    Weight {
+        /// Weight tensor descriptor.
+        weight: TensorDesc,
+    },
+    /// Row words do not hold whole groups.
+    #[error("{words} words per row aren't whole groups of {group}")]
+    Words {
+        /// Packed words per row.
+        words: usize,
+        /// Values per group.
+        group: usize,
+    },
+    /// Empty matrix.
+    #[error("quantized weight {shape:?} is empty")]
+    Empty {
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// The scales or biases have the wrong shape.
+    #[error("{what} must be {groups:?}, not {shape:?}")]
+    GroupShape {
+        /// Operand name.
+        what: &'static str,
+        /// Number of groups.
+        groups: [usize; 2],
+        /// Requested shape.
+        shape: Vec<usize>,
+    },
+    /// The scales or biases must be floating point.
+    #[error("{what} of type {dtype:?}")]
+    Element {
+        /// Operand name.
+        what: &'static str,
+        /// Element type.
+        dtype: DType,
+    },
+    /// Scales and biases disagree on element type.
+    #[error("scales are {scales:?} but biases are {biases:?}")]
+    Types {
+        /// Scale element type.
+        scales: DType,
+        /// Bias element type.
+        biases: DType,
+    },
+    /// A palette must store pairs.
+    #[error("a palette must be [entries, 2], not {palette:?}")]
+    Palette {
+        /// Stored palette descriptor.
+        palette: TensorDesc,
+    },
+    /// Invalid palette element type.
+    #[error("a palette of type {dtype:?}")]
+    PaletteType {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Index descriptor differs from the packed layout.
+    #[error("indices must be {expected:?}, not {indices:?}")]
+    Indices {
+        /// Required value.
+        expected: TensorDesc,
+        /// Stored index tensor descriptor.
+        indices: TensorDesc,
+    },
+    /// Input does not form whole groups.
+    #[error("{values} values in rows of {cols}, in groups of {group}")]
+    Input {
+        /// Number of values.
+        values: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Values per group.
+        group: usize,
+    },
+    /// The level exceeds the mask.
+    #[error("a level of {level} in {bits} bits")]
+    Level {
+        /// Unrepresentable quantization level.
+        level: u8,
+        /// Bits per value.
+        bits: u8,
+    },
+    /// Packed rows must fill whole words.
+    #[error("{cols} values of {bits} bits aren't whole words")]
+    Packing {
+        /// Number of columns.
+        cols: usize,
+        /// Bits per value.
+        bits: u8,
+    },
+    /// A paletted matrix needs its own decoding path.
+    #[error("a paletted matrix")]
+    Paletted,
+    /// Expert counts disagree.
+    #[error("stacks of different sizes: weight {weight:?}, scales {scales:?}, biases {biases:?}")]
+    Stack {
+        /// Weight tensor shape.
+        weight: Vec<usize>,
+        /// Scale tensor shape.
+        scales: Vec<usize>,
+        /// Bias tensor shape.
+        biases: Vec<usize>,
+    },
+}
+
+/// Operands of an affine product.
+#[derive(Debug, thiserror::Error)]
+pub enum ProductError {
+    /// The product cannot use rounded accumulation.
+    #[error("rounded products of matrices whose scales aren't bf16")]
+    Rounded,
+    /// A product input is needed for each row.
+    #[error("{inputs} inputs for {rows} rows")]
+    Rows {
+        /// Input count.
+        inputs: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// A product input is needed for each column.
+    #[error("{inputs} inputs for {cols} columns")]
+    Columns {
+        /// Input count.
+        inputs: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+}
 
 /// The MLX affine format, as an op-family parameter: what a checkpoint's files say of its matrices. Which are quantized, and how they
 /// are encoded, their tensors say; and where nothing says a quantized one's parameters, they follow from its tensors' shapes and its
@@ -72,27 +435,42 @@ enum Entry {
     },
 }
 
+impl TryFrom<&Value> for Affine {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self, ConfigError> {
+        Self::try_from(BTreeMap::<String, Entry>::deserialize(value)?)
+    }
+}
+
 /// Reads a config's quantization block: `bits`, `group_size` and `mode`, then entries for individual matrices, by the
 /// name of their tensors without the last part: their own parameters, or `false` if they aren't quantized. One of entries alone says
 /// nothing of other matrices.
 impl TryFrom<BTreeMap<String, Entry>> for Affine {
-    type Error = Error;
+    type Error = ConfigError;
 
-    fn try_from(block: BTreeMap<String, Entry>) -> Result<Self> {
-        let affine = |name: &str, mode: Option<&str>| match mode {
+    fn try_from(block: BTreeMap<String, Entry>) -> Result<Self, ConfigError> {
+        let affine = |matrix: Option<&str>, mode: Option<&str>| match mode {
             None | Some("affine") => Ok(()),
-            Some(mode) => Err(Error::InvalidConfig(format!(
-                "{name} is in mode {mode}, not affine"
-            ))),
+            Some(mode) => Err(ConfigError::Mode {
+                matrix: matrix.map(str::to_owned),
+                mode: mode.into(),
+            }),
         };
-        let params = |name: &str, bits: u64, group: u64| {
-            u8::try_from(bits)
-                .ok()
-                .zip(usize::try_from(group).ok())
-                .and_then(|(bits, group)| AffineParams::new(bits, group).ok())
-                .ok_or_else(|| {
-                    Error::InvalidConfig(format!("{name} has {bits} bits in groups of {group}"))
-                })
+        let params = |matrix: Option<&str>, bits: u64, group: u64| {
+            let invalid = || ConfigError::Parameters {
+                matrix: matrix.map(str::to_owned),
+                bits,
+                group,
+            };
+            let bits = u8::try_from(bits).map_err(|_| invalid())?;
+            let group = usize::try_from(group).map_err(|_| invalid())?;
+            AffineParams::new(bits, group).map_err(|source| ConfigError::Unsupported {
+                matrix: matrix.map(str::to_owned),
+                bits,
+                group,
+                source,
+            })
         };
         let (mut bits, mut group) = (None, None);
         let mut overrides = BTreeMap::new();
@@ -100,7 +478,7 @@ impl TryFrom<BTreeMap<String, Entry>> for Affine {
             match (name.as_str(), entry) {
                 ("bits", Entry::Number(n)) => bits = Some(n),
                 ("group_size", Entry::Number(n)) => group = Some(n),
-                ("mode", Entry::Text(mode)) => affine("the default", Some(&mode))?,
+                ("mode", Entry::Text(mode)) => affine(None, Some(&mode))?,
                 (_, Entry::Flag(true)) => {}
                 (_, Entry::Flag(false)) => {
                     overrides.insert(name, None);
@@ -113,26 +491,29 @@ impl TryFrom<BTreeMap<String, Entry>> for Affine {
                         mode,
                     },
                 ) => {
-                    affine(&name, mode.as_deref())?;
-                    let params = params(&name, bits, group_size)?;
+                    affine(Some(&name), mode.as_deref())?;
+                    let params = params(Some(&name), bits, group_size)?;
                     overrides.insert(name, Some(params));
                 }
                 (_, Entry::Number(_) | Entry::Text(_)) => {
-                    return Err(Error::InvalidConfig(format!("quantization entry {name}")));
+                    return Err(ConfigError::Entry { name });
                 }
             }
         }
         let default = match (bits, group) {
-            (Some(bits), Some(group)) => Some(params("the default", bits, group)?),
+            (Some(bits), Some(group)) => Some(params(None, bits, group)?),
             (None, None) if !overrides.is_empty() => None,
             _ => {
-                return Err(Error::InvalidConfig(
-                    "quantization without bits and group_size".into(),
-                ));
+                return Err(ConfigError::Missing { bits, group });
             }
         };
         Ok(Self { default, overrides })
     }
+}
+
+/// Readable matrix settings for a declaration conflict.
+fn declaration(params: Option<AffineParams>) -> String {
+    params.map_or_else(|| "not quantized".into(), |p| p.to_string())
 }
 
 /// Bits and a group size, as messages say them.
@@ -148,19 +529,34 @@ const GROUP_SIZE: &str = "group_size";
 const BLOCK: &str = "quantization";
 
 /// The parameters that `numbers` say, if they say any.
-fn read_numbers(numbers: &Numbers) -> Result<Option<AffineParams>> {
+fn read_numbers(numbers: &Numbers, from: &str) -> Result<Option<AffineParams>> {
     let (bits, group) = match (numbers.get(BITS), numbers.get(GROUP_SIZE)) {
         (None, None) => return Ok(None),
         (bits, group) => (bits, group),
     };
-    let params = (bits.and_then(|bits| bits.parse().ok()))
-        .zip(group.and_then(|group| group.parse().ok()))
-        .ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "affine numbers that can't be read: {BITS} {bits:?}, {GROUP_SIZE} {group:?}"
-            ))
-        })?;
-    AffineParams::new(params.0, params.1).map(Some)
+    let (Some(bits), Some(group)) = (bits, group) else {
+        return Err(Error::request(MetadataError::MissingNumbers {
+            bits: bits.cloned(),
+            group: group.cloned(),
+        }));
+    };
+    let invalid = |name, value: &str, source| {
+        Error::request(MetadataError::Number {
+            name,
+            value: value.into(),
+            source,
+        })
+    };
+    let bits = bits.parse().map_err(|e| invalid(BITS, bits, e))?;
+    let group = group.parse().map_err(|e| invalid(GROUP_SIZE, group, e))?;
+    AffineParams::new(bits, group).map(Some).map_err(|source| {
+        Error::capability(MetadataError::Unsupported {
+            from: from.into(),
+            bits,
+            group,
+            source,
+        })
+    })
 }
 
 impl Affine {
@@ -176,7 +572,7 @@ impl Affine {
 
     /// The parameters it says the quantized matrix `name` of `source`, of `cols` columns if known, has, if it says any: those of its
     /// entry, else the default. Fails if its entry says it isn't quantized, or if it is stored with others, naming both: as `source`
-    /// [knows](TensorSource::numbers), or, an [`Error::Shape`], as its tensors and its columns tell.
+    /// [knows](TensorSource::numbers), or, an [`Error::Mismatch`], as its tensors and its columns tell.
     fn said(
         &self,
         source: &impl TensorSource,
@@ -186,10 +582,10 @@ impl Affine {
         let stored = stored_params(source, name, cols)?;
         let said = match self.named(source, name) {
             Some(None) => {
-                let with = stored.map_or_default(|params| format!(", with {params}"));
-                return Err(Error::InvalidConfig(format!(
-                    "{name} is quantized, and said not to be{with}"
-                )));
+                return Err(Error::request(MetadataError::Quantized {
+                    name: name.into(),
+                    stored,
+                }));
             }
             Some(params) => *params,
             None => self.default,
@@ -199,47 +595,57 @@ impl Affine {
             if stored == said {
                 return Ok(Some(said));
             }
-            let why = format!("{name} is stored with {stored}, and said to have {said}");
+            let conflict = MetadataError::Parameters {
+                name: name.into(),
+                stored,
+                said,
+            };
             return Err(match known(source, name)? {
-                Some(_) => Error::InvalidConfig(why),
-                None => Error::Shape(why),
+                Some(_) => Error::request(conflict),
+                None => Error::mismatch(conflict),
             });
         }
         let of_said = usize::from(said.bits) * said.group_size;
         if let Some(got) = bits_per_group(source, name)?.filter(|got| *got != of_said) {
-            return Err(Error::InvalidConfig(format!(
-                "{name} is stored with {got} bits a group, and said to have {said}, {of_said} a group"
-            )));
+            return Err(Error::request(MetadataError::Group {
+                name: name.into(),
+                got,
+                said,
+                of_said,
+            }));
         }
         let bits = cols.and_then(|cols| bits_of(source, name, cols));
         if let Some(bits) = bits.filter(|bits| *bits != usize::from(said.bits)) {
-            return Err(Error::Shape(format!(
-                "{name} is stored with {bits} bits a value, and said to have {said}"
-            )));
+            return Err(Error::mismatch(MetadataError::Width {
+                name: name.into(),
+                bits,
+                said,
+            }));
         }
         Ok(Some(said))
     }
 
     /// Adds what `from` says, `other`, to what `sources` said before. Fails if they differ.
-    fn and(&mut self, sources: &str, from: &str, other: Self) -> Result<()> {
-        let differ = |what: &str, a: &str, b: &str| {
-            Err(Error::InvalidConfig(format!(
-                "{what}: {a} by {sources}, {b} by {from}"
-            )))
-        };
-        let said = |params: Option<AffineParams>| {
-            params.map_or_else(|| "not quantized".to_owned(), |params| params.to_string())
+    fn and(&mut self, sources: &[String], from: &str, other: Self) -> Result<()> {
+        let differ = |matrix: Option<&str>, previous, incoming| {
+            Err(Error::request(MetadataError::Conflict {
+                matrix: matrix.map(str::to_owned),
+                previous,
+                incoming,
+                sources: sources.into(),
+                from: from.into(),
+            }))
         };
         match (self.default, other.default) {
             (Some(a), Some(b)) if a != b => {
-                return differ("quantized matrices", &a.to_string(), &b.to_string());
+                return differ(None, Some(a), Some(b));
             }
             (a, b) => self.default = a.or(b),
         }
         for (name, params) in other.overrides {
             match self.overrides.insert(name.clone(), params) {
                 Some(before) if before != params => {
-                    return differ(&name, &said(before), &said(params));
+                    return differ(Some(&name), before, params);
                 }
                 _ => {}
             }
@@ -262,9 +668,7 @@ impl Affine {
             return Ok(params);
         }
         let Some(per_group) = bits_per_group(source, name)? else {
-            return Err(Error::InvalidConfig(format!(
-                "{name} has a palette, and nothing says its bits and group size: not config.json, its files' metadata or the call"
-            )));
+            return Err(Error::request(MetadataError::Palette { name: name.into() }));
         };
         let fits = |params: &AffineParams| {
             let words = source.tensor(&format!("{name}.weight"));
@@ -275,17 +679,21 @@ impl Affine {
         let mut fitting = AffineParams::every().filter(fits);
         match (fitting.next(), fitting.next()) {
             (Some(params), None) => Ok(params),
-            _ => Err(Error::InvalidConfig(format!(
-                "{name}'s tensors don't tell its bits and group size: {per_group} bits a group{}",
-                cols.map_or_default(|cols| format!(", of {cols} columns"))
-            ))),
+            _ => Err(Error::request(MetadataError::Ambiguous {
+                name: name.into(),
+                per_group,
+                cols,
+            })),
         }
     }
 }
 
 /// The parameters that `source` [knows](TensorSource::numbers) matrix `name` to have, apart from its tensors, if it does.
 fn known(source: &impl TensorSource, name: &str) -> Result<Option<AffineParams>> {
-    let known = source.numbers(name).map(read_numbers).transpose()?;
+    let known = source
+        .numbers(name)
+        .map(|numbers| read_numbers(numbers, name))
+        .transpose()?;
     Ok(known.flatten())
 }
 
@@ -345,9 +753,11 @@ fn bits_per_group(source: &impl TensorSource, name: &str) -> Result<Option<usize
     let bits = (words.checked_mul(32))
         .filter(|bits| groups > 0 && bits.is_multiple_of(groups))
         .ok_or_else(|| {
-            Error::Shape(format!(
-                "{name} has {words} packed words a row for {groups} groups"
-            ))
+            Error::mismatch(MetadataError::Packed {
+                name: name.into(),
+                words,
+                groups,
+            })
         })?;
     Ok(Some(bits / groups))
 }
@@ -357,8 +767,11 @@ impl FromFiles for Affine {
     /// files' metadata, or a block of the config's kind there as `quantization`; and the call.
     fn from_files(files: &Files<'_>, said: Option<&Self>) -> Result<Self> {
         let block = |from: &str, block: &Value| {
-            Self::deserialize(block).map_err(|error| {
-                Error::InvalidConfig(format!("{from} doesn't describe MLX's affine: {error}"))
+            Self::try_from(block).map_err(|error| {
+                Error::request(MetadataError::Block {
+                    from: from.into(),
+                    source: error,
+                })
             })
         };
         let mut all: Vec<(String, Self)> = Vec::new();
@@ -370,18 +783,22 @@ impl FromFiles for Affine {
         }
         for metadata in &files.metadata {
             let from = "the files' metadata".to_owned();
-            if let Some(params) = read_numbers(metadata)? {
+            if let Some(params) = read_numbers(metadata, &from)? {
                 all.push((from.clone(), params.into()));
             }
             if let Some(text) = metadata.get(BLOCK) {
-                let value = serde_json::from_str(text)
-                    .map_err(|error| Error::InvalidConfig(format!("{from}: {error}")))?;
+                let value = serde_json::from_str(text).map_err(|error| {
+                    Error::request(MetadataError::Json {
+                        from: from.clone(),
+                        source: error,
+                    })
+                })?;
                 all.push((from.clone(), block(&from, &value)?));
             }
         }
         let (mut made, mut sources) = (Self::default(), Vec::new());
         for (from, says) in all {
-            made.and(&sources.join(" and "), &from, says)?;
+            made.and(&sources, &from, says)?;
             if !sources.contains(&from) {
                 sources.push(from);
             }
@@ -394,9 +811,10 @@ impl FromFiles for Affine {
     fn agrees(&self, source: &impl TensorSource, name: &str, cols: Option<usize>) -> Result<()> {
         if Self::held(source, name) != Some(true) {
             if let Some(Some(params)) = self.named(source, name) {
-                return Err(Error::InvalidConfig(format!(
-                    "{name} isn't quantized, and is said to have {params}"
-                )));
+                return Err(Error::request(MetadataError::Dense {
+                    name: name.into(),
+                    params: *params,
+                }));
             }
             return match paletted(source, name) {
                 None => Dense.agrees(source, name, cols),
@@ -619,10 +1037,10 @@ impl Layout for AffineLayout {
             Self::Dense(layout) => layout.parts(rows, cols),
             Self::Quantized { params, scales } => {
                 if !cols.is_multiple_of(params.group_size) {
-                    return Err(Error::Shape(format!(
-                        "{cols} columns aren't whole groups of {}",
-                        params.group_size
-                    )));
+                    return Err(Error::mismatch(LayoutError::Groups {
+                        cols,
+                        group: params.group_size,
+                    }));
                 }
                 let groups = TensorDesc::new(*scales, [rows, cols / params.group_size]);
                 let words = TensorDesc::new(DType::U32, [rows, params.row_words(cols)?]);
@@ -634,18 +1052,18 @@ impl Layout for AffineLayout {
                 width,
             } => {
                 if !cols.is_multiple_of(params.group_size) {
-                    return Err(Error::Shape(format!(
-                        "{cols} columns aren't whole groups of {}",
-                        params.group_size
-                    )));
+                    return Err(Error::mismatch(LayoutError::Groups {
+                        cols,
+                        group: params.group_size,
+                    }));
                 }
                 let groups = rows
                     .checked_mul(cols / params.group_size)
-                    .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+                    .ok_or_else(|| Error::mismatch(LayoutError::Overflow { rows, cols }))?;
                 let words = TensorDesc::new(DType::U32, [rows, params.row_words(cols)?]);
                 let palette = Palette::palette_desc(*scales, *width);
                 let weight_bytes = (words.checked_byte_len())
-                    .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+                    .ok_or_else(|| Error::mismatch(LayoutError::Overflow { rows, cols }))?;
                 let indices =
                     Palette::indices_desc(groups, *width, weight_bytes, palette.byte_len())?;
                 Ok(vec![words, palette, indices])
@@ -983,16 +1401,12 @@ impl AffineParams {
     }
 
     /// `bits` must be 1, 2, 3, 4, 5, 6 or 8, and `group_size` 32, 64 or 128.
-    pub fn new(bits: u8, group_size: usize) -> Result<Self> {
+    pub fn new(bits: u8, group_size: usize) -> Result<Self, ParamsError> {
         if !Self::BITS.contains(&bits) {
-            return Err(Error::Unsupported(
-                "MLX affine quantization with other than 1, 2, 3, 4, 5, 6 or 8 bits",
-            ));
+            return Err(ParamsError::Bits { bits });
         }
         if !Self::GROUPS.contains(&group_size) {
-            return Err(Error::Unsupported(
-                "MLX affine quantization with group size other than 32, 64 or 128",
-            ));
+            return Err(ParamsError::Group { group_size });
         }
         Ok(Self { bits, group_size })
     }
@@ -1015,42 +1429,45 @@ impl AffineParams {
         biases: &TensorDesc,
     ) -> Result<[usize; 2]> {
         let (DType::U32, &[rows, words]) = (weight.dtype, weight.shape.as_slice()) else {
-            return Err(Error::Shape(format!(
-                "quantized weight must be U32 [rows, words], not {weight:?}"
-            )));
+            return Err(Error::mismatch(LayoutError::Weight {
+                weight: weight.clone(),
+            }));
         };
         let cols = self
             .cols(words)
             .filter(|cols| cols.is_multiple_of(self.group_size))
             .ok_or_else(|| {
-                Error::Shape(format!(
-                    "{words} words per row aren't whole groups of {}",
-                    self.group_size
-                ))
+                Error::mismatch(LayoutError::Words {
+                    words,
+                    group: self.group_size,
+                })
             })?;
         if rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!(
-                "quantized weight {:?} is empty",
-                weight.shape
-            )));
+            return Err(Error::mismatch(LayoutError::Empty {
+                shape: weight.shape.clone(),
+            }));
         }
         let groups = [rows, cols / self.group_size];
         for (what, desc) in [("scales", scales), ("biases", biases)] {
             if desc.shape != groups {
-                return Err(Error::Shape(format!(
-                    "{what} must be {groups:?}, not {:?}",
-                    desc.shape
-                )));
+                return Err(Error::mismatch(LayoutError::GroupShape {
+                    what,
+                    groups,
+                    shape: desc.shape.clone(),
+                }));
             }
             if !matches!(desc.dtype, DType::F32 | DType::F16 | DType::BF16) {
-                return Err(Error::Shape(format!("{what} of type {:?}", desc.dtype)));
+                return Err(Error::mismatch(LayoutError::Element {
+                    what,
+                    dtype: desc.dtype,
+                }));
             }
         }
         if scales.dtype != biases.dtype {
-            return Err(Error::Shape(format!(
-                "scales are {:?} but biases are {:?}",
-                scales.dtype, biases.dtype
-            )));
+            return Err(Error::mismatch(LayoutError::Types {
+                scales: scales.dtype,
+                biases: biases.dtype,
+            }));
         }
         Ok([rows, cols])
     }
@@ -1064,28 +1481,28 @@ impl AffineParams {
         indices: &TensorDesc,
     ) -> Result<[usize; 2]> {
         let &[entries, 2] = palette.shape.as_slice() else {
-            return Err(Error::Shape(format!(
-                "a palette must be [entries, 2], not {palette:?}"
-            )));
+            return Err(Error::mismatch(LayoutError::Palette {
+                palette: palette.clone(),
+            }));
         };
         if !matches!(palette.dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(Error::Shape(format!(
-                "a palette of type {:?}",
-                palette.dtype
-            )));
+            return Err(Error::mismatch(LayoutError::PaletteType {
+                dtype: palette.dtype,
+            }));
         }
         let width = palette::width_of(entries)?;
         let groups = TensorDesc::new(palette.dtype, [1, 1]);
         let [rows, cols] = (self.with_groups(weight, &groups))?;
         let groups = (rows.checked_mul(cols / self.group_size))
-            .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
-        let weight_bytes =
-            (weight.checked_byte_len()).ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+            .ok_or_else(|| Error::mismatch(LayoutError::Overflow { rows, cols }))?;
+        let weight_bytes = (weight.checked_byte_len())
+            .ok_or_else(|| Error::mismatch(LayoutError::Overflow { rows, cols }))?;
         let expected = Palette::indices_desc(groups, width, weight_bytes, palette.byte_len())?;
         if *indices != expected {
-            return Err(Error::Shape(format!(
-                "indices must be {expected:?}, not {indices:?}"
-            )));
+            return Err(Error::mismatch(LayoutError::Indices {
+                expected,
+                indices: indices.clone(),
+            }));
         }
         Ok([rows, cols])
     }
@@ -1110,11 +1527,11 @@ impl AffineParams {
     pub fn quantize(self, values: &[f32], cols: usize) -> Result<Quantized> {
         if cols == 0 || !cols.is_multiple_of(self.group_size) || !values.len().is_multiple_of(cols)
         {
-            return Err(Error::Shape(format!(
-                "{} values in rows of {cols}, in groups of {}",
-                values.len(),
-                self.group_size
-            )));
+            return Err(Error::mismatch(LayoutError::Input {
+                values: values.len(),
+                cols,
+                group: self.group_size,
+            }));
         }
         let top = u8::try_from(self.mask()).unwrap_or(u8::MAX);
         let groups = values.len() / self.group_size;
@@ -1162,10 +1579,10 @@ impl AffineParams {
     fn pack_into(self, levels: &[u8], out: &mut Vec<u32>) -> Result<()> {
         self.row_words(levels.len())?;
         if let Some(level) = levels.iter().find(|&&level| u32::from(level) > self.mask()) {
-            return Err(Error::Shape(format!(
-                "a level of {level} in {} bits",
-                self.bits
-            )));
+            return Err(Error::mismatch(LayoutError::Level {
+                level: *level,
+                bits: self.bits,
+            }));
         }
         // Bits not yet written, low first, and how many.
         let (mut pending, mut held) = (0_u64, 0_u32);
@@ -1192,10 +1609,10 @@ impl AffineParams {
     /// The same, as an error if they aren't.
     fn row_words(self, cols: usize) -> Result<usize> {
         self.words(cols).ok_or_else(|| {
-            Error::Shape(format!(
-                "{cols} values of {} bits aren't whole words",
-                self.bits
-            ))
+            Error::mismatch(LayoutError::Packing {
+                cols,
+                bits: self.bits,
+            })
         })
     }
 
@@ -1301,7 +1718,7 @@ impl<'a> AffineWeight<'a> {
         };
         let decoded = tensors
             .decoded()?
-            .ok_or_else(|| Error::Shape("a paletted matrix".into()))?;
+            .ok_or_else(|| Error::mismatch(LayoutError::Paletted))?;
         let [scales, biases] = decoded.groups()?;
         Self::new(weight, &scales, &biases, params)
     }
@@ -1330,12 +1747,11 @@ impl<'a> AffineWeight<'a> {
     ) -> Result<Self> {
         let experts = |view: &TensorView<'_>| view.desc().shape.first().copied();
         if experts(scales) != experts(weight) || experts(biases) != experts(weight) {
-            return Err(Error::Shape(format!(
-                "stacks of different sizes: weight {:?}, scales {:?}, biases {:?}",
-                weight.desc().shape,
-                scales.desc().shape,
-                biases.desc().shape
-            )));
+            return Err(Error::mismatch(LayoutError::Stack {
+                weight: weight.desc().shape.clone(),
+                scales: scales.desc().shape.clone(),
+                biases: biases.desc().shape.clone(),
+            }));
         }
         Self::new(
             &weight.index(expert)?,
@@ -1504,9 +1920,7 @@ impl<'a> AffineWeight<'a> {
         if self.rounds() {
             Ok(())
         } else {
-            Err(Error::Unsupported(
-                "rounded products of matrices whose scales aren't bf16",
-            ))
+            Err(Error::capability(ProductError::Rounded))
         }
     }
 
@@ -1515,11 +1929,10 @@ impl<'a> AffineWeight<'a> {
         if x.len() == self.rows {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "{} inputs for {} rows",
-                x.len(),
-                self.rows
-            )))
+            Err(Error::mismatch(ProductError::Rows {
+                inputs: x.len(),
+                rows: self.rows,
+            }))
         }
     }
 
@@ -1528,11 +1941,10 @@ impl<'a> AffineWeight<'a> {
         if x.len() == self.cols {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "{} inputs for {} columns",
-                x.len(),
-                self.cols
-            )))
+            Err(Error::mismatch(ProductError::Columns {
+                inputs: x.len(),
+                cols: self.cols,
+            }))
         }
     }
 }

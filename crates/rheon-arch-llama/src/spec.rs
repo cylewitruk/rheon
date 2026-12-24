@@ -22,10 +22,9 @@ pub type Llama<B, Q> = Decoder<Described<LlamaChoices, Q>, B>;
 /// Llama of `config`. Fails for settings that don't make sense together ([`Config::validate`]), or for more layers than the decoder
 /// numbers parts for.
 pub fn spec(c: &Config) -> Result<Spec<LlamaChoices>> {
-    c.validate()?;
+    c.validate().map_err(Error::request)?;
     // Two parts a layer, each numbered by the decoder.
-    let parts = c.layers.checked_mul(2);
-    let parts = parts.ok_or_else(|| Error::InvalidConfig(format!("{} layers", c.layers)))?;
+    let parts = c.layers.saturating_mul(2);
     if let Some(last) = parts.checked_sub(1) {
         part_number(last)?;
     }

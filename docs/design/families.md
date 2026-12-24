@@ -19,6 +19,20 @@ The models built first make it easy to take their habits for rules. This page is
    which would fit, which wouldn't, and why that is all right. Pick them from different rows below, for example Llama (plain), Gemma
    (unusual norms and inputs) and Mamba (no attention).
 
+## Checkpoint errors
+
+A family owns its settings and validation errors. At an execution boundary, settings rejected by
+the family produce a request error. A layer's own check keeps its classification, including
+mismatched dimensions and unsupported capabilities.
+
+The builder reads the JSON value with
+`Config::try_from` so a malformed document and a rejected setting remain distinguishable in the
+error chain. MLX affine and block-float formats apply the same rule to quantization sections. Their
+layout errors identify the stored operands separately from the declared format.
+
+Execution uses the [shared failure contract](execution.md#execution-failures). Family operations
+attach their own state, layer or tensor details without adding a family dependency to core.
+
 ## What families need
 
 [Ready-made parts](ready-made.md) lists the same by slot, with the types. Names are examples, from the public code; variants of a

@@ -7,7 +7,8 @@ use std::{assert_matches, fs, sync::Arc};
 
 use common::{compare::logits_within, fixtures, format, whole};
 use rheon_arch_deepseek4::{
-    Config, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, token_map,
+    Config, ConfigError, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, SpecError,
+    token_map,
 };
 use rheon_backend_cpu::Backend;
 use rheon_core::{
@@ -22,6 +23,7 @@ use rheon_layers::{
     base::Loader,
 };
 use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_testing::cause;
 use rheon_testing::host::HostRows;
 use rheon_tokens::Tokens;
 use whole::config;
@@ -161,23 +163,24 @@ fn the_checkpoints_settings_read() {
 #[test]
 fn a_token_map_or_tables_other_than_the_settings_are_refused() {
     let c = config(usize::MAX);
-    let refused = |made: rheon_core::Result<whole::Model<Backend>>| {
-        assert_matches!(made.err(), Some(rheon_core::Error::InvalidConfig(_)));
-    };
     let b = Backend::new();
-    refused(whole::loaded(
-        &b,
-        &c,
-        |map, count| (map, count + 1),
-        |rows| rows,
-    ));
-    // A row short.
-    refused(whole::loaded(
+    let map = whole::loaded(&b, &c, |map, count| (map, count + 1), |rows| rows)
+        .map(drop)
+        .unwrap_err();
+    assert_matches!(
+        cause::<SpecError>(&map),
+        SpecError::Map { count, compressed } if *count == *compressed + 1
+    );
+
+    let short = whole::loaded(
         &b,
         &c,
         |map, count| (map, count),
         |rows| rows[..rows.len() - rows.len() / 240].to_vec(),
-    ));
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_matches!(cause::<SpecError>(&short), SpecError::Rows { .. });
 }
 
 #[test]
@@ -188,7 +191,8 @@ fn tables_left_to_memory_are_refused() {
     };
     let map = |map, count| (map, count);
     let made = whole::loaded_with(&Backend::new(), (&c, &source), map, none, &InMemory);
-    assert_matches!(made.err(), Some(rheon_core::Error::InvalidConfig(m)) if m.contains("gathered by the host"));
+    let error = made.map(drop).unwrap_err();
+    assert_matches!(cause::<SpecError>(&error), SpecError::Plane { .. });
 }
 
 /// Every row within a millionth of its largest logit.
@@ -296,7 +300,7 @@ fn what_layers_share_is_uploaded_once_and_a_run_of_other_uses_is_refused() {
     let writes = [used(7, Effect::Writes), used(10, Effect::Writes)];
     assert_matches!(
         SparseSpec::of(&c, 7).states(&cx, &writes),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Request(_))
     );
 }
 
@@ -311,7 +315,15 @@ fn a_layer_reading_entries_picked_among_others_is_refused_by_its_spec() {
     // Layer 5 reading layer 2's entries by layer 4's picks, which are of layer 4's own.
     let mut mixed = c;
     mixed.layers[5].entries = Some(2);
-    assert_matches!(spec(&mixed).err(), Some(Error::InvalidConfig(m)) if m.contains("layer 5"));
+    let error = spec(&mixed).map(drop).unwrap_err();
+    assert_matches!(
+        cause::<ConfigError>(&error),
+        ConfigError::Ratio {
+            at: 5,
+            entries: 2,
+            index: 4
+        }
+    );
 }
 
 #[test]
@@ -406,12 +418,12 @@ fn widths_that_dont_fit_are_refused_before_anything_is_read() {
     for spec in unfit {
         assert_matches!(
             spec.params(c.dtype, c.hidden),
-            Err(Error::Shape(_)),
+            Err(Error::Mismatch(_)),
             "{spec:?}"
         );
         assert_matches!(
             spec.load(&mut cx, "layers.6.attn").err(),
-            Some(Error::Shape(_)),
+            Some(Error::Mismatch(_)),
             "{spec:?}"
         );
     }
@@ -441,7 +453,7 @@ fn widths_that_dont_fit_are_refused_before_anything_is_read() {
     for ngrams in wide {
         let load = LoadTokens::<_, BlockFloat, SparseState, HostNGrams, HostRows>::load;
         let refused = load(&ngrams, &mut cx, "layers.1.engram", &unopened);
-        assert_matches!(refused.err(), Some(Error::Shape(_)), "{ngrams:?}");
+        assert_matches!(refused.err(), Some(Error::Mismatch(_)), "{ngrams:?}");
     }
 }
 

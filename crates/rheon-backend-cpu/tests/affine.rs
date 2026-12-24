@@ -171,7 +171,7 @@ fn both_products_agree_with_the_dequantized_matrix() {
     for (c, got) in w.vecmat(&y).unwrap().into_iter().enumerate() {
         close(got, (0..3).map(|r| full[r * COLS + c] * y[r]).sum());
     }
-    assert_matches!(w.vecmat(&y[..2]), Err(Error::Shape(_)));
+    assert_matches!(w.vecmat(&y[..2]), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn resolving_a_matrix_checks_its_tensors() {
     ] {
         assert_matches!(
             changed(part, dtype, &shape),
-            Err(Error::Shape(_)),
+            Err(Error::Mismatch(_)),
             "{part} {dtype:?} {shape:?}"
         );
     }

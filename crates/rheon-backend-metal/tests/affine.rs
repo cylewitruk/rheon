@@ -387,7 +387,11 @@ fn matrices_must_be_as_claimed() {
         with([24, 512], weight.clone(), scales.clone(), wide),
         case(&file, name).rows(0..0).unwrap(),
     ] {
-        assert_matches!(upload(&bad).map(|_| ()), Err(Error::Shape(_)), "{bad:?}");
+        assert_matches!(
+            upload(&bad).map(|_| ()),
+            Err(Error::Shape(_) | Error::Mismatch(_)),
+            "{bad:?}"
+        );
     }
     upload(&with([24, 512], weight, scales, biases)).unwrap();
     upload(&case(&file, name).rows(3..7).unwrap()).unwrap();

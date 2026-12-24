@@ -18,6 +18,44 @@ use rheon_states::Place;
 
 use crate::attention::write::fp4_keys;
 
+/// Sparse index keys, scores and visibility.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// The index ratio cannot be zero.
+    #[error("an index of groups of no rows")]
+    Empty,
+    /// Each sequence needs its own keys.
+    #[error("keys of {keys} sequences for {places}")]
+    Sequences {
+        /// Number of key heads.
+        keys: usize,
+        /// Number of scored positions.
+        places: usize,
+    },
+    /// Key count differs from visible entries.
+    #[error("{held} keys for rows that see {seen}")]
+    Visibility {
+        /// Stored key count.
+        held: usize,
+        /// Number of visible keys.
+        seen: usize,
+    },
+    /// Empty blocks or groups.
+    #[error("candidates of {params:?}, groups of {ratio}")]
+    Candidates {
+        /// Operation settings.
+        params: CandidateParams,
+        /// Rows per compressed group.
+        ratio: usize,
+    },
+    /// A row can see more entries than were scored.
+    #[error("rows that see more than {places} scored entries")]
+    Scores {
+        /// Number of scored positions.
+        places: usize,
+    },
+}
+
 /// The sizes of an index.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IndexParams {
@@ -113,14 +151,13 @@ fn check_keys<B: Backend>(
     places: &[Place],
 ) -> Result<()> {
     if params.ratio == 0 {
-        return Err(Error::Shape("an index of groups of no rows".into()));
+        return Err(Error::mismatch(IndexError::Empty));
     }
     if keys.len() != places.len() {
-        return Err(Error::Shape(format!(
-            "keys of {} sequences for {}",
-            keys.len(),
-            places.len()
-        )));
+        return Err(Error::mismatch(IndexError::Sequences {
+            keys: keys.len(),
+            places: places.len(),
+        }));
     }
     for (keys, at) in keys.iter().zip(places) {
         let (held, seen) = (
@@ -128,9 +165,7 @@ fn check_keys<B: Backend>(
             (at.start + at.rows) / params.ratio,
         );
         if held != seen {
-            return Err(Error::Shape(format!(
-                "{held} keys for rows that see {seen}"
-            )));
+            return Err(Error::mismatch(IndexError::Visibility { held, seen }));
         }
     }
     Ok(())
@@ -264,16 +299,16 @@ pub fn candidates<B: IndexOps<Q>, Q: QuantFormat>(
     places: &[Place],
 ) -> Result<B::Buffer> {
     if params.block == 0 || ratio == 0 {
-        return Err(Error::Shape(format!(
-            "candidates of {params:?}, groups of {ratio}"
-        )));
+        return Err(Error::mismatch(IndexError::Candidates {
+            params: *params,
+            ratio,
+        }));
     }
     let seen = visible(places, ratio);
     if seen.iter().any(|&seen| seen > picked.places) {
-        return Err(Error::Shape(format!(
-            "rows that see more than {} scored entries",
-            picked.places
-        )));
+        return Err(Error::mismatch(IndexError::Scores {
+            places: picked.places,
+        }));
     }
     let rows = seen.len();
     let blocks = picked.places.div_ceil(params.block);

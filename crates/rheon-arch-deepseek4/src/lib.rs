@@ -23,15 +23,16 @@ pub mod testing;
 mod tokens;
 
 pub use attention::{
-    CandidateParams, Candidates, Groups, IndexOps, IndexParams, IndexWeights, OutputParams,
-    OutputWeights, Picked, SourceWeights, Sparse, SparseOps, SparseParams, SparseState,
-    SparseWeights, WindowWeights, WriteOps, WriteParams, candidates, compress_pooled,
-    compress_rows, fp4_entries, fp4_keys, fp8_rows, output, picks, window,
+    AttentionError, CandidateParams, Candidates, Groups, IndexError, IndexOps, IndexParams,
+    IndexWeights, OutputParams, OutputWeights, Picked, SourceWeights, Sparse, SparseOps,
+    SparseParams, SparseState, SparseWeights, WindowWeights, WriteError, WriteOps, WriteParams,
+    candidates, compress_pooled, compress_rows, fp4_entries, fp4_keys, fp8_rows, output, picks,
+    window,
 };
-pub use config::{Config, ExpertSettings, Layer, NGramSettings, Rotation};
-pub use ngrams::{NGrams, NGramsParams, NGramsWeights};
+pub use config::{Config, ConfigError, ExpertSettings, Layer, NGramSettings, Rotation};
+pub use ngrams::{NGramError, NGrams, NGramsParams, NGramsWeights};
 pub use spec::{
     CANDIDATES, DeepSeek, DeepSeekChoices, DeepSeekOps, Experts, HOME, NGramsSpec, Route,
-    SparseSpec, SparseWidths, catalog, entries_name, hyper, picks_name, records, spec,
+    SparseSpec, SparseWidths, SpecError, catalog, entries_name, hyper, picks_name, records, spec,
 };
-pub use tokens::{HashSettings, hash, token_map};
+pub use tokens::{HashSettings, TokenMapError, hash, token_map};

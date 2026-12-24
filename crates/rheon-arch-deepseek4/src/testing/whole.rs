@@ -131,8 +131,8 @@ pub fn planes<'s>(
 
 /// The fixture tokenizer's token map and count, as `map` makes them.
 fn token_map_of(map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32)) -> Result<(Arc<[u32]>, u32)> {
-    let tokens = Tokens::from_tokenizer_json(fixtures().path("tokenizer.json"))
-        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    let tokens =
+        Tokens::from_tokenizer_json(fixtures().path("tokenizer.json")).map_err(Error::request)?;
     let (ids, count) = token_map(&tokens)?;
     let (ids, count) = map(ids, count);
     Ok((ids.into(), count))

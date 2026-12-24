@@ -3,7 +3,7 @@
 use std::assert_matches;
 
 use rheon_core::{DType, Error, TensorDesc, TensorView};
-use rheon_quant_mlx::{AffineParams, AffineWeight};
+use rheon_quant_mlx::{AffineParams, AffineWeight, ParamsError};
 use rheon_weights_safetensors::Safetensors;
 
 fn params(bits: u8, group_size: usize) -> AffineParams {
@@ -117,8 +117,8 @@ fn stacks_of_different_sizes_are_rejected_for_every_expert() {
         )
     };
     expert(&two, &two).unwrap();
-    assert_matches!(expert(&one, &two), Err(Error::Shape(_)));
-    assert_matches!(expert(&two, &one), Err(Error::Shape(_)));
+    assert_matches!(expert(&one, &two), Err(Error::Mismatch(_)));
+    assert_matches!(expert(&two, &one), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -215,8 +215,8 @@ fn values_cross_bytes_and_words_at_three_five_and_six_bits() {
 
 #[test]
 fn packing_takes_whole_words_of_levels_that_fit() {
-    assert_matches!(params(3, 32).pack(&[0; 31]), Err(Error::Shape(_)));
-    assert_matches!(params(3, 32).pack(&[8; 32]), Err(Error::Shape(_)));
+    assert_matches!(params(3, 32).pack(&[0; 31]), Err(Error::Mismatch(_)));
+    assert_matches!(params(3, 32).pack(&[8; 32]), Err(Error::Mismatch(_)));
     assert_eq!(params(3, 32).pack(&[7; 32]).unwrap(), [u32::MAX; 3]);
 }
 
@@ -235,8 +235,8 @@ fn rows_of_three_bits_must_be_whole() {
         .map(|weight| weight.cols())
     };
     assert_eq!(check(6).unwrap(), 64);
-    assert_matches!(check(5), Err(Error::Shape(_)));
-    assert_matches!(check(7), Err(Error::Shape(_)));
+    assert_matches!(check(5), Err(Error::Mismatch(_)));
+    assert_matches!(check(7), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn each_group_has_its_own_scale_and_bias() {
     let want: Vec<f32> = [0.0, 2.0, 5.0, 3.5].iter().flat_map(|&v| [v; 32]).collect();
     assert_eq!(weight.dequantize(), want);
     assert_eq!(weight.matvec(&[1.0; 64]).unwrap(), [32.0 * 2.0, 32.0 * 8.5]);
-    assert_matches!(weight.matvec(&[1.0; 63]), Err(Error::Shape(_)));
+    assert_matches!(weight.matvec(&[1.0; 63]), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -274,10 +274,10 @@ fn floats_decode_exactly() {
 #[test]
 fn only_layouts_this_crate_reads_have_params() {
     for bits in [0, 7, 9, 16] {
-        assert_matches!(AffineParams::new(bits, 64), Err(Error::Unsupported(_)));
+        assert_matches!(AffineParams::new(bits, 64), Err(ParamsError::Bits { bits: actual }) if actual == bits);
     }
     for group_size in [0, 8, 16, 48, 256] {
-        assert_matches!(AffineParams::new(4, group_size), Err(Error::Unsupported(_)));
+        assert_matches!(AffineParams::new(4, group_size), Err(ParamsError::Group { group_size: actual }) if actual == group_size);
     }
 }
 
@@ -288,34 +288,37 @@ fn tensors_that_do_not_fit_together_are_rejected() {
     AffineWeight::new(&weight.view(), &one.view(), &one.view(), params(4, 64)).unwrap();
 
     let two = Tensor::f32(&[1, 2], &[1.0; 2]);
-    assert_matches!(rejected(&weight, &two, &one), Error::Shape(_));
-    assert_matches!(rejected(&weight, &one, &two), Error::Shape(_));
+    assert_matches!(rejected(&weight, &two, &one), Error::Mismatch(_));
+    assert_matches!(rejected(&weight, &one, &two), Error::Mismatch(_));
 
     // Scales and biases always share a type in MLX.
     let half = Tensor(TensorDesc::new(DType::BF16, [1, 1]), vec![0, 0]);
-    assert_matches!(rejected(&weight, &one, &half), Error::Shape(_));
+    assert_matches!(rejected(&weight, &one, &half), Error::Mismatch(_));
 
     // Half a group, the wrong element type, and a stack where one matrix is expected.
     let short = Tensor::u32(&[1, 4], &[0; 4]);
-    assert_matches!(rejected(&short, &one, &one), Error::Shape(_));
+    assert_matches!(rejected(&short, &one, &one), Error::Mismatch(_));
     let float = Tensor::f32(&[1, 8], &[0.0; 8]);
-    assert_matches!(rejected(&float, &one, &one), Error::Shape(_));
+    assert_matches!(rejected(&float, &one, &one), Error::Mismatch(_));
     let stack = Tensor::u32(&[1, 1, 8], &[0; 8]);
-    assert_matches!(rejected(&stack, &one, &one), Error::Shape(_));
+    assert_matches!(rejected(&stack, &one, &one), Error::Mismatch(_));
 
     // Empty matrices, however many rows or columns they claim.
     let no_columns = Tensor::u32(&[usize::MAX, 0], &[]);
     let no_groups = Tensor::f32(&[usize::MAX, 0], &[]);
     assert_matches!(
         rejected(&no_columns, &no_groups, &no_groups),
-        Error::Shape(_)
+        Error::Mismatch(_)
     );
     let no_rows = Tensor::u32(&[0, 8], &[]);
     let no_scales = Tensor::f32(&[0, 1], &[]);
-    assert_matches!(rejected(&no_rows, &no_scales, &no_scales), Error::Shape(_));
+    assert_matches!(
+        rejected(&no_rows, &no_scales, &no_scales),
+        Error::Mismatch(_)
+    );
 
     // A row too long to count its columns, which only an empty matrix can have.
     let huge = Tensor::u32(&[0, usize::MAX / 4], &[]);
     let none = Tensor::f32(&[0, 1], &[]);
-    assert_matches!(rejected(&huge, &none, &none), Error::Shape(_));
+    assert_matches!(rejected(&huge, &none, &none), Error::Mismatch(_));
 }

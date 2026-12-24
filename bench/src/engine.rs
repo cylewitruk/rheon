@@ -20,9 +20,9 @@ use rheon_bench::{
     protocol::{self, Device, Hello, NotRun, Prepared},
 };
 use rheon_core::{
-    Backend, Batch as _, BatchId, CombineOrder, Completion as _, ExpertCatalog, ExpertKey,
-    ExpertStore, Experts, Picks, Priority, Queue as _, ReadBack, RecordArithmetic, Records,
-    TensorDesc, TensorView, WeightArithmetic,
+    Backend, Batch as _, BatchId, CombineOrder, Completion as _, Error as ExecutionError,
+    ExpertCatalog, ExpertKey, ExpertStore, Experts, Picks, Priority, Queue as _, ReadBack,
+    RecordArithmetic, Records, TensorDesc, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
 use rheon_layers::{
@@ -242,8 +242,7 @@ where
     fn load(&self, case: &Case, folder: &Path) -> rheon_core::Result<Ready<B, X>> {
         let path = folder.join("weights.safetensors");
         // SAFETY: the inputs are put in place whole, and nobody changes them.
-        let source =
-            Stacked(unsafe { Safetensors::map(&path) }.map_err(rheon_core::Error::backend)?);
+        let source = Stacked(unsafe { Safetensors::map(&path) }.map_err(ExecutionError::backend)?);
         let sizes = case.sizes;
         let params = SwigluParams {
             dtype: case.activations.dtype(),
@@ -254,7 +253,8 @@ where
             arithmetic: SwigluArithmetic::DEFAULT,
         };
         X::By::check(&params)?;
-        let stored = AffineParams::new(case.weights.bits, case.weights.group)?;
+        let stored = AffineParams::new(case.weights.bits, case.weights.group)
+            .map_err(ExecutionError::capability)?;
         let format = Affine {
             default: Some(stored),
             overrides: BTreeMap::new(),
@@ -281,12 +281,12 @@ where
         let store = OnDemand::new(Arc::clone(&self.backend), slots, reader)?;
         for expert in 0..sizes.experts {
             let expert = u16::try_from(expert);
-            let expert = expert.map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
+            let expert = expert.map_err(|e| ExecutionError::InvalidConfig(e.to_string()))?;
             for lease in store.request(0, &[expert], Priority::Demand)? {
                 lease.loaded().wait_host()?;
             }
         }
-        let bad = |error: Error| rheon_core::Error::InvalidConfig(error.to_string());
+        let bad = |error: Error| ExecutionError::InvalidConfig(error.to_string());
         let trace = Trace::read(folder).map_err(bad)?;
         let router = RouterParams {
             dtype: params.dtype,
@@ -334,7 +334,7 @@ where
         times: &mut Times,
     ) -> rheon_core::Result<B::Buffer> {
         let backend = &*self.backend;
-        let missing = || rheon_core::Error::InvalidConfig(format!("no sample {id}"));
+        let missing = || ExecutionError::InvalidConfig(format!("no sample {id}"));
         let route = ready.routes.get(id).ok_or_else(missing)?;
         let x = &ready.rows[ready.trace.batch(id)];
         // Only where they were asked for: they cost time.
@@ -359,7 +359,7 @@ where
                 &mut out,
             )?;
             let id = batch.id();
-            Ok::<_, rheon_core::Error>((batch, id, out))
+            Ok::<_, ExecutionError>((batch, id, out))
         })?;
         let done = part.of("hand over", || ready.queue.commit(batch));
         part.of("wait", || done.wait_host())?;
@@ -367,7 +367,7 @@ where
             times.device(B::ran(&ready.queue, id));
         }
         if ready.reads.load(Ordering::Relaxed) != ready.before {
-            return Err(rheon_core::Error::Unsupported("a load while timing"));
+            return Err(ExecutionError::Unsupported("a load while timing"));
         }
         Ok(out)
     }

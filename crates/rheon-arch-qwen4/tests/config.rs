@@ -4,8 +4,8 @@
 
 use std::assert_matches;
 
-use rheon_arch_qwen4::{Config, FeedKind, LayerKind};
-use rheon_core::{DType, Error};
+use rheon_arch_qwen4::{Config, ConfigError, FeedKind, LayerKind};
+use rheon_core::DType;
 use rheon_layers::ssm::OutputGate;
 use serde_json::{Value, json};
 
@@ -228,7 +228,7 @@ fn the_layers_that_guess_are_read_and_checked_only_when_one_runs() {
     let mut c = read(older).unwrap();
     assert_eq!(c.guesses, [Some(LayerKind::Delta)]);
     c.guessing = true;
-    assert_matches!(c.validate(), Err(Error::Unsupported(_)));
+    assert_matches!(c.validate(), Err(ConfigError::DraftKind));
     // Listed kinds come first, and a kind not read is read as none.
     let mut listed = checkpoint();
     listed["text_config"]["mtp_num_hidden_layers"] = json!(2);
@@ -236,7 +236,7 @@ fn the_layers_that_guess_are_read_and_checked_only_when_one_runs() {
     let mut c = read(listed).unwrap();
     assert_eq!(c.guesses, [None, Some(LayerKind::Indexed)]);
     c.guessing = true;
-    assert_matches!(c.validate(), Err(Error::Unsupported(_)));
+    assert_matches!(c.validate(), Err(ConfigError::DraftKind));
     // As many as said: none, whatever is listed.
     let mut zero = checkpoint();
     zero["text_config"]["mtp_num_hidden_layers"] = json!(0);
@@ -244,7 +244,7 @@ fn the_layers_that_guess_are_read_and_checked_only_when_one_runs() {
     let mut c = read(zero).unwrap();
     assert_eq!(c.guesses, []);
     c.guessing = true;
-    assert_matches!(c.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(c.validate(), Err(ConfigError::MissingDraft));
     // Without any, nothing guesses.
     let mut none = checkpoint();
     none["text_config"]
@@ -254,5 +254,5 @@ fn the_layers_that_guess_are_read_and_checked_only_when_one_runs() {
     let mut c = read(none).unwrap();
     assert_eq!(c.guesses, []);
     c.guessing = true;
-    assert_matches!(c.validate(), Err(Error::InvalidConfig(_)));
+    assert_matches!(c.validate(), Err(ConfigError::MissingDraft));
 }

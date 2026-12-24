@@ -1,13 +1,116 @@
 //! Settings, as a checkpoint's `config.json` has them, alone or under `text_config`.
 
-use rheon_core::{DType, Error, Result};
+use rheon_core::{DType, Error};
 use rheon_layers::{
     attn::{AttendParams, Frequencies, Scaling},
     ssm::{GatedDeltaParams, OutputGate},
 };
+use serde_json::{Error as DocumentError, Value};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, de::IgnoredAny};
+
+/// Conversion and validation within this family.
+type Result<T> = std::result::Result<T, ConfigError>;
+
+/// Qwen3.5 checkpoint settings that cannot describe a supported model.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The checkpoint document does not match the family schema.
+    #[error("invalid model document: {0}")]
+    Document(#[from] DocumentError),
+    /// A layer rejected its dimensions or settings.
+    #[error("invalid layer settings: {0}")]
+    Layer(#[from] Error),
+
+    /// A required dimension is zero.
+    #[error("a model of sizes {sizes:?} and {layers} layers")]
+    Dimensions {
+        /// Supplied dimensions.
+        sizes: [usize; 5],
+        /// Number of layers.
+        layers: usize,
+    },
+    /// Invalid routed expert count.
+    #[error("{top} of {experts} experts a row")]
+    Experts {
+        /// Picks per row.
+        top: usize,
+        /// Available experts.
+        experts: usize,
+    },
+    /// Rotation does not cover pairs within a head.
+    #[error("heads of width {head} of which {turned} turn")]
+    Rotation {
+        /// Channels per head.
+        head: usize,
+        /// Channels to rotate.
+        turned: usize,
+    },
+    /// Delta attention differs from the model.
+    #[error("delta attention of width {hidden} and type {dtype:?}")]
+    Delta {
+        /// Hidden width.
+        hidden: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// Attention differs from the model.
+    #[error("attention of type {dtype:?}")]
+    Attention {
+        /// Element type.
+        dtype: DType,
+    },
+    /// Unsupported activation.
+    #[error("activations other than SiLU ({name})")]
+    Activation {
+        /// Name in the input.
+        name: String,
+    },
+    /// Dense feed requested.
+    #[error("layers without experts: {layers:?}")]
+    DenseLayers {
+        /// Configured layer indices.
+        layers: Vec<usize>,
+    },
+    /// Attention must be gated and unbiased.
+    #[error("unsupported attention output (gate {gate}, bias {bias})")]
+    Output {
+        /// Whether attention uses an output gate.
+        gate: bool,
+        /// Whether attention has a bias.
+        bias: bool,
+    },
+    /// Unknown activation type.
+    #[error("activations of {dtype}")]
+    Dtype {
+        /// Activation type in the document.
+        dtype: String,
+    },
+    /// Unsupported rotation.
+    #[error("rotations other than the default ({kind})")]
+    Rope {
+        /// Value in the document.
+        kind: String,
+    },
+    /// Unknown layer type.
+    #[error("a layer of {kind}")]
+    Kind {
+        /// Value in the document.
+        kind: String,
+    },
+    /// No layer kinds or positive interval.
+    #[error("no kinds of layers")]
+    MissingKinds,
+    /// Layer types do not cover the stack.
+    #[error("{kinds} kinds of {layers} layers")]
+    Kinds {
+        /// Number of layer kinds supplied.
+        kinds: usize,
+        /// Number of layers.
+        layers: usize,
+    },
+}
 
 /// What reads the past in a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +155,19 @@ pub struct Config {
     pub ends: Vec<u32>,
 }
 
+impl ConfigError {
+    /// Retains a layer's execution classification when validating a live component.
+    pub fn into_execution(self) -> Error {
+        match self {
+            Self::Layer(source) => source,
+            setting => Error::request(setting),
+        }
+    }
+}
+
 impl Config {
     /// Checks that its sizes fit each other.
     pub fn validate(&self) -> Result<()> {
-        let refused = |what: String| Err(Error::InvalidConfig(what));
         self.delta.checked()?;
         self.attend.widths()?;
         let sizes = [
@@ -66,23 +178,34 @@ impl Config {
             self.shared,
         ];
         if sizes.contains(&0) || self.layers.is_empty() {
-            return refused(format!("a model of {self:?}"));
+            return Err(ConfigError::Dimensions {
+                sizes,
+                layers: self.layers.len(),
+            });
         }
         if self.top == 0 || self.top > self.experts || self.experts > 1 << 16 {
-            return refused(format!("{} of {} experts a row", self.top, self.experts));
+            return Err(ConfigError::Experts {
+                top: self.top,
+                experts: self.experts,
+            });
         }
         let turned = self.frequencies.dim;
         if turned == 0 || !turned.is_multiple_of(2) || turned > self.attend.key {
-            return refused(format!(
-                "heads of width {} of which {turned} turn",
-                self.attend.key
-            ));
+            return Err(ConfigError::Rotation {
+                head: self.attend.key,
+                turned,
+            });
         }
         if self.delta.hidden != self.hidden || self.delta.dtype != self.dtype {
-            return refused(format!("delta attention of {:?}", self.delta));
+            return Err(ConfigError::Delta {
+                hidden: self.delta.hidden,
+                dtype: self.delta.dtype,
+            });
         }
         if self.attend.dtype != self.dtype {
-            return refused(format!("attention of {:?}", self.attend));
+            return Err(ConfigError::Attention {
+                dtype: self.attend.dtype,
+            });
         }
         Ok(())
     }
@@ -168,7 +291,9 @@ impl Rotation {
 }
 
 /// Token ids that are there, if none.
-fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Vec<u32>>, D::Error> {
+fn present<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<Vec<u32>>, D::Error> {
     rheon_core::token_ids(value).map(Some)
 }
 
@@ -180,8 +305,16 @@ fn silu() -> String {
     "silu".into()
 }
 
+impl TryFrom<&Value> for Config {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::try_from(Document::deserialize(value)?)
+    }
+}
+
 impl TryFrom<Document> for Config {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(document: Document) -> Result<Self> {
         let (text, ends, tied) = match document {
@@ -194,30 +327,39 @@ impl TryFrom<Document> for Config {
         };
         let t = &text;
         if t.hidden_act != "silu" {
-            return Err(Error::Unsupported("activations other than SiLU"));
+            return Err(ConfigError::Activation {
+                name: t.hidden_act.clone(),
+            });
         }
         if !t.mlp_only_layers.is_empty() {
-            return Err(Error::Unsupported("layers without experts"));
+            return Err(ConfigError::DenseLayers {
+                layers: t.mlp_only_layers.clone(),
+            });
         }
         if !t.attn_output_gate || t.attention_bias {
-            return Err(Error::Unsupported(
-                "attention without an output gate, or with biases",
-            ));
+            return Err(ConfigError::Output {
+                gate: t.attn_output_gate,
+                bias: t.attention_bias,
+            });
         }
         let dtype = match t.dtype.as_deref().or(t.torch_dtype.as_deref()) {
             None | Some("bfloat16") => DType::BF16,
             Some("float32") => DType::F32,
             Some("float16") => DType::F16,
-            Some(other) => return Err(Error::InvalidConfig(format!("activations of {other}"))),
+            Some(other) => {
+                return Err(ConfigError::Dtype {
+                    dtype: other.into(),
+                });
+            }
         };
         // As the authors read it: an old `rope_scaling` in place of the parameters, theta 10,000 if none is given.
         let scaling = t.rope_scaling.as_ref().filter(|r| !r.is_empty());
         let rope = scaling.or(t.rope_parameters.as_ref());
-        if rope
+        if let Some(kind) = rope
             .and_then(|r| r.rope_type.as_deref())
-            .is_some_and(|r| r != "default")
+            .filter(|&r| r != "default")
         {
-            return Err(Error::Unsupported("rotations other than the default"));
+            return Err(ConfigError::Rope { kind: kind.into() });
         }
         let theta = rope.and_then(|r| r.rope_theta).or(t.rope_theta);
         // The authors' default: a quarter of each head turns.
@@ -288,7 +430,7 @@ fn layers(t: &Text) -> Result<Vec<LayerKind>> {
             .map(|kind| match kind.as_str() {
                 "linear_attention" => Ok(LayerKind::Delta),
                 "full_attention" => Ok(LayerKind::Full),
-                other => Err(Error::InvalidConfig(format!("a layer of {other}"))),
+                other => Err(ConfigError::Kind { kind: other.into() }),
             })
             .collect::<Result<Vec<_>>>()?,
         (None, every) if every > 0 => (1..=t.num_hidden_layers)
@@ -300,15 +442,14 @@ fn layers(t: &Text) -> Result<Vec<LayerKind>> {
                 }
             })
             .collect(),
-        _ => return Err(Error::InvalidConfig("no kinds of layers".into())),
+        _ => return Err(ConfigError::MissingKinds),
     };
     if kinds.len() == t.num_hidden_layers {
         Ok(kinds)
     } else {
-        Err(Error::InvalidConfig(format!(
-            "{} kinds of {} layers",
-            kinds.len(),
-            t.num_hidden_layers
-        )))
+        Err(ConfigError::Kinds {
+            kinds: kinds.len(),
+            layers: t.num_hidden_layers,
+        })
     }
 }

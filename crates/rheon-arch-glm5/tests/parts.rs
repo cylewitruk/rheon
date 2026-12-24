@@ -518,5 +518,5 @@ fn an_index_without_a_tail_is_refused() {
     let index = case.params.index.as_mut().unwrap();
     index.tail = false;
     let refused = run::<Affine>(&b, (&case, &file), &weights, Profile::Replay, &[case.rows]);
-    assert_matches!(refused, Err(Error::Unsupported(_)));
+    assert_matches!(refused, Err(Error::Capability(_)));
 }

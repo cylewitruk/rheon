@@ -2,7 +2,7 @@
 
 use std::assert_matches;
 
-use rheon_arch_qwen35::{Config, LayerKind};
+use rheon_arch_qwen35::{Config, ConfigError, LayerKind};
 use rheon_core::DType;
 use serde_json::{Value, json};
 
@@ -42,10 +42,6 @@ fn text() -> Value {
     })
 }
 
-fn read(document: Value) -> rheon_core::Result<Config> {
-    serde_json::from_value(document).map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))
-}
-
 #[test]
 fn a_checkpoints_settings_are_read() {
     let document = json!({
@@ -54,7 +50,11 @@ fn a_checkpoints_settings_are_read() {
         "eos_token_id": [248_046, 248_044],
         "text_config": text(),
     });
-    let c = read(document).unwrap();
+    let c = Config::try_from(&document).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Config>(document.clone()).unwrap(),
+        c
+    );
     assert_eq!((c.dtype, c.hidden, c.vocab), (DType::BF16, 2048, 248_320));
     let full = c.layers.iter().filter(|&&k| k == LayerKind::Full).count();
     assert_eq!(
@@ -90,38 +90,56 @@ fn a_checkpoints_settings_are_read() {
             })
             .collect::<Vec<_>>()
     );
-    let alone = read(alone).unwrap();
+    let alone = Config::try_from(&alone).unwrap();
     assert_eq!((alone.layers, alone.ends), (c.layers, vec![248_044]));
 }
 
 #[test]
 fn what_isnt_built_is_refused() {
+    let mut settings = text();
+    settings["num_experts_per_tok"] = json!(300);
+    assert_matches!(
+        Config::try_from(&settings),
+        Err(ConfigError::Experts {
+            top: 300,
+            experts: 256
+        })
+    );
+
     for (key, value) in [
         ("mlp_only_layers", json!([0])),
         ("attn_output_gate", json!(false)),
         ("attention_bias", json!(true)),
         ("hidden_act", json!("gelu")),
-        ("num_experts_per_tok", json!(300)),
         ("linear_num_value_heads", json!(24)),
     ] {
         let mut text = text();
         text[key] = value;
-        assert_matches!(read(text), Err(_), "{key}");
+        assert_matches!(Config::try_from(&text), Err(_), "{key}");
     }
 }
 
 #[test]
 fn attention_and_delta_attention_of_rows_of_another_type_are_refused() {
-    let config = read(text()).unwrap();
+    let config = Config::try_from(&text()).unwrap();
     config.validate().unwrap();
 
     let mut attention = config.clone();
     attention.attend.dtype = DType::F32;
-    assert_matches!(attention.validate(), Err(_));
+    assert_matches!(
+        attention.validate(),
+        Err(ConfigError::Attention { dtype: DType::F32 })
+    );
 
     let mut delta = config;
     delta.delta.dtype = DType::F32;
-    assert_matches!(delta.validate(), Err(_));
+    assert_matches!(
+        delta.validate(),
+        Err(ConfigError::Delta {
+            dtype: DType::F32,
+            ..
+        })
+    );
 }
 
 #[test]
@@ -133,7 +151,7 @@ fn what_isnt_said_is_the_authors_default() {
         .as_object_mut()
         .unwrap()
         .remove("partial_rotary_factor");
-    let c = read(text).unwrap();
+    let c = Config::try_from(&text).unwrap();
     assert_eq!(c.frequencies.dim, 64);
     let full: Vec<_> = (0..40)
         .filter(|&l| c.layers[l] == LayerKind::Full)
@@ -147,18 +165,18 @@ fn a_share_of_a_head_is_cut_down_and_the_old_spelling_is_read() {
     text["rope_parameters"] =
         json!({"type": "default", "rope_theta": 1e6, "partial_rotary_factor": 0.3});
     // 256 · 0.3 = 76.8: 76 turn.
-    assert_eq!(read(text.clone()).unwrap().frequencies.dim, 76);
+    assert_eq!(Config::try_from(&text).unwrap().frequencies.dim, 76);
     text["rope_parameters"]["type"] = json!("yarn");
-    assert_matches!(read(text), Err(_));
+    assert_matches!(Config::try_from(&text), Err(_));
 }
 
 #[test]
 fn end_tokens_beside_the_text_win_even_if_none() {
     let nested = |ends: Value| json!({"text_config": text(), "eos_token_id": ends});
-    assert_eq!(read(nested(json!([]))).unwrap().ends, [0; 0]);
-    assert_eq!(read(nested(json!(5))).unwrap().ends, [5]);
+    assert_eq!(Config::try_from(&nested(json!([]))).unwrap().ends, [0; 0]);
+    assert_eq!(Config::try_from(&nested(json!(5))).unwrap().ends, [5]);
     let without = json!({"text_config": text()});
-    assert_eq!(read(without).unwrap().ends, [248_044]);
+    assert_eq!(Config::try_from(&without).unwrap().ends, [248_044]);
 }
 
 #[test]
@@ -167,12 +185,12 @@ fn an_old_scaling_wins_and_theta_has_a_default() {
     text.as_object_mut().unwrap().remove("rope_parameters");
     text["rope_theta"] = json!(500_000.0);
     text["rope_scaling"] = json!({"rope_type": "linear", "factor": 2.0});
-    assert_matches!(read(text.clone()), Err(_));
+    assert_matches!(Config::try_from(&text), Err(_));
     text["rope_scaling"] = json!({"type": "default"});
-    let c = read(text.clone()).unwrap();
+    let c = Config::try_from(&text).unwrap();
     assert!((c.frequencies.theta - 500_000.0).abs() < f64::EPSILON);
     text.as_object_mut().unwrap().remove("rope_theta");
-    let c = read(text).unwrap();
+    let c = Config::try_from(&text).unwrap();
     assert!((c.frequencies.theta - 10_000.0).abs() < f64::EPSILON);
     assert_eq!(c.frequencies.dim, 64);
 }
@@ -181,10 +199,10 @@ fn an_old_scaling_wins_and_theta_has_a_default() {
 fn an_empty_old_scaling_leaves_the_parameters() {
     let mut text = text();
     text["rope_scaling"] = json!({});
-    let c = read(text.clone()).unwrap();
+    let c = Config::try_from(&text).unwrap();
     assert!((c.frequencies.theta - 10_000_000.0).abs() < f64::EPSILON);
     // One that says anything replaces them.
     text["rope_scaling"] = json!({"factor": 2.0});
-    let c = read(text).unwrap();
+    let c = Config::try_from(&text).unwrap();
     assert!((c.frequencies.theta - 10_000.0).abs() < f64::EPSILON);
 }

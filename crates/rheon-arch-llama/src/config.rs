@@ -2,12 +2,97 @@
 
 use std::{collections::BTreeMap, fmt, result};
 
-use rheon_core::{DType, Error, Result};
+use rheon_core::DType;
 use rheon_layers::attn::{Frequencies, Scaling};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
 };
+use serde_json::{Error as DocumentError, Value};
+
+/// Conversion and validation within this family.
+type Result<T> = std::result::Result<T, ConfigError>;
+
+/// Llama checkpoint settings that cannot describe a supported model.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// The checkpoint document does not match the family schema.
+    #[error("invalid model document: {0}")]
+    Document(#[from] DocumentError),
+
+    /// A dimension is zero or a tensor would overflow.
+    #[error("sizes {sizes:?}")]
+    Dimensions {
+        /// Supplied dimensions.
+        sizes: [usize; 6],
+    },
+    /// Key heads do not divide query heads.
+    #[error("{heads} query heads that share {key_heads} key heads")]
+    Heads {
+        /// Number of attention heads.
+        heads: usize,
+        /// Number of key heads.
+        key_heads: usize,
+    },
+    /// Rotation must cover each head in pairs.
+    #[error("heads of width {head} that rotate {turned}")]
+    Rotation {
+        /// Channels per head.
+        head: usize,
+        /// Channels to rotate.
+        turned: usize,
+    },
+    /// Unknown activation type.
+    #[error("activations of type {dtype}")]
+    Dtype {
+        /// Activation type in the document.
+        dtype: String,
+    },
+    /// The layer type count differs from the depth.
+    #[error("{types} types for {layers} layers")]
+    LayerTypes {
+        /// Layer types supplied.
+        types: usize,
+        /// Number of layers.
+        layers: usize,
+    },
+    /// A layer limits its read window.
+    #[error("rows that don't read all before them")]
+    Window,
+    /// A layer shares another layer's keys.
+    #[error("layers that share keys")]
+    SharedKeys,
+    /// The selected rotation lacks a parameter.
+    #[error("a rotation without {name}")]
+    RotationField {
+        /// Name in the input.
+        name: &'static str,
+    },
+    /// Unknown rotation.
+    #[error("a rotation of type {kind}, which isn't built")]
+    RotationKind {
+        /// Value in the document.
+        kind: String,
+    },
+    /// The rotation covers only part of a head.
+    #[error("heads that are rotated in part ({share})")]
+    PartialRotation {
+        /// Fraction of a head to rotate.
+        share: f64,
+    },
+    /// Unsupported activation.
+    #[error("activations other than SiLU ({name})")]
+    Activation {
+        /// Name in the input.
+        name: String,
+    },
+    /// A layer overrides the model settings.
+    #[error("layers with settings of their own")]
+    Overrides,
+    /// Head width cannot be inferred without heads.
+    #[error("no heads")]
+    NoHeads,
+}
 
 /// Settings of one model.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -66,19 +151,19 @@ impl Config {
             bytes.is_some_and(|bytes| isize::try_from(bytes).is_ok())
         };
         if sizes.contains(&0) || !products.iter().all(fits) {
-            return Err(Error::InvalidConfig(format!("sizes {sizes:?}")));
+            return Err(ConfigError::Dimensions { sizes });
         }
         if !self.heads.is_multiple_of(self.key_heads) {
-            return Err(Error::InvalidConfig(format!(
-                "{} query heads that share {} key heads",
-                self.heads, self.key_heads
-            )));
+            return Err(ConfigError::Heads {
+                heads: self.heads,
+                key_heads: self.key_heads,
+            });
         }
         if !self.head.is_multiple_of(2) || self.frequencies.dim != self.head {
-            return Err(Error::InvalidConfig(format!(
-                "heads of width {} that rotate {}",
-                self.head, self.frequencies.dim
-            )));
+            return Err(ConfigError::Rotation {
+                head: self.head,
+                turned: self.frequencies.dim,
+            });
         }
         Ok(())
     }
@@ -215,7 +300,9 @@ impl Document {
             "float32" | "float" => Ok(Some(DType::F32)),
             "float16" | "half" => Ok(Some(DType::F16)),
             "bfloat16" => Ok(Some(DType::BF16)),
-            other => Err(Error::InvalidConfig(format!("activations of type {other}"))),
+            other => Err(ConfigError::Dtype {
+                dtype: other.into(),
+            }),
         }
     }
 
@@ -223,20 +310,19 @@ impl Document {
     fn check_reads_all(&self) -> Result<()> {
         let all = match &self.layer_types {
             Some(types) if types.len() != self.num_hidden_layers => {
-                return Err(Error::InvalidConfig(format!(
-                    "{} types for {} layers",
-                    types.len(),
-                    self.num_hidden_layers
-                )));
+                return Err(ConfigError::LayerTypes {
+                    types: types.len(),
+                    layers: self.num_hidden_layers,
+                });
             }
             Some(types) => types.iter().all(|t| Self::KEEP_ALL.contains(&&**t)),
             None => self.sliding_window.is_none() && self.attention_chunk_size.is_none(),
         };
         if !all || self.is_causal != Some(true) {
-            return Err(Error::Unsupported("rows that don't read all before them"));
+            return Err(ConfigError::Window);
         }
         if self.num_kv_shared_layers.is_some_and(|n| n > 0) {
-            return Err(Error::Unsupported("layers that share keys"));
+            return Err(ConfigError::SharedKeys);
         }
         Ok(())
     }
@@ -254,9 +340,8 @@ impl Document {
             "default" => Scaling::None,
             "llama3" => {
                 self.check_rotates_all(rope, head)?;
-                let given = |name, value: Option<f64>| {
-                    value.ok_or_else(|| Error::InvalidConfig(format!("a rotation without {name}")))
-                };
+                let given =
+                    |name, value: Option<f64>| value.ok_or(ConfigError::RotationField { name });
                 // Here the one outside goes first.
                 let original = self.original_max_position_embeddings;
                 let original = original.or(rope.original_max_position_embeddings);
@@ -268,9 +353,7 @@ impl Document {
                 }
             }
             other => {
-                return Err(Error::InvalidConfig(format!(
-                    "a rotation of type {other}, which isn't built"
-                )));
+                return Err(ConfigError::RotationKind { kind: other.into() });
             }
         };
         Ok(Frequencies {
@@ -287,7 +370,9 @@ impl Document {
         let head = head as f64;
         #[expect(clippy::float_cmp, reason = "whole numbers")]
         if (share.unwrap_or(1.0) * head).trunc() != head {
-            return Err(Error::Unsupported("heads that are rotated in part"));
+            return Err(ConfigError::PartialRotation {
+                share: share.unwrap_or(1.0),
+            });
         }
         Ok(())
     }
@@ -335,23 +420,31 @@ impl<'de> Deserialize<'de> for Rotation {
     }
 }
 
+impl TryFrom<&Value> for Config {
+    type Error = ConfigError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Self::try_from(Document::deserialize(value)?)
+    }
+}
+
 impl TryFrom<Document> for Config {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(d: Document) -> Result<Self> {
         if !["silu", "swish"].contains(&&*d.hidden_act) {
-            return Err(Error::Unsupported("activations other than SiLU"));
+            return Err(ConfigError::Activation { name: d.hidden_act });
         }
         d.check_reads_all()?;
         if d.per_layer_config.as_ref().is_some_and(|o| !o.0.is_empty()) {
-            return Err(Error::Unsupported("layers with settings of their own"));
+            return Err(ConfigError::Overrides);
         }
         let head = match d.head_dim {
             Some(head) => head,
             None => d
                 .hidden_size
                 .checked_div(d.num_attention_heads)
-                .ok_or_else(|| Error::InvalidConfig("no heads".into()))?,
+                .ok_or(ConfigError::NoHeads)?,
         };
         let config = Self {
             dtype: d.dtype()?,

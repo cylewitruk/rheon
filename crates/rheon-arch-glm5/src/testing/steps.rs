@@ -37,6 +37,19 @@ use rheon_weights_safetensors::write;
 
 use rheon_testing::values::bytes;
 
+/// An injected failure in the expert reader.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    /// The test requested a read failure.
+    #[error("read of {key:?} part {part} was refused")]
+    Injected {
+        /// Requested key.
+        key: ExpertKey,
+        /// Tensor part.
+        part: usize,
+    },
+}
+
 /// Lowers as the model does, and copies what each attention layer of each sequence holds before the step, in the same batch.
 pub struct Copying<'a, M, B: Backend> {
     model: &'a M,
@@ -317,7 +330,7 @@ impl Reader for Failing {
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
         if self.1.load(Ordering::SeqCst) {
-            return Err(Error::Backend("a read that fails".into()));
+            return Err(Error::backend(ReadError::Injected { key, part }));
         }
         self.0.read(key, part)
     }

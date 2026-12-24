@@ -21,13 +21,15 @@ use rheon::{
     settings::{self, Section, Sections, Settings},
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
 
 use crate::{
-    Config, DenseChoices, Experts, FeedKind, Qwen4Choices, chat, mlx_stacks, of_guess, records,
+    Config, ConfigError, DenseChoices, Experts, FeedKind, Qwen4Choices, chat, mlx_stacks, of_guess,
+    records,
     spec::{self, held},
     stacks,
 };
@@ -61,8 +63,12 @@ impl Family for Qwen4Family {
         running(config, options.model.guessing)
     }
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(ConfigError::into_execution)
     }
 
     /// Its routed model's records, the layer that guesses' too where it guesses, whether or not rheon runs a layer of its kind; none

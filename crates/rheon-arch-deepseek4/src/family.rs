@@ -3,6 +3,7 @@
 //! prepares its records' spec, which reads no tokenizer and opens no table. The tuning for one host is [`TUNING`]; each host adds its
 //! own paths and room.
 
+use crate::TokenMapError;
 use std::marker::PhantomData;
 
 use rheon::{
@@ -13,6 +14,7 @@ use rheon::{
     family::{self, Family, Reads, Routed, Specced, has_tables, tagged_as},
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde_json::{Map, Value};
 
 use crate::{Config, DeepSeek, DeepSeekChoices, records, spec, token_map};
@@ -41,8 +43,12 @@ impl Family for DeepSeek4Family {
         }
     }
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(Error::request)
     }
 
     /// Those of its records' spec.
@@ -90,9 +96,7 @@ impl<C: Alike<DeepSeekChoices>> Specced for DeepSeek4<C> {
     const TOKENIZER: bool = true;
 
     fn spec(config: &Config, (): &(), home: Home, tokenizer: Option<&Tokens>) -> Result<Spec<C>> {
-        let tokenizer = tokenizer.ok_or_else(|| {
-            Error::InvalidConfig("DeepSeek-V4.1's n-grams hash its tokenizer's ids".into())
-        })?;
+        let tokenizer = tokenizer.ok_or_else(|| Error::request(TokenMapError::Unmapped))?;
         let (map, count) = token_map(tokenizer)?;
         Ok(spec(config, (&map.into(), count), home)?.chosen())
     }

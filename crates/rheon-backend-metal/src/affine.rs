@@ -1839,7 +1839,11 @@ mod tests {
     };
 
     use rheon_core::RecordLayout;
-    use rheon_quant_mlx::palette::Palette;
+    use rheon_quant_mlx::{
+        LayoutError,
+        palette::{Palette, PaletteError},
+    };
+    use rheon_testing::cause;
 
     use crate::base::view as all_of;
 
@@ -2257,22 +2261,25 @@ mod tests {
         let entries = 1 << palette.width;
         let indices = palette.indices.len();
         let width = palette.width;
+        // Descriptor validation belongs to the quantization format.
+        let malformed = |parts: &[RecordPart]| {
+            let Err(error) = matrix(layout(width), parts) else {
+                panic!("accepted invalid palette parts")
+            };
+            assert_matches!(&error, Error::Mismatch(_));
+            error
+        };
+        let rank = malformed(&changed(1, &[entries, 2, 1], entries * 4));
+        assert_matches!(cause::<LayoutError>(&rank), LayoutError::Palette { .. });
+
+        let count = malformed(&changed(1, &[entries - 1, 2], entries * 4 - 4));
+        assert_matches!(cause::<PaletteError>(&count), PaletteError::Entries { entries: n } if *n == entries - 1);
+
+        let short = malformed(&changed(2, &[indices - 3], indices - 3));
+        assert_matches!(cause::<LayoutError>(&short), LayoutError::Indices { .. });
+
+        // The backend checks that valid parts match the declared layout.
         for (what, layout, parts) in [
-            (
-                "a palette of three dimensions",
-                layout(width),
-                changed(1, &[entries, 2, 1], entries * 4),
-            ),
-            (
-                "one of other than 2^width entries",
-                layout(width),
-                changed(1, &[entries - 1, 2], entries * 4 - 4),
-            ),
-            (
-                "indices too short",
-                layout(width),
-                changed(2, &[indices - 3], indices - 3),
-            ),
             (
                 "a width that isn't the palette's",
                 layout(width + 1),

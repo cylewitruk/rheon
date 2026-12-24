@@ -26,12 +26,13 @@ use rheon::{
     settings::Section,
     tokens::Tokens,
 };
+use rheon_core::error::Cause;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Checkpoint, Config, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
+use crate::{Checkpoint, Config, ConfigError, FeedForwardKind, Glm5Ops, Parts, Preset, chat};
 
 /// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
@@ -82,8 +83,12 @@ impl Family for Glm5Family {
         }
     }
 
+    fn config(document: &Value) -> Result<Config, Cause> {
+        Config::try_from(document).map_err(Cause::new)
+    }
+
     fn validate(config: &Config) -> Result<()> {
-        config.validate()
+        config.validate().map_err(ConfigError::into_execution)
     }
 
     /// Wherever a checkpoint keeps its text model, its experts each on their own or stacked as MLX stacks them.

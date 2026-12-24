@@ -16,6 +16,56 @@ use rheon_layers::{
 };
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
+/// State and weights used by the compressed token tables.
+#[derive(Debug, thiserror::Error)]
+pub enum NGramError {
+    /// The table requires a writable state.
+    #[error("n-grams must write their state, got {effect:?}")]
+    Write {
+        /// Declared state access.
+        effect: Effect,
+    },
+    /// Row settings disagree.
+    #[error("n-grams of {params:?} in streams of {streams:?}")]
+    Streams {
+        /// Operation settings.
+        params: Box<NGramsParams>,
+        /// Expected stream descriptor.
+        streams: TensorDesc,
+    },
+    /// Incomplete token identifier.
+    #[error("a map of token ids that isn't u32 ({bytes} bytes)")]
+    Map {
+        /// Byte count.
+        bytes: usize,
+    },
+    /// Table row shape or type differs.
+    #[error("rows of tables of {actual:?}, not {width} values of {dtype:?}")]
+    Table {
+        /// Observed value.
+        actual: (DType, usize),
+        /// Row width.
+        width: usize,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The state belongs to a different recurrence.
+    #[error("n-grams of {own:?} with a state of another kind")]
+    State {
+        /// Expected state.
+        own: RecurrentParams,
+    },
+    /// The held state is not recurrent.
+    #[error("n-grams with a state of another kind")]
+    Kind,
+    /// Missing token history.
+    #[error("n-grams without their state to write")]
+    Missing,
+    /// The step uses a different kind of state.
+    #[error("a step of another state")]
+    Step,
+}
+
 /// The least magnitude of a gate's product whose root it takes.
 const FLOOR: f32 = 1e-6;
 
@@ -110,35 +160,33 @@ where
         effect: Effect,
     ) -> Result<()> {
         if effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "n-grams that don't write their own state".into(),
-            ));
+            return Err(Error::request(NGramError::Write { effect }));
         }
         if (p.dtype, p.streams, p.hidden) != (streams.dtype(), streams.count(), streams.hidden()) {
-            return Err(Error::InvalidConfig(format!(
-                "n-grams of {p:?} in streams of {streams:?}"
-            )));
+            return Err(Error::mismatch(NGramError::Streams {
+                params: Box::new(p.clone()),
+                streams: streams.streams(1),
+            }));
         }
         p.hash.check()?;
         TensorDesc::new(DType::F32, [p.streams, p.hidden]).check_bytes(weights.gate.byte_len())?;
         if weights.map.byte_len() % 4 != 0 {
-            return Err(Error::Shape("a map of token ids that isn't u32".into()));
+            return Err(Error::mismatch(NGramError::Map {
+                bytes: weights.map.byte_len(),
+            }));
         }
         if let Tables::FromHost(rows) = &weights.tables
             && rows.values() != (p.dtype, p.width)
         {
-            return Err(Error::Shape(format!(
-                "rows of tables of {:?}, not {} values of {:?}",
-                rows.values(),
-                p.width,
-                p.dtype
-            )));
+            return Err(Error::mismatch(NGramError::Table {
+                actual: rows.values(),
+                width: p.width,
+                dtype: p.dtype,
+            }));
         }
         let own = p.state();
         if S::params(state) != Some(&own) {
-            return Err(Error::InvalidConfig(format!(
-                "n-grams of {own:?} with a state of another kind"
-            )));
+            return Err(Error::request(NGramError::State { own }));
         }
         Ok(())
     }
@@ -155,11 +203,7 @@ where
     ) -> Result<()> {
         let t = p.dtype;
         let mut held = (states.iter_mut())
-            .map(|held| {
-                S::held(held.reborrow()).ok_or_else(|| {
-                    Error::InvalidConfig("n-grams with a state of another kind".into())
-                })
-            })
+            .map(|held| S::held(held.reborrow()).ok_or_else(|| Error::contract(NGramError::Kind)))
             .collect::<Result<Vec<_>>>()?;
         let rows: usize = held.iter().map(|h| h.at.rows).sum();
         let mut history = written(&mut held)?;
@@ -230,13 +274,11 @@ fn written<'s, B: Backend>(
     held.iter_mut()
         .map(|held| {
             let (Access::Write(step), [kept]) = (&mut held.step, &held.kept.tensors[..]) else {
-                return Err(Error::InvalidConfig(
-                    "n-grams without their state to write".into(),
-                ));
+                return Err(Error::contract(NGramError::Missing));
             };
             let every_row = step.every_row;
             let [next] = &mut step.tensors[..] else {
-                return Err(Error::InvalidConfig("a step of another state".into()));
+                return Err(Error::contract(NGramError::Step));
             };
             Ok(KeptTensor {
                 start: held.at.start,

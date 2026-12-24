@@ -1,13 +1,16 @@
 //! The format made from a checkpoint's files, and held against its tensors: what each says, what follows from a matrix's shapes, and
 //! what nothing tells.
 
-use std::collections::BTreeMap;
+use rheon_testing::cause;
+use std::{assert_matches, collections::BTreeMap, num::ParseIntError};
 
 use rheon_core::{
-    DType, Dense, Described, Files, FromFiles as _, HostMatrix as _, Layout as _, Numbers,
-    QuantFormat as _, TensorDesc, TensorFile, escaped,
+    DType, Dense, Described, Error, Files, FromFiles as _, HostMatrix as _, Layout as _, Numbers,
+    QuantFormat as _, TensorDesc, TensorFile, escaped, quant::QuantError,
 };
-use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, palette::Palette};
+use rheon_quant_mlx::{
+    Affine, AffineLayout, AffineParams, MetadataError, ParamsError, palette::Palette,
+};
 use serde_json::{Value, json};
 
 fn params(bits: u8, group: usize) -> AffineParams {
@@ -19,12 +22,12 @@ fn made(
     config: Value,
     metadata: &[BTreeMap<String, String>],
     said: Option<&Affine>,
-) -> Result<Affine, String> {
+) -> Result<Affine, Error> {
     let files = Files {
         config,
         metadata: metadata.iter().collect(),
     };
-    Affine::from_files(&files, said).map_err(|error| error.to_string())
+    Affine::from_files(&files, said)
 }
 
 fn numbers(bits: &str, group: &str) -> Numbers {
@@ -79,28 +82,43 @@ fn every_source_that_says_numbers_must_say_the_same() {
     assert_eq!(made(Value::Null, &[], None).unwrap(), Affine::default());
     // Two that differ are named, with what each says.
     let error = made(json!({"quantization": block}), &[numbers("8", "32")], None).unwrap_err();
-    for part in [
-        "4 bits in groups of 64",
-        "8 bits in groups of 32",
-        "config.json's quantization",
-        "metadata",
-    ] {
-        assert!(error.contains(part), "{error}");
-    }
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Conflict { previous: Some(a), incoming: Some(b), sources, from, .. }
+            if *a == params(4, 64) && *b == params(8, 32)
+                && sources == &["config.json's quantization"] && from == "the files' metadata"
+    );
+
     // So are entries for one matrix.
     let one = json!({"bits": 4, "group_size": 64, "m": false});
     let other = json!({"bits": 4, "group_size": 64, "m": {"bits": 8, "group_size": 32}});
     let config = json!({"quantization": one, "quantization_config": other});
     let error = made(config, &[], None).unwrap_err();
-    assert!(error.contains("m: not quantized"), "{error}");
-    // Numbers that can't be read, or half of them, are no numbers.
-    for metadata in [
-        numbers("four", "64"),
-        Numbers::from([("bits".into(), "4".into())]),
-    ] {
-        let error = made(Value::Null, &[metadata], None).unwrap_err();
-        assert!(error.contains("can't be read"), "{error}");
-    }
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Conflict { matrix: Some(name), previous: None, incoming: Some(b), .. }
+            if name == "m" && *b == params(8, 32)
+    );
+
+    let malformed = made(Value::Null, &[numbers("four", "64")], None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&malformed),
+        MetadataError::Number { name: "bits", .. }
+    );
+    cause::<ParseIntError>(&malformed);
+
+    let unsupported = made(Value::Null, &[numbers("4", "48")], None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&unsupported),
+        MetadataError::Unsupported { from, bits: 4, group: 48, source: ParamsError::Group { group_size: 48 } } if from == "the files' metadata"
+    );
+
+    let partial = Numbers::from([("bits".into(), "4".into())]);
+    let missing = made(Value::Null, &[partial], None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&missing),
+        MetadataError::MissingNumbers { group: None, .. }
+    );
 }
 
 #[test]
@@ -119,23 +137,19 @@ fn what_nothing_says_follows_from_a_matrixs_shapes_and_columns() {
         assert_eq!(Affine::row_type(&read.layout()), DType::F32);
     }
     // Without its columns, 4 bits in groups of 64 may be 8 in groups of 32; one way alone is that way.
-    let error = unsaid
-        .matrix(&file(4, 64), "m", None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains('m') && error.contains("256 bits a group"),
-        "{error}"
+    let error = unsaid.matrix(&file(4, 64), "m", None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Ambiguous { name, per_group: 256, cols: None } if name == "m"
     );
     // So may 3 bits in groups of 64 be 6 in groups of 32, and 3 in groups of 128 be 6 in groups of 64.
     for ((bits, group), (other, its)) in [((3_u8, 64), (6, 32)), ((3, 128), (6, 64))] {
-        let error = (unsaid
+        let error = unsaid
             .matrix(&file(usize::from(bits), group), "m", None)
-            .unwrap_err())
-        .to_string();
-        assert!(
-            error.contains(&format!("{} bits a group", 3 * group)),
-            "{error}"
+            .unwrap_err();
+        assert_matches!(
+            cause::<MetadataError>(&error),
+            MetadataError::Ambiguous { per_group, .. } if *per_group == 3 * group
         );
         for (bits, group) in [(bits, group), (other, its)] {
             let file = file(usize::from(bits), group);
@@ -153,8 +167,8 @@ fn what_nothing_says_follows_from_a_matrixs_shapes_and_columns() {
 #[test]
 fn a_paletted_matrixs_numbers_must_be_said() {
     let file = file(4, 64);
-    let error = (Affine::default().matrix(&file, "p", Some(128)).unwrap_err()).to_string();
-    assert!(error.contains("p has a palette"), "{error}");
+    let error = Affine::default().matrix(&file, "p", Some(128)).unwrap_err();
+    assert_matches!(cause::<MetadataError>(&error), MetadataError::Palette {name} if name == "p");
     // By the files or the call, or by a rank that describes it.
     let said = Affine::from(params(4, 64));
     let read = said.matrix(&file, "p", Some(128)).unwrap().layout();
@@ -216,17 +230,15 @@ fn a_matrix_is_stored_as_the_files_say_or_both_sides_are_named() {
     let file = file(4, 64);
     let agrees = |block: Value, name: &str| {
         let format: Affine = serde_json::from_value(block).unwrap();
-        (format.agrees(&file, name, None)).map_err(|error| error.to_string())
+        format.agrees(&file, name, None)
     };
     let block = |bits, group| json!({"bits": bits, "group_size": group});
     agrees(block(4, 64), "m").unwrap();
     let error = agrees(block(4, 32), "m").unwrap_err();
-    for part in [
-        "m is stored with 256 bits a group",
-        "4 bits in groups of 32, 128 a group",
-    ] {
-        assert!(error.contains(part), "{error}");
-    }
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Group { name, got: 256, said, of_said: 128 } if name == "m" && *said == params(4, 32)
+    );
     // Its own entry counts, not the default's.
     let mut own = block(4, 32);
     own["m"] = block(4, 64);
@@ -242,8 +254,8 @@ fn a_matrixs_columns_tell_its_numbers_and_their_product_alone_does_not() {
     let (wide, narrow) = (file(4, 64), file(8, 32));
     let says = |bits, group| Affine::from(params(bits, group));
     for (stored, file, said) in [
-        ("4 bits in groups of 64", &wide, (8, 32)),
-        ("8 bits in groups of 32", &narrow, (4, 64)),
+        (params(4, 64), &wide, (8, 32)),
+        (params(8, 32), &narrow, (4, 64)),
     ] {
         let said = says(said.0, said.1);
         // As many bits a group: without the columns, nothing tells.
@@ -252,17 +264,18 @@ fn a_matrixs_columns_tell_its_numbers_and_their_product_alone_does_not() {
             said.agrees(file, "m", Some(128)).unwrap_err(),
             said.matrix(file, "m", Some(128)).unwrap_err(),
         ] {
-            let error = error.to_string();
-            let want = format!("m is stored with {stored}, and said to have ");
-            assert!(error.contains(&want), "{error}");
+            assert_matches!(
+                cause::<MetadataError>(&error),
+                MetadataError::Parameters { name, stored: actual, said: declared }
+                    if name == "m" && *actual == stored && Some(*declared) == said.default
+            );
         }
     }
     // A paletted one's words tell its bits.
     let error = says(8, 32).matrix(&wide, "p", Some(128)).unwrap_err();
-    let error = error.to_string();
-    assert!(
-        error.contains("p is stored with 4 bits a value, and said to have 8 bits"),
-        "{error}"
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Width {name, bits: 4, said} if name == "p" && *said == params(8, 32)
     );
     says(4, 32).agrees(&wide, "p", Some(128)).unwrap();
 }
@@ -281,10 +294,12 @@ fn a_matrix_without_all_its_parts_is_refused() {
         assert!(Affine::held(&lacking, name).is_some());
         let error = Affine::from(params(4, 64))
             .agrees(&lacking, name, None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&format!("{name} is ")), "{error}");
-        assert!(error.contains(&format!("has no {part}")), "{error}");
+            .unwrap_err();
+        assert_matches!(
+            cause::<QuantError>(&error),
+            QuantError::MissingPart { name: matrix, part: missing, .. }
+                if matrix == name && missing == part
+        );
     }
 }
 
@@ -302,15 +317,17 @@ fn what_another_source_knows_of_a_matrix_must_be_as_this_says() {
     plain.overrides.insert("m".into(), None);
     for says in [&default, &own] {
         says.agrees(&same, "m", None).unwrap();
-        let error = says.agrees(&other, "m", None).unwrap_err().to_string();
-        for side in ["8 bits in groups of 32", "4 bits in groups of 64"] {
-            assert!(error.contains(side), "{error}");
-        }
+        let error = says.agrees(&other, "m", None).unwrap_err();
+        assert_matches!(
+            cause::<MetadataError>(&error),
+            MetadataError::Parameters { stored, said, .. }
+                if *stored == params(8, 32) && *said == params(4, 64)
+        );
     }
-    let error = plain.agrees(&same, "m", None).unwrap_err().to_string();
-    assert!(
-        error.contains("said not to be, with 4 bits in groups of 64"),
-        "{error}"
+    let error = plain.agrees(&same, "m", None).unwrap_err();
+    assert_matches!(
+        cause::<MetadataError>(&error),
+        MetadataError::Quantized { stored: Some(actual), .. } if *actual == params(4, 64)
     );
 }
 
