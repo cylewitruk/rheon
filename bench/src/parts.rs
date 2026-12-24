@@ -2,13 +2,14 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use crate::{CaseError, Error, Result, RunError};
 use half::bf16;
-use rheon_bench::{Error, Result, protocol, stats::Draws};
+use rheon_bench::{protocol, stats::Draws};
 use rheon_core::{DType, TensorDesc, TensorView};
 use rheon_weights_safetensors::{Safetensors, write};
 use serde::de::DeserializeOwned;
 
-use crate::{Float, files::told};
+use crate::Float;
 
 /// Rows that samples share, one set after another.
 pub const BATCHES: usize = 8;
@@ -44,7 +45,7 @@ pub fn floats(dtype: DType, bytes: &[u8]) -> Result<Vec<f64>> {
         DType::F32 => (bytes.as_chunks().0.iter())
             .map(|&b| f64::from(f32::from_le_bytes(b)))
             .collect(),
-        other => return Err(Error::new(format!("values of type {other:?}"))),
+        other => return Err(Error::Case(CaseError::Type(other))),
     })
 }
 
@@ -83,18 +84,28 @@ pub fn save(path: &Path, tensors: &[Named]) -> Result<()> {
         .iter()
         .map(|t| {
             let view = TensorView::new(TensorDesc::new(t.dtype, t.shape.as_slice()), &t.bytes);
-            view.map(|view| (t.name.as_str(), view)).map_err(told)
+            view.map(|view| (t.name.as_str(), view))
+                .map_err(Error::from)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(fs::write(
-        path,
-        write(views, &BTreeMap::new()).map_err(told)?,
-    )?)
+    Ok(fs::write(path, write(views, &BTreeMap::new())?)?)
 }
 
 /// Reads the safetensors file `path`.
 pub fn open(path: &Path) -> Result<Safetensors<Vec<u8>>> {
-    Safetensors::read(path).map_err(told)
+    Safetensors::read(path).map_err(Error::from)
+}
+
+/// Decode a case of the requested kind and borrow its input directory.
+pub fn case_of<'a, C: DeserializeOwned>(
+    case: &'a protocol::Case,
+    kind: &'static str,
+) -> Result<(C, &'a Path)> {
+    if case.kind != kind {
+        return Err(CaseError::Engine(kind, case.kind.clone()).into());
+    }
+    let folder = case.inputs.as_deref().ok_or(CaseError::Inputs)?;
+    Ok((said(case)?, folder))
 }
 
 /// What a case's `with` says, as a kind reads it, from an engine's or a checker's case.
@@ -105,11 +116,7 @@ pub fn said<C: DeserializeOwned>(case: &protocol::Case) -> Result<C> {
 /// How far `got` is from `want`, relative to the largest of `want`.
 pub fn apart(got: &[f64], want: &[f64]) -> Result<f64> {
     if got.len() != want.len() {
-        return Err(Error::new(format!(
-            "{} values for {}",
-            got.len(),
-            want.len()
-        )));
+        return Err(Error::Run(RunError::Count(got.len(), want.len())));
     }
     let most = want
         .iter()

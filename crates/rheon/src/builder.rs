@@ -960,8 +960,8 @@ where
     /// Ends it after a run that came to `outcome`: aborts every link first if the run failed, tells every other rank that no more
     /// requests come, closes each link once the engine has let go of it, lets go of the guesser, saves the store's recording, if it
     /// records, and ends what its backend kept. The run's failure first, then the stop's and the close's, then the recording's, then the
-    /// hold's. A run whose error is of another kind, such as a chat run's, is finished with that error as `outcome`, so that the links
-    /// are aborted, and returns its own error first.
+    /// hold's. Callers with another error type can pass a typed abort signal as `outcome` and return their own error first.
+    /// The command line does this to keep local file and request details off the links.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
         let Self {
             routing,

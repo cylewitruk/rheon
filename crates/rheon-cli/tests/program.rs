@@ -9,7 +9,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     iter,
     net::TcpStream,
     path::{Path, PathBuf},
@@ -420,6 +420,12 @@ fn command_output_and_exit_codes() {
     assert_eq!(bad.stdout, b"");
     let message = String::from_utf8(bad.stderr).unwrap();
     assert!(message.contains("--raw") && message.contains("--input-tokens"));
+
+    let empty = Made::new("no-checkpoint");
+    let failed = invoke(&["run", "--model", at(&empty.0)]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(failed.stdout, b"");
+    assert!(failed.stderr.starts_with(b"rheon: "));
 }
 
 #[test]
@@ -885,16 +891,21 @@ fn outputs_go_where_they_are_asked_and_never_over_the_model() {
 fn input_fails_before_the_engine_is_built() {
     let made = glm5(&TEXT_FILES);
     let missing = made.0.join("missing.tok");
-    let ran = glm5_run(&made, &["--input-tokens", at(&missing)], "");
-    assert!(ran.outcome.unwrap_err().to_string().contains("missing.tok"));
-    let conversation = glm5_run(&made, &["--conversation", at(&missing)], "");
-    assert!(
-        conversation
+    for option in ["--input-tokens", "--conversation"] {
+        let error = glm5_run(&made, &[option, at(&missing)], "")
             .outcome
-            .unwrap_err()
-            .to_string()
-            .contains("missing.tok")
-    );
+            .unwrap_err();
+        assert_matches!(&error, Failure::File { path, .. } if path == &missing);
+        assert_eq!(cause::<io::Error>(&error).kind(), io::ErrorKind::NotFound);
+    }
+
+    fs::write(&missing, "{").unwrap();
+    let error = glm5_run(&made, &["--conversation", at(&missing)], "")
+        .outcome
+        .unwrap_err();
+    let source = cause::<serde_json::Error>(&error);
+    assert!(source.is_eof());
+    assert_eq!(error.to_string().matches(&source.to_string()).count(), 1);
 }
 
 #[test]
@@ -971,11 +982,8 @@ fn thinking_takes_the_formats_levels() {
             .outcome
             .unwrap_err()
     };
-    assert_matches!(
-        cause::<Unsupported>(&*refused("off")),
-        Unsupported::Thinking
-    );
-    assert_matches!(cause::<Unsupported>(&*refused("medium")), Unsupported::Level(level) if level == "medium");
+    assert_matches!(cause::<Unsupported>(&refused("off")), Unsupported::Thinking);
+    assert_matches!(cause::<Unsupported>(&refused("medium")), Unsupported::Level(level) if level == "medium");
 }
 
 #[test]

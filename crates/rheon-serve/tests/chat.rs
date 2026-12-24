@@ -17,6 +17,7 @@ use common::{
 };
 use futures_util::StreamExt as _;
 use rheon_chat::testing::{Made, Scripted, script};
+use rheon_core::{Error as ExecutionError, error::Cause};
 use rheon_sample::{Chooser, Health, Limit, Pick, Read, TokenEngine};
 use rheon_serve::{Config, EngineState, router, router_with_inspection};
 use serde_json::{Value, json};
@@ -460,7 +461,7 @@ async fn refusals_name_their_field_before_the_engine_runs() {
     let (_never, wait) = mpsc::channel::<()>();
     let server = router(config(), Made::new(), move || {
         let _ = wait.recv();
-        Err::<Scripted, _>("never".to_owned())
+        Err::<Scripted, _>(Cause::new(ExecutionError::WorkerLost))
     });
     for &Refusal {
         what,
@@ -532,7 +533,7 @@ fn held(text: &str, config: Config) -> (Router, mpsc::Sender<bool>) {
         if wait.recv().unwrap() {
             Ok(Scripted::new(text))
         } else {
-            Err("told to fail".to_owned())
+            Err(Cause::new(ExecutionError::WorkerLost))
         }
     });
     (server, start)
@@ -730,7 +731,7 @@ async fn an_engine_that_fails_to_start_is_unhealthy_and_answers_500() {
             move || {
                 wait.recv().unwrap();
                 assert!(!panics, "construction panicked");
-                Err::<Scripted, _>("no model".to_owned())
+                Err::<Scripted, _>(Cause::new(ExecutionError::WorkerLost))
             },
             move |_| hook.send(()).unwrap(),
         );

@@ -61,6 +61,8 @@ use tokio::sync::oneshot;
 
 pub mod args;
 mod conversation;
+mod error;
+pub use error::{CommandError, Failure, InputError, OutputError, ServeError};
 pub mod run;
 mod serve;
 pub mod tok;
@@ -76,9 +78,6 @@ pub enum Migration {
     /// Check an existing migration.
     Verify,
 }
-
-/// A failure, as the program reports it.
-pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Where the program reads and writes, and, for `serve`, when it stops and whom it tells where it listens.
 pub struct Io<'a> {
@@ -124,11 +123,7 @@ impl Linking for FromEnv {
 fn serving_peer<C: Connects>(routed: Routed, connects: C) -> Result<RoutedRdma<C>, Failure> {
     let mut peers = RoutedRdma::peers_by(routed, connects);
     if peers.len() != 1 {
-        return Err(format!(
-            "a helper serves one rank, the lead: RHEON_ROUTED_PEERS names {}",
-            peers.len()
-        )
-        .into());
+        return Err(CommandError::Peers(peers.len()).into());
     }
     Ok(peers.remove(0))
 }
@@ -148,7 +143,7 @@ fn kept_for_router(link: &LinkSettings) -> Result<Value, Failure> {
         Ok(json!({"router_cpu": cpu, "rank_cpus": rest}))
     }
     #[cfg(not(target_os = "linux"))]
-    Err(format!("link.router_cpu {cpu}: a router's CPU is chosen on Linux only").into())
+    Err(CommandError::Cpu(cpu).into())
 }
 
 /// What every report begins with: the program, the family and role, the folder, and the settings as read.
@@ -323,7 +318,7 @@ impl Command {
             Self::Run(run) => &run.model,
             Self::Serve(serve) => &serve.model,
             Self::Migrate(migrate) | Self::Verify(migrate) => &migrate.model,
-            Self::Relay(_) => return Err("`relay` reads no model".into()),
+            Self::Relay(_) => return Err(CommandError::Relay.into()),
         })
     }
 }
@@ -495,7 +490,7 @@ fn command_in<B, M: Commands<B, Q, K>, Q, K>(
         Command::Serve(serve) => M::serve(serve, tensors, settings, head, io),
         Command::Migrate(args) => M::migrate(args, Migration::Write, &tensors, settings, io),
         Command::Verify(args) => M::migrate(args, Migration::Verify, &tensors, settings, io),
-        Command::Relay(_) => Err("`relay` reads no model".into()),
+        Command::Relay(_) => Err(CommandError::Relay.into()),
     }
 }
 
@@ -504,9 +499,7 @@ fn command_in<B, M: Commands<B, Q, K>, Q, K>(
 pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failure> {
     let mut settings = relay.apply(Layers::new())?;
     let link = settings.section::<LinkSettings>()?;
-    let (routed, mut connects) = K::routed()?.ok_or(
-        "a relay forwards for a routed set: set JACCL_RS_ROUTED with jaccl-rs's environment and RHEON_ROUTED_GENERATION",
-    )?;
+    let (routed, mut connects) = K::routed()?.ok_or(CommandError::Routed)?;
     routed.forwards_only()?;
     let affinity = kept_for_router(&link)?;
     let mut routed = routed.mapped(link.mapped[0], link.mapped[1]);
@@ -528,7 +521,7 @@ pub type Mapped = (Checkpoint<Mmap>, Option<Checkpoint<Mmap>>);
 fn mapped(dir: &Path) -> Result<Checkpoint<Mmap>, Failure> {
     // SAFETY: nothing changes the model's files while the program runs; a run's outputs are checked not to be any of them.
     let mapped = unsafe { Checkpoint::map(dir) };
-    mapped.map_err(|error| format!("{}: {error}", dir.display()).into())
+    mapped.map_err(|error| Failure::at(dir, error))
 }
 
 /// The tensors of `model`'s folder, and of its folder of experts if it names one.
@@ -583,19 +576,13 @@ macro_rules! paths {
         run::chat(|| Ok($builder.with_text_from($text).build()?), $run, $head, $io)
     };
     (@chat tokenizer, $builder:expr, $text:expr, $run:expr, $head:expr, $io:expr) => {
-        Err(format!("{} has no chat format: --raw reads a prompt through its tokenizer, and --input-tokens reads ids", Self::NAME).into())
+        Err(CommandError::Chat(Self::NAME).into())
     };
 }
 
 /// What makes backend `B`'s link for a rank of `role`; refused on a backend whose ranks run alone but over a routed set.
 fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
-    B::link().ok_or_else(|| {
-        format!(
-            "a {} rank runs alone on this backend: lead and helper link hosts on Metal or Linux CUDA, or any host over a routed set (JACCL_RS_ROUTED)",
-            role.name()
-        )
-        .into()
-    })
+    B::link().ok_or_else(|| CommandError::Link(role).into())
 }
 
 /// A model with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
@@ -716,11 +703,7 @@ macro_rules! routed {
                                 .build()?)
                         })
                     }),
-                    (Role::Lead | Role::Helper, _) => Err(format!(
-                        "a {} rank doesn't serve on this backend",
-                        serve.role.name()
-                    )
-                    .into()),
+                    (Role::Lead | Role::Helper, _) => Err(CommandError::Serve(serve.role).into()),
                 }
             }
 
@@ -812,7 +795,7 @@ macro_rules! dense {
                 _: Settings,
                 _: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                Err(format!("{} is dense: it has no routed experts to migrate", Self::NAME).into())
+                Err(CommandError::Migrate(Self::NAME).into())
             }
         }
     };
@@ -833,17 +816,13 @@ macro_rules! dense {
     }};
     (@serve tokenizer, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $head:expr, $io:expr) => {{
         let _ = ($serve, $tensors, $settings, $head, $io);
-        Err(format!("{} has no chat format to serve", Self::NAME).into())
+        Err(CommandError::Format(Self::NAME).into())
     }};
 }
 
 /// Why a dense model refuses `role`.
-fn dense_alone(model: &str, role: Role) -> Failure {
-    format!(
-        "{model} is dense: it runs alone, as it has no experts for a {} rank",
-        role.name()
-    )
-    .into()
+fn dense_alone(model: &'static str, role: Role) -> Failure {
+    CommandError::Dense(model, role).into()
 }
 
 /// The program's models, named once: for each, how it loads (`routed` or `dense`), its text (`chat`, or `tokenizer` alone),

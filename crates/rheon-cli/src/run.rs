@@ -28,9 +28,11 @@ use rheon::{
 use serde_json::{Value, json};
 
 use crate::{
-    Failure, Files, Head, Io,
+    CommandError, Failure, Files, Head, InputError, Io, OutputError,
     args::{Input, Run},
-    conversation, tok,
+    conversation,
+    error::Aborted,
+    tok,
 };
 
 /// What a run's input asks of the text files: the path it takes.
@@ -72,8 +74,7 @@ impl Run {
     /// The prompt's text.
     fn prompt(&self, io: &mut Io<'_>) -> Result<String, Failure> {
         if let Input::Prompt(path) = self.input() {
-            return fs::read_to_string(path)
-                .map_err(|error| format!("{}: {error}", path.display()).into());
+            return fs::read_to_string(path).map_err(|error| Failure::at(path, error));
         }
         let mut text = String::new();
         io.stdin.read_to_string(&mut text)?;
@@ -119,14 +120,14 @@ pub fn open_outputs(
     let of = |meta: &fs::Metadata| (meta.dev(), meta.ino());
     let mut mapped = HashSet::new();
     for read in reads {
-        let failed = |error: io::Error| format!("{}: {error}", read.display());
+        let failed = |error: io::Error| Failure::at(read, error);
         let meta = fs::metadata(read).map_err(failed)?;
         if meta.is_file() {
             mapped.insert(of(&meta));
             continue;
         }
         for entry in fs::read_dir(read).map_err(failed)? {
-            if let Ok(meta) = fs::metadata(entry?.path()) {
+            if let Ok(meta) = fs::metadata(entry.map_err(failed)?.path()) {
                 mapped.insert(of(&meta));
             }
         }
@@ -134,16 +135,10 @@ pub fn open_outputs(
     let mut seen: Vec<(&'static str, Identity)> = Vec::new();
     let mut check = |name: &'static str, path: &Path, at: Identity| {
         if mapped.contains(&at) {
-            return Err(format!(
-                "{name} {} is a file the model is read from",
-                path.display()
-            ));
+            return Err(OutputError::Read(name, path.to_owned()));
         }
         if let Some((other, _)) = seen.iter().find(|(_, other)| *other == at) {
-            return Err(format!(
-                "{other} and {name} are one file, {}",
-                path.display()
-            ));
+            return Err(OutputError::Alias(other, name, path.to_owned()));
         }
         seen.push((name, at));
         Ok(())
@@ -151,7 +146,7 @@ pub fn open_outputs(
     // Opens `path`, made new by this if it can be (and then its own to remove), else as it is; and checks it.
     let mut open =
         |name: &'static str, path: &Path, made: &mut Made| -> Result<(File, bool), Failure> {
-            let failed = |error: io::Error| format!("{name} {}: {error}", path.display());
+            let failed = |error: io::Error| OutputError::Open(name, path.to_owned(), error);
             // A dangling link's target is made new, as the path itself would be.
             let target = dangling(path).unwrap_or_else(|| path.to_owned());
             let file = match OpenOptions::new()
@@ -191,7 +186,7 @@ pub fn open_outputs(
     let mut emptied = Vec::new();
     for (name, file, regular) in files {
         if regular && let Err(error) = file.set_len(0) {
-            return Err(made.undone(format!("{name}: {error}").into()));
+            return Err(made.undone(OutputError::Truncate(name, error).into()));
         }
         emptied.push((name, file));
     }
@@ -415,10 +410,15 @@ fn turn(
 
 /// The model's context, from its `config.json`'s `max_position_embeddings`, at the top or in `text_config`.
 pub fn context_of(dir: &Path) -> Result<Option<usize>, Failure> {
-    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    let path = dir.join("config.json");
+    let bytes = fs::read(&path).map_err(|e| Failure::at(&path, e))?;
+    let config: Value = serde_json::from_slice(&bytes).map_err(|e| Failure::at(&path, e))?;
     let at = |config: &Value| config["max_position_embeddings"].as_u64();
     let found = at(&config).or_else(|| at(&config["text_config"]));
-    Ok(found.map(usize::try_from).transpose()?)
+    found
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|error| Failure::at(&path, InputError::Context(error)))
 }
 
 /// The most ids a reply may have: `max`, and what the context leaves after `prompt` ids; a prompt the context can't hold is refused,
@@ -482,8 +482,9 @@ where
     F: Format,
 {
     let (mut request, then) = if let Input::Conversation(path) = run.input() {
-        let file = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        conversation::read(&serde_json::from_slice(&file)?)?
+        let file = fs::read(path).map_err(|error| Failure::at(path, error))?;
+        let document = serde_json::from_slice(&file).map_err(|error| Failure::at(path, error))?;
+        conversation::read(&document).map_err(|error| Failure::at(path, error))?
     } else {
         let messages = vec![Message::User(Content::Text(run.prompt(io)?))];
         let conversation = Conversation {
@@ -609,7 +610,7 @@ where
     R::Text: Spells,
 {
     let Input::Tokens(path) = run.input() else {
-        return Err("the ids path reads --input-tokens".into());
+        return Err(CommandError::Ids.into());
     };
     let prompt = tok::read(path)?;
     let max = limit(run.max_tokens, context_of(&head.folder)?, prompt.len())?;
@@ -647,7 +648,8 @@ fn finish<R: Ready>(
     head: &Head,
 ) -> Result<(), Failure> {
     let rank = (ran.is_ok() && out.report.is_some()).then(|| ready.report());
-    let outcome = (ran.as_ref().map(drop)).map_err(|failure| Error::Backend(failure.to_string()));
+    // The command retains its failure. Linked ranks only need the abort signal.
+    let outcome = ran.as_ref().map(drop).map_err(|_| Error::request(Aborted));
     let (finished, link) = match ready.finish(outcome) {
         Ok(((), link)) => (Ok(()), link),
         Err(error) => (Err(error), Value::Null),
@@ -938,10 +940,10 @@ mod tests {
         let mut calls = 0;
         let make = || -> Result<ReadyDense<cpu::Backend, Llama, Dense>, Failure> {
             calls += 1;
-            Err("built".into())
+            panic!("invalid input must fail before building")
         };
         let failed = ids(make, &run, &head, &mut io, &Defaults::default()).unwrap_err();
-        assert!(failed.to_string().contains("in.tok"), "{failed}");
+        std::assert_matches!(failed, Failure::File { path, .. } if path.ends_with("in.tok"));
         assert_eq!(calls, 0);
     }
 }

@@ -7,11 +7,11 @@ use std::{
 };
 
 use half::bf16;
-use rheon_bench::{Error, Result, stats::Draws};
+use rheon_bench::stats::Draws;
 use rheon_core::DType;
 use serde_json::{Map, Value, json};
 
-use crate::{Case, Float, PARTS, Picks, Sizes};
+use crate::{Case, CaseError, Error, Float, PARTS, Picks, Result, Sizes};
 
 /// Rows that samples share, one after the other.
 const BATCHES: usize = 8;
@@ -193,7 +193,7 @@ pub fn generate(case: &Case, samples: usize, folder: &Path) -> Result<()> {
         .clamp
         .is_some_and(|limit| limit.is_nan() || limit < 0.0)
     {
-        return Err(Error::new(format!("no limit of {:?}", case.clamp)));
+        return Err(Error::Case(CaseError::Clamp(case.clamp)));
     }
     let whole = |width: usize| width > 0 && width.is_multiple_of(w.group.max(1));
     if w.group == 0
@@ -202,10 +202,10 @@ pub fn generate(case: &Case, samples: usize, folder: &Path) -> Result<()> {
         || ![4, 8].contains(&w.bits)
         || w.group % 8 != 0
     {
-        return Err(Error::new(format!("{sizes:?} can't be stored as {w:?}")));
+        return Err(Error::Case(CaseError::Storage(*sizes, *w)));
     }
     if sizes.top == 0 || sizes.top > sizes.experts || sizes.rows == 0 || sizes.experts > 1 << 16 {
-        return Err(Error::new(format!("no picks of {sizes:?}")));
+        return Err(Error::Case(CaseError::Routing(*sizes)));
     }
     weights(case, &folder.join("weights.safetensors"))?;
     trace(case, samples, &folder.join("trace.safetensors"))

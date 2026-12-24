@@ -37,6 +37,10 @@ let mut engine = RheonExperts::<_, Kernels>::new("rheon", "CPU", cpu());
 serve(&mut engine, stdin().lock(), stdout().lock())
 ```
 
+An engine chooses its own `Engine::Error`. The protocol translates a preparation refusal into `NotRun` and a sample,
+output or shutdown error into `Failed`. The reason is diagnostic data. The driver uses the reply variant for classification
+and preserves file paths, decoder errors, program names, exit statuses and stderr on local failures.
+
 The rest is in [the crate's documentation](src/lib.rs).
 
 ## State

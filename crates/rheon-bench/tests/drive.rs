@@ -4,7 +4,7 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     fs,
-    io::Cursor,
+    io::{self, Cursor},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -12,8 +12,8 @@ use std::{
 };
 
 use rheon_bench::{
-    Engine, Error, Options, Result, Settings, Times, drive,
-    protocol::{Case, Device, Hello, NotRun, Output, Prepared, Ran, Reply, Request, Samples},
+    Engine, Error, Options, ProcessError, ProtocolError, Result, RunError, Settings, Times, drive,
+    protocol::{Case, Device, Hello, Output, Prepared, Ran, Reply, Request, Samples},
     ratios, report, serve,
 };
 use serde_json::{Value, json};
@@ -178,7 +178,13 @@ fn a_report_is_the_same_again_and_other_versions_are_refused() {
     let file = folder.join("run.json");
     let run = fs::read_to_string(&file).unwrap();
     fs::write(&file, run.replacen("\"version\": 1", "\"version\": 2", 1)).unwrap();
-    assert!(report(&folder).is_err());
+    assert_matches!(report(&folder),Err(Error::Run(RunError::Version{expected:1,actual})) if actual == 2);
+
+    fs::write(&file, "{").unwrap();
+    assert_matches!(report(&folder), Err(Error::Document {path,source}) if path==file && source.is_eof());
+
+    fs::remove_file(&file).unwrap();
+    assert_matches!(report(&folder), Err(Error::File {path,source}) if path==file && source.kind()==io::ErrorKind::NotFound);
 }
 
 #[test]
@@ -331,8 +337,10 @@ fn inputs_are_made_once_from_their_seed() {
         to: bench.path("run"),
         busy: false,
     };
-    let error = drive(&settings, &[], &options).unwrap_err().to_string();
-    assert!(error.contains("have changed"), "{error}");
+    assert_matches!(
+        drive(&settings, &[], &options),
+        Err(Error::Run(RunError::Inputs(_)))
+    );
 }
 
 #[test]
@@ -392,16 +400,30 @@ fn half_made_inputs_are_never_used() {
     settings.run.blocks = 2;
     settings.cases[0].with["breaks"] = json!(true);
     for _ in 0..2 {
-        let error = again(&bench, &settings).unwrap_err().to_string();
-        assert!(error.contains("half made"), "{error}");
+        let error = again(&bench, &settings).unwrap_err();
+        let Error::Process(ProcessError::Exit {
+            command,
+            status,
+            stderr,
+        }) = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert!(!status.success());
+        assert_eq!(command.program, "python3");
+        assert_eq!(command.arguments[2], "generate");
+        assert!(stderr.contains("half made"));
+        assert!(error.to_string().contains("kind.py generate"));
         assert_eq!(fs::read_dir(bench.path("inputs")).unwrap().count(), 0);
     }
     // Nor those of a generator that doesn't end.
     settings.cases[0].with = json!({ "by": 2, "seed": 5, "takes": 600 });
     settings.run.timeout_s = 1;
     let start = Instant::now();
-    let error = again(&bench, &settings).unwrap_err().to_string();
-    assert!(error.contains("didn't end in time"), "{error}");
+    assert_matches!(
+        again(&bench, &settings),
+        Err(Error::Process(ProcessError::Timeout { .. }))
+    );
     assert!(start.elapsed() < Duration::from_secs(20));
     assert_eq!(fs::read_dir(bench.path("inputs")).unwrap().count(), 0);
 }
@@ -627,7 +649,7 @@ fn a_kind_that_nobody_checks_and_a_busy_host() {
         busy,
     };
     let error = drive(&settings, &[], &options(false)).unwrap_err();
-    assert!(error.to_string().contains("busy"), "{error}");
+    assert_matches!(error, Error::Run(RunError::Busy { .. }));
     assert!(!to.exists());
     drive(&settings, &["colour".into()], &options(true)).unwrap();
     let report = report(&to).unwrap();
@@ -646,7 +668,26 @@ struct Adds {
     ends_badly: bool,
 }
 
+/// Failures injected by the test engine.
+#[derive(Debug, thiserror::Error)]
+enum AddsError {
+    /// An unsupported case.
+    #[error("no {0}")]
+    Kind(String),
+    /// Invalid sample.
+    #[error("nine is too many")]
+    Nine,
+    /// Shutdown failed.
+    #[error("it fell asleep")]
+    Asleep,
+    /// Writing the sample failed.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+}
+
 impl Engine for Adds {
+    type Error = AddsError;
+
     fn hello(&self) -> Hello {
         Hello {
             name: "adds".into(),
@@ -654,13 +695,11 @@ impl Engine for Adds {
         }
     }
 
-    fn prepare(&mut self, case: &Case) -> Result<Prepared, NotRun> {
+    fn prepare(&mut self, case: &Case) -> Result<Prepared, AddsError> {
         if case.kind == "adding" {
             Ok(Prepared::default())
         } else {
-            Err(NotRun {
-                why: format!("no {}", case.kind),
-            })
+            Err(AddsError::Kind(case.kind.clone()))
         }
     }
 
@@ -669,7 +708,7 @@ impl Engine for Adds {
         thread::sleep(Duration::from_millis(8));
     }
 
-    fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
+    fn sample(&mut self, id: usize, times: &mut Times) -> Result<(), AddsError> {
         assert_eq!(self.made, 0, "cleared");
         self.made = times.part("add", || id + 1);
         times.part("add", || thread::sleep(Duration::from_millis(1)));
@@ -680,12 +719,12 @@ impl Engine for Adds {
         });
         self.samples += 1;
         if id == 9 {
-            return Err(Error::new("nine is too many"));
+            return Err(AddsError::Nine);
         }
         Ok(())
     }
 
-    fn output(&mut self, id: usize, to: &Path) -> Result<()> {
+    fn output(&mut self, id: usize, to: &Path) -> Result<(), AddsError> {
         assert_eq!(self.made, id + 1, "the last sample's");
         Ok(fs::write(to, self.made.to_string())?)
     }
@@ -697,9 +736,9 @@ impl Engine for Adds {
         )])
     }
 
-    fn end(&mut self) -> Result<()> {
+    fn end(&mut self) -> Result<(), AddsError> {
         if self.ends_badly {
-            return Err(Error::new("it fell asleep"));
+            return Err(AddsError::Asleep);
         }
         Ok(())
     }
@@ -761,8 +800,8 @@ fn an_engine_in_rust_answers_each_request_once() {
     let [hello, not_run, prepared, ran, checked, failed, bye] = &replies[..] else {
         panic!("{replies:?}");
     };
-    assert!(matches!(hello, Reply::Hello(h) if h.name == "adds"));
-    assert!(matches!(not_run, Reply::NotRun(n) if n.why == "no drawing"));
+    assert_matches!(hello, Reply::Hello(h) if h.name == "adds");
+    assert_matches!(not_run, Reply::NotRun(n) if n.why == "no drawing");
     assert_eq!(*prepared, Reply::Prepared(Prepared::default()));
     let Reply::Ran(Ran { samples, counters }) = ran else {
         panic!("{ran:?}");
@@ -798,7 +837,7 @@ fn an_engine_in_rust_answers_each_request_once() {
         assert_eq!(fs::read_to_string(file).unwrap(), (id + 1).to_string());
     }
     assert_eq!(outputs.iter().map(|o| o.id).collect::<Vec<_>>(), [1, 4]);
-    assert!(matches!(failed, Reply::Failed { why } if why == "nine is too many"));
+    assert_matches!(failed, Reply::Failed { why } if why == "nine is too many");
     assert_eq!(*bye, Reply::Bye);
 }
 
@@ -817,4 +856,33 @@ fn an_engine_whose_work_beside_the_samples_failed_fails_its_goodbye() {
     };
     assert_matches!(hello, Reply::Hello(_));
     assert_matches!(failed, Reply::Failed { why } if why == "it fell asleep");
+}
+
+/// An invalid request never produces a partial protocol answer.
+#[test]
+fn malformed_request() {
+    let mut output = Vec::new();
+    let result = serve(&mut Adds::default(), Cursor::new(b"{\n"), &mut output);
+    assert_matches!(result,Err(Error::Protocol(ProtocolError::Request(source))) if source.is_eof());
+    assert_eq!(output, b"");
+}
+
+/// A failed report command keeps the JSON-lines channel clean.
+#[test]
+fn failed_ratios() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rheon-bench"))
+        .arg("ratios")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert_eq!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .matches("run.json")
+            .count(),
+        1
+    );
 }

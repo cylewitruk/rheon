@@ -11,12 +11,12 @@
 use std::path::Path;
 
 use half::bf16;
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use rheon_core::DType;
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result,
     parts::{BATCHES, Named, bytes, evens, floats, open, save, step},
 };
 
@@ -102,7 +102,7 @@ impl Case {
             && self.heads > 0
             && (self.entries == 0 || self.topk > 0);
         fits.then_some(())
-            .ok_or_else(|| Error::new(format!("a read of {self:?}")))
+            .ok_or_else(|| Error::Case(CaseError::Read(Box::new(self.clone()))))
     }
 }
 
@@ -118,7 +118,8 @@ pub fn generate(case: &Case, folder: &Path) -> Result<()> {
     let sink = evens(&mut draws, case.heads, 2.0);
     let mut window_picks = Vec::with_capacity(BATCHES * rows * case.window);
     let mut entry_picks = Vec::with_capacity(BATCHES * rows * case.topk);
-    let word = |place: usize| u32::try_from(place).map_err(|_| Error::new("places past 2^32"));
+    let word =
+        |place: usize| u32::try_from(place).map_err(|_| Error::Case(CaseError::Place(place)));
     for _ in 0..BATCHES {
         for row in 0..rows {
             let place = case.start() + row % case.own_rows();
@@ -202,7 +203,7 @@ fn inputs(case: &Case, folder: &Path) -> Result<Inputs> {
     let file = open(&folder.join("read.safetensors"))?;
     let get = |name: &str| {
         file.get(name)
-            .ok_or_else(|| Error::new(format!("no {name}")))
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
     };
     let dtype = case.activations.dtype();
     let words = |name: &str| -> Result<Vec<u32>> {
@@ -339,7 +340,9 @@ pub fn check(
     let (mut worst, mut beyond, mut values, mut unnumbered) = (0.0_f64, 0_usize, 0_usize, 0_usize);
     for output in outputs {
         let file = open(&output.file)?;
-        let view = file.get("y").ok_or_else(|| Error::new("no y"))?;
+        let view = file
+            .get("y")
+            .ok_or_else(|| Error::Case(CaseError::Tensor("y".into())))?;
         let width = case.heads * case.dim;
         if view.desc().dtype != dtype || view.desc().shape != [case.rows, width] {
             return Ok(Verdict {

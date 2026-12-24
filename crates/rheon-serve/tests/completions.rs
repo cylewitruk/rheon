@@ -3,6 +3,7 @@
 
 mod common;
 
+use rheon_core::{Error, error::Cause};
 use std::sync::mpsc;
 
 use axum::{Router, http::StatusCode};
@@ -296,8 +297,8 @@ async fn log_probabilities_are_legacy_with_offsets_in_characters() {
 #[tokio::test]
 async fn refusals_name_their_field_before_the_engine_runs() {
     let (config, lines) = traced();
-    let server = router(config, Made::new(), || -> Result<Scripted, String> {
-        Err("no engine for refusals".into())
+    let server = router(config, Made::new(), || -> Result<Scripted, Cause> {
+        Err(Cause::new(Error::WorkerLost))
     });
     let with = |key: &str, value: Value| {
         let mut request = asking(json!("hi"));

@@ -8,7 +8,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use rheon_bench::{Error, Options, Result, Settings, drive, ratios, report, stop};
+use rheon_bench::{Options, Result, Settings, drive, ratios, report, stop};
 
 #[derive(Parser)]
 #[command(
@@ -62,7 +62,7 @@ fn run() -> Result<()> {
                 stop();
                 exit(130);
             });
-            ended.map_err(|e| Error::new(e.to_string()))?;
+            ended?;
             let (settings, unread) = Settings::read(&settings, &changes)?;
             for setting in &unread {
                 eprintln!("nobody read {setting}");

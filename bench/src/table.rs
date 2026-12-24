@@ -15,7 +15,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use crate::{CaseError, Error, Result, RunError, TableError};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use rheon_core::DType;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -100,12 +101,10 @@ fn tensors(path: &Path) -> Result<BTreeMap<String, Entry>> {
     file.read_exact(&mut len)?;
     let len = u64::from_le_bytes(len);
     if len > HEADER.min(size - 8) {
-        return Err(Error::new(format!(
-            "{}: a header of {len} bytes",
-            path.display()
-        )));
+        return Err(Error::Table(TableError::Header(path.to_owned(), len)));
     }
-    let mut header = vec![0; usize::try_from(len).map_err(|_| Error::new("a header past usize"))?];
+    let mut header =
+        vec![0; usize::try_from(len).map_err(|_| Error::Table(TableError::Size(len)))?];
     file.read_exact(&mut header)?;
     let start = 8 + len;
     let parsed: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header)?;
@@ -122,12 +121,13 @@ fn tensors(path: &Path) -> Result<BTreeMap<String, Entry>> {
             .try_fold(entry.size()?, |all, d| all.checked_mul(*d));
         let fits = start.checked_add(b).is_some_and(|end| end <= size);
         if !fits || a > b || bytes.and_then(|n| u64::try_from(n).ok()) != Some(b - a) {
-            return Err(Error::new(format!(
-                "{}: {name}, {:?} of {}, is at {a}..{b}",
-                path.display(),
-                entry.shape,
-                entry.dtype
-            )));
+            return Err(Error::Table(TableError::Range {
+                path: path.to_owned(),
+                name,
+                shape: entry.shape.into(),
+                dtype: entry.dtype.into(),
+                offsets: [a, b],
+            }));
         }
         entry.data_offsets = [start + a, start + b];
         out.insert(name, entry);
@@ -151,7 +151,7 @@ impl Entry {
             "F32" | "I32" | "U32" => Ok(4),
             "F64" | "I64" | "U64" => Ok(8),
             "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => Ok(1),
-            other => Err(Error::new(format!("a tensor of {other}"))),
+            other => Err(Error::Table(TableError::Type(other.into()))),
         }
     }
 }
@@ -177,7 +177,7 @@ impl Stored {
         let get = |name: &str| {
             found
                 .get(name)
-                .ok_or_else(|| Error::new(format!("no {name} in {}", self.dir.display())))
+                .ok_or_else(|| Error::Table(TableError::Missing(self.dir.clone(), name.into())))
         };
         let mut shards = Vec::new();
         let mut kind = None;
@@ -185,8 +185,10 @@ impl Stored {
             let (file, entry) = get(&self.tensor.replace("{}", &shard.to_string()))?;
             let this = (entry.dtype.as_str(), entry.shape.as_slice());
             if *kind.get_or_insert(this) != this {
-                return Err(Error::new(format!(
-                    "shard {shard} is {this:?}, not as shard 0"
+                return Err(Error::Table(TableError::Shard(
+                    shard,
+                    entry.dtype.clone(),
+                    entry.shape.clone(),
                 )));
             }
             shards.push((*file, entry.data_offsets[0]));
@@ -196,20 +198,22 @@ impl Stored {
             .shape
             .as_slice()
             .try_into()
-            .map_err(|_| Error::new("shards of 2 dimensions"))?;
+            .map_err(|_| Error::Table(TableError::Dimensions))?;
         if width == 0 {
-            return Err(Error::new("shards of rows of no values"));
+            return Err(Error::Table(TableError::Width));
         }
         let longs = |name: &str| -> Result<Vec<usize>> {
             let (file, entry) = get(name)?;
             if entry.dtype != "I64" || entry.shape.len() != 1 {
-                return Err(Error::new(format!(
-                    "{name} is {:?} of {}, not a row of I64",
-                    entry.shape, entry.dtype
+                return Err(Error::Table(TableError::Row(
+                    name.into(),
+                    entry.shape.clone(),
+                    entry.dtype.clone(),
                 )));
             }
             let [a, b] = entry.data_offsets;
-            let mut bytes = vec![0; usize::try_from(b - a).map_err(|_| Error::new("past usize"))?];
+            let mut bytes =
+                vec![0; usize::try_from(b - a).map_err(|_| Error::Table(TableError::Size(b - a)))?];
             File::open(&files[*file])?.read_exact_at(&mut bytes, a)?;
             bytes
                 .as_chunks::<8>()
@@ -217,15 +221,13 @@ impl Stored {
                 .iter()
                 .map(|w| {
                     usize::try_from(i64::from_le_bytes(*w))
-                        .map_err(|_| Error::new(format!("{name} has a value below 0")))
+                        .map_err(|_| Error::Table(TableError::Index(name.into())))
                 })
                 .collect()
         };
         let (offsets, sizes) = (longs(&self.offsets)?, longs(&self.sizes)?);
         if offsets.len() != sizes.len() || sizes.contains(&0) {
-            return Err(Error::new(format!(
-                "tables at {offsets:?} of {sizes:?} rows"
-            )));
+            return Err(Error::Table(TableError::Lengths(offsets, sizes)));
         }
         let tables: Vec<(usize, usize)> = offsets.into_iter().zip(sizes).collect();
         let rows = shard_rows * self.count;
@@ -233,7 +235,7 @@ impl Stored {
             .iter()
             .find(|(at, n)| at.checked_add(*n).is_none_or(|end| end > rows))
         {
-            return Err(Error::new(format!("a table at {bad:?} of {rows} rows")));
+            return Err(Error::Table(TableError::Bounds(*bad, rows)));
         }
         Ok(Layout {
             files,
@@ -422,7 +424,7 @@ pub fn evict(file: &File, len: u64) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd as _;
-        let len = usize::try_from(len).map_err(|_| Error::new("a file past usize"))?;
+        let len = usize::try_from(len).map_err(|_| Error::Table(TableError::Size(len)))?;
         if len == 0 {
             return Ok(());
         }
@@ -461,7 +463,7 @@ pub fn generate(case: &Case, samples: usize, folder: &Path) -> Result<()> {
             let place = first + draws.below(*rows);
             places.extend(
                 u32::try_from(place)
-                    .map_err(|_| Error::new(format!("place {place} past u32")))?
+                    .map_err(|_| Error::Case(CaseError::Place(place)))?
                     .to_le_bytes(),
             );
         }
@@ -476,7 +478,9 @@ pub fn generate(case: &Case, samples: usize, folder: &Path) -> Result<()> {
 /// Every sample's places, as the trace in `folder` has them.
 pub fn places(folder: &Path) -> Result<Vec<usize>> {
     let file = open(&folder.join("trace.safetensors"))?;
-    let view = file.get("places").ok_or_else(|| Error::new("no places"))?;
+    let view = file
+        .get("places")
+        .ok_or_else(|| Error::Case(CaseError::Tensor("places".into())))?;
     Ok(view
         .bytes()
         .as_chunks::<4>()
@@ -497,10 +501,12 @@ pub fn check(
     let each = case.token_rows * layout.tables.len();
     for output in outputs {
         let file = open(&output.file)?;
-        let view = file.get("rows").ok_or_else(|| Error::new("no rows"))?;
+        let view = file
+            .get("rows")
+            .ok_or_else(|| Error::Case(CaseError::Tensor("rows".into())))?;
         let mine = all
             .get(output.id * each..(output.id + 1) * each)
-            .ok_or_else(|| Error::new(format!("no sample {}", output.id)))?;
+            .ok_or(Error::Run(RunError::Sample(output.id)))?;
         let mut want = Vec::new();
         for place in mine {
             want.extend(case.tables.row(&layout, *place)?);

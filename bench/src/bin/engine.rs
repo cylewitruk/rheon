@@ -17,10 +17,10 @@ use std::{
     process::ExitCode,
 };
 
-use bench_experts::{BenchProducts, RheonExperts, RheonRows};
+use bench_experts::{BenchProducts, Result, RheonExperts, RheonRows};
 use clap::{Parser, ValueEnum};
 use rheon_backend_cuda::{Backend as Cuda, WarpExperts};
-use rheon_bench::{Error, Result, serve};
+use rheon_bench::Engine as Benchmark;
 use rheon_core::Set;
 use rheon_layers::moe::{ByParts, Own, RunsExperts, Swiglu};
 use rheon_quant_mlx::Affine;
@@ -32,11 +32,16 @@ mod metal;
 type Kernels = Set<Swiglu, Affine, Own>;
 type Steps = Set<Swiglu, Affine, ByParts>;
 
+/// Serve the selected benchmark on standard I/O.
+fn serve(engine: &mut impl Benchmark) -> Result<()> {
+    rheon_bench::serve(engine, stdin().lock(), stdout().lock()).map_err(Into::into)
+}
+
 /// Serve one statically selected CUDA runner with the same memory reuse and arithmetic settings.
 fn cuda<R: BenchProducts + RunsExperts<Cuda, Set<Swiglu, Affine, R>>>(backend: Cuda) -> Result<()> {
     let mut engine =
         RheonExperts::<_, Set<Swiglu, Affine, R>>::new("rheon", "CUDA", backend).fused();
-    serve(&mut engine, stdin().lock(), stdout().lock())
+    serve(&mut engine)
 }
 
 /// Serve benchmark requests on standard input and write replies on standard output.
@@ -94,14 +99,14 @@ fn run(engine: Engine) -> Result<()> {
             if matches!(engine, Engine::CpuTimes) {
                 runner = runner.timed();
             }
-            serve(&mut runner, stdin().lock(), stdout().lock())
+            serve(&mut runner)
         }
         Engine::CpuSteps => {
             let mut runner = RheonExperts::<_, Steps>::new("rheon-parts", "CPU", cpu());
-            serve(&mut runner, stdin().lock(), stdout().lock())
+            serve(&mut runner)
         }
         Engine::Cuda { arm, bytes } => {
-            let backend = Cuda::new().map_err(|e| Error::new(e.to_string()))?;
+            let backend = Cuda::new()?;
             if let Some(bytes) = bytes {
                 backend.keep_freed(bytes);
             }
@@ -113,11 +118,7 @@ fn run(engine: Engine) -> Result<()> {
                 Arm::GroupedFused => cuda::<WarpExperts<true, true>>(backend),
             }
         }
-        Engine::Reads { bytes, threads } => serve(
-            &mut RheonRows::new(bytes, threads),
-            stdin().lock(),
-            stdout().lock(),
-        ),
+        Engine::Reads { bytes, threads } => serve(&mut RheonRows::new(bytes, threads)),
         #[cfg(target_os = "macos")]
         Engine::Metal(command) => command.run(),
     }

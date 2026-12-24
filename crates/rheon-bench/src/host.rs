@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    Error, HostSettings, Result,
+    HostSettings, Result, RunError, error,
     process::{self, Family},
 };
 
@@ -68,10 +68,8 @@ pub fn check(settings: &HostSettings, state: &BTreeMap<String, String>) -> Resul
     };
     match state.get("load").and_then(|l| load(l)) {
         Some(load) if load <= max => Ok(()),
-        Some(load) => Err(Error::new(format!(
-            "the host is busy: a load of {load}, above {max}"
-        ))),
-        None => Err(Error::new("the host doesn't say how busy it is")),
+        Some(load) => Err(RunError::Busy { load, max }.into()),
+        None => Err(RunError::Load.into()),
     }
 }
 
@@ -82,7 +80,9 @@ impl Sampler {
     /// Starts `command`, whose output goes to file `to`.
     pub fn start(command: &[String], to: &Path) -> Result<Self> {
         let mut command = process::command(command, &BTreeMap::new())?;
-        command.stdin(Stdio::null()).stdout(File::create(to)?);
+        command
+            .stdin(Stdio::null())
+            .stdout(File::create(to).map_err(error::file(to))?);
         Ok(Self(Family::start(&mut command)?))
     }
 }

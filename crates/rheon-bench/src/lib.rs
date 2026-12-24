@@ -23,7 +23,7 @@ pub mod stats;
 
 pub use driver::{Options, drive};
 pub use engine::{Engine, Times, serve};
-pub use error::{Error, Result};
+pub use error::{ConfigError, Error, Invocation, ProcessError, ProtocolError, Result, RunError};
 pub use process::stop;
 pub use report::{Ratio, VERSION, ratios, report};
 pub use settings::{

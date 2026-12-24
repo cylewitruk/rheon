@@ -19,12 +19,12 @@
 use std::path::Path;
 
 use half::bf16;
-use rheon_bench::{Error, Result, protocol::Verdict, stats::Draws};
+use rheon_bench::{protocol::Verdict, stats::Draws};
 use rheon_core::DType;
 use serde::Deserialize;
 
 use crate::{
-    Float,
+    CaseError, Error, Float, Result,
     parts::{BATCHES, Named, bytes, evens, floats, open, save, step},
 };
 
@@ -145,7 +145,7 @@ impl Case {
                 Piece::Pool => self.block > 0 && self.width > 0 && self.held < self.block,
             };
         fits.then_some(())
-            .ok_or_else(|| Error::new(format!("a weighted index of {self:?}")))
+            .ok_or_else(|| Error::Case(CaseError::Weighted(Box::new(self.clone()))))
     }
 }
 
@@ -262,7 +262,7 @@ impl Inputs {
         Ok(self
             .0
             .get(name)
-            .ok_or_else(|| Error::new(format!("no {name}")))?
+            .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))?
             .bytes())
     }
 }
@@ -352,7 +352,7 @@ pub fn check(
         let set = output.id % BATCHES;
         let get = |name: &str| {
             file.get(name)
-                .ok_or_else(|| Error::new(format!("no {name}")))
+                .ok_or_else(|| Error::Case(CaseError::Tensor(name.into())))
         };
         match case.piece {
             Piece::Scores => {

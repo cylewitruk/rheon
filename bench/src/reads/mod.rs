@@ -13,6 +13,6 @@ mod replay;
 pub use analysis::{
     Boundary, Outcome, Request, Stats, Tokens, ends, percentiles, requests, stats, tokens, wait,
 };
-pub use check::{Checked, check, holds, verdict};
-pub use random::{Random, random};
+pub use check::{CheckError, Checked, check, holds, verdict};
+pub use random::{Insufficient, Random, random};
 pub use replay::{Divergence, Pace, Replayed, replay};
