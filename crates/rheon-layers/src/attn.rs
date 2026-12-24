@@ -44,8 +44,8 @@ pub use rheon_core::CacheRows;
 
 pub use attend::{
     Attend, AttendBack, AttendError, AttendGradients, AttendParams, AttendPicked, Combine,
-    Combining, HeadWidths, KeyedGradients, KeyedRows, PickOrder, PickedReads, PickedSource,
-    ScoreStep, Sink, Softmax, UNPICKED, Weighting, check_attend, check_attend_back,
+    Combining, HeadWidths, KeyedGradients, KeyedRows, PickError, PickOrder, PickedReads,
+    PickedSource, ScoreStep, Sink, Softmax, UNPICKED, Weighting, check_attend, check_attend_back,
     check_attend_picked, range_picks,
 };
 pub use index::{

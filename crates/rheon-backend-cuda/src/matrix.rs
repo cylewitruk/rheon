@@ -13,6 +13,58 @@ use rheon_quant_mlx::AffineLayout;
 
 use crate::{Backend, Batch, escaped::Escaped, kernels::Arg, memory::Allocation};
 
+/// A CUDA matrix does not fit its record or operation.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    /// A stored element must be f32, bf16 or f16.
+    #[error("unsupported storage type {dtype:?}")]
+    Storage {
+        /// Element type.
+        dtype: DType,
+    },
+    /// A part exceeds the allocation or has the wrong byte count.
+    #[error("{part:?} outside {held} bytes")]
+    Part {
+        /// Tensor part.
+        part: RecordPart,
+        /// Available bytes.
+        held: usize,
+    },
+    /// The descriptor or byte count disagrees with the layout.
+    #[error("{desc:?} for a [{rows}, {cols}] matrix")]
+    Input {
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// The matrix dimensions do not match.
+    #[error("matrix {actual:?} where {expected:?} is needed")]
+    Shape {
+        /// Supplied value.
+        actual: [usize; 2],
+        /// Required value.
+        expected: [usize; 2],
+    },
+    /// The decoder omitted an output.
+    #[error("no decoded matrix")]
+    Decoded,
+    /// The decoder needs escaped matrices.
+    #[error("matrices decoded are escaped")]
+    Escaped,
+    /// The layout requires one tensor.
+    #[error("plain matrix has {actual} parts, expected one")]
+    Parts {
+        /// Supplied value.
+        actual: usize,
+    },
+    /// The kernel cannot read an escaped matrix as stored.
+    #[error("escaped matrices read as stored")]
+    Stored,
+}
+
 /// The type of stored values, as the kernels name it: weights, scales and biases may be any of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -28,9 +80,7 @@ impl Kind {
             DType::F32 => Ok(Self::F32),
             DType::BF16 => Ok(Self::Bf16),
             DType::F16 => Ok(Self::F16),
-            _ => Err(Error::Unsupported(
-                "stored values other than f32, bf16 or f16",
-            )),
+            _ => Err(Error::capability(MatrixError::Storage { dtype })),
         }
     }
 
@@ -62,10 +112,10 @@ impl Place {
         let fits = part.range.end <= allocation.len()
             && part.desc.checked_byte_len() == Some(part.range.len());
         if !fits {
-            return Err(Error::Shape(format!(
-                "{part:?} in {} bytes",
-                allocation.len()
-            )));
+            return Err(Error::mismatch(MatrixError::Part {
+                part: part.clone(),
+                held: allocation.len(),
+            }));
         }
         Ok(Self {
             allocation: Arc::clone(allocation),
@@ -161,10 +211,11 @@ impl Matrix {
             || cols == 0
             || TensorDesc::new(view.desc().dtype, [rows, cols]) != *view.desc()
         {
-            return Err(Error::Shape(format!(
-                "{:?} for a [{rows}, {cols}] matrix",
-                view.desc()
-            )));
+            return Err(Error::mismatch(MatrixError::Input {
+                desc: view.desc().clone(),
+                rows,
+                cols,
+            }));
         }
         let weight = rheon_core::Backend::upload(backend, view)?;
         let values = Values::Dense {
@@ -190,10 +241,10 @@ impl Matrix {
         if [self.rows, self.cols] == [rows, cols] {
             Ok(())
         } else {
-            Err(Error::Shape(format!(
-                "a [{}, {}] matrix where [{rows}, {cols}] is needed",
-                self.rows, self.cols
-            )))
+            Err(Error::mismatch(MatrixError::Shape {
+                actual: [self.rows, self.cols],
+                expected: [rows, cols],
+            }))
         }
     }
 }
@@ -307,7 +358,7 @@ pub fn read<'a>(
             let mut decoded = decode(backend, batch, &[matrix])?;
             decoded
                 .pop()
-                .ok_or_else(|| Error::Shape("a matrix decoded".into()))
+                .ok_or_else(|| Error::contract(MatrixError::Decoded))
         },
     )
 }
@@ -349,7 +400,7 @@ fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<
     #[cfg(not(feature = "quant-mlx"))]
     let mut others = match others[..] {
         [] => Vec::<Matrix>::new().into_iter(),
-        _ => return Err(Error::Shape("matrices decoded are escaped".into())),
+        _ => return Err(Error::contract(MatrixError::Escaped)),
     };
     (matrices.iter())
         .map(|matrix| {
@@ -359,7 +410,7 @@ fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<
                 others.next()
             }
         })
-        .map(|decoded| decoded.ok_or_else(|| Error::Shape("a matrix decoded".into())))
+        .map(|decoded| decoded.ok_or_else(|| Error::contract(MatrixError::Decoded)))
         .collect()
 }
 
@@ -399,7 +450,11 @@ impl Stored for DenseLayout {
     ) -> Result<Matrix> {
         let weight = match (self, parts) {
             (Self::Plain(_), [weight]) => weight,
-            (Self::Plain(_), _) => return Err(Error::Shape("a plain matrix is one tensor".into())),
+            (Self::Plain(_), _) => {
+                return Err(Error::mismatch(MatrixError::Parts {
+                    actual: parts.len(),
+                }));
+            }
             (Self::Escaped { escapes }, _) => {
                 let escaped = Escaped::new(record, [rows, cols], *escapes, parts)?;
                 return Ok(Matrix::new(Values::Escaped(escaped), rows, cols));
@@ -409,10 +464,11 @@ impl Stored for DenseLayout {
         if TensorDesc::new(weight.desc.dtype, [rows, cols]).checked_byte_len()
             != weight.desc.checked_byte_len()
         {
-            return Err(Error::Shape(format!(
-                "{:?} for a [{rows}, {cols}] matrix",
-                weight.desc
-            )));
+            return Err(Error::mismatch(MatrixError::Input {
+                desc: weight.desc.clone(),
+                rows,
+                cols,
+            }));
         }
         let values = Values::Dense {
             weight: Place::new(record, weight)?,
@@ -429,7 +485,7 @@ impl Stored for DenseLayout {
     fn reads(&self, _: &Backend, _: Usage) -> Result<()> {
         match self {
             Self::Plain(dtype) => Kind::of(*dtype).map(drop),
-            Self::Escaped { .. } => Err(Error::Unsupported("escaped matrices read as stored")),
+            Self::Escaped { .. } => Err(Error::capability(MatrixError::Stored)),
         }
     }
 }

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Activations, DType, Error, PickId, QuantFormat, Records, Result, Routing, TensorDesc,
-    WeightArithmetic,
+    Activations, DType, Error, ExpertKey, PickId, QuantFormat, Records, Result, Routing,
+    TensorDesc, WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
 use rheon_layers::{
@@ -33,6 +33,53 @@ const ROUTER_SCORES: Family = Family::new("router_scores_f32", "router_scores_bf
 const ADD_VECTOR: Family = Family::new("add_vector_f32", "add_vector_bf16");
 const COMBINE: Family = Family::new("combine_f32", "combine_bf16");
 
+/// The CUDA expert record or its operands are invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum ExpertError {
+    /// The record lacks a required matrix.
+    #[error("matrix {matrix} missing from {key:?}")]
+    Matrix {
+        /// Requested matrix.
+        matrix: usize,
+        /// Expert key.
+        key: ExpertKey,
+    },
+    /// Rounded weights require bf16 activations and scales.
+    #[error("rounded weights unless scales and activations are bf16")]
+    Rounded,
+    /// A vector must have one column.
+    #[error("a vector of {width} columns")]
+    Vector {
+        /// Row width.
+        width: usize,
+    },
+    /// Packed expert rows exceed the address space.
+    #[error("expert input of {rows} rows and {inputs} columns overflows")]
+    Rows {
+        /// Number of rows.
+        rows: usize,
+        /// Input width.
+        inputs: usize,
+    },
+    /// The byte count differs from the packed rows.
+    #[error("{actual} bytes for {expected} bytes of expert rows")]
+    Bytes {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The vector cannot use escaped storage.
+    #[error("an escaped vector")]
+    Escaped,
+    /// The vector cannot be quantized.
+    #[error("a quantized vector")]
+    Quantized,
+    /// The pick index exceeds a kernel word.
+    #[error("too many picks")]
+    Picks,
+}
+
 /// One expert's matrix, and the rows of its picks: their inputs start at byte `x_at` of the call's, and their outputs at `out_at`.
 struct Served {
     matrix: Matrix,
@@ -59,8 +106,12 @@ fn served<Q: QuantFormat<Layout: Stored>>(
     for expert in experts.iter().filter(|expert| !expert.picks.is_empty()) {
         let record = records.of(expert.lease.key())?;
         let stored = record.matrices().get(matrix);
-        let stored =
-            stored.ok_or_else(|| Error::Shape(format!("a record without a matrix {matrix}")))?;
+        let stored = stored.ok_or_else(|| {
+            Error::mismatch(ExpertError::Matrix {
+                matrix,
+                key: expert.lease.key(),
+            })
+        })?;
         let rounded = arithmetic == Some(WeightArithmetic::Rounded);
         if rounded
             && stored
@@ -68,13 +119,11 @@ fn served<Q: QuantFormat<Layout: Stored>>(
                 .rounds()
                 .is_some_and(|rounds| !(rounds && t == Element::Bf16))
         {
-            return Err(Error::Unsupported(
-                "rounded weights unless scales and activations are bf16",
-            ));
+            return Err(Error::capability(ExpertError::Rounded));
         }
         let [height, width] = [stored.rows, stored.cols];
         if arithmetic.is_none() && width != 1 {
-            return Err(Error::Shape(format!("a vector of {width} columns")));
+            return Err(Error::mismatch(ExpertError::Vector { width }));
         }
         let view =
             stored
@@ -82,7 +131,7 @@ fn served<Q: QuantFormat<Layout: Stored>>(
                 .matrix(&expert.lease.buffer().0, [height, width], &stored.parts)?;
         let rows = expert.picks.len();
         let inputs = if arithmetic.is_none() { height } else { width };
-        let too_many = || Error::Shape("expert rows too large".into());
+        let too_many = || Error::mismatch(ExpertError::Rows { rows, inputs });
         let ins = rows
             .checked_mul(inputs)
             .and_then(|n| n.checked_mul(size))
@@ -102,10 +151,10 @@ fn served<Q: QuantFormat<Layout: Stored>>(
     }
     for (buffer, bytes) in [(x, x_at), (out, out_at)] {
         if buffer.byte_len() != bytes {
-            return Err(Error::Shape(format!(
-                "{} bytes where the experts' rows are {bytes}",
-                buffer.byte_len()
-            )));
+            return Err(Error::mismatch(ExpertError::Bytes {
+                actual: buffer.byte_len(),
+                expected: bytes,
+            }));
         }
     }
     Ok(served)
@@ -196,11 +245,11 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
             .map(|s| {
                 let (weight, kind) = match s.matrix.values() {
                     Values::Dense { weight, kind } => (weight, kind),
-                    Values::Escaped(_) => return Err(Error::Unsupported("an escaped vector")),
+                    Values::Escaped(_) => return Err(Error::capability(ExpertError::Escaped)),
                     #[cfg(feature = "quant-mlx")]
-                    Values::Affine(_) => return Err(Error::Unsupported("a quantized vector")),
+                    Values::Affine(_) => return Err(Error::capability(ExpertError::Quantized)),
                     #[cfg(feature = "quant-fp")]
-                    Values::Blocks(_) => return Err(Error::Unsupported("a quantized vector")),
+                    Values::Blocks(_) => return Err(Error::capability(ExpertError::Quantized)),
                 };
                 let width = s.matrix.rows();
                 Launch::over(
@@ -312,13 +361,12 @@ impl MoeCombine for Backend {
             for position in route.combine_order(row) {
                 from.push(
                     u32::try_from(sources[position])
-                        .map_err(|_| Error::Shape("too many picks".into()))?,
+                        .map_err(|_| Error::mismatch(ExpertError::Picks))?,
                 );
                 weights.push(picked.weights[position]);
             }
-            starts.push(
-                u32::try_from(from.len()).map_err(|_| Error::Shape("too many picks".into()))?,
-            );
+            starts
+                .push(u32::try_from(from.len()).map_err(|_| Error::mismatch(ExpertError::Picks))?);
         }
         let (starts, from_rows) = (table(self, &starts)?, table(self, &from)?);
         // Weights for a weighted sum, else a shared expert's rows, if any.

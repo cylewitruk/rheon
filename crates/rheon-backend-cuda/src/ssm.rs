@@ -19,7 +19,10 @@ use rheon_layers::{
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Element, Family, kernel, launch_over, native, product_launch, project, record, u64_of},
+    base::{
+        Element, Family, OperandError, kernel, launch_over, native, product_launch, project,
+        record, u64_of,
+    },
     kernels::{Arg, Launch},
     matrix::Matrix,
     queue::copy,
@@ -28,6 +31,25 @@ use crate::{
 const CONV: Family = Family::new("conv_f32", "conv_bf16");
 const DELTA: Family = Family::new("delta_f32", "delta_bf16");
 const GATED: Family = Family::new("gated_f32", "gated_bf16");
+
+/// The recurrent head sizes exceed the CUDA kernel width.
+#[derive(Debug, thiserror::Error)]
+pub enum RecurrentError {
+    /// The delta head is too wide.
+    #[error("delta head width {width} exceeds 512")]
+    Delta {
+        /// Row width.
+        width: usize,
+    },
+    /// The key or value head is too wide.
+    #[error("gated delta head widths {key} and {value} exceed the limit of 512")]
+    Gated {
+        /// Key head width.
+        key: usize,
+        /// Value head width.
+        value: usize,
+    },
+}
 
 /// The widest head the recurrence kernels hold.
 const MAX_DIM: usize = 512;
@@ -167,10 +189,7 @@ where
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         let rows = check_delta(params, weights, x, sequences, out)?;
-        native(
-            arithmetic.profile,
-            "recurrent layers that replay another engine's rounding",
-        )?;
+        native(arithmetic.profile, OperandError::ReplayRecurrent)?;
         let (p, w, a) = (params, weights, arithmetic);
         let width = p.width();
         for m in [&w.q, &w.k, &w.v] {
@@ -183,7 +202,7 @@ where
             up.check(width, low.rows())?;
         }
         if p.dim > MAX_DIM {
-            return Err(Error::Unsupported("delta attention heads wider than 512"));
+            return Err(Error::capability(RecurrentError::Delta { width: p.dim }));
         }
         let (window_desc, state_desc) = (p.window(), p.state());
         let lens = [&window_desc, &state_desc].map(|d| d.checked_byte_len().unwrap_or(0));
@@ -280,10 +299,7 @@ where
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         let rows = check_gated_delta(params, weights, x, sequences, out)?;
-        native(
-            arithmetic.profile,
-            "recurrent layers that replay another engine's rounding",
-        )?;
+        native(arithmetic.profile, OperandError::ReplayRecurrent)?;
         let (p, w, a) = (params, weights, arithmetic);
         for (m, height, width) in [
             (&w.qkv, p.channels(), p.hidden),
@@ -295,7 +311,10 @@ where
             m.check(height, width)?;
         }
         if p.key_dim > MAX_DIM || p.value_dim > MAX_DIM {
-            return Err(Error::Unsupported("gated delta heads wider than 512"));
+            return Err(Error::capability(RecurrentError::Gated {
+                key: p.key_dim,
+                value: p.value_dim,
+            }));
         }
         let (window_desc, state_desc) = (p.window(), p.state());
         let lens = [&window_desc, &state_desc].map(|d| d.checked_byte_len().unwrap_or(0));

@@ -969,6 +969,7 @@ dependencies = [
  "rheon-sample",
  "rheon-settings",
  "serde",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,11 +1,17 @@
 //! Best tokens against the CPU backend: the same bytes.
 
-use rheon_core::{Backend as _, Completion as _, DType, NOT_A_NUMBER, Queue as _, ReadBack};
+use rheon_backend_cuda::OperandError;
+use rheon_core::{
+    Backend as _, Completion as _, DType, Error, NOT_A_NUMBER, Queue as _, ReadBack,
+    tensor::TensorError,
+};
 use rheon_layers::base::BestTokens;
 use rheon_testing::{
+    cause,
     device::{noise, read_bytes as read, upload_bytes},
     values::{bytes, pattern},
 };
+use std::assert_matches;
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -56,12 +62,18 @@ fn rows_wider_than_tokens_can_name_are_refused() {
     let mut out = noise(&cuda, 4);
     let queue = cuda.new_queue().unwrap();
     let mut batch = queue.batch();
-    let mut refusal =
-        |width: usize| match cuda.best_tokens(&mut batch, DType::F32, width, &scores, &mut out) {
-            Err(rheon_core::Error::Shape(message)) => message,
-            other => panic!("{width}: {other:?}"),
-        };
-    // Four scores are no row of either width: only the widest is refused for its width.
-    assert!(refusal(u32::MAX as usize + 1).contains("tokens"));
-    assert!(!refusal(u32::MAX as usize).contains("tokens"));
+    let mut refusal = |width| {
+        let error = cuda
+            .best_tokens(&mut batch, DType::F32, width, &scores, &mut out)
+            .unwrap_err();
+        assert_matches!(&error, Error::Mismatch(_));
+        error
+    };
+
+    let limit = u32::MAX as usize;
+    assert_matches!(
+        cause::<OperandError>(&refusal(limit + 1)),
+        OperandError::Tokens { width } if *width == limit + 1
+    );
+    assert_matches!(cause::<TensorError>(&refusal(limit)), TensorError::IncompleteRows{width,..} if *width == limit);
 }

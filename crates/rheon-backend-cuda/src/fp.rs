@@ -20,6 +20,44 @@ use crate::{
 
 const MATMUL: Family = Family::new("blocks_matmul_f32", "blocks_matmul_bf16");
 
+/// CUDA cannot use this block matrix for the requested operation.
+#[derive(Debug, thiserror::Error)]
+pub enum BlockError {
+    /// The kernel requires rounded inputs.
+    #[error("products of small floats that don't round their input, on CUDA")]
+    Rounding,
+    /// A matrix has an empty axis.
+    #[error("an empty [{rows}, {cols}] matrix")]
+    Empty {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// Record parts disagree with the storage layout.
+    #[error("parts do not fit [{rows}, {cols}] of {layout:?}")]
+    Parts {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Matrix storage layout.
+        layout: BlockLayout,
+    },
+    /// The operation has no implementation for small floats.
+    #[error("no CUDA block kernel for {operation:?}")]
+    Operation {
+        /// Operation being performed.
+        operation: Operation,
+    },
+    /// Weights of small floats cannot be rounded.
+    #[error("rounded weights of small floats, on CUDA")]
+    Rounded,
+    /// Records cannot supply shared scales.
+    #[error("FP8 matrices whose rows share scales, from a record, on CUDA")]
+    Shared,
+}
+
 /// A matrix of small floats with a scale for each run of `block` values of a row, and how its products round their input.
 #[derive(Debug)]
 pub struct Blocks {
@@ -103,9 +141,9 @@ fn quantized(layout: BlockLayout) -> Result<Option<(Scaling, BlockEncoding)>> {
     let Some(scaling) = layout.scaling() else {
         return Ok(None);
     };
-    let inputs = layout.inputs().ok_or(Error::Unsupported(
-        "products of small floats that don't round their input, on CUDA",
-    ))?;
+    let inputs = layout
+        .inputs()
+        .ok_or_else(|| Error::capability(BlockError::Rounding))?;
     Ok(Some((scaling, inputs)))
 }
 
@@ -117,7 +155,7 @@ pub fn matrix(backend: &Backend, tensors: &BlockTensors<'_>) -> Result<Matrix> {
         return base::dense(backend, &dense);
     };
     if rows == 0 || cols == 0 {
-        return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+        return Err(Error::mismatch(BlockError::Empty { rows, cols }));
     }
     inputs.packed(cols)?;
     let stored = tensors.parts()[1].bytes();
@@ -158,9 +196,11 @@ impl Stored for BlockLayout {
         let fits = parts.len() == wanted.len()
             && (parts.iter().zip(&wanted)).all(|(part, want)| part.desc == *want);
         if !fits || rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!(
-                "parts that aren't a [{rows}, {cols}] matrix of {self:?}"
-            )));
+            return Err(Error::mismatch(BlockError::Parts {
+                rows,
+                cols,
+                layout: *self,
+            }));
         }
         inputs.packed(cols)?;
         let blocks = Blocks {
@@ -204,21 +244,16 @@ impl Stored for BlockLayout {
 }
 
 /// `operation` with a matrix of small floats, which no kernel computes.
-pub const fn refused(operation: Operation) -> Error {
-    Error::Unsupported(match operation {
-        Operation::Transposed => "transposed products of small floats, on CUDA",
-        Operation::Biased => "biased products of small floats, on CUDA",
-        Operation::Embedding => "embeddings of small floats, on CUDA",
-        _ => "this product of small floats, on CUDA",
-    })
+pub fn refused(operation: Operation) -> Error {
+    Error::capability(BlockError::Operation { operation })
 }
 
 /// Rounded weights of small floats.
-const fn rounded() -> Error {
-    Error::Unsupported("rounded weights of small floats, on CUDA")
+fn rounded() -> Error {
+    Error::capability(BlockError::Rounded)
 }
 
 /// FP8 matrices whose rows share scales aren't read from a record.
-const fn shared_refused() -> Error {
-    Error::Unsupported("FP8 matrices whose rows share scales, from a record, on CUDA")
+fn shared_refused() -> Error {
+    Error::capability(BlockError::Shared)
 }

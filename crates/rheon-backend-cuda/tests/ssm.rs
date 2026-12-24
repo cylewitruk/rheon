@@ -367,6 +367,6 @@ fn recurrent_layers_that_replay_are_refused() {
             &mut states,
             &mut out,
         );
-        std::assert_matches!(refused, Err(Error::Unsupported(_)));
+        std::assert_matches!(refused, Err(Error::Capability(_)));
     }
 }
