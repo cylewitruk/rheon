@@ -24,7 +24,7 @@ use std::sync::Arc;
 use rheon_backend_cpu::Backend;
 use rheon_core::Backend as _;
 use rheon_layers::base::Version;
-use rheon_train::{Adam, CrossEntropy, Run, Trainer};
+use rheon_train::{Adam, CheckpointError, CrossEntropy, Run, Trainer};
 
 let backend = Arc::new(Backend::new());
 let queue = backend.new_queue()?;
@@ -37,6 +37,7 @@ trainer.save(&mut run, "where the data was")?;
 drop(run); // A run has one writer: it is opened again only once let go of.
 // Later, a trainer of the same base, keys and optimizer:
 let place = trainer.go_on(&Run::open(&path, &version)?)?;
+Ok::<_, CheckpointError>(place)
 ```
 
 The rest is in [the crate's documentation](src/lib.rs).

@@ -1,14 +1,15 @@
 //! Saving and going on: a run that stops goes on as if it hadn't, and a version that doesn't fit is refused, changing nothing.
 
 #[cfg(unix)]
-use std::error::Error as _;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, io::ErrorKind};
 
-use rheon_core::{Error, Result, TensorDesc, TensorFile};
+use rheon_core::{Result, TensorDesc, TensorFile};
+use rheon_decoder::TrainingError;
 use rheon_layers::base::decode;
-use rheon_train::{OWNER, Run, STATE, SavesState, TERMS};
+use rheon_train::{
+    AdamError, CheckpointError, OWNER, Run, RunError, STATE, SavesState, StateError, TERMS,
+};
 #[cfg(unix)]
 use rheon_weights_safetensors::{Error as FileError, PublishError};
 
@@ -175,7 +176,12 @@ fn a_trainer_goes_on_from_a_save_whose_folder_failed_to_sync_after_the_manifests
     }
     let got = run.commit(generation, writer.count(), vec![owned]);
     mode(0o755);
-    assert_matches!(got, Err(Error::Operation(cause)) if matches!(cause.source().and_then(|e| e.downcast_ref()),Some(FileError::Publish(PublishError::Sync{..}))));
+    assert_matches!(
+        got,
+        Err(RunError::Checkpoint(FileError::Publish(
+            PublishError::Sync { .. }
+        )))
+    );
     assert_eq!(run.manifest().generation, generation);
     drop((run, writer));
     goes_on_as_never_stopped(&path);
@@ -224,7 +230,7 @@ impl SavesState<Backend> for Other {
 }
 
 /// A change to a version's terms' and state's files.
-type Change = dyn FnOnce(&mut TensorFile, &mut TensorFile);
+type Change = fn(&mut TensorFile, &mut TensorFile);
 
 /// Saves `trainer`'s version into `run` with its files changed by `change`, made as if of a generation `ahead` of its own.
 fn save_changed<P: SavesState<Backend>>(
@@ -243,15 +249,143 @@ fn save_changed<P: SavesState<Backend>>(
     run.commit(saved, trainer.count(), vec![owned]).unwrap();
 }
 
-/// That going on from `run` with `going` is refused, saying `why`, and changes nothing: its records, moments, count and identity.
-fn refused<P: SavesState<Backend>>(run: &Run, mut going: Lora<P>, (case, why): (&str, &str)) {
+/// Check the error before comparing the records, moments, count and identity.
+type Check = fn(&CheckpointError);
+
+/// A failed resume changes nothing, including an outstanding sequence.
+fn refused<P: SavesState<Backend>>(run: &Run, mut going: Lora<P>, (case, check): (&str, Check)) {
     let before = (snapshot(going.model()), moments(&going, run), going.count());
     let old = going.model().state().unwrap();
-    let got = going.go_on(run);
-    assert_matches!(got, Err(e) if e.to_string().contains(why), "{case}");
+
+    let error = going.go_on(run).unwrap_err();
+    check(&error);
+
     let after = (snapshot(going.model()), moments(&going, run), going.count());
     assert!(after == before, "{case}");
     run_in(going.model(), old).unwrap();
+}
+
+/// Inconsistent fields in the optimizer state.
+fn state_changes() -> [(&'static str, Check, u64, Change); 7] {
+    [
+        (
+            "a state's fields missing",
+            |e| assert_matches!(cause::<AdamError>(e), AdamError::Fields { actual: 0, .. }),
+            0,
+            |_, state| {
+                (state.tensors).retain(|name, _| !name.starts_with("parts.0.keys.queries."));
+            },
+        ),
+        (
+            "a state unnamed",
+            |e| {
+                assert_matches!(
+                    cause::<StateError>(e),
+                    StateError::Keys {
+                        key: "rheon.states",
+                        ..
+                    }
+                );
+            },
+            0,
+            |_, state| {
+                let named = state.metadata.get_mut("rheon.states").unwrap();
+                *named = named.replace("\"ends.head\",", "");
+            },
+        ),
+        (
+            "moments of other sizes",
+            |e| assert_matches!(cause::<AdamError>(e), AdamError::Moment { name, .. } if name == "m0"),
+            0,
+            |_, state| {
+                let (desc, bytes) = state.tensors.get_mut("parts.1.gate.m0").unwrap();
+                *desc = TensorDesc::new(desc.dtype, [desc.shape[0] - 1]);
+                bytes.truncate(bytes.len() - 4);
+            },
+        ),
+        (
+            "no data place",
+            |e| {
+                assert_matches!(
+                    cause::<StateError>(e),
+                    StateError::Missing { key: "rheon.data" }
+                );
+            },
+            0,
+            |_, state| {
+                state.metadata.remove("rheon.data");
+            },
+        ),
+        (
+            "malformed update count",
+            |e| {
+                assert_matches!(
+                    cause::<StateError>(e),
+                    StateError::Number {
+                        key: "rheon.count",
+                        ..
+                    }
+                );
+            },
+            0,
+            |_, state| {
+                state.metadata.insert("rheon.count".into(), "many".into());
+            },
+        ),
+        (
+            "malformed keys",
+            |e| assert_matches!(cause::<StateError>(e), StateError::List { key: "rheon.keys", source } if source.is_eof()),
+            0,
+            |_, state| {
+                state.metadata.insert("rheon.keys".into(), "[".into());
+            },
+        ),
+        (
+            "another generation",
+            |e| assert_matches!(cause::<StateError>(e), StateError::Generation { .. }),
+            5,
+            |_, _| {},
+        ),
+    ]
+}
+
+/// Inconsistent model identities, terms or addition points.
+fn term_changes() -> [(&'static str, Check, u64, Change); 3] {
+    [
+        (
+            "another base",
+            |e| assert_matches!(cause::<StateError>(e), StateError::Model { .. }),
+            0,
+            |terms, _| {
+                (terms.metadata).insert("rheon.base.revision".into(), "other".into());
+            },
+        ),
+        (
+            "other products",
+            |e| assert_matches!(cause::<TrainingError>(e), TrainingError::Products { .. }),
+            0,
+            |terms, _| {
+                (terms.tensors).retain(|name, _| !name.starts_with("ends.head."));
+                (terms.metadata).retain(|name, _| !name.starts_with("ends.head."));
+            },
+        ),
+        (
+            "another place",
+            |e| {
+                assert_matches!(
+                    cause::<TrainingError>(e),
+                    TrainingError::Placement {
+                        at: AddAt::Inside,
+                        ..
+                    }
+                );
+            },
+            0,
+            |terms, _| {
+                (terms.metadata).insert("ends.head.at".into(), "inside".into());
+            },
+        ),
+    ]
 }
 
 #[test]
@@ -268,93 +402,39 @@ fn a_version_that_isnt_this_trainers_is_refused_changing_nothing() {
     refused(
         &run,
         trainer(identity(), &all, other_rate),
-        ("settings", "of settings"),
+        ("settings", |e| {
+            assert_matches!(cause::<StateError>(e), StateError::Settings { .. });
+        }),
     );
     refused(
         &run,
         trainer(identity(), &all, Other),
-        ("kind", "of optimizer adam"),
+        (
+            "kind",
+            |e| assert_matches!(cause::<StateError>(e), StateError::Optimizer { actual, .. } if actual == "adam"),
+        ),
     );
     refused(
         &run,
         trainer(identity(), &all[..3], adam()),
-        ("keys", "of keys"),
+        ("keys", |e| {
+            assert_matches!(
+                cause::<StateError>(e),
+                StateError::Keys {
+                    key: "rheon.keys",
+                    ..
+                }
+            );
+        }),
     );
-    let cases: [(&str, &str, u64, Box<Change>); 8] = [
-        (
-            "a state's fields missing",
-            "fields of Adam's state",
-            0,
-            Box::new(|_, state| {
-                (state.tensors).retain(|name, _| !name.starts_with("parts.0.keys.queries."));
-            }),
-        ),
-        (
-            "a state unnamed",
-            "of states of",
-            0,
-            Box::new(|_, state| {
-                let named = state.metadata.get_mut("rheon.states").unwrap();
-                *named = named.replace("\"ends.head\",", "");
-            }),
-        ),
-        (
-            "moments of other sizes",
-            "Adam's m0",
-            0,
-            Box::new(|_, state| {
-                let (desc, bytes) = state.tensors.get_mut("parts.1.gate.m0").unwrap();
-                *desc = TensorDesc::new(desc.dtype, [desc.shape[0] - 1]);
-                bytes.truncate(bytes.len() - 4);
-            }),
-        ),
-        (
-            "no data place",
-            "without rheon.data",
-            0,
-            Box::new(|_, state| {
-                state.metadata.remove("rheon.data");
-            }),
-        ),
-        (
-            "another base",
-            "of model",
-            0,
-            Box::new(|terms, _| {
-                (terms.metadata).insert("rheon.base.revision".into(), "other".into());
-            }),
-        ),
-        (
-            "other products",
-            "none at the model's",
-            0,
-            Box::new(|terms, _| {
-                (terms.tensors).retain(|name, _| !name.starts_with("ends.head."));
-                (terms.metadata).retain(|name, _| !name.starts_with("ends.head."));
-            }),
-        ),
-        (
-            "another place",
-            "added Inside",
-            0,
-            Box::new(|terms, _| {
-                (terms.metadata).insert("ends.head.at".into(), "inside".into());
-            }),
-        ),
-        (
-            "another generation",
-            "of generation",
-            5,
-            Box::new(|_, _| {}),
-        ),
-    ];
-    for (case, why, ahead, change) in cases {
+
+    for (case, check, ahead, change) in state_changes().into_iter().chain(term_changes()) {
         save_changed(&mut run, &saver, ahead, change);
-        refused(&run, trainer(identity(), &all, adam()), (case, why));
+        refused(&run, trainer(identity(), &all, adam()), (case, check));
         // Also a trainer that has stepped, its moments kept.
         let mut stepped = trainer(identity(), &all, adam());
         updates(&mut stepped, 1);
-        refused(&run, stepped, (case, why));
+        refused(&run, stepped, (case, check));
     }
 }
 
@@ -370,11 +450,28 @@ fn training_and_saving_leave_the_base_checkpoint_as_it_was() {
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
+/// A missing state file is still identifiable at the trainer boundary.
+#[test]
+fn resume_preserves_the_missing_file() {
+    let (_dir, path, mut run) = new_run();
+    let mut trainer = trainer(fixture_model(), &products(), adam());
+    trainer.save(&mut run, "").unwrap();
+    let file = path.join(&run.manifest().owners[OWNER].folder).join(STATE);
+    fs::remove_file(&file).unwrap();
+
+    let error = trainer.go_on(&run).unwrap_err();
+    assert_matches!(
+        error,
+        CheckpointError::Run(RunError::File { path, source })
+            if path == file && source.kind() == ErrorKind::NotFound
+    );
+}
+
 #[test]
 fn a_trainer_goes_on_only_from_a_saved_version() {
     let (_dir, _path, run) = new_run();
     let mut trainer = trainer(identity(), &products(), adam());
-    assert_matches!(trainer.go_on(&run), Err(Error::InvalidConfig(m)) if m.contains("no version"));
+    assert_matches!(trainer.go_on(&run), Err(CheckpointError::Run(RunError::MissingOwner { owner })) if owner == OWNER);
 }
 
 #[test]

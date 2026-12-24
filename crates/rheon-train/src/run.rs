@@ -2,17 +2,153 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
     path::{Path, PathBuf},
 };
 
-use rheon_core::{Error, Result, TensorFile};
+use rheon_core::TensorFile;
 use rheon_layers::base::Version;
 use rheon_weights_safetensors::{
-    FileSum, Safetensors, Stage, Staging, nonce, parent_and_name, plain_name, replace, save_new,
-    sha256, write_synced,
+    Error as FileError, FileSum, Safetensors, Stage, Staging, nonce, parent_and_name, plain_name,
+    replace, save_new, sha256, write_synced,
 };
 use serde::{Deserialize, Serialize};
+
+/// The outcome of a run operation.
+type Result<T> = std::result::Result<T, RunError>;
+
+/// A run could not be opened, read or advanced.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// A checkpoint could not be staged, published or decoded.
+    #[error("{0}")]
+    Checkpoint(#[from] FileError),
+    /// The manifest could not be encoded.
+    #[error("encoding manifest: {0}")]
+    Encode(#[source] serde_json::Error),
+    /// A file or directory operation failed.
+    #[error("{path:?}: {source}")]
+    File {
+        /// Source path.
+        path: PathBuf,
+        /// Original failure.
+        #[source]
+        source: io::Error,
+    },
+    /// Another writer owns the run.
+    #[error("{path:?} is open for another writer")]
+    Locked {
+        /// Source path.
+        path: PathBuf,
+    },
+    /// The manifest could not be decoded.
+    #[error("invalid manifest {path:?}: {source}")]
+    Manifest {
+        /// Source path.
+        path: PathBuf,
+        /// Original failure.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The manifest format is unsupported.
+    #[error("{path:?}: format {actual}, expected {expected}")]
+    Format {
+        /// Source path.
+        path: PathBuf,
+        /// Observed value.
+        actual: u32,
+        /// Required value.
+        expected: u32,
+    },
+    /// The folder does not belong to this owner and generation.
+    #[error("invalid manifest folder {folder:?} for {owner:?}")]
+    Folder {
+        /// Owner name.
+        owner: String,
+        /// Folder in the manifest.
+        folder: String,
+    },
+    /// The file name or digest entry is invalid.
+    #[error("invalid manifest entry {name:?} for {owner:?}")]
+    Entry {
+        /// Owner name.
+        owner: String,
+        /// Name in the input.
+        name: String,
+    },
+    /// The base model differs.
+    #[error("run is based on {actual}, expected {expected}")]
+    Base {
+        /// Observed value.
+        actual: Version,
+        /// Required value.
+        expected: Version,
+    },
+    /// No larger generation is representable.
+    #[error("no generation past the last")]
+    Exhausted,
+    /// The owner name is invalid.
+    #[error("invalid owner name {owner:?}")]
+    Owner {
+        /// Owner name.
+        owner: String,
+    },
+    /// A receipt belongs to another attempt, generation or run.
+    #[error("{owner}'s folder of another run, save or version than {generation}")]
+    Receipt {
+        /// Owner name.
+        owner: String,
+        /// Proposed generation.
+        generation: u64,
+    },
+    /// Two receipts name the same owner.
+    #[error("duplicate receipt for {owner}")]
+    Duplicate {
+        /// Owner name.
+        owner: String,
+    },
+    /// The generation does not advance the run.
+    #[error("version {generation}, not past the current {current}")]
+    Stale {
+        /// Proposed generation.
+        generation: u64,
+        /// Current generation.
+        current: u64,
+    },
+    /// No state is saved for this owner.
+    #[error("no version of {owner} saved")]
+    MissingOwner {
+        /// Owner name.
+        owner: String,
+    },
+    /// The owner did not save this file.
+    #[error("no {name} in {owner}'s version")]
+    MissingFile {
+        /// Owner name.
+        owner: String,
+        /// Name in the input.
+        name: String,
+    },
+    /// Length or digest verification failed.
+    #[error("{path:?} does not match the manifest")]
+    Integrity {
+        /// Source path.
+        path: PathBuf,
+    },
+    /// The outcome of a commit could not be established.
+    #[error("{path:?}: manifest unknown after a failed commit, reopen the run")]
+    Uncertain {
+        /// Source path.
+        path: PathBuf,
+    },
+    /// The requested file name is reserved, invalid or already taken.
+    #[error("invalid or duplicate file name {name:?}")]
+    Name {
+        /// Name in the input.
+        name: String,
+    },
+}
 
 /// The manifest's file name.
 pub const MANIFEST: &str = "manifest.json";
@@ -79,14 +215,22 @@ pub struct Run {
     _lock: File,
 }
 
+/// Attach the affected path without copying it on success.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> RunError + '_ {
+    |source| RunError::File {
+        path: path.to_owned(),
+        source,
+    }
+}
+
 impl Run {
     /// Makes a run's folder at `dir`, which must not exist, for a run named `name` of base model `base`, whole or not at all: its
     /// manifest of generation zero names no owner. Then opens it.
     pub fn create(dir: &Path, name: &str, base: &Version) -> Result<Self> {
-        let (parent, folder) = parent_and_name(dir).map_err(Error::backend)?;
+        let (parent, folder) = parent_and_name(dir)?;
         let manifest = Manifest {
             format: FORMAT,
-            id: format!("{:016x}", nonce().map_err(Error::backend)?),
+            id: format!("{:016x}", nonce()?),
             name: name.to_owned(),
             base: base.name.clone(),
             revision: base.revision.clone(),
@@ -101,41 +245,46 @@ impl Run {
             prefix: &prefix,
             owner: STAGED,
         };
-        let staging = Staging::begin(&stage, dir, &[], || {}).map_err(Error::backend)?;
-        write_synced(&staging.path().join(MANIFEST), &json(&manifest)?).map_err(Error::backend)?;
-        File::open(staging.path())?.sync_all()?;
-        staging
-            .publish()
-            .map_err(Error::backend)?
-            .finish()
-            .map_err(Error::backend)?;
+        let staging = Staging::begin(&stage, dir, &[], || {})?;
+        write_synced(&staging.path().join(MANIFEST), &json(&manifest)?)?;
+        File::open(staging.path())
+            .and_then(|dir| dir.sync_all())
+            .map_err(at(staging.path()))?;
+        staging.publish()?.finish()?;
         // Published: its proof is no longer needed.
-        fs::remove_file(dir.join(STAGED))?;
+        let marker = dir.join(STAGED);
+        fs::remove_file(&marker).map_err(at(&marker))?;
         Self::open(dir, base)
     }
 
     /// Opens the run at `dir` for writing, refusing one of another base model than `base`, or one another writer has open. Removes
     /// each owner's folders of generations past the manifest's, which never became current.
     pub fn open(dir: &Path, base: &Version) -> Result<Self> {
+        let path = dir.join(LOCK);
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join(LOCK))?;
-        lock.try_lock().map_err(|_| {
-            Error::InvalidConfig(format!("{} is open for another writer", dir.display()))
+            .open(&path)
+            .map_err(at(&path))?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => RunError::Locked {
+                path: dir.to_owned(),
+            },
+            TryLockError::Error(source) => RunError::File { path, source },
         })?;
+
         let manifest = read_manifest(dir)?;
         if manifest.base() != *base {
-            return Err(Error::InvalidConfig(format!(
-                "a run of {}, not {base}",
-                manifest.base()
-            )));
+            return Err(RunError::Base {
+                actual: manifest.base(),
+                expected: base.clone(),
+            });
         }
         let run = Self {
             dir: dir.to_path_buf(),
             manifest,
-            attempt: nonce().map_err(Error::backend)?,
+            attempt: nonce()?,
             uncertain: false,
             _lock: lock,
         };
@@ -157,23 +306,26 @@ impl Run {
     /// and every owner's folder's. Folders staged in an attempt before are no longer committed.
     pub fn next_generation(&mut self) -> Result<u64> {
         self.certain()?;
-        self.attempt = nonce().map_err(Error::backend)?;
+        self.attempt = nonce()?;
         self.reconcile()?;
         let mut last = self.manifest.generation;
-        for entry in fs::read_dir(&self.dir)? {
-            if let Some((generation, _)) = folder_of(&entry?.file_name().to_string_lossy()) {
+        for entry in fs::read_dir(&self.dir).map_err(at(&self.dir))? {
+            if let Some((generation, _)) =
+                folder_of(&entry.map_err(at(&self.dir))?.file_name().to_string_lossy())
+            {
                 last = last.max(generation);
             }
         }
-        last.checked_add(1)
-            .ok_or_else(|| Error::InvalidConfig("no generation past the last".into()))
+        last.checked_add(1).ok_or(RunError::Exhausted)
     }
 
     /// Stages `owner`'s folder of version `generation`.
     pub fn stage(&self, generation: u64, owner: &str) -> Result<Owning> {
         self.certain()?;
         if !plain_name(owner) {
-            return Err(Error::InvalidConfig(format!("an owner named {owner:?}")));
+            return Err(RunError::Owner {
+                owner: owner.into(),
+            });
         }
         let folder = folder_name(generation, owner);
         let lock = self.dir.join(format!(".{owner}.lock"));
@@ -183,10 +335,9 @@ impl Run {
             prefix: &prefix,
             owner: STAGED,
         };
-        let staging =
-            Staging::begin(&stage, &self.dir.join(&folder), &[], || {}).map_err(Error::backend)?;
+        let staging = Staging::begin(&stage, &self.dir.join(&folder), &[], || {})?;
         let proof = format!("{}\n{owner}\n", self.manifest.id);
-        write_synced(&staging.path().join(PROOF), proof.as_bytes()).map_err(Error::backend)?;
+        write_synced(&staging.path().join(PROOF), proof.as_bytes())?;
         Ok(Owning {
             staging,
             receipt: Receipt {
@@ -211,26 +362,25 @@ impl Run {
         for receipt in receipts {
             let ours = receipt.id == self.manifest.id && receipt.attempt == self.attempt;
             if !ours || receipt.generation != generation {
-                return Err(Error::InvalidConfig(format!(
-                    "{}'s folder of another run, save or version than {generation}",
-                    receipt.owner
-                )));
+                return Err(RunError::Receipt {
+                    owner: receipt.owner,
+                    generation,
+                });
             }
             if owners
                 .insert(receipt.owner.clone(), receipt.owned)
                 .is_some()
             {
-                return Err(Error::InvalidConfig(format!(
-                    "two folders of {}",
-                    receipt.owner
-                )));
+                return Err(RunError::Duplicate {
+                    owner: receipt.owner,
+                });
             }
         }
         if generation <= self.manifest.generation {
-            return Err(Error::InvalidConfig(format!(
-                "version {generation}, not past the current {}",
-                self.manifest.generation
-            )));
+            return Err(RunError::Stale {
+                generation,
+                current: self.manifest.generation,
+            });
         }
         let manifest = Manifest {
             generation,
@@ -248,7 +398,7 @@ impl Run {
                 }
                 _ => self.uncertain = true,
             }
-            return Err(Error::backend(error));
+            return Err(error.into());
         }
         self.manifest = manifest;
         Ok(())
@@ -257,39 +407,45 @@ impl Run {
     /// `owner`'s file `name` of the current version, read once and checked against its length and sha256.
     pub fn read(&self, owner: &str, name: &str) -> Result<TensorFile> {
         self.certain()?;
-        let folder = (self.manifest.owners.get(owner))
-            .ok_or_else(|| Error::InvalidConfig(format!("no version of {owner} saved")))?;
-        let sum = (folder.files.iter().find(|f| f.name == name))
-            .ok_or_else(|| Error::InvalidConfig(format!("no {name} in {owner}'s version")))?;
+        let folder = (self.manifest.owners.get(owner)).ok_or_else(|| RunError::MissingOwner {
+            owner: owner.into(),
+        })?;
+        let sum = (folder.files.iter().find(|f| f.name == name)).ok_or_else(|| {
+            RunError::MissingFile {
+                owner: owner.into(),
+                name: name.into(),
+            }
+        })?;
         let path = self.dir.join(&folder.folder).join(name);
-        let bytes = fs::read(&path)?;
+        let bytes = fs::read(&path).map_err(at(&path))?;
         if bytes.len() as u64 != sum.len || sum.sha256.as_deref() != Some(&sha256(&bytes)) {
-            return Err(Error::InvalidConfig(format!(
-                "{} isn't the file the manifest names",
-                path.display()
-            )));
+            return Err(RunError::Integrity { path });
         }
         Safetensors::parse(bytes)
-            .map_err(Error::backend)?
-            .to_file()
-            .map_err(Error::backend)
+            .and_then(|reader| reader.to_file())
+            .map_err(|source| {
+                FileError::File {
+                    path,
+                    source: Box::new(source),
+                }
+                .into()
+            })
     }
 
     /// Fails if a commit left the manifest on disk unknown: then the run is read and written only once opened again.
     fn certain(&self) -> Result<()> {
         if self.uncertain {
-            return Err(Error::InvalidConfig(format!(
-                "{}'s manifest is unknown after a failed commit: open the run again",
-                self.dir.display()
-            )));
+            return Err(RunError::Uncertain {
+                path: self.dir.clone(),
+            });
         }
         Ok(())
     }
 
     /// Removes each owner's folders of generations past the manifest's that prove themselves the run's and that owner's.
     fn reconcile(&self) -> Result<()> {
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
+        for entry in fs::read_dir(&self.dir).map_err(at(&self.dir))? {
+            let entry = entry.map_err(at(&self.dir))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some((generation, owner)) = folder_of(&name) else {
                 continue;
@@ -299,7 +455,7 @@ impl Run {
             if generation > self.manifest.generation
                 && fs::read_to_string(path.join(PROOF)).is_ok_and(|p| p == proof)
             {
-                fs::remove_dir_all(path)?;
+                fs::remove_dir_all(&path).map_err(at(&path))?;
             }
         }
         Ok(())
@@ -332,13 +488,10 @@ impl Owning {
             || [PROOF, STAGED].contains(&name)
             || files.iter().any(|f| f.name == name)
         {
-            return Err(Error::InvalidConfig(format!(
-                "a file named {name:?} in an owner's folder"
-            )));
+            return Err(RunError::Name { name: name.into() });
         }
         // Never over another, also one the file system takes for the same name.
-        let (len, sha256) =
-            save_new(&self.staging.path().join(name), file).map_err(Error::backend)?;
+        let (len, sha256) = save_new(&self.staging.path().join(name), file)?;
         files.push(FileSum {
             name: name.to_owned(),
             len,
@@ -349,12 +502,10 @@ impl Owning {
 
     /// Publishes the folder, synced.
     pub fn publish(self) -> Result<Receipt> {
-        File::open(self.staging.path())?.sync_all()?;
-        self.staging
-            .publish()
-            .map_err(Error::backend)?
-            .finish()
-            .map_err(Error::backend)?;
+        File::open(self.staging.path())
+            .and_then(|dir| dir.sync_all())
+            .map_err(at(self.staging.path()))?;
+        self.staging.publish()?.finish()?;
         Ok(self.receipt)
     }
 }
@@ -378,22 +529,36 @@ fn read_manifest(dir: &Path) -> Result<Manifest> {
         format: u32,
     }
     let path = dir.join(MANIFEST);
-    let bytes = fs::read(&path)?;
-    let refused = |why: String| Error::InvalidConfig(format!("{}: {why}", path.display()));
-    let Format { format } = serde_json::from_slice(&bytes).map_err(|e| refused(e.to_string()))?;
+    let bytes = fs::read(&path).map_err(at(&path))?;
+    let decode = |source| RunError::Manifest {
+        path: path.clone(),
+        source,
+    };
+    let Format { format } = serde_json::from_slice(&bytes).map_err(decode)?;
     if format != FORMAT {
-        return Err(refused(format!("format {format}, not {FORMAT}")));
+        return Err(RunError::Format {
+            path,
+            actual: format,
+            expected: FORMAT,
+        });
     }
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| refused(e.to_string()))?;
+
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(decode)?;
     for (owner, owned) in &manifest.owners {
         if owned.folder != folder_name(manifest.generation, owner) || !plain_name(owner) {
-            return Err(refused(format!("{owner}'s folder {}", owned.folder)));
+            return Err(RunError::Folder {
+                owner: owner.clone(),
+                folder: owned.folder.clone(),
+            });
         }
         let mut names = BTreeSet::new();
         for file in &owned.files {
             let plain = plain_name(&file.name) && ![PROOF, STAGED].contains(&file.name.as_str());
             if !plain || !names.insert(&file.name) || file.sha256.is_none() {
-                return Err(refused(format!("{owner}'s file {:?}", file.name)));
+                return Err(RunError::Entry {
+                    owner: owner.clone(),
+                    name: file.name.clone(),
+                });
             }
         }
     }
@@ -401,5 +566,5 @@ fn read_manifest(dir: &Path) -> Result<Manifest> {
 }
 
 fn json(manifest: &Manifest) -> Result<Vec<u8>> {
-    serde_json::to_vec_pretty(manifest).map_err(|e| Error::Backend(e.to_string()))
+    serde_json::to_vec_pretty(manifest).map_err(RunError::Encode)
 }

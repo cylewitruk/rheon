@@ -10,9 +10,11 @@ mod run;
 mod sums;
 mod trainer;
 
-pub use lend::Folds;
-pub use objective::{CrossEntropy, Example, Objective};
-pub use optim::{Adam, Optimizer, SavesState};
-pub use run::{MANIFEST, Manifest, Owned, Owning, Receipt, Run};
-pub use sums::{Sums, add_partial};
-pub use trainer::{Gradients, OWNER, STATE, TERMS, Trainer};
+pub use lend::{Folds, LoanError};
+pub use objective::{CrossEntropy, Example, Objective, ObjectiveError};
+pub use optim::{Adam, AdamError, Optimizer, SavesState};
+pub use run::{MANIFEST, Manifest, Owned, Owning, Receipt, Run, RunError};
+pub use sums::{GradientError, Sums, add_partial};
+pub use trainer::{
+    CheckpointError, Gradients, OWNER, STATE, StateError, TERMS, Trainer, TrainerError,
+};

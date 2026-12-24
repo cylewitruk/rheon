@@ -2,6 +2,39 @@
 
 use rheon_core::{Error, Result};
 
+/// Invalid objective inputs or seeds.
+#[derive(Debug, thiserror::Error)]
+pub enum ObjectiveError {
+    /// A sequence is empty or its row counts differ.
+    #[error("a sequence of {rows} tokens, {targets} targets and {marks} marks")]
+    Rows {
+        /// Number of rows.
+        rows: usize,
+        /// Target count.
+        targets: usize,
+        /// Mask length.
+        marks: usize,
+    },
+    /// The objective did not return one seed vector per example.
+    #[error("objective returned {actual} sequences of seeds for {expected} examples")]
+    Sequences {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The objective did not return a pair per row.
+    #[error("objective returned {actual} seeds for sequence {sequence}, expected {expected}")]
+    Seeds {
+        /// Sequence index.
+        sequence: usize,
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+}
+
 /// One sequence of an update: its tokens, and the target of each row, which counts where its mask says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Example {
@@ -33,11 +66,11 @@ impl Example {
     pub fn check(&self) -> Result<()> {
         let rows = self.tokens.len();
         if rows == 0 || self.targets.len() != rows || self.mask.len() != rows {
-            return Err(Error::Shape(format!(
-                "a sequence of {rows} tokens, {} targets and {} marks",
-                self.targets.len(),
-                self.mask.len()
-            )));
+            return Err(Error::mismatch(ObjectiveError::Rows {
+                rows,
+                targets: self.targets.len(),
+                marks: self.mask.len(),
+            }));
         }
         Ok(())
     }
@@ -61,10 +94,12 @@ pub struct CrossEntropy;
 
 impl Objective for CrossEntropy {
     fn seeds(&self, update: &[Example]) -> Result<Option<Vec<Vec<f32>>>> {
-        let counted: usize = update
-            .iter()
-            .map(|e| e.mask.iter().filter(|&&m| m).count())
-            .sum();
+        let mut counted = 0;
+        for example in update {
+            example.check()?;
+            counted += example.mask.iter().filter(|&&m| m).count();
+        }
+
         if counted == 0 {
             return Ok(None);
         }
@@ -76,13 +111,12 @@ impl Objective for CrossEntropy {
         let seeds = update
             .iter()
             .map(|e| {
-                e.check()?;
-                Ok(e.mask
+                e.mask
                     .iter()
                     .flat_map(|&m| [if m { seed } else { 0.0 }, 0.0])
-                    .collect())
+                    .collect()
             })
-            .collect::<Result<_>>()?;
+            .collect();
         Ok(Some(seeds))
     }
 
@@ -104,5 +138,28 @@ impl Objective for CrossEntropy {
         )]
         let mean = (sum / counted as f64) as f32;
         mean
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CrossEntropy, Example, Objective as _, ObjectiveError};
+    use rheon_testing::cause;
+    use std::assert_matches;
+
+    /// A malformed mask cannot be mistaken for an update with no loss.
+    #[test]
+    fn invalid_mask() {
+        let mut example = Example::next_tokens(vec![1, 2]);
+        example.mask.clear();
+        let error = CrossEntropy.seeds(&[example]).unwrap_err();
+        assert_matches!(
+            cause::<ObjectiveError>(&error),
+            ObjectiveError::Rows {
+                rows: 2,
+                targets: 2,
+                marks: 0
+            }
+        );
     }
 }
