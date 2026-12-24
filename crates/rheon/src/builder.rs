@@ -408,7 +408,8 @@ impl<M, Bk, R, X, E> Builder<M, Unset, Bk, R, X, E> {
 }
 
 impl<M, T, R, X, E> Builder<M, T, Unset, R, X, E> {
-    /// Runs everything on `backend`, which its settings prepare once they are read.
+    /// The backend of this rank's own device, which its settings prepare once they are read. It runs the model, but for the experts that a
+    /// provider has run elsewhere ([`provided_by`](ExpertChoices::provided_by)); or, on a rank that serves experts, those.
     pub fn using_backend<B: Prepare>(self, backend: B) -> Builder<M, T, Backed<B>, R, X, E> {
         Builder {
             model: self.model,
