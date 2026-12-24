@@ -19,7 +19,10 @@ use std::{
 use jaccl_rs::fake::{Fabric, FakeLink};
 use rheon::{
     Dense, Engine, Error, ExpertKey, PickId, Result, Routing,
-    builder::{Ready, RoutedEngine, Unlinked, sections::LinkSettings, store::OnDemand},
+    builder::{
+        BuildError, BuildResult, Ready, RoutedEngine, Unlinked, sections::LinkSettings,
+        store::OnDemand,
+    },
     cpu,
     family::Tensors,
     parallel_expert::{Placement, unpack},
@@ -221,7 +224,7 @@ enum Role {
 /// model in `$dir`; on Linux, its links receiving and staging in memory the driver maps if `$mapped`: what it came to.
 macro_rules! rank {
     ($on:expr, $routed:expr, $connects:expr, $dir:expr, $role:expr, $mapped:expr $(,)?) => {
-        (|| -> Result<Came> {
+        (|| -> BuildResult<Came> {
             let (on, routed, connects, dir, role, mapped): (On, Routed, _, &Path, Role, bool) =
                 ($on, $routed, $connects, $dir, $role, $mapped);
             if let Role::Forwards = role {
@@ -386,7 +389,7 @@ fn in_process(
     refusing: &Placement,
     steps: bool,
     on: fn(usize) -> On,
-) -> Vec<Result<Came>> {
+) -> Vec<BuildResult<Came>> {
     let (dir, refusing) = (dir.to_path_buf(), refusing.clone());
     let (came, coming) = mpsc::channel();
     thread::spawn(move || {
@@ -523,9 +526,13 @@ fn a_rank_asked_for_an_expert_it_refuses_fails_every_rank() {
     {
         let error = came.map(drop).unwrap_err();
         // The refusal itself, on a serving rank; anywhere else, it lost its peers or was told of the refusal.
-        refused |= rank != ROUTING && matches!(&error, Error::InvalidConfig(why) if why == REFUSED);
+        refused |= rank != ROUTING
+            && matches!(&error, BuildError::Component(Error::InvalidConfig(why)) if why == REFUSED);
         let told = error.to_string().contains(REFUSED);
-        assert!(error.is_lost() || told, "rank {rank}: {error}");
+        assert!(
+            matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost()) || told,
+            "rank {rank}: {error}"
+        );
     }
     assert!(refused, "no serving rank refused");
 }

@@ -8,7 +8,8 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon::{
-    Backend as _, DType, Dense, Engine, Result, TensorDesc, TensorFile,
+    Backend as _, DType, Dense, Engine, TensorDesc, TensorFile,
+    builder::BuildResult,
     cpu::Backend,
     decoder::spec,
     family::{ConfigSource, Tensors},
@@ -236,7 +237,7 @@ fn an_escaped_llamas_embedding_gives_its_activations_type() {
 }
 
 /// The Llama of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
-fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<Llama>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -250,7 +251,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
         &PROMPT,
     );
     got.extend(picks(ready.engine(), &PROMPT, NEW));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 /// Its spec of `config`, composed in code over the tensors of `dir`: the same.

@@ -9,8 +9,8 @@ use std::{sync::Arc, thread};
 
 use composed::{Shift, ShiftSpec};
 use rheon::{
-    CombineOrder, DType, Dense, Engine, Result, Sequence, TensorFile,
-    builder::Served,
+    CombineOrder, DType, Dense, Engine, Sequence, TensorFile,
+    builder::{BuildResult, Served},
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table,
@@ -345,10 +345,10 @@ macro_rules! over_ranks {
                 .build()
                 .and_then(|mut ready| {
                     let got = gave!(ready);
-                    ready.finish(Ok(got))
+                    ready.finish(Ok(got)).map_err(Into::into)
                 });
             let served = serving.into_iter().map(|rank| rank.join().unwrap());
-            let served: Vec<Result<Served>> = served.collect();
+            let served: Vec<BuildResult<Served>> = served.collect();
             (routing, served)
         })
     }};
@@ -367,7 +367,7 @@ fn helper<R: Route>(spec: Spec<Routed<R>>, file: &TensorFile, n: usize) -> Rank<
 }
 
 /// Fails unless both ranks failed, the rank that routes naming each of `named`.
-fn refused(got: (Result<Gave>, Vec<Result<Served>>), named: &[&str]) {
+fn refused(got: (BuildResult<Gave>, Vec<BuildResult<Served>>), named: &[&str]) {
     let (routing, served) = got;
     let error = routing.expect_err("refused").to_string();
     for named in named {

@@ -15,7 +15,7 @@ use std::{
     process,
 };
 
-use rheon_core::{Error, Result};
+use crate::{Error, PublishError, Result, in_file};
 
 /// Where a writer stages its folders: the lock file it records in, the prefix of its staging folders' names, beside their
 /// destination, and the name of the file in a staging folder that proves it the writer's.
@@ -66,19 +66,19 @@ impl Staging {
         // A link in the lock's place is refused.
         #[cfg(unix)]
         options.custom_flags(libc::O_NOFOLLOW);
-        let mut lock = options.open(stage.lock)?;
-        lock.lock()?;
-        let foreign = || {
-            Error::InvalidConfig(format!(
-                "the lock file for {} isn't this tool's",
-                dest.display()
-            ))
-        };
+        let lock_error = |e: io::Error| in_file(stage.lock, e.into());
+        let mut lock = options.open(stage.lock).map_err(lock_error)?;
+        lock.lock().map_err(lock_error)?;
         // The staging folder the lock file names was made by a writer that died: under the lock, none lives.
         let mut recorded = String::new();
-        lock.read_to_string(&mut recorded).map_err(|_| foreign())?;
+        if let Err(error) = lock.read_to_string(&mut recorded) {
+            if error.kind() == io::ErrorKind::InvalidData {
+                return Err(PublishError::Foreign(dest.into()).into());
+            }
+            return Err(lock_error(error));
+        }
         match Record::parse(&recorded) {
-            Record::Unknown => return Err(foreign()),
+            Record::Unknown => return Err(PublishError::Foreign(dest.into()).into()),
             Record::Staged(token) => {
                 let left = parent.join(format!("{}{token}", stage.prefix));
                 left_behind(&left, token, stage.owner, sources)?;
@@ -86,10 +86,7 @@ impl Staging {
             Record::None => {}
         }
         if fs::symlink_metadata(dest).is_ok() {
-            return Err(Error::InvalidConfig(format!(
-                "{} exists already",
-                dest.display()
-            )));
+            return Err(PublishError::Exists(dest.into()).into());
         }
         // A staging folder of this writer's own, named in the lock file before it exists; one already there is someone else's.
         let mut tried = 0u32;
@@ -97,17 +94,17 @@ impl Staging {
             // A fresh random nonce each attempt, so that no other folder, a published one's included, holds this token.
             let token = format!("{}-{tried}-{}", process::id(), nonce()?);
             let folder = parent.join(format!("{}{token}", stage.prefix));
-            record(&mut lock, &token)?;
+            record(&mut lock, &token).map_err(|e| in_file(stage.lock, e))?;
             naming();
             match fs::create_dir(&folder) {
                 Ok(()) => break (folder, token),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tried < 64 => {
-                    record(&mut lock, "")?;
+                    record(&mut lock, "").map_err(|e| in_file(stage.lock, e))?;
                     tried += 1;
                 }
                 Err(error) => {
-                    record(&mut lock, "")?;
-                    return Err(error.into());
+                    record(&mut lock, "").map_err(|e| in_file(stage.lock, e))?;
+                    return Err(in_file(&folder, error.into()));
                 }
             }
         };
@@ -118,7 +115,9 @@ impl Staging {
         };
         // The proof that this writer made the folder, for a later one that finds it left behind.
         write_synced(&folder.join(stage.owner), token.as_bytes())?;
-        File::open(&folder)?.sync_all()?;
+        File::open(&folder)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| in_file(&folder, e.into()))?;
         Ok(staging)
     }
 
@@ -130,13 +129,14 @@ impl Staging {
     /// Publishes the folder at its destination with one rename that refuses to replace anything, then syncs its parent. Still
     /// named in the lock file until [`Published::finish`].
     pub fn publish(mut self) -> Result<Published> {
-        rename_new(&self.folder.0, &self.dest)?;
+        rename_new(&self.folder.0, &self.dest).map_err(|e| in_file(&self.dest, e))?;
         self.folder.1 = true;
         if let Err(error) = File::open(parent_of(&self.dest)).and_then(|parent| parent.sync_all()) {
-            return Err(Error::Backend(format!(
-                "{} is published, but syncing its folder failed: {error}",
-                self.dest.display()
-            )));
+            return Err(PublishError::Sync {
+                path: self.dest,
+                source: error,
+            }
+            .into());
         }
         Ok(Published {
             lock: self.lock,
@@ -155,11 +155,12 @@ pub struct Published {
 impl Published {
     /// Clears the lock file's record.
     pub fn finish(mut self) -> Result<()> {
-        record(&mut self.lock, "").map_err(|error| {
-            Error::Backend(format!(
-                "{} is published, but clearing its lock file's record failed: {error}",
-                self.dest.display()
-            ))
+        record(&mut self.lock, "").map_err(|source| {
+            PublishError::Clear {
+                path: self.dest,
+                source: Box::new(source),
+            }
+            .into()
         })
     }
 }
@@ -173,17 +174,22 @@ pub fn nonce() -> Result<u64> {
 
 /// Writes `bytes` to a new file at `path`, and syncs it.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    File::create(path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .map_err(|source| Error::Write {
+            path: path.into(),
+            source: Box::new(source.into()),
+        })
 }
 
 /// The folder `path` is in, and its own name: a folder's, so UTF-8.
 pub fn parent_and_name(path: &Path) -> Result<(PathBuf, String)> {
     let name = (path.file_name())
         .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::InvalidConfig(format!("{} names no folder", path.display())))?;
+        .ok_or_else(|| PublishError::DirectoryName(path.into()))?;
     Ok((parent_of(path).to_path_buf(), name.to_owned()))
 }
 
@@ -221,10 +227,7 @@ fn left_behind(left: &Path, token: &str, owner: &str, sources: &[&Path]) -> Resu
     }
     for source in sources {
         if fs::canonicalize(source)?.starts_with(fs::canonicalize(left)?) {
-            return Err(Error::InvalidConfig(format!(
-                "the checkpoint {} is in a staging folder left behind",
-                source.display()
-            )));
+            return Err(PublishError::Inside(source.to_path_buf()).into());
         }
     }
     if fs::read_to_string(left.join(owner)).is_ok_and(|proof| proof == token) {
@@ -278,9 +281,7 @@ impl<'a> Record<'a> {
 /// Renames `from` to `to`, refusing to replace anything at `to`.
 #[cfg(target_os = "macos")]
 pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    let c = |path: &Path| {
-        CString::new(path.as_os_str().as_bytes()).map_err(|e| Error::InvalidConfig(e.to_string()))
-    };
+    let c = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(PublishError::Path);
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: both paths are NUL-terminated strings that live through the call.
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
@@ -292,9 +293,7 @@ pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
 /// The same, on Linux.
 #[cfg(target_os = "linux")]
 pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    let c = |path: &Path| {
-        CString::new(path.as_os_str().as_bytes()).map_err(|e| Error::InvalidConfig(e.to_string()))
-    };
+    let c = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(PublishError::Path);
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: both paths are NUL-terminated strings that live through the call, relative to the working folder.
     let done = unsafe {
@@ -316,10 +315,7 @@ pub fn rename_new(from: &Path, to: &Path) -> Result<()> {
 /// The same, elsewhere: refused, for want of a rename that never replaces.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn rename_new(_: &Path, to: &Path) -> Result<()> {
-    Err(Error::InvalidConfig(format!(
-        "no rename that refuses to replace {} here",
-        to.display()
-    )))
+    Err(PublishError::Unsupported(to.into()).into())
 }
 
 #[cfg(test)]

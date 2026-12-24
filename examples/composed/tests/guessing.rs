@@ -462,7 +462,7 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
             .build()
             .and_then(|mut ready| {
                 let gave = gave!(ready);
-                ready.finish(Ok(gave))
+                ready.finish(Ok(gave)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     });

@@ -16,6 +16,7 @@ use std::{
 use rheon::{
     Backend as _, DType, Drive as _, Engine, ExpertKey, Result, TensorDesc, TensorView,
     builder::Served,
+    builder::{BuildError, BuildResult},
     cpu::Backend,
     decoder::spec::{InMemory, build_shared},
     experts_ssd::DiskRows,
@@ -159,7 +160,7 @@ fn a_qwen4_through_the_builder_is_the_qwen4_made_by_hand() {
 fn two_ranks(
     (lead, lead_settings): (&Path, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     two_ranks_reading((lead, None, lead_settings), (helper, helper_settings))
 }
 
@@ -167,7 +168,7 @@ fn two_ranks(
 fn two_ranks_reading(
     (lead, experts, lead_settings): (&Path, Option<&Path>, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -195,7 +196,7 @@ fn two_ranks_reading(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -274,7 +275,7 @@ fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| built().serving_over(server).serve_experts().map(drop));
         let routing = (built().routing_over(requester, |ranks| ranks).build())
-            .and_then(|ready| ready.finish(Ok(())));
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routing, serving.join().unwrap())
     });
     for got in [routing, serving] {
@@ -504,7 +505,7 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         let served = serving.into_iter().map(|rank| rank.join().unwrap());
         (routing, served.collect::<Vec<_>>())
@@ -598,7 +599,7 @@ macro_rules! given {
         let (config, state) = (model.config(), model.state()?);
         let mut got = stepped(&Backend::new(), (model, config), state, &PROMPT);
         got.extend(picks(ready.engine(), &PROMPT, NEW));
-        ready.finish(Ok(got))
+        ready.finish(Ok(got)).map_err(BuildError::from)
     }};
 }
 

@@ -26,7 +26,7 @@ use std::{
 
 /// The memory a mapped file or checkpoint reads from.
 pub use memmap2::Mmap;
-use rheon_core::{DType, Error, Listed, Result, TensorDesc, TensorFile, TensorSource, TensorView};
+use rheon_core::{DType, Listed, TensorDesc, TensorFile, TensorSource, TensorView};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -37,7 +37,10 @@ use sha2::{Digest as _, Sha256};
 /// Header key holding free-form string metadata rather than a tensor.
 const METADATA_KEY: &str = "__metadata__";
 
+mod error;
 mod staging;
+
+pub use error::{Error, HeaderError, IndexError, PublishError, Result, StreamError, TensorError};
 
 pub use staging::{Published, Stage, Staging, nonce, parent_and_name, rename_new, write_synced};
 
@@ -100,7 +103,10 @@ pub struct RawPlace<'a> {
 impl Safetensors<Vec<u8>> {
     /// Reads and parses the file at `path`.
     pub fn read(path: &Path) -> Result<Self> {
-        Self::parse(fs::read(path)?).map_err(|e| in_file(path, e))
+        fs::read(path)
+            .map_err(Error::Io)
+            .and_then(Self::parse)
+            .map_err(|e| in_file(path, e))
     }
 }
 
@@ -112,10 +118,10 @@ impl Safetensors<Mmap> {
     /// Until the returned value is dropped, nothing may change or truncate the file, in this process or any
     /// other.
     pub unsafe fn map(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = File::open(path).map_err(|e| in_file(path, e.into()))?;
         // SAFETY: the caller promises that the file doesn't change while the mapping, owned by the result, is
         // alive.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| in_file(path, e.into()))?;
         Self::parse(map).map_err(|e| in_file(path, e))
     }
 }
@@ -175,9 +181,7 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
     /// Its tensors and metadata, copied. Fails on a tensor of a type that rheon has no [`DType`] for.
     pub fn to_file(&self) -> Result<TensorFile> {
         if let Some(name) = self.raw.keys().next() {
-            return Err(Error::InvalidConfig(format!(
-                "tensor {name} of a type rheon has none for"
-            )));
+            return Err(TensorError::Raw(name.clone()).into());
         }
         let mut file = TensorFile {
             metadata: self.metadata.clone(),
@@ -186,8 +190,12 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
         for name in self.tensors.keys() {
             let view = self
                 .get(name)
-                .ok_or_else(|| Error::Shape(format!("tensor {name}")))?;
-            file.insert(name.clone(), view.desc().clone(), view.bytes().to_vec())?;
+                .ok_or_else(|| TensorError::Missing(name.clone()))?;
+            file.insert(name.clone(), view.desc().clone(), view.bytes().to_vec())
+                .map_err(|source| TensorError::Insert {
+                    name: name.clone(),
+                    source,
+                })?;
         }
         Ok(file)
     }
@@ -251,7 +259,7 @@ fn replaced(
 ) -> Result<(u64, String)> {
     let name = path
         .file_name()
-        .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", path.display())))?;
+        .ok_or_else(|| PublishError::FileName(path.into()))?;
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -274,18 +282,16 @@ fn replaced(
         Ok(written) => written,
         Err(error) => {
             let _ = fs::remove_file(&staging);
-            return Err(Error::Backend(format!(
-                "writing {}: {error}",
-                path.display()
-            )));
+            return Err(Error::Write {
+                path: path.into(),
+                source: Box::new(error),
+            });
         }
     };
     let synced = File::open(dir).and_then(|dir| dir.sync_all());
-    synced.map_err(|error| {
-        Error::Backend(format!(
-            "{} is written, but its directory isn't synced: {error}",
-            path.display()
-        ))
+    synced.map_err(|source| PublishError::Sync {
+        path: path.into(),
+        source,
     })?;
     Ok(written)
 }
@@ -390,10 +396,11 @@ fn staged(dir: &Path, name: &OsStr) -> Result<(PathBuf, File)> {
             Ok(file) => return Ok((staging, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(Error::Backend(format!(
-                    "staging {}: {error}",
-                    staging.display()
-                )));
+                return Err(PublishError::Stage {
+                    path: staging,
+                    source: error,
+                }
+                .into());
             }
         }
     }
@@ -617,25 +624,22 @@ fn read_places(path: &Path) -> Result<Opened> {
     let mut prefix = [0; 8];
     file.read_exact(&mut prefix)?;
     let header = u64::from_le_bytes(prefix);
-    let fits = usize::try_from(header)
-        .ok()
-        .filter(|&n| n <= MAX_HEADER && 8 + header <= len);
-    let header = fits.ok_or_else(|| {
-        let past = "safetensors header is too large, or runs past the end of the file";
-        in_file(path, Error::InvalidConfig(past.into()))
-    })?;
+    let header = header_len(header)?;
+    if 8 + header as u64 > len {
+        return Err(HeaderError::PastEnd.into());
+    }
     let mut bytes = vec![0; 8 + header];
     bytes[..8].copy_from_slice(&prefix);
     file.read_exact(&mut bytes[8..])?;
     let parsed = usize::try_from(len)
-        .map_err(|_| Error::InvalidConfig("safetensors file is too large".into()))
+        .map_err(|source| Error::Header(HeaderError::FileSize(source)))
         .and_then(|len| parse_header(&bytes, len))
         .and_then(|(header, data_start, data_len)| {
             let metadata = header.metadata;
             entries(header.tensors, data_start, data_len)
                 .map(|(tensors, raw)| (tensors, raw, metadata))
         });
-    let (tensors, raw, metadata) = parsed.map_err(|e| in_file(path, e))?;
+    let (tensors, raw, metadata) = parsed?;
     Ok(Opened(
         ShardPlaces {
             len,
@@ -682,37 +686,47 @@ impl<T: Named> Directory<T> {
     /// Opens each shard in `dir` with `open`, and finds each tensor in one.
     fn open(dir: &Path, open: impl Fn(&Path) -> Result<T>) -> Result<Self> {
         let index_path = dir.join(INDEX_FILE);
-        let index = if index_path.exists() {
-            Some(read_index(&index_path)?)
+        let index = if index_path
+            .try_exists()
+            .map_err(|e| in_file(&index_path, e.into()))?
+        {
+            Some(read_index(&index_path).map_err(|e| in_file(&index_path, e))?)
         } else {
             None
         };
         let mut files: Vec<String> = match &index {
             Some(index) => index.values().cloned().collect(),
-            None => shards_in(dir)?,
+            None => shards_in(dir).map_err(|e| in_file(dir, e))?,
         };
         files.sort();
         files.dedup();
 
         let shards = (files.iter())
-            .map(|file| open(&dir.join(file)))
+            .map(|file| {
+                let path = dir.join(file);
+                open(&path).map_err(|e| in_file(&path, e))
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut by_name: HashMap<String, usize> = HashMap::new();
         for (i, shard) in shards.iter().enumerate() {
             for name in shard.names() {
                 if let Some(other) = by_name.insert(name.to_owned(), i) {
-                    return Err(Error::InvalidConfig(format!(
-                        "tensor {name} is in both {} and {}",
-                        files[other], files[i]
-                    )));
+                    return Err(IndexError::Duplicate {
+                        name: name.to_owned(),
+                        first: files[other].clone(),
+                        second: files[i].clone(),
+                    }
+                    .into());
                 }
             }
         }
         for (name, file) in index.iter().flatten() {
             if by_name.get(name).map(|&i| &files[i]) != Some(file) {
-                return Err(Error::InvalidConfig(format!(
-                    "{INDEX_FILE} puts {name} in {file}, but it isn't there"
-                )));
+                return Err(IndexError::Missing {
+                    name: name.clone(),
+                    file: file.clone(),
+                }
+                .into());
             }
         }
         Ok(Self {
@@ -780,9 +794,7 @@ pub fn header(
     align: u64,
 ) -> Result<Vec<u8>> {
     if align == 0 || !align.is_multiple_of(8) {
-        return Err(Error::InvalidConfig(format!(
-            "data aligned to {align} bytes, not a multiple of 8"
-        )));
+        return Err(HeaderError::Alignment(align).into());
     }
     let mut header = Map::new();
     if !metadata.is_empty() {
@@ -801,22 +813,31 @@ pub fn header(
     } in tensors
     {
         if range.start != end {
-            return Err(Error::InvalidConfig(format!(
-                "{name} starts at {}, not at {end}",
-                range.start
-            )));
+            return Err(TensorError::Start {
+                name,
+                start: range.start,
+                end,
+            }
+            .into());
         }
         let len = range
             .end
             .checked_sub(range.start)
             .and_then(|len| usize::try_from(len).ok());
-        let size = value_size(&dtype)
-            .ok_or_else(|| Error::InvalidConfig(format!("{name} is of an unknown type {dtype}")))?;
+        let size = value_size(&dtype).ok_or_else(|| TensorError::Dtype {
+            name: name.clone(),
+            dtype: dtype.clone(),
+        })?;
         let want = byte_len(size, &shape);
         if len.is_none() || want != len {
-            return Err(Error::Shape(format!(
-                "{name} has {len:?} bytes, not {want:?} for {dtype} {shape:?}"
-            )));
+            return Err(TensorError::Dimensions {
+                name,
+                dtype,
+                shape,
+                bytes: len,
+                expected: want,
+            }
+            .into());
         }
         end = range.end;
         let info = serde_json::json!({
@@ -825,9 +846,7 @@ pub fn header(
             "data_offsets": [range.start, range.end],
         });
         if name == METADATA_KEY || header.contains_key(&name) {
-            return Err(Error::InvalidConfig(format!(
-                "tensor name {name} is reserved or repeated"
-            )));
+            return Err(HeaderError::Name(name).into());
         }
         header.insert(name, info);
     }
@@ -836,7 +855,7 @@ pub fn header(
         .checked_next_multiple_of(align)
         .map(|end| end - 8)
         .filter(|&padded| padded <= MAX_HEADER as u64)
-        .ok_or_else(|| too_large(header.len() as u64))?;
+        .ok_or(HeaderError::TooLarge(header.len() as u64))?;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "at most the format's limit"
@@ -848,10 +867,12 @@ pub fn header(
     Ok(out)
 }
 
-fn too_large(header: u64) -> Error {
-    Error::InvalidConfig(format!(
-        "header would take {header} bytes, more than the format's {MAX_HEADER}"
-    ))
+/// Check the format limit before allocating or indexing a header.
+fn header_len(bytes: u64) -> Result<usize> {
+    usize::try_from(bytes)
+        .ok()
+        .filter(|&len| len <= MAX_HEADER)
+        .ok_or_else(|| HeaderError::TooLarge(bytes).into())
 }
 
 /// Writes one safetensors file in order, streaming its data: the header first, then each tensor's bytes as given.
@@ -885,14 +906,15 @@ impl<W: io::Write> Streaming<W> {
     /// Writes the next bytes of the data. Once a write fails, every later one does, and so does [`finish`](Self::finish).
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         if self.failed {
-            return Err(Error::Backend("an earlier write failed".into()));
+            return Err(StreamError::Failed.into());
         }
         let written = self.written + bytes.len() as u64;
         if written > self.end {
-            return Err(Error::Shape(format!(
-                "{written} bytes of data, more than the {} the header names",
-                self.end
-            )));
+            return Err(StreamError::Excess {
+                written,
+                expected: self.end,
+            }
+            .into());
         }
         if let Err(error) = self.out.write_all(bytes) {
             self.failed = true;
@@ -905,10 +927,11 @@ impl<W: io::Write> Streaming<W> {
     /// Ends the file, once all of its data is written; the writer, flushed.
     pub fn finish(mut self) -> Result<W> {
         if self.failed || self.written != self.end {
-            return Err(Error::Shape(format!(
-                "{} bytes of data written, of {}",
-                self.written, self.end
-            )));
+            return Err(StreamError::Incomplete {
+                written: self.written,
+                expected: self.end,
+            }
+            .into());
         }
         self.out.flush()?;
         Ok(self.out)
@@ -1043,21 +1066,14 @@ impl<'de> Deserialize<'de> for Header {
 /// Parses the header at the start of `bytes`, of a file of `file_len` bytes. Returns it with the offset and length of the data that
 /// follows.
 fn parse_header(bytes: &[u8], file_len: usize) -> Result<(Header, usize, usize)> {
-    let invalid = |what: &str| Error::InvalidConfig(format!("safetensors {what}"));
-    let (len, rest) = bytes
-        .split_first_chunk::<8>()
-        .ok_or_else(|| invalid("file is shorter than its header length"))?;
-    let len = usize::try_from(u64::from_le_bytes(*len))
-        .ok()
-        .filter(|&len| len <= MAX_HEADER)
-        .ok_or_else(|| invalid("header is too large"))?;
-    let past = || invalid("header runs past the end of the file");
-    let header = rest.get(..len).ok_or_else(past)?;
-    let data_len = file_len.checked_sub(8 + len).ok_or_else(past)?;
+    let (len, rest) = bytes.split_first_chunk::<8>().ok_or(HeaderError::Short)?;
+    let len = header_len(u64::from_le_bytes(*len))?;
+    let header = rest.get(..len).ok_or(HeaderError::PastEnd)?;
+    let data_len = file_len.checked_sub(8 + len).ok_or(HeaderError::PastEnd)?;
     if header.first() != Some(&b'{') {
-        return Err(invalid("header doesn't start with {"));
+        return Err(HeaderError::Start.into());
     }
-    let header = serde_json::from_slice(header).map_err(json)?;
+    let header = serde_json::from_slice(header).map_err(HeaderError::Json)?;
     Ok((header, 8 + len, data_len))
 }
 
@@ -1095,25 +1111,32 @@ fn parse_entry(
     data_start: usize,
     data_len: usize,
 ) -> Result<Parsed> {
-    let bad = |what: String| Error::InvalidConfig(format!("tensor {name}: {what}"));
     let [start, end] = info.data_offsets;
     if start > end || end > data_len {
-        return Err(bad(format!(
-            "offsets {start}..{end} fall outside {data_len} bytes of data"
-        )));
+        return Err(TensorError::Range {
+            name: name.into(),
+            start,
+            end,
+            bytes: data_len,
+        }
+        .into());
     }
     let range = data_start + start..data_start + end;
+    let dimensions = |expected| TensorError::Dimensions {
+        name: name.into(),
+        dtype: info.dtype.clone(),
+        shape: info.shape.clone(),
+        bytes: Some(end - start),
+        expected,
+    };
     let Some(dtype) = parse_dtype(&info.dtype) else {
-        let size = raw_size(&info.dtype)
-            .ok_or_else(|| bad(format!("unsupported dtype {}", info.dtype)))?;
-        let bytes = byte_len(size, &info.shape);
-        if bytes != Some(end - start) {
-            return Err(bad(format!(
-                "{} bytes for {:?} of {}",
-                end - start,
-                info.shape,
-                info.dtype
-            )));
+        let size = raw_size(&info.dtype).ok_or_else(|| TensorError::Dtype {
+            name: name.into(),
+            dtype: info.dtype.clone(),
+        })?;
+        let expected = byte_len(size, &info.shape);
+        if expected != Some(end - start) {
+            return Err(dimensions(expected).into());
         }
         return Ok(Parsed::Raw(RawEntry {
             dtype: info.dtype.clone(),
@@ -1122,8 +1145,9 @@ fn parse_entry(
         }));
     };
     let desc = TensorDesc::new(dtype, info.shape.as_slice());
-    if desc.checked_byte_len() != Some(end - start) {
-        return Err(bad(format!("{} bytes for {desc:?}", end - start)));
+    let expected = desc.checked_byte_len();
+    if expected != Some(end - start) {
+        return Err(dimensions(expected).into());
     }
     Ok(Parsed::Tensor(Entry { desc, range }))
 }
@@ -1167,21 +1191,19 @@ fn check_coverage<'a>(
     let mut covered = data_start;
     for (start, end, name) in ranges {
         if start != covered {
-            let what = if start < covered {
-                "overlaps another tensor"
+            return Err(if start < covered {
+                TensorError::Overlap(name.clone())
             } else {
-                "follows a gap"
-            };
-            return Err(Error::InvalidConfig(format!("tensor {name} {what}")));
+                TensorError::Gap(name.clone())
+            }
+            .into());
         }
         covered = end;
     }
     if covered == data_start + data_len {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(
-            "safetensors data runs past its last tensor".into(),
-        ))
+        Err(HeaderError::TrailingData.into())
     }
 }
 
@@ -1208,15 +1230,12 @@ fn read_index(path: &Path) -> Result<BTreeMap<String, String>> {
         weight_map: Unique<String>,
     }
 
-    let index: Object<Index> = serde_json::from_slice(&fs::read(path)?)
-        .map_err(json)
-        .map_err(|e| in_file(path, e))?;
+    let index: Object<Index> =
+        serde_json::from_slice(&fs::read(path)?).map_err(IndexError::Json)?;
     let files = index.0.weight_map.0;
     for file in files.values() {
         if !plain_name(file) {
-            return Err(Error::InvalidConfig(format!(
-                "{INDEX_FILE}: {file} isn't a plain file name"
-            )));
+            return Err(IndexError::Shard(file.clone()).into());
         }
     }
     Ok(files)
@@ -1251,14 +1270,13 @@ const fn dtype_name(dtype: DType) -> &'static str {
     }
 }
 
-#[expect(clippy::needless_pass_by_value, reason = "used as `map_err(json)`")]
-fn json(err: serde_json::Error) -> Error {
-    Error::InvalidConfig(format!("bad JSON: {err}"))
-}
-
-fn in_file(path: &Path, err: Error) -> Error {
-    match err {
-        Error::InvalidConfig(msg) => Error::InvalidConfig(format!("{}: {msg}", path.display())),
-        other => other,
+/// Add the file path once, including for standalone file reads.
+fn in_file(path: &Path, source: Error) -> Error {
+    match source {
+        Error::File { .. } => source,
+        _ => Error::File {
+            path: path.into(),
+            source: Box::new(source),
+        },
     }
 }

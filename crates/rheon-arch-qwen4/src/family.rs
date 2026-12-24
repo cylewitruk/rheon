@@ -9,11 +9,8 @@
 use std::{marker::PhantomData, path::Path};
 
 use rheon::{
-    ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
-    builder::{
-        parts::failed,
-        text::{HasText, HasTokenizer},
-    },
+    Error, ExpertCatalog, FromFiles, LayerNames, Result, TensorSource,
+    builder::text::{HasText, HasTokenizer},
     chat::{Fallback, Result as ChatResult},
     decoder::spec::{Alike, Spec},
     experts_store::Home,
@@ -120,9 +117,10 @@ impl Sections for Options {
 fn check_replaced(settings: &Settings) -> settings::Result<()> {
     let gone = ["model.bits", "model.group_size"];
     match gone.into_iter().find(|name| settings.has(name)) {
-        Some(name) => Err(settings::Error::new(format!(
-            "{name} is gone: the files say how their experts are quantized, by config.json, their metadata or their tensors' shapes"
-        ))),
+        Some(path) => Err(settings::Error::Removed {
+            path,
+            reason: "the files say how their experts are quantized, by config.json, their metadata or their tensors' shapes",
+        }),
         None => Ok(()),
     }
 }
@@ -257,7 +255,7 @@ impl<C: Alike<Qwen4Choices>> Specced for Qwen4Moe<C> {
 
     /// The `model` section, which says whether it guesses.
     fn shared(options: &Options, _: &Value) -> Result<Map<String, Value>> {
-        let model = serde_json::to_value(&options.model).map_err(failed)?;
+        let model = serde_json::to_value(&options.model).map_err(Error::request)?;
         Ok(Map::from_iter([("model".into(), model)]))
     }
 }
@@ -341,9 +339,9 @@ mod tests {
     use std::{assert_matches, collections::BTreeMap};
 
     use rheon::{
-        DType, Described, Error, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
+        DType, Described, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
         builder::{
-            parts,
+            BuildError, BuildResult, parts,
             sections::{DenseSettings, RoutedSettings, TableSettings},
         },
         cpu,
@@ -365,10 +363,10 @@ mod tests {
     }
 
     /// What a build reads of `layers`, and what it and a migration leave unread.
-    fn read(layers: Layers) -> Result<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
-        let mut settings = layers.settings().map_err(failed)?;
+    fn read(layers: Layers) -> BuildResult<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
+        let mut settings = layers.settings()?;
         let build = RoutedSettings::read(&mut settings)?;
-        let _: MigrateSettings = settings.section().map_err(failed)?;
+        let _: MigrateSettings = settings.section()?;
         Ok((build, settings.unread()))
     }
 
@@ -387,12 +385,12 @@ mod tests {
         assert!(read(Layers::new().toml(TUNING)).is_err());
         // The setting that `migrate.encoding` replaced is refused, naming it.
         let got = read(layers(&["migrate.palette=true"])).map(drop);
-        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
         // So are those the files took the place of, with experts or without.
         for gone in ["model.bits=4", "model.group_size=64"] {
             let name = gone.split('=').next().unwrap();
-            let refused = |got: Result<()>| {
-                assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains(name) && m.contains("the files say"));
+            let refused = |got: BuildResult<()>| {
+                assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains(name) && m.to_string().contains("the files say"));
             };
             refused(read(layers(&[gone])).map(drop));
             let mut given = Layers::new().change(gone).unwrap().settings().unwrap();

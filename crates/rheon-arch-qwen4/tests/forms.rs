@@ -5,13 +5,14 @@
 
 #![cfg(unix)]
 
-use std::{fs, path::Path, sync::Arc, thread};
+use std::{assert_matches, error::Error as _, fs, path::Path, sync::Arc, thread};
 
 use rheon::{
-    DType, Dense, Engine, Error, FromFiles, Result, TensorDesc, TensorFile, TensorSource as _,
+    DType, Dense, Engine, Error, FromFiles, TensorDesc, TensorFile, TensorSource as _,
     builder::{
+        BuildResult,
         store::{Faded, Given, OnDemand},
-        tensors::{VisitForm, find_form},
+        tensors::{FormatError, VisitForm, find_form},
     },
     cpu::Backend,
     family::{
@@ -81,7 +82,7 @@ macro_rules! run {
         built.and_then(|mut ready| {
             let $engine = ready.engine();
             let got = $with;
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         })
     }};
 }
@@ -245,7 +246,7 @@ impl Apart {
     }
 
     /// What the model says with its experts of `dir`, in affine.
-    fn affine(&self, dir: &Path) -> Result<Said> {
+    fn affine(&self, dir: &Path) -> BuildResult<Said> {
         run!(
             Qwen4Moe,
             Affine,
@@ -427,7 +428,7 @@ fn experts_read_from_the_tensors_given_say_what_their_files_say() {
 }
 
 /// Two ranks in one process, the routing one reading its experts from `lead` and the serving one from `helper`.
-fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (Result<Said>, Result<()>) {
+fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>) {
     let (asks, answers) = inproc::link();
     let read = |dir: &Path| Checkpoint::read(dir).unwrap();
     let (tensors, lead_experts, helper_experts) = (read(model), read(lead), read(helper));
@@ -448,7 +449,7 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (Result<Said>, Result<
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -509,9 +510,9 @@ fn the_folder_its_experts_are_read_from_tells_its_form() {
     // One that holds none doesn't tell, and what says it is named.
     let none = Folder::new("qwen4-none");
     save(&none.0, &TensorFile::default());
-    let Err(Error::InvalidConfig(why)) = find(Some(&none.0), None) else {
-        panic!("a form of nothing")
-    };
+    let failure = find(Some(&none.0), None).unwrap_err();
+    assert_matches!(&failure,Error::Request(cause) if matches!(cause.source().and_then(|e|e.downcast_ref()),Some(FormatError::NoExpert{..})));
+    let why = failure.to_string();
     for part in ["holds no routed expert", "--stored-as", "dense, affine"] {
         assert!(why.contains(part), "{why}");
     }
@@ -622,7 +623,7 @@ macro_rules! two_folders {
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
             (got, serving.join().unwrap())
         })

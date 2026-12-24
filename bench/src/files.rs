@@ -1,6 +1,6 @@
 //! The inputs' files, read again.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, fmt::Display, path::Path};
 
 use rheon_bench::{Error, Result};
 use rheon_core::{DType, TensorDesc, TensorSource, TensorView};
@@ -8,7 +8,7 @@ use rheon_weights_safetensors::Safetensors;
 use serde_json::{Value, json};
 
 /// `error` for the harness.
-pub fn told(error: rheon_core::Error) -> Error {
+pub fn told(error: impl Display) -> Error {
     Error::new(error.to_string())
 }
 

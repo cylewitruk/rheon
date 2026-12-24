@@ -8,7 +8,8 @@
 use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
-    Backend as _, Dense, Engine, ExpertKey, QuantFormat, Result, Sequence,
+    Backend as _, Dense, Engine, ExpertKey, QuantFormat, Sequence,
+    builder::BuildResult,
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{ConfigSource, Tensors},
@@ -222,7 +223,7 @@ fn two_qwen35_ranks_in_one_process_are_one() {
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     });
@@ -274,7 +275,7 @@ fn tied_ends_take_the_head_from_the_embedding_whatever_else_is_stored() {
 }
 
 /// The model of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
-fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
+fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let tensors = Checkpoint::read(dir)?;
     let builder = Engine::for_model::<family::Qwen35>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -289,7 +290,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> Result<Vec<u8>> {
         &PROMPT,
     );
     got.extend(picks(ready.engine(), &PROMPT, NEW));
-    ready.finish(Ok(got))
+    ready.finish(Ok(got)).map_err(Into::into)
 }
 
 #[test]

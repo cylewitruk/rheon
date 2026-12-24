@@ -44,7 +44,7 @@ impl fmt::Debug for Safetensors {
 impl Safetensors {
     /// The safetensors files in `dir`, their headers read.
     pub fn open(dir: &Path) -> Result<Self> {
-        let (places, files) = Places::open(dir)?;
+        let (places, files) = Places::open(dir).map_err(Error::backend)?;
         let origin = contiguous::origin_of_files(places.files(), &files)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -110,7 +110,7 @@ impl Contiguous {
     /// The contiguous copy in `dir`, its manifest and headers read.
     pub fn open(dir: &Path) -> Result<Self> {
         let manifest = contiguous::manifest(dir)?;
-        let (places, files) = Places::open(dir)?;
+        let (places, files) = Places::open(dir).map_err(Error::backend)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             places,

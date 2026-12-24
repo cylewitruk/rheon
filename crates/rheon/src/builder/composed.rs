@@ -81,15 +81,16 @@ use rheon_predict::{Gate, Order};
 use rheon_settings::Settings;
 
 use super::{
-    Agreement, Alone, Backed, Build, Builder, EngineOn, ExpertBackend, ExpertChoices, HasExperts,
-    MakeRequesting, MakeServing, NoText, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend,
-    RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
+    Agreement, Alone, Backed, Build, BuildResult, Builder, EngineOn, ExpertBackend, ExpertChoices,
+    HasExperts, MakeRequesting, MakeServing, ModelError, NoText, ReadyAlone, ReadyOn, ReadyRouted,
+    RoutedBackend, RoutedModel, RoutingOver, Served, ServingOver, Slot, Source,
     family::{
         self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,
         Tensors, has_tables,
     },
     guesser::{MakeGuesser, Routers},
     over_links,
+    parts::ExpertError,
     parts::{self, Ending},
     placement::AssignExperts,
     rank_alone, routing,
@@ -159,7 +160,7 @@ pub trait SpecKind<'a, B, C: Choices, T, F, D, E> {
         tensors: Tensors<'a, T, F, D>,
         settings: Settings,
         experts: E,
-    ) -> Result<Self::Ready>;
+    ) -> BuildResult<Self::Ready>;
 }
 
 impl<'a, B, C, T, F, D, E> Build<B, Spec<C>, Tensors<'a, T, F, D>, NoText, E> for Alone
@@ -177,7 +178,7 @@ where
         settings: Settings,
         NoText: NoText,
         experts: E,
-    ) -> Result<Self::Ready> {
+    ) -> BuildResult<Self::Ready> {
         <C::Experts as ExpertsChoice>::Kind::alone(spec, backend, tensors, settings, experts)
     }
 }
@@ -214,7 +215,7 @@ where
         tensors: Tensors<'a, T, F, D>,
         mut settings: Settings,
         _: E,
-    ) -> Result<Self::Ready> {
+    ) -> BuildResult<Self::Ready> {
         let settings = ComposedSettings::<B>::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
         let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
@@ -327,7 +328,7 @@ where
         tensors: Tensors<'a, T, F, D>,
         mut settings: Settings,
         experts: ExpertChoices<S, G>,
-    ) -> Result<Self::Ready> {
+    ) -> BuildResult<Self::Ready> {
         let settings = ComposedRoutedSettings::<B, (S::Settings, G::Settings)>::read(
             &mut settings,
             has_tables::<C>(),
@@ -339,7 +340,7 @@ where
         };
         let made = backend.prepare(&settings.backend)?;
         // No folder's end tokens nor text: the spec's stops alone.
-        let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
+        let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
         let parts = (&settings.parts, (&settings.engine, &tables));
         rank_alone(&source, made, experts, parts, text)
     }
@@ -377,7 +378,7 @@ where
         mut settings: Settings,
         NoText: NoText,
         experts: ExpertChoices<S, G>,
-    ) -> Result<Self::Ready> {
+    ) -> BuildResult<Self::Ready> {
         some_links(&self.links)?;
         let settings = ComposedRoutedSettings::<
             B,
@@ -389,7 +390,7 @@ where
         let made = backend.prepare(&settings.backend)?;
         over_links(made, self.links, linking, |made, links| {
             let ranked = Ranked::of(spec, &tensors)?;
-            let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> Result<()>);
+            let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
             let parts = ((stored, guessing, placing), (&settings.engine, &tables));
             let choices = (experts, self.placed);
             let (source, agreement) = (&ranked.source, (&ranked, settings.build.validation));
@@ -412,7 +413,7 @@ where
 {
     /// Serves this rank's experts to the rank that routes until it stops, as a family's rank that serves does, but of its spec, which it
     /// compares with that rank's.
-    pub fn serve_experts(self) -> Result<Served>
+    pub fn serve_experts(self) -> BuildResult<Served>
     where
         L: MakeServing<B>,
         S: MakeStore<B, ExpertsOf<C, F::Quant>, T>,
@@ -453,7 +454,7 @@ where
     fn of(
         spec: Spec<C>,
         tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
-    ) -> Result<Self>
+    ) -> BuildResult<Self>
     where
         T: Listed,
     {
@@ -488,11 +489,9 @@ where
 }
 
 /// Fails for a folder of experts of their own, which a model composed in code doesn't read.
-fn no_folder_of_experts<T>(experts: Option<(&Path, &T)>) -> Result<()> {
+fn no_folder_of_experts<T>(experts: Option<(&Path, &T)>) -> BuildResult<()> {
     match experts {
-        Some(_) => Err(Error::InvalidConfig(
-            "a model composed in code reads no folder of experts of their own".into(),
-        )),
+        Some(_) => Err(ModelError::ExpertFolder("a model composed in code").into()),
         None => Ok(()),
     }
 }
@@ -596,9 +595,9 @@ where
         // The records' names as the spec named them when it was prepared, each layer's settings the spec's.
         let (experts, params) = (&prepared.opened.experts, prepared.resolved.expert_params()?);
         let layers = experts.names.iter().map(|names| {
-            let params = params.get(&names.layer).ok_or_else(|| {
-                Error::InvalidConfig(format!("layer {}'s experts aren't the spec's", names.layer))
-            })?;
+            let params = params
+                .get(&names.layer)
+                .ok_or_else(|| Error::request(ExpertError::Spec { layer: names.layer }))?;
             Ok((names, params.clone()))
         });
         let layers = layers.collect::<Result<Vec<_>>>()?;

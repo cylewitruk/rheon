@@ -228,7 +228,7 @@ pub fn write_with<X: Experts, E: Encoding<X::Quant>>(
 where
     X::Quant: FromFiles,
 {
-    let (parent, name) = parent_and_name(dest)?;
+    let (parent, name) = parent_and_name(dest).map_err(Error::backend)?;
     let lock = parent.join(format!(".{name}.lock"));
     let prefix = format!(".{name}.staging.");
     let stage = Stage {
@@ -238,13 +238,14 @@ where
     };
     let staging = Staging::begin(&stage, dest, &[source], || {
         progress(writing, Progress::Naming);
-    })?;
+    })
+    .map_err(Error::backend)?;
     progress(writing, Progress::Staged);
     let manifest = fill(catalog, source, ways, staging.path(), writing, encoding)?;
     progress(writing, Progress::Publishing);
-    let published = staging.publish()?;
+    let published = staging.publish().map_err(Error::backend)?;
     progress(writing, Progress::Published);
-    published.finish()?;
+    published.finish().map_err(Error::backend)?;
     Ok(manifest)
 }
 
@@ -360,7 +361,7 @@ where
         model = Some(written);
     }
     let index = serde_json::json!({ "metadata": {}, "weight_map": index });
-    write_synced(&staging.join(INDEX), index.to_string().as_bytes())?;
+    write_synced(&staging.join(INDEX), index.to_string().as_bytes()).map_err(Error::backend)?;
     let encodings = encodings(out, &experts)?;
     let manifest = Manifest {
         version: if encodings.is_empty() {
@@ -378,7 +379,7 @@ where
         model,
     };
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| Error::Backend(e.to_string()))?;
-    write_synced(&staging.join(MANIFEST), &json)?;
+    write_synced(&staging.join(MANIFEST), &json).map_err(Error::backend)?;
     File::open(staging)?.sync_all()?;
     progress(writing, Progress::Checked);
     Ok(manifest)
@@ -798,14 +799,15 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
             &shard.tensors,
             self.metadata,
             ALIGNMENT,
-        )?;
+        )
+        .map_err(Error::backend)?;
         let mut written = Vec::with_capacity(shard.records.len());
         for (i, (key, range)) in shard.records.iter().enumerate() {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
             let record = self.record(*key)?;
-            file.write(&record)?;
+            file.write(&record).map_err(Error::backend)?;
             if checksums {
                 written.push(hex(&Sha256::digest(&record)));
             }
@@ -813,7 +815,8 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
             file.write(&vec![
                 0;
                 usize::try_from(next - range.end).map_err(too_large)?
-            ])?;
+            ])
+            .map_err(Error::backend)?;
             let mut copied = lock(&self.copied);
             *copied += 1;
             progress(
@@ -825,7 +828,7 @@ impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
             );
             drop(copied);
         }
-        let (writer, sha256) = file.finish()?.finish();
+        let (writer, sha256) = file.finish().map_err(Error::backend)?.finish();
         writer
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?
@@ -984,7 +987,12 @@ pub struct Held {
 /// shard's length and header hash match it; the experts it declares are exactly those its shards hold, each whole and as
 /// the catalog says, at an aligned start, and its records are those experts'. It reads no payload.
 pub fn check<X: Experts>(dir: &Path, catalog: &ExpertCatalog<X>) -> Result<Checked> {
-    check_with(dir, &Places::read(dir)?, manifest(dir)?, catalog)
+    check_with(
+        dir,
+        &Places::read(dir).map_err(Error::backend)?,
+        manifest(dir)?,
+        catalog,
+    )
 }
 
 /// The same, with the copy's headers read already as `places`.
@@ -1352,7 +1360,7 @@ fn verify_in<X: Experts, E: Encoding<X::Quant>>(
         .filter(|key| named.contains(key))
         .collect();
     let threads = thread::available_parallelism().map_or(1, NonZero::get);
-    let (places, files) = Places::open(dir)?;
+    let (places, files) = Places::open(dir).map_err(Error::backend)?;
     // As the copy names them, which may keep them elsewhere than the source.
     let there = housed(catalog, &found_in_copy(catalog, (&places, &declared), ways));
     let (own, catalog) = (catalog, &*there);

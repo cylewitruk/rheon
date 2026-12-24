@@ -9,14 +9,16 @@
 
 #![cfg(unix)]
 
-use std::{assert_matches, path::Path, sync::Arc, thread};
+use std::{assert_matches, error::Error as _, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
     LayerNames, Result, Sequence, Set, TensorDesc, TensorFile,
     builder::{
+        BuildError, BuildResult, StoreError,
         composed::FromSpec,
         guesser::Routers,
+        parts::ExpertError,
         store::{Faded, Given, OnDemand},
     },
     cpu::Backend,
@@ -601,7 +603,11 @@ fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built(
             .with_settings(settings(every, &[]))
             .build()
             .map(drop);
-        assert_matches!(built, Err(Error::InvalidConfig(m)) if m.contains("layer 0's experts"), "{rounding:?}");
+        assert_matches!(
+            built,
+            Err(BuildError::Expert(ExpertError::Layer { layer: 0, .. })),
+            "{rounding:?}"
+        );
 
         // Their own kernels run them.
         composed(spec_of::<Landing, _, _, _>(&c, &described), &file).unwrap();
@@ -648,7 +654,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     });
@@ -725,7 +731,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
         .with_settings(settings(c.layers * c.experts, &[]))
         .build()
         .map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("need a folder") && m.contains("Given"));
+    assert_matches!(got, Err(BuildError::Component(Error::Request(cause))) if cause.source().is_some_and(|err| matches!(err.downcast_ref::<StoreError>(),Some(StoreError::Folder))));
 }
 
 /// [`spec`]'s model, but each layer's experts declared apart and numbered as `keys` say, in the order the layers run.
@@ -1125,7 +1131,7 @@ macro_rules! two_ranks {
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
-                    ready.finish(Ok(got))
+                    ready.finish(Ok(got)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })
@@ -1145,7 +1151,7 @@ fn spec_alone(dir: &Path, settings: Settings, source: ConfigSource<Config>) -> V
 }
 
 /// Both ranks' errors, as text.
-fn both_refused<T, S>((routing, serving): (Result<T>, Result<S>)) -> [String; 2] {
+fn both_refused<T, S>((routing, serving): (BuildResult<T>, BuildResult<S>)) -> [String; 2] {
     let (Err(routing), Err(serving)) = (routing, serving) else {
         panic!("both ranks were to be refused");
     };
@@ -1509,7 +1515,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
     let alone = |spec: Spec<Landing>, file: &TensorFile| {
         built!(spec, file).build().and_then(|mut ready| {
             let got = picks(ready.engine(), &PROMPT, NEW);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         })
     };
     let want = alone(spec::<Landing, _, _, _>(&c), &file).unwrap();
@@ -1522,7 +1528,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
     }
     let got = alone(with_records(&c), &with_extra(&file, &[1, 2])).map(drop);
     let first = format!("layer {extra}'s expert 0");
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(&first));
+    assert_matches!(got, Err(BuildError::Component(Error::InvalidConfig(m))) if m.contains(&first));
 
     // Two ranks: all of them between them, or none, change nothing; some of them between them are refused.
     let ranks = |lead: &[usize], helper: &[usize]| {
@@ -1539,7 +1545,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
-                    ready.finish(Ok(got))
+                    ready.finish(Ok(got)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })

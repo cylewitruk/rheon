@@ -643,12 +643,12 @@ pub fn in_process_routed(
 /// config, in the ranks' order: a rank connects its own set on `fabric`, when it chooses to. Other processes making ranks on loopback
 /// wait until these end.
 #[cfg(feature = "fake")]
-pub fn in_process_ranks<T: Send + 'static>(
+pub fn in_process_ranks<T: Send + 'static, E: From<Error> + Send + 'static>(
     fabric: &Arc<jaccl_rs::fake::Fabric>,
     ranks: usize,
     edges: &[(usize, usize)],
-    rank: impl Fn(Config) -> Result<T> + Clone + Send + 'static,
-) -> Result<Vec<Result<T>>> {
+    rank: impl Fn(Config) -> Result<T, E> + Clone + Send + 'static,
+) -> Result<Vec<Result<T, E>>> {
     let mut devices = vec![vec![Vec::new(); ranks]; ranks];
     for &(a, b) in edges {
         devices[a][b].push(format!("{a}/{b}"));

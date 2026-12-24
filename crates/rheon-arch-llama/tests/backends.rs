@@ -4,8 +4,8 @@
 #![cfg(unix)]
 
 use rheon::{
-    Dense, Engine, Result, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint,
-    testing::loads_dense,
+    Dense, Engine, builder::BuildResult, family::Tensors, quant_mlx::Affine,
+    safetensors::Checkpoint, testing::loads_dense,
 };
 use rheon_arch_llama::family::Llama;
 
@@ -15,7 +15,7 @@ type Source = Checkpoint<Vec<u8>>;
 /// The builder's steps over Llama on a backend, taking ids and raw text. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_dense::<$backend, Llama, $form>();
             let ids = Engine::for_model::<Llama>()
                 .with_tensors(folder.stored_as::<$form>())
@@ -27,7 +27,7 @@ macro_rules! builds_on {
                 .using_backend(backend)
                 .with_tokenizer()
                 .build()?;
-            raw.finish(Ok(()))
+            raw.finish(Ok(())).map_err(Into::into)
         };
     };
 }

@@ -4,7 +4,8 @@
 #![cfg(unix)]
 
 use rheon::{
-    Dense, Engine, Result,
+    Dense, Engine,
+    builder::BuildResult,
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
@@ -20,7 +21,7 @@ type Source = Checkpoint<Vec<u8>>;
 /// and never run.
 macro_rules! dense_builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_dense::<$backend, Qwen4, $form>();
             let ids = Engine::for_model::<Qwen4>()
                 .with_tensors(folder.stored_as::<$form>())
@@ -38,7 +39,7 @@ macro_rules! dense_builds_on {
                 .using_backend(backend)
                 .with_text()
                 .build()?;
-            chat.finish(Ok(()))
+            chat.finish(Ok(())).map_err(Into::into)
         };
     };
 }
@@ -47,7 +48,7 @@ macro_rules! dense_builds_on {
 /// two over a link in one process. Compiled for the backend, and never run.
 macro_rules! routed_builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, Qwen4Moe, $form>();
             serves_experts::<$backend, Qwen4Moe, $form>();
             let ids = Engine::for_model::<Qwen4Moe>()

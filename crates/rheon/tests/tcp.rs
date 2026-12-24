@@ -19,7 +19,10 @@ use std::{
 
 use rheon::{
     Backend, Dense, Engine, Error, Result,
-    builder::{MakeRequesting, MakeServing, Requesting, Served, ServingLink, link::MakeLink},
+    builder::{
+        BuildError, BuildResult, MakeRequesting, MakeServing, Requesting, Served, ServingLink,
+        link::MakeLink,
+    },
     cpu,
     error::Cause,
     family::Tensors,
@@ -436,7 +439,7 @@ fn two_ranks(
     dir: &Path,
     changes: &[&str],
     dies: [Option<usize>; 2],
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tensors = Checkpoint::read(dir).unwrap();
@@ -460,7 +463,7 @@ fn two_ranks(
                 let engine = ready.engine();
                 if dies == [None; 2] {
                     let got = picks(engine, &PROMPT, NEW);
-                    return ready.finish(Ok(got));
+                    return ready.finish(Ok(got)).map_err(Into::into);
                 }
                 let mut ran = engine.read(&PROMPT).map(drop);
                 while ran.is_ok() {
@@ -468,7 +471,7 @@ fn two_ranks(
                 }
                 // It is gone for good: nothing new is read.
                 assert!(engine.read(&PROMPT[1..]).is_err());
-                ready.finish(ran.map(|()| Vec::new()))
+                ready.finish(ran.map(|()| Vec::new())).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
@@ -516,7 +519,10 @@ fn an_end_that_goes_away_ends_the_other_soon() {
             assert!(took < SOON, "{took:?}");
             let left = if other == "serving" { served } else { got };
             let left = left.expect_err("the other end has gone");
-            assert!(left.is_lost(), "{at}, {other}: {left}");
+            assert!(
+                matches!(&left, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost()),
+                "{at}, {other}: {left}"
+            );
         }
     }
 }

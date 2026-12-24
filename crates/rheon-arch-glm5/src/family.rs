@@ -7,11 +7,10 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use rheon::{
-    Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
-    LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
+    Backend, DType, Dense, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore,
+    FromFiles, LayerNames, Listed, Profile, ReadBack, Result, TensorSource,
     builder::{
         guesser::Routers,
-        parts::failed,
         store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
     },
@@ -231,7 +230,7 @@ impl<Q: FromFiles> FromFolder<Q> for Glm5 {
         (config, _): (Config, &Value),
         options: &ModelSettings,
     ) -> Result<Prepared<'a, T, Q>> {
-        let model = serde_json::to_value(options).map_err(failed)?;
+        let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Prepared {
             folder,
             config,
@@ -333,7 +332,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
     options: &ModelSettings,
     (store, settings): (S, &S::Settings),
 ) -> Result<Stored<B, Q, S::Store>> {
-    let (config, _) = tensors.config::<Glm5>()?;
+    let (config, _) = tensors.config::<Glm5>().map_err(Error::request)?;
     let (opened, catalog) = cataloged::<Glm5, Q, T>(tensors, options)?;
     let files = ExpertFiles {
         catalog: Arc::clone(&catalog),
@@ -376,7 +375,10 @@ mod tests {
     use std::assert_matches;
 
     use rheon::{
-        Error, builder::sections::RoutedSettings, cpu, family::Model as _, settings::Layers,
+        builder::{BuildError, BuildResult, sections::RoutedSettings},
+        cpu,
+        family::Model as _,
+        settings::Layers,
     };
 
     use super::*;
@@ -388,10 +390,10 @@ mod tests {
         Vec<String>,
     );
 
-    fn read(layers: Layers) -> Result<Read> {
-        let mut settings = layers.settings().map_err(failed)?;
+    fn read(layers: Layers) -> BuildResult<Read> {
+        let mut settings = layers.settings()?;
         let build = RoutedSettings::read(&mut settings)?;
-        let migrate = settings.section().map_err(failed)?;
+        let migrate = settings.section()?;
         Ok((build, migrate, settings.unread()))
     }
 
@@ -414,7 +416,7 @@ mod tests {
         assert_eq!(kept.encoding.as_deref(), Some("plain"));
         // The setting that `encoding` replaced is refused, naming it.
         let got = read(with_room().change("migrate.palette=false").unwrap()).map(drop);
-        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
         // GPU times are written only where a host says.
         assert_eq!(build.backend.host.gpu_times, None);
         let timed = with_room().set("host.gpu_times", "/a/file".into()).unwrap();

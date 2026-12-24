@@ -3,7 +3,9 @@
 
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc, thread};
+use std::{
+    assert_matches, collections::BTreeMap, error::Error as _, fs, path::Path, sync::Arc, thread,
+};
 
 use rheon::{
     Backend, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Engine, Error, ExpertArithmetic,
@@ -11,9 +13,10 @@ use rheon::{
     Result, TensorDesc, TensorFile, TensorSource, Unchanged,
     builder::{
         guesser::Routers,
-        tensors::{VisitForm, find_form},
+        tensors::{FormatError, VisitForm, find_form},
     },
     cpu,
+    error::Cause,
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
     family::{
@@ -48,7 +51,7 @@ impl Family for Nested {
     type Config = Config;
     type Options = Options;
 
-    fn config(document: &Value) -> Result<Config> {
+    fn config(document: &Value) -> Result<Config, Cause> {
         MadeUpFamily::config(&document["text_config"])
     }
 
@@ -215,7 +218,7 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
         let built = builder().routing_over(asks, |ranks| ranks).build();
         let got = built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
-            ready.finish(Ok(got))
+            ready.finish(Ok(got)).map_err(Into::into)
         });
         (got, serving.join().unwrap())
     });
@@ -242,7 +245,9 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
             serving.serve_experts().map(drop)
         });
         let built = builder("model.clamp=1.5").routing_over(asks, |ranks| ranks);
-        let routed = built.build().and_then(|ready| ready.finish(Ok(())));
+        let routed = built
+            .build()
+            .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())
     });
     for got in [routed, served] {
@@ -379,9 +384,9 @@ fn a_format_says_which_tensors_are_parts_of_its_matrices() {
     let (mut desc, bytes) = file.tensors.remove("head.qweight").unwrap();
     desc.dtype = DType::I32;
     file.insert("head.qweight".into(), desc, bytes).unwrap();
-    let Err(Error::InvalidConfig(why)) = find(&file) else {
-        panic!("a form of nothing")
-    };
+    let failure = find(&file).unwrap_err();
+    assert_matches!(&failure,Error::Request(cause) if matches!(cause.source().and_then(|e|e.downcast_ref()),Some(FormatError::Incompatible{..})));
+    let why = failure.to_string();
     assert!(why.contains("head is stored as qweight of I32"), "{why}");
 }
 
@@ -501,7 +506,7 @@ fn a_release_answers_as_its_model_wherever_a_trait_has_a_default() {
         ];
         if top == 3 {
             // A release checks its config first, also where its model's answers don't.
-            let refused = "invalid config: odd of top 3".to_owned();
+            let refused = "Odd-2: invalid config: odd of top 3".to_owned();
             own[1] = "false".into();
             own[5..].fill(refused);
         }

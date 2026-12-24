@@ -55,7 +55,7 @@ use rheon_experts_ssd::{self as ssd, Origin as _, Reads, Source, contiguous};
 use rheon_settings::Sections;
 
 use super::{
-    parts::failed,
+    StoreError,
     sections::{FadingSettings, OnDemandSettings, SourceSettings, StoreSettings},
 };
 
@@ -129,7 +129,7 @@ pub struct Made<S> {
 
 impl<S> Made<S> {
     /// Saves the store's recording, if it records.
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<(), StoreError> {
         self.saved.as_ref().map_or(Ok(()), Saved::save)
     }
 }
@@ -220,12 +220,7 @@ impl<X: Experts, T> MakeReader<X, T> for Disks {
         let ExpertFiles {
             catalog, dir, ways, ..
         } = files;
-        let dir = dir.ok_or_else(|| {
-            Error::InvalidConfig(
-                "experts read from disks need a folder; read them from the tensors given with `OnDemand::reading(Given)`"
-                    .into(),
-            )
-        })?;
+        let dir = dir.ok_or_else(|| Error::request(StoreError::Folder))?;
         let mut disks = ssd::Disks::new(catalog)
             .kept(ways)
             .whole_records(settings.whole_records);
@@ -379,14 +374,15 @@ fn on_demand<B: Backend, R: Reader + 'static, K: Keep + 'static>(
     let slots = match (settings.slots, reader.size()) {
         (Some(slots), _) => slots,
         (None, 0) => 0,
-        (None, size) => u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(failed)?,
+        (None, size) => {
+            u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(Error::request)?
+        }
     };
     let pieces = experts::OnDemand::with_rule(Arc::clone(backend), slots, reader, rule)?
         .with_pieces(bytes(settings.piece_kb, 1024)?)
         .with_soonest(settings.soonest)
         .with_guessing(settings.guess_readers)
-        .with_workers(settings.readers)
-        .map_err(failed)?;
+        .with_workers(settings.readers)?;
     let store = if settings.all_ready {
         pieces.with_all_ready()
     } else {
@@ -446,15 +442,26 @@ impl Saved {
     }
 
     /// Saves the recording, once every load issued has ended: after the engine has let go of what it held.
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<(), StoreError> {
         self.tried.store(true, Ordering::Relaxed);
         if !self.recording.settled(SETTLING) {
-            return Err(Error::Backend(format!(
-                "loads were still under way after {SETTLING:?}; the recording isn't saved"
-            )));
+            return Err(StoreError::Unsettled(SETTLING));
         }
-        let file = File::create(&self.to).map_err(failed)?;
-        self.recording.write(BufWriter::new(file)).map_err(failed)
+        self.write()
+    }
+
+    /// Create and flush the recording, preserving which operation failed.
+    fn write(&self) -> Result<(), StoreError> {
+        let file = File::create(&self.to).map_err(|source| StoreError::Create {
+            path: self.to.clone(),
+            source,
+        })?;
+        self.recording
+            .write(BufWriter::new(file))
+            .map_err(|source| StoreError::Write {
+                path: self.to.clone(),
+                source,
+            })
     }
 }
 
@@ -464,20 +471,15 @@ impl Drop for Saved {
         if self.tried.load(Ordering::Relaxed) {
             return;
         }
-        let saved =
-            File::create(&self.to).and_then(|file| self.recording.write(BufWriter::new(file)));
-        if let Err(error) = saved {
-            eprintln!(
-                "the store's recording wasn't saved to {}: {error}",
-                self.to.display()
-            );
+        if let Err(error) = self.write() {
+            eprintln!("{error}");
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, fs};
+    use std::{assert_matches, error::Error as _, fs};
 
     use rheon_core::TensorFile;
     use rheon_experts::Stacks;
@@ -613,7 +615,7 @@ mod tests {
     fn experts_without_a_folder_arent_read_from_disks() {
         let catalog = catalog();
         let got = disks(&catalog, None, &settings(&[]));
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("need a folder") && m.contains("Given"));
+        assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e|e.downcast_ref()),Some(StoreError::Folder)));
     }
 
     #[test]

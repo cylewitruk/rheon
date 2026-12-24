@@ -13,7 +13,7 @@ use std::{
 
 use rheon_core::{
     Backend, DType, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
-    FromFiles, LayerNames, Listed, Result, TensorSource,
+    FromFiles, LayerNames, Listed, Result, TensorSource, error::Cause,
 };
 use rheon_decoder::{
     self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
@@ -42,7 +42,7 @@ pub use super::{
         Tensors, Unsaid,
     },
 };
-use super::{composed::DenseSpecModel, guesser::Routers, parts};
+use super::{ModelError, composed::DenseSpecModel, guesser::Routers, parts, parts::AgreementError};
 use crate::migrate::MigrateSettings;
 
 /// An architecture, apart from any backend: what its models share.
@@ -55,9 +55,8 @@ pub trait Family {
     type Options: Sections + Clone;
 
     /// `config.json`, `document`, read by its architecture's crate.
-    fn config(document: &Value) -> Result<Self::Config> {
-        Self::Config::deserialize(document)
-            .map_err(|error| Error::InvalidConfig(format!("{}'s config: {error}", Self::NAME)))
+    fn config(document: &Value) -> Result<Self::Config, Cause> {
+        Self::Config::deserialize(document).map_err(Cause::new)
     }
 
     /// `config`, read or given, as `options` change it: what a model of it runs, the specs and preparations of which apply no options
@@ -92,6 +91,16 @@ pub trait Family {
         let _ = (config, options);
         |_: &str| Reads::Matrix
     }
+}
+
+/// Read the document exchanged with a peer using the selected family.
+fn shared_config<F: Family>(document: &Value) -> Result<F::Config> {
+    F::config(document).map_err(|source| {
+        Error::request(AgreementError::Family {
+            family: F::NAME,
+            source,
+        })
+    })
 }
 
 /// Whether a model of choices `C` may have parts that read tables ([`Model::TABLES`] of one that is its spec).
@@ -191,10 +200,7 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
         progress: Option<fn(Progress)>,
     ) -> Result<Manifest> {
         if settings.weights && tensors.experts.is_some() {
-            return Err(Error::InvalidConfig(
-                "experts in a folder of their own can't yet be migrated with the model's other weights"
-                    .into(),
-            ));
+            return Err(Error::request(ModelError::SeparateExperts));
         }
         let (opened, catalog) = cataloged::<Self, Q, T>(tensors, options)?;
         let (dir, ways) = (opened.experts.folder()?, &opened.experts.ways);
@@ -227,7 +233,7 @@ pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
     options: &OptionsOf<M>,
 ) -> Result<Cataloged<'a, M, T, Q>> {
     tensors.read_by::<M>()?;
-    let (config, whole) = tensors.config::<M>()?;
+    let (config, whole) = tensors.config::<M>().map_err(Error::request)?;
     let reading = M::migrating(&config, options);
     // Run as the migration reads it, not validated: every expert it takes is found, also those the model doesn't run.
     let running = M::Family::running(config.clone(), &reading);
@@ -495,17 +501,12 @@ pub trait Told<Q: FromFiles>: FromFolder<Q> {
             file,
             ..
         } = chosen;
-        let refused = |why: &str| {
-            Error::InvalidConfig(format!(
-                "the rank that routes tells the others its folder's config.json, {why}"
-            ))
-        };
         if !*file {
             if document.is_null() {
-                return Err(refused("which it doesn't have"));
+                return Err(Error::request(AgreementError::Missing));
             }
-            if Self::Family::config(document).ok().as_ref() != Some(selected) {
-                return Err(refused("which doesn't read as its config, given in code"));
+            if &shared_config::<Self::Family>(document)? != selected {
+                return Err(Error::request(AgreementError::Different));
             }
         }
         Ok(document.clone())
@@ -519,7 +520,7 @@ pub trait Told<Q: FromFiles>: FromFolder<Q> {
         theirs: &Value,
     ) -> Result<()> {
         let _ = prepared;
-        parts::agrees(&Self::Family::config(theirs)?, &chosen.selected)
+        parts::agrees(&shared_config::<Self::Family>(theirs)?, &chosen.selected)
     }
 }
 
@@ -693,9 +694,12 @@ fn tokenizer<M: Specced, T, Q>(tensors: &Opened<'_, T, Q>) -> Result<Option<Toke
         return Ok(None);
     }
     let file = tensors.folder()?.join("tokenizer.json");
-    let tokenizer = Tokens::from_tokenizer_json(&file).map_err(|error| {
-        let name = M::Family::NAME;
-        Error::InvalidConfig(format!("{name}'s spec reads {}: {error}", file.display()))
+    let tokenizer = Tokens::from_tokenizer_json(&file).map_err(|source| {
+        Error::request(ModelError::Tokenizer {
+            model: M::Family::NAME,
+            path: file,
+            source,
+        })
     })?;
     Ok(Some(tokenizer))
 }

@@ -1268,7 +1268,7 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ran = program_linked::<Here>(&args, "");
-        Ok((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
+        Ok::<_, rheon::Error>((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
     });
     for (rank, ran) in ranks.unwrap().into_iter().enumerate() {
         let (outcome, stdout) = ran.unwrap();

@@ -9,11 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::{BuildResult, TextError};
 use rheon_chat::{
     Choosing, Completion, Content, Conversation, Defaults, Error as ChatError, Event, Fallback,
     Format, Message, Reply, Report, Request,
 };
-use rheon_core::{Error, Result};
 use rheon_sample::TokenEngine;
 use rheon_tokens::Tokens;
 
@@ -64,16 +64,13 @@ pub struct FromTokenizer(pub Option<PathBuf>);
 impl<M: HasText> TextFiles<M> for FromText {
     type Text = Chat<M::Format>;
 
-    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> Result<Chat<M::Format>> {
+    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> BuildResult<Chat<M::Format>> {
         let dir = self.0.as_deref().unwrap_or(model);
         let ends = config.fallback(M::ends(&config.running));
-        let format = M::format(dir, ends).map_err(|error| {
-            Error::InvalidConfig(format!(
-                "{}'s chat format in {}: {error}; text without a template takes the raw path (`with_tokenizer`), which needs \
-                 only the tokenizer",
-                M::NAME,
-                dir.display()
-            ))
+        let format = M::format(dir, ends).map_err(|source| TextError::Format {
+            model: M::NAME,
+            path: dir.into(),
+            source,
         })?;
         Ok(Chat {
             format,
@@ -81,7 +78,7 @@ impl<M: HasText> TextFiles<M> for FromText {
         })
     }
 
-    fn agrees(text: &Chat<M::Format>, ends: &[u32]) -> Result<()> {
+    fn agrees(text: &Chat<M::Format>, ends: &[u32]) -> BuildResult<()> {
         ends_agree(ends, text.format.defaults().end_ids(), &text.dir)
     }
 }
@@ -89,15 +86,13 @@ impl<M: HasText> TextFiles<M> for FromText {
 impl<M: HasTokenizer> TextFiles<M> for FromTokenizer {
     type Text = Raw;
 
-    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> Result<Raw> {
+    fn read(self, model: &Path, config: &Chosen<ConfigOf<M>>) -> BuildResult<Raw> {
         let dir = self.0.as_deref().unwrap_or(model);
         let ends = config.fallback(M::ends(&config.running));
-        let failed = |error: ChatError| {
-            Error::InvalidConfig(format!(
-                "{}'s tokenizer in {}: {error}",
-                M::NAME,
-                dir.display()
-            ))
+        let failed = |source| TextError::Tokenizer {
+            model: M::NAME,
+            path: dir.into(),
+            source,
         };
         Ok(Raw {
             tokens: M::tokenizer(dir).map_err(failed)?,
@@ -105,21 +100,23 @@ impl<M: HasTokenizer> TextFiles<M> for FromTokenizer {
         })
     }
 
-    fn agrees(_: &Raw, _: &[u32]) -> Result<()> {
+    fn agrees(_: &Raw, _: &[u32]) -> BuildResult<()> {
         Ok(())
     }
 }
 
 /// Fails unless `ends`, an engine's end ids, are `theirs`, a chat format's read from `dir`, as sets.
-pub fn ends_agree(ends: &[u32], theirs: &[u32], dir: &Path) -> Result<()> {
+pub fn ends_agree(ends: &[u32], theirs: &[u32], dir: &Path) -> BuildResult<()> {
     let set = |ids: &[u32]| ids.iter().copied().collect::<BTreeSet<_>>();
     if set(ends) == set(theirs) {
         return Ok(());
     }
-    Err(Error::InvalidConfig(format!(
-        "the engine ends at {ends:?}, and the chat format in {} at {theirs:?}",
-        dir.display()
-    )))
+    Err(TextError::Ends {
+        path: dir.into(),
+        engine: ends.to_vec(),
+        format: theirs.to_vec(),
+    }
+    .into())
 }
 
 /// The chat path: a model's format, read from its text files.

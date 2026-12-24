@@ -41,6 +41,9 @@ use rheon_tokens::Tokens;
 /// What can go wrong encoding a conversation or reading a reply.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A checkpoint settings document could not be read.
+    #[error(transparent)]
+    Settings(#[from] rheon_sample::SettingsFileError),
     /// The request asks for something the format doesn't take.
     #[error("a request rheon doesn't take: {0}")]
     Request(String),

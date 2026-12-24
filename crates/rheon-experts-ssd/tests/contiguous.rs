@@ -6,6 +6,7 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     env,
+    error::Error as _,
     fs::{self, File, OpenOptions},
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
@@ -21,12 +22,22 @@ use rheon_experts_ssd::{
     Contiguous, Safetensors, Source as Opened,
     contiguous::{self, ALIGNMENT, MANIFEST, Progress, Writing},
 };
-use rheon_weights_safetensors::{Checkpoint, Laid, Places, Streaming, write};
+use rheon_weights_safetensors::{
+    Checkpoint, Error as FileError, Laid, Places, PublishError, Streaming, write,
+};
 use sha2::{Digest as _, Sha256};
 
 mod common;
 
 use common::{Experts, SHAPES, Source, TempDir, catalog, key, record, tensor};
+
+/// The checkpoint operation retained by the disk store.
+fn file_error(error: &Error) -> Option<&FileError> {
+    let Error::Operation(cause) = error else {
+        return None;
+    };
+    cause.source()?.downcast_ref()
+}
 
 /// A copy's destination in `dir`.
 fn dest(dir: &TempDir) -> PathBuf {
@@ -338,7 +349,7 @@ fn an_existing_destination_is_refused_and_left_alone() {
         &dest,
         &Writing::default(),
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("exists already"));
+    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Exists(_)))));
     assert_eq!(fs::read(dest.join(MANIFEST)).unwrap(), before);
 }
 
@@ -474,7 +485,7 @@ fn folders_this_tool_did_not_make_are_kept() {
         &inside.path().join("copy"),
         &Writing::default(),
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("in a staging folder left behind"));
+    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Inside(_)))));
     assert!(staged_source.join("a.safetensors").exists());
 }
 
@@ -670,7 +681,7 @@ fn a_rename_that_fails_leaves_no_staging_folder_and_what_is_there_untouched() {
         ..Writing::default()
     };
     let got = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing);
-    assert_matches!(got, Err(Error::Io(_)));
+    assert_matches!(got,Err(e) if matches!(file_error(&e),Some(FileError::File {path,source}) if path == &dest && matches!(**source, FileError::Io(_))));
     assert_eq!(staged(&dir), Vec::<String>::new());
     assert_eq!(fs::read(dest.join("theirs")).unwrap(), [9]);
 }
@@ -718,7 +729,14 @@ fn a_writer() {
     };
     match contiguous::write(&catalog(), &source, &Ways::default(), &dest, &writing) {
         Ok(_) => {}
-        Err(Error::InvalidConfig(m)) if m.contains("exists already") => process::exit(3),
+        Err(e)
+            if matches!(
+                file_error(&e),
+                Some(FileError::Publish(PublishError::Exists(_)))
+            ) =>
+        {
+            process::exit(3)
+        }
         Err(error) => panic!("{error}"),
     }
 }
@@ -849,7 +867,7 @@ fn a_lock_file_this_tool_did_not_write_is_refused_and_kept() {
         &dest(&dir),
         &Writing::default(),
     );
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't this tool's"));
+    assert_matches!(got, Err(e) if matches!(file_error(&e),Some(FileError::Publish(PublishError::Foreign(_)))));
     assert_eq!(fs::read(&lock).unwrap(), b"someone's notes");
     // Nor is one that is a link: what it links to is left whole.
     fs::remove_file(&lock).unwrap();

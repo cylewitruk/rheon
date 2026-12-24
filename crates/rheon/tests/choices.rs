@@ -102,7 +102,7 @@ macro_rules! two_ranks {
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
-                    ready.finish(Ok(got))
+                    ready.finish(Ok(got)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })
@@ -532,7 +532,7 @@ macro_rules! guessed_on_two {
                 .and_then(|mut ready| {
                     picks(ready.engine(), &PROMPT, NEW);
                     let shown = ready.guessed();
-                    ready.finish(Ok(shown))
+                    ready.finish(Ok(shown)).map_err(Into::into)
                 });
             (routing, serving.join().unwrap())
         })

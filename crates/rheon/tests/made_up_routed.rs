@@ -16,9 +16,9 @@ use std::{
 
 use rheon::{
     Architecture, Backend as _, Dense, Engine, Error, ExpertKey, ExpertStore, Guesses, Need,
-    Observing, Result, Sequence,
+    Observing, Sequence,
     builder::{
-        Ready, Served,
+        BuildResult, Ready, Served,
         sections::RoutedSettings,
         store::{Faded, Given, OnDemand},
     },
@@ -462,7 +462,7 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
 fn two_ranks(
     (lead, lead_settings): (&Path, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<Served>) {
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -485,7 +485,7 @@ fn two_ranks(
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got))
+                ready.finish(Ok(got)).map_err(Into::into)
             });
         (routing, serving.join().unwrap())
     })
