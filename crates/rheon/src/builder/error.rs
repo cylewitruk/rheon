@@ -98,7 +98,7 @@ pub enum ModelError {
     )]
     SeparateExperts,
     /// The selected folder has an invalid settings document.
-    #[error(transparent)]
+    #[error("{0}")]
     Document(#[from] rheon_sample::SettingsFileError),
     /// The configuration file could not be read.
     #[error("{path:?}: {source}")]

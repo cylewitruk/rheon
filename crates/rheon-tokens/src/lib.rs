@@ -8,7 +8,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    env, fmt, fs,
+    env, fmt, fs, io,
+    num::ParseIntError,
     path::{Path, PathBuf},
 };
 
@@ -16,33 +17,107 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustc_hash::FxHashMap;
 use tiktoken_rs::CoreBPE;
 
-/// What can go wrong reading or using a tokenizer.
-#[derive(Debug)]
+/// Loading, encoding or decoding a tokenizer.
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A file couldn't be read.
-    Io(std::io::Error),
-    /// A file isn't what its format says.
-    Format(String),
-    /// What was asked isn't something this tokenizer does.
-    Unsupported(&'static str),
+    /// A tokenizer file could not be read.
+    #[error("reading {path:?}: {source}")]
+    Read {
+        /// Input file.
+        path: PathBuf,
+        /// Original I/O error.
+        source: io::Error,
+    },
+    /// Invalid tokenizer contents.
+    #[error("{0}")]
+    Format(#[from] FormatError),
+    /// The tokenizer does not implement this operation.
+    #[error("{0}")]
+    Unsupported(#[from] Unsupported),
+    /// Encoding input failed.
+    #[error("encoding text: {0}")]
+    Encode(#[source] tokenizers::Error),
+    /// Decoding token IDs failed.
+    #[error("decoding tokens: {0}")]
+    Decode(#[source] tokenizers::Error),
+    /// The normalization sequence could not be built.
+    #[error("building a normalizer: {0}")]
+    Normalizer(#[source] tokenizers::Error),
+    /// A normalizer failed on the input.
+    #[error("normalizing text: {0}")]
+    Normalize(#[source] tokenizers::Error),
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "reading a tokenizer: {error}"),
-            Self::Format(what) => write!(f, "a tokenizer file: {what}"),
-            Self::Unsupported(what) => write!(f, "unsupported: {what}"),
-        }
-    }
+/// A tokenizer definition or rank file is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum FormatError {
+    /// The tokenizer document is invalid JSON.
+    #[error("tokenizer JSON: {0}")]
+    Json(#[source] serde_json::Error),
+    /// The tokenizer library rejected the document.
+    #[error("loading tokenizer: {0}")]
+    Definition(#[source] tokenizers::Error),
+    /// A vocabulary entry has no byte representation.
+    #[error("token {id} isn't byte-level: {spelling:?}")]
+    Spelling {
+        /// Vocabulary index.
+        id: u32,
+        /// Encoded token.
+        spelling: String,
+    },
+    /// A line has no rank field.
+    #[error("line {line} has no rank")]
+    MissingRank {
+        /// One-based line number.
+        line: usize,
+    },
+    /// The token is not valid base64.
+    #[error("token on line {line}: {source}")]
+    Base64 {
+        /// One-based line number.
+        line: usize,
+        /// Decoder error.
+        source: base64::DecodeError,
+    },
+    /// A rank is not an unsigned integer.
+    #[error("rank on line {line}: {source}")]
+    Rank {
+        /// One-based line number.
+        line: usize,
+        /// Integer parser error.
+        source: ParseIntError,
+    },
+    /// Different tokens share one rank.
+    #[error("more than one token has rank {0}")]
+    DuplicateRank(u32),
+    /// The ranked BPE constructor failed.
+    #[error("building ranked BPE: {0}")]
+    Ranked(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// An index cannot be represented on this host.
+    #[error("id {0} past what this host addresses")]
+    Address(u32),
 }
 
-impl std::error::Error for Error {}
+/// An unsupported tokenizer operation or encoding.
+#[derive(Debug, thiserror::Error)]
+pub enum Unsupported {
+    /// Only byte-level JSON decoders are supported.
+    #[error("a tokenizer.json whose decoder isn't byte-level")]
+    Decoder,
+    /// The JSON implementation always matches control tokens.
+    #[error("encoding a tokenizer.json's text with its added tokens as ordinary text")]
+    Plain,
+    /// Ranked BPE has no spelling table.
+    #[error("spellings of ranked BPE")]
+    Spelling,
+}
 
-impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
+/// Read a tokenizer document or rank file.
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// A result of this crate.
@@ -91,22 +166,17 @@ impl Tokens {
     /// Reads a `tokenizer.json`. Its ordinary tokens must decode byte-level (each character one byte, as GPT-2 maps them), which is
     /// what makes every id's bytes known.
     pub fn from_tokenizer_json(path: impl AsRef<Path>) -> Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let text = read(path.as_ref())?;
         Self::from_tokenizer_json_str(&text)
     }
 
     /// Reads a `tokenizer.json`'s text.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self> {
-        let file: serde_json::Value =
-            serde_json::from_str(text).map_err(|error| Error::Format(error.to_string()))?;
+        let file: serde_json::Value = serde_json::from_str(text).map_err(FormatError::Json)?;
         if file["decoder"]["type"] != "ByteLevel" {
-            return Err(Error::Unsupported(
-                "a tokenizer.json whose decoder isn't byte-level",
-            ));
+            return Err(Unsupported::Decoder.into());
         }
-        let tokenizer: tokenizers::Tokenizer = text
-            .parse()
-            .map_err(|error: tokenizers::Error| Error::Format(error.to_string()))?;
+        let tokenizer: tokenizers::Tokenizer = text.parse().map_err(FormatError::Definition)?;
         let unicode = unicode_to_byte();
         let mut bytes = BTreeMap::new();
         let added_tokens = tokenizer.get_added_tokens_decoder();
@@ -117,9 +187,7 @@ impl Tokens {
                 Some(raw) => raw,
                 None if added_tokens.contains_key(&id) => continue,
                 None => {
-                    return Err(Error::Format(format!(
-                        "token {id} isn't byte-level: {spelling:?}"
-                    )));
+                    return Err(FormatError::Spelling { id, spelling }.into());
                 }
             };
             bytes.insert(id, raw);
@@ -148,7 +216,7 @@ impl Tokens {
         pattern: &str,
         specials: impl IntoIterator<Item = (String, u32)>,
     ) -> Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let text = read(path.as_ref())?;
         let mut ranks = FxHashMap::default();
         for (n, line) in text
             .lines()
@@ -157,25 +225,33 @@ impl Tokens {
         {
             let (token, rank) = line
                 .split_once(' ')
-                .ok_or_else(|| Error::Format(format!("line {} has no rank", n + 1)))?;
+                .ok_or(FormatError::MissingRank { line: n + 1 })?;
             let token = STANDARD
                 .decode(token)
-                .map_err(|error| Error::Format(format!("line {}: {error}", n + 1)))?;
-            let rank: u32 = rank
-                .parse()
-                .map_err(|error| Error::Format(format!("line {}: {error}", n + 1)))?;
+                .map_err(|source| FormatError::Base64 {
+                    line: n + 1,
+                    source,
+                })?;
+            let rank: u32 = rank.parse().map_err(|source| FormatError::Rank {
+                line: n + 1,
+                source,
+            })?;
             ranks.insert(token, rank);
         }
         let specials: FxHashMap<String, u32> = specials.into_iter().collect();
-        let mut bytes: BTreeMap<u32, Vec<u8>> = (ranks.iter())
-            .map(|(token, &rank)| (rank, token.clone()))
-            .collect();
+        // CoreBPE requires a one-to-one rank table and panics on collisions.
+        let mut bytes = BTreeMap::new();
+        for (token, &rank) in &ranks {
+            if bytes.insert(rank, token.clone()).is_some() {
+                return Err(FormatError::DuplicateRank(rank).into());
+            }
+        }
         for (spelling, &id) in &specials {
             bytes.insert(id, spelling.clone().into_bytes());
         }
         let names = specials.keys().cloned().collect();
         let core = CoreBPE::new(ranks, specials.clone(), pattern)
-            .map_err(|error| Error::Format(error.to_string()))?;
+            .map_err(|source| FormatError::Ranked(source.into_boxed_dyn_error()))?;
         let special = specials.values().copied().collect();
         Ok(Self {
             kind: Kind::Ranked(Box::new(core), names),
@@ -192,15 +268,13 @@ impl Tokens {
             (Kind::Json(tokenizer), Specials::Allowed) => tokenizer
                 .encode_fast(text, false)
                 .map(|encoding| encoding.get_ids().to_vec())
-                .map_err(|error| Error::Format(error.to_string())),
-            (Kind::Json(_), Specials::Plain) => Err(Error::Unsupported(
-                "encoding a tokenizer.json's text with its added tokens as ordinary text",
-            )),
+                .map_err(Error::Encode),
+            (Kind::Json(_), Specials::Plain) => Err(Unsupported::Plain.into()),
             (Kind::Ranked(core, names), Specials::Allowed) => {
                 let allowed: HashSet<&str> = names.iter().map(String::as_str).collect();
                 core.encode(text, &allowed)
                     .map(|(ids, _)| ids)
-                    .map_err(|error| Error::Format(error.to_string()))
+                    .map_err(|source| Error::Encode(Box::new(source)))
             }
             (Kind::Ranked(core, _), Specials::Plain) => Ok(core.encode_ordinary(text)),
         }
@@ -216,9 +290,7 @@ impl Tokens {
     /// tokens' content as it reads the vocabulary's spellings; for ranked BPE, [`decode`](Self::decode).
     pub fn decode_kept(&self, ids: &[u32]) -> Result<String> {
         match &self.kind {
-            Kind::Json(tokenizer) => {
-                (tokenizer.decode(ids, false)).map_err(|error| Error::Format(error.to_string()))
-            }
+            Kind::Json(tokenizer) => (tokenizer.decode(ids, false)).map_err(Error::Decode),
             Kind::Ranked(..) => Ok(self.decode(ids)),
         }
     }
@@ -238,7 +310,7 @@ impl Tokens {
     pub fn spelling(&self, id: u32) -> Result<Option<String>> {
         match &self.kind {
             Kind::Json(tokenizer) => Ok(tokenizer.id_to_token(id)),
-            Kind::Ranked(..) => Err(Error::Unsupported("spellings of ranked BPE")),
+            Kind::Ranked(..) => Err(Unsupported::Spelling.into()),
         }
     }
 
@@ -322,7 +394,6 @@ impl Normalizer {
             Lowercase, NFD, NFKC, NormalizerWrapper as W, Replace, Strip, StripAccents,
             replace::ReplacePattern,
         };
-        let format = |error: tokenizers::Error| Error::Format(error.to_string());
         let steps = (steps.iter())
             .map(|step| {
                 Ok(match step {
@@ -332,11 +403,11 @@ impl Normalizer {
                     Normal::Lowercase => W::Lowercase(Lowercase),
                     Normal::ReplaceRegex(pattern, with) => W::Replace(
                         Replace::new(ReplacePattern::Regex(pattern.clone()), with.as_str())
-                            .map_err(format)?,
+                            .map_err(Error::Normalizer)?,
                     ),
-                    Normal::Replace(text, with) => {
-                        W::Replace(Replace::new(text.as_str(), with.as_str()).map_err(format)?)
-                    }
+                    Normal::Replace(text, with) => W::Replace(
+                        Replace::new(text.as_str(), with.as_str()).map_err(Error::Normalizer)?,
+                    ),
                     Normal::Strip => W::StripNormalizer(Strip::new(true, true)),
                 })
             })
@@ -350,7 +421,7 @@ impl Normalizer {
         let mut normalized = NormalizedString::from(text);
         (self.0)
             .normalize(&mut normalized)
-            .map_err(|error| Error::Format(error.to_string()))?;
+            .map_err(Error::Normalize)?;
         Ok(normalized.get().to_owned())
     }
 }
@@ -396,7 +467,7 @@ impl Table {
             None => 0,
             Some((&id, _)) => (usize::try_from(id).ok())
                 .and_then(|id| id.checked_add(1))
-                .ok_or_else(|| Error::Format(format!("id {id} past what this host addresses")))?,
+                .ok_or(FormatError::Address(id))?,
         };
         if len > tokens.len().saturating_mul(2) {
             return Ok(Self::Sparse { tokens, len });

@@ -20,6 +20,20 @@ use crate::{
     json::{Dumps, dumps_with, py_str},
 };
 
+/// The template could not be compiled or rendered.
+#[derive(Debug, thiserror::Error)]
+pub enum TemplateError {
+    /// A generation tag never closes.
+    #[error("a tag that does not end")]
+    Unclosed,
+    /// Jinja rejected the syntax or source.
+    #[error("loading: {0}")]
+    Load(#[source] JinjaError),
+    /// Evaluation failed, possibly with a template-supplied diagnostic.
+    #[error("rendering: {0}")]
+    Render(#[source] JinjaError),
+}
+
 /// How a family's [`Settings`] become its template's arguments.
 pub type Args = fn(&Settings) -> Result<Map<String, Json>>;
 
@@ -63,7 +77,7 @@ impl Template {
                 .trim_blocks(true)
                 .lstrip_blocks(true)
                 .build()
-                .map_err(jinja)?,
+                .map_err(TemplateError::Load)?,
         );
         env.set_undefined_behavior(UndefinedBehavior::Lenient);
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -84,7 +98,7 @@ impl Template {
         );
         env.add_function("strftime_now", |format: String| strftime_now(&format));
         env.add_template_owned("chat", generation_tags(source)?)
-            .map_err(jinja)?;
+            .map_err(TemplateError::Load)?;
         Ok(Self {
             env,
             special,
@@ -114,10 +128,10 @@ impl Template {
         context.insert("tools".into(), tools.map_or(Json::Null, Json::Array));
         context.insert("documents".into(), Json::Null);
         context.insert("add_generation_prompt".into(), Json::Bool(generation));
-        let template = self.env.get_template("chat").map_err(jinja)?;
+        let template = self.env.get_template("chat").map_err(TemplateError::Load)?;
         template
             .render(Value::from(minijinja::value::Serde(&context)))
-            .map_err(jinja)
+            .map_err(|source| TemplateError::Render(source).into())
     }
 
     /// The message as transformers hands it to a template: as `OpenAI` shapes it, missing fields left out, reasoning also under
@@ -241,11 +255,6 @@ fn tool(tool: &crate::Tool) -> Json {
     json!({"type": "function", "function": tool.function})
 }
 
-#[expect(clippy::needless_pass_by_value, reason = "used as `map_err(jinja)`")]
-fn jinja(error: JinjaError) -> Error {
-    Error::Template(error.to_string())
-}
-
 /// A template value as JSON, keys in order.
 fn to_json(value: &Value) -> Json {
     serde_json::to_value(value).unwrap_or(Json::Null)
@@ -296,7 +305,6 @@ fn tojson(_state: &State, value: Value, kwargs: Kwargs) -> std::result::Result<V
 /// `{% endgeneration %}` statement written as `with` and `endwith`, its whitespace control kept. Only statements are rewritten:
 /// comments, `raw` blocks, and strings inside tags, are left as they are. A tag that doesn't end is an error.
 fn generation_tags(source: &str) -> Result<String> {
-    let unended = || Error::Template("a tag that doesn't end".into());
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut copied = 0;
@@ -311,7 +319,7 @@ fn generation_tags(source: &str) -> Result<String> {
                 continue;
             }
         };
-        let end = tag_end(bytes, at + 2, close).ok_or_else(unended)?;
+        let end = tag_end(bytes, at + 2, close).ok_or(TemplateError::Unclosed)?;
         // Delimiters are ASCII, so these are character boundaries.
         let tag = &source[at..end];
         let mut next = end;
@@ -334,7 +342,7 @@ fn generation_tags(source: &str) -> Result<String> {
                 "endgeneration" => Some(control("endwith")),
                 // A raw block runs, unread, to its `endraw` statement.
                 "raw" => {
-                    next = raw_end(source, end).ok_or_else(unended)?;
+                    next = raw_end(source, end).ok_or(TemplateError::Unclosed)?;
                     None
                 }
                 _ => None,
@@ -424,8 +432,9 @@ fn strftime_now(format: &str) -> std::result::Result<String, JinjaError> {
         .map_err(|e| {
             JinjaError::new(
                 ErrorKind::InvalidOperation,
-                format!("strftime_now({format:?}): {e}"),
+                format!("strftime_now({format:?})"),
             )
+            .with_source(e)
         })
 }
 
@@ -541,6 +550,6 @@ mod tests {
             |_| Ok(Map::new()),
             DeveloperAs::System,
         );
-        assert_matches!(unended, Err(Error::Template(_)));
+        assert_matches!(unended, Err(Error::Template(TemplateError::Unclosed)));
     }
 }

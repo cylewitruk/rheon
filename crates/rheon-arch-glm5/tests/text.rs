@@ -14,7 +14,7 @@ use rheon::{
     Engine,
     builder::{ReadyAlone, text::Chat},
     chat::{
-        Choosing, Conversation, Finish, Format as _, Reply, Request, Settings,
+        Choosing, Conversation, Finish, Format as _, Problem, Reply, Request, Settings,
         testing::{self as made, Scripted},
     },
     cpu::Backend,
@@ -186,7 +186,7 @@ fn a_reply_comes_apart_as_glm5s_reader_reads_it() {
         [(
             "get_weather",
             arguments.as_object().unwrap(),
-            &Vec::<String>::new()
+            &Vec::<Problem>::new()
         )]
     );
 

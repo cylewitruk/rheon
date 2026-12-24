@@ -10,7 +10,7 @@ mod choose;
 mod ends;
 mod exp;
 
-pub use choose::{choose, choose_counted, counts, draw, forced_logprobs};
+pub use choose::{ChooseError, choose, choose_counted, counts, draw, forced_logprobs};
 pub use ends::{Fallback, SettingsFileError, checkpoint_ends, ends_after, settings};
 pub use exp::exp;
 use std::sync::atomic::AtomicBool;

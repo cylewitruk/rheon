@@ -5,16 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_core::{Error, Result};
 use serde_json::Value;
 
 /// The end tokens of the checkpoint in `folder`, read once from the checkpoint: `generation_config.json`'s `eos_token_id`, else
 /// `config.json`'s (its own, else its text model's), as transformers' `generate` resolves them; `None` if neither names any. A file that exists but isn't a JSON
 /// object, or an id that isn't one, is an error.
-pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>> {
-    let generation = settings(folder, "generation_config.json")
-        .map_err(Error::request)?
-        .unwrap_or(Value::Null);
+pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>, SettingsFileError> {
+    let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
     ends_after(folder, &generation, Fallback::ConfigJson)
 }
 
@@ -33,13 +30,13 @@ pub fn ends_after(
     folder: &Path,
     generation: &Value,
     fallback: Fallback<'_>,
-) -> Result<Option<Vec<u32>>> {
+) -> Result<Option<Vec<u32>>, SettingsFileError> {
     if let Some(ids) = ends_in(generation, "generation_config.json")? {
         return Ok(Some(ids));
     }
     let given = match fallback {
         Fallback::Given(ends) => return Ok(Some(ends.to_vec())),
-        Fallback::ConfigJson => settings(folder, "config.json").map_err(Error::request)?,
+        Fallback::ConfigJson => settings(folder, "config.json")?,
     };
     match given {
         Some(config) => match ends_in(&config, "config.json")? {
@@ -50,14 +47,35 @@ pub fn ends_after(
     }
 }
 
-fn ends_in(file: &Value, name: &str) -> Result<Option<Vec<u32>>> {
-    ids(&file["eos_token_id"])
-        .map_err(|what| Error::InvalidConfig(format!("{name}'s eos_token_id: {what}")))
+/// End tokens from a document or nested configuration section.
+fn ends_in(file: &Value, name: &'static str) -> Result<Option<Vec<u32>>, SettingsFileError> {
+    let id = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| SettingsFileError::EndToken {
+                document: name,
+                value: Box::new(value.clone()),
+            })
+    };
+    match &file["eos_token_id"] {
+        Value::Null => Ok(None),
+        Value::Array(items) => items.iter().map(id).collect::<Result<_, _>>().map(Some),
+        single => id(single).map(|id| Some(vec![id])),
+    }
 }
 
-/// A JSON settings document could not be read.
+/// A checkpoint settings document is unreadable or invalid.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsFileError {
+    /// An end token cannot be represented by a token ID.
+    #[error("{document}'s eos_token_id: {value} isn't an id")]
+    EndToken {
+        /// Settings document or nested section.
+        document: &'static str,
+        /// Rejected JSON value.
+        value: Box<Value>,
+    },
     /// Reading the file failed.
     #[error("{path:?}: {source}")]
     Read {
@@ -97,28 +115,9 @@ pub fn settings(folder: &Path, name: &str) -> Result<Option<Value>, SettingsFile
     Ok(Some(file))
 }
 
-/// Ids, as one or a list; `None` if absent.
-fn ids(value: &Value) -> std::result::Result<Option<Vec<u32>>, String> {
-    let id = |value: &Value| {
-        value
-            .as_u64()
-            .and_then(|id| u32::try_from(id).ok())
-            .ok_or_else(|| format!("{value} isn't an id"))
-    };
-    match value {
-        Value::Null => Ok(None),
-        Value::Array(items) => items
-            .iter()
-            .map(id)
-            .collect::<std::result::Result<_, _>>()
-            .map(Some),
-        single => id(single).map(|id| Some(vec![id])),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::env;
+    use std::{assert_matches, env};
 
     use super::*;
 
@@ -150,9 +149,12 @@ mod tests {
             r#"{"eos_token_id": ["bad"]}"#,
         )
         .unwrap();
-        assert!(checkpoint_ends(&dir).is_err());
+        assert_matches!(
+            checkpoint_ends(&dir),
+            Err(SettingsFileError::EndToken { document: "generation_config.json", value }) if *value == "bad"
+        );
         fs::write(dir.join("generation_config.json"), "[]").unwrap();
-        assert!(checkpoint_ends(&dir).is_err());
+        assert_matches!(checkpoint_ends(&dir), Err(SettingsFileError::Object(_)));
         fs::remove_dir_all(&dir).unwrap();
     }
 

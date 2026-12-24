@@ -3,9 +3,26 @@
 
 use std::{cmp::Ordering, collections::HashMap};
 
-use rheon_core::{Error, Result};
-
 use crate::{Chooser, Likely, Limit, Logprobs, Mode, Penalties, Pick, Sampling, exp::exp};
+
+/// The chooser cannot select a token from this row.
+#[derive(Debug, thiserror::Error)]
+pub enum ChooseError {
+    /// A forced token lies outside the row.
+    #[error("forced token {token} outside a vocabulary of {width}")]
+    Forced {
+        /// Requested token.
+        token: u32,
+        /// Vocabulary size.
+        width: usize,
+    },
+    /// At least one input score is NaN.
+    #[error("a pick of scores that aren't numbers")]
+    NotNumbers,
+    /// No candidate survived the active limits and sampling filters.
+    #[error("a pick with nothing left to choose")]
+    NothingLeft,
+}
 
 /// Chooses the token at `position` of the conversation from `row`, the model's raw scores there. `reply` is the reply's own ids
 /// before it (what penalties count).
@@ -15,7 +32,7 @@ pub fn choose(
     limit: &Limit,
     reply: &[u32],
     position: u64,
-) -> Result<Pick> {
+) -> Result<Pick, ChooseError> {
     choose_counted(row, chooser, limit, &counts(reply), position)
 }
 
@@ -26,7 +43,7 @@ pub fn choose_counted(
     limit: &Limit,
     counts: &[(u32, u32)],
     position: u64,
-) -> Result<Pick> {
+) -> Result<Pick, ChooseError> {
     let logprobs = chooser
         .logprobs
         .and_then(|top| logprobs(row, usize::from(top)));
@@ -58,19 +75,20 @@ fn pick(
     limit: &Limit,
     counts: &[(u32, u32)],
     position: u64,
-) -> Result<u32> {
+) -> Result<u32, ChooseError> {
     if let Limit::Forced(token) = limit {
         return if (*token as usize) < row.len() {
             Ok(*token)
         } else {
-            Err(Error::InvalidConfig(format!(
-                "a forced id {token} past the vocabulary"
-            )))
+            Err(ChooseError::Forced {
+                token: *token,
+                width: row.len(),
+            })
         };
     }
     // 1. Scores that aren't finite, before any arithmetic; the limit first, as negative infinity.
     if row.iter().any(|score| score.is_nan()) {
-        return Err(Error::Shape("a pick of scores that aren't numbers".into()));
+        return Err(ChooseError::NotNumbers);
     }
     let admitted = |id: u32| match limit {
         Limit::None | Limit::Forced(_) => true,
@@ -115,21 +133,25 @@ fn pick(
                 _ => Some((id, score)),
             })
             .map(|(id, _)| id)
-            .ok_or_else(|| Error::Shape("a pick with nothing left to choose".into()));
+            .ok_or(ChooseError::NothingLeft);
     };
     sample(scored, &sampling, chooser.choice, position)
 }
 
 /// Steps 3 to 7: temperature, top-k, softmax, top-p and min-p, and the draw.
-fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u64) -> Result<u32> {
-    let none_left = || Error::Shape("a sampled pick with nothing left to choose".into());
+fn sample(
+    scored: Vec<(u32, f32)>,
+    sampling: &Sampling,
+    choice: u32,
+    position: u64,
+) -> Result<u32, ChooseError> {
     // 3. The largest subtracted first, then divided by the temperature; what overflows or underflows past f32 is excluded.
     let largest = scored
         .iter()
         .map(|&(_, score)| score)
         .fold(f32::NEG_INFINITY, f32::max);
     if largest == f32::NEG_INFINITY {
-        return Err(none_left());
+        return Err(ChooseError::NothingLeft);
     }
     let mut tempered: Vec<(u32, f32)> = scored
         .into_iter()
@@ -152,7 +174,7 @@ fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u
         }
     }
     tempered.sort_by(order);
-    let first = tempered.first().ok_or_else(none_left)?.1;
+    let first = tempered.first().ok_or(ChooseError::NothingLeft)?.1;
     // 5. Softmax: each minus the largest, through the portable exp, summed one by one in order, each divided by the sum.
     let weights: Vec<f32> = tempered
         .iter()
@@ -179,7 +201,7 @@ fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u
         .collect();
     let total = kept.iter().fold(0.0_f32, |sum, &(_, p)| sum + p);
     // 7. The draw: Philox 4×32-10, keyed by the seed, counted by the position, the choice and the draw.
-    pick_at(&kept, draw(sampling.seed, position, choice) * total).ok_or_else(none_left)
+    pick_at(&kept, draw(sampling.seed, position, choice) * total).ok_or(ChooseError::NothingLeft)
 }
 
 /// The first of `kept` (in order) whose running sum of probabilities exceeds `target`; the last if rounding leaves none.

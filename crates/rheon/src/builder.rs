@@ -795,7 +795,8 @@ where
         let opened = Opened::of::<M>(&tensors, (&running, &document), options, false)?;
         let loaded = M::load(Arc::clone(&backend), &opened, running, options, &tables)?;
         let model_ends = loaded.model.ends();
-        let engine_settings = parts::engine_settings(&settings.engine, ending, model_ends)?;
+        let engine_settings = parts::engine_settings(&settings.engine, ending, model_ends)
+            .map_err(ModelError::from)?;
         X::agrees(&text, engine_settings.ends_for(model_ends))?;
         let on_device = settings.engine.choose_on_device;
         let loaded = (loaded, &tables);
@@ -1562,7 +1563,8 @@ where
         config,
         state,
     } = M::load(Arc::clone(&host.backend), prepared, parts, tables)?;
-    let engine_settings = parts::engine_settings(settings, ending, model.ends())?;
+    let engine_settings =
+        parts::engine_settings(settings, ending, model.ends()).map_err(ModelError::from)?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
     let slot = settings.choose_on_device.then_some(OnDevice);

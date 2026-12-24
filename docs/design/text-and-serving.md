@@ -67,6 +67,18 @@ and `str()` as Python writes them, which is what encoders and templates put in a
 - **Qwen4 encodes segments,** each alone: a segment's edge is an edge for BPE too, and control tokens appear only outside data.
   The `tokenizer.json` that its checkpoint also has isn't equivalent, as it turns some reserved spellings in data into one id.
 
+## Text errors
+
+A tokenizer distinguishes unreadable input, malformed data and unsupported operations. Rank files retain
+line numbers and parser errors. Chat keeps template loading and rendering separate from configuration,
+conversation and sampling failures. A missing template file can use the tokenizer configuration's template.
+Other read failures keep the path and I/O cause.
+
+The server maps known request failures to public fields and fixed explanations. Template-supplied text,
+tokenizer diagnostics, checkpoint paths and engine causes stay private. A tool call in generated output
+keeps its raw arguments and typed validation problems. Grammar and conversion implementations own their
+error types. The reader records their diagnostics when it releases an event.
+
 ## Tokenizers
 
 `Tokens` reads a `tokenizer.json`, whose ordinary tokens must be byte-level, or a file of ranks with its split pattern and

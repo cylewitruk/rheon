@@ -3,7 +3,7 @@
 use rheon_sample::Limit;
 use rheon_tokens::Tokens;
 
-use crate::{Error, Result};
+use crate::{RequestError, Result};
 
 /// What a request asks of tool calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -243,9 +243,7 @@ pub fn opens_reasoning(think: Option<(u32, u32)>, prompt: &[u32]) -> bool {
 /// from an empty set.
 pub fn permitted<'a>(choice: &'a ToolChoice, offered: &'a [crate::Tool]) -> Result<Vec<&'a str>> {
     if matches!(choice, ToolChoice::Allowed { names, required: true } if names.is_empty()) {
-        return Err(Error::Request(
-            "tool_choice requires a call from an empty set of tools".into(),
-        ));
+        return Err(RequestError::EmptyChoice.into());
     }
     let known = |name: &str| offered.iter().any(|tool| tool.name == name);
     let names: Vec<&str> = match choice {
@@ -256,9 +254,7 @@ pub fn permitted<'a>(choice: &'a ToolChoice, offered: &'a [crate::Tool]) -> Resu
         ToolChoice::Allowed { names, .. } => names.iter().map(String::as_str).collect(),
     };
     if let Some(name) = names.iter().find(|name| !known(name)) {
-        return Err(Error::Request(format!(
-            "tool_choice names {name:?}, which isn't offered"
-        )));
+        return Err(RequestError::UnknownTool((*name).to_owned()).into());
     }
     Ok(names)
 }

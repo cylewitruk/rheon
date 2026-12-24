@@ -5,10 +5,11 @@
 
 use std::{
     assert_matches, env, fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
-use rheon_tokens::{Error, Specials, Tokens, Utf8, cached};
+use rheon_tokens::{Error, FormatError, Specials, Tokens, Unsupported, Utf8, cached};
 use serde_json::{Value, json};
 
 fn fixture() -> Value {
@@ -107,7 +108,7 @@ fn qwen35_ids_are_its_authors() {
     assert!(tokens.is_special(tokens.added("<|im_end|>").unwrap()));
     assert_matches!(
         tokens.encode("x", Specials::Plain),
-        Err(Error::Unsupported(_))
+        Err(Error::Unsupported(Unsupported::Plain))
     );
 }
 
@@ -267,7 +268,7 @@ fn ids_above_a_gap_keep_their_own() {
             assert_eq!(ab, [0, u32::MAX]);
             assert_eq!(tokens.decode(&ab), "ab");
         }
-        Err(_) => assert_matches!(extreme, Err(Error::Format(_))),
+        Err(_) => assert_matches!(extreme, Err(Error::Format(FormatError::Address(u32::MAX)))),
     }
 
     // One only added is numbered from the vocabulary's size, as `tokenizers` numbers it, whatever id the file gives.
@@ -291,4 +292,57 @@ fn an_empty_token_is_in_the_vocabulary() {
     let members: Vec<bool> = [0, 1, 2].map(|id| tokens.contains(id)).to_vec();
     assert_eq!(members, [true, true, false]);
     assert_eq!(tokens.bytes(0), b"");
+}
+
+/// File access, deserialization and unsupported features are independent failures.
+#[test]
+fn tokenizer_failures_keep_their_cause() {
+    let file = env::temp_dir().join(format!("missing-rheon-{}.json", std::process::id()));
+    assert_matches!(
+        Tokens::from_tokenizer_json(&file),
+        Err(Error::Read { path, source }) if path == file && source.kind() == ErrorKind::NotFound
+    );
+    assert_matches!(
+        Tokens::from_tokenizer_json_str("{"),
+        Err(Error::Format(FormatError::Json(source))) if source.is_eof()
+    );
+    assert_matches!(
+        Tokens::from_tokenizer_json_str(r#"{"decoder":{"type":"ByteLevel"},"model":false}"#),
+        Err(Error::Format(FormatError::Definition(_)))
+    );
+    assert_matches!(
+        Tokens::from_tokenizer_json_str(r#"{"decoder":{"type":"WordPiece"}}"#),
+        Err(Error::Unsupported(Unsupported::Decoder))
+    );
+    assert_matches!(
+        small().spelling(0),
+        Err(Error::Unsupported(Unsupported::Spelling))
+    );
+}
+
+/// Invalid ranked BPE data retains the failing line and parser.
+#[test]
+fn invalid_rank_lines() {
+    let file = env::temp_dir().join(format!("rheon-bad-ranks-{}", std::process::id()));
+    let load = |data: &str| {
+        fs::write(&file, data).unwrap();
+        Tokens::from_ranks(&file, ".", [])
+    };
+    assert_matches!(
+        load("YQ== 0\nYg=="),
+        Err(Error::Format(FormatError::MissingRank { line: 2 }))
+    );
+    assert_matches!(
+        load("? 0"),
+        Err(Error::Format(FormatError::Base64 { line: 1, .. }))
+    );
+    assert_matches!(
+        load("YQ== bad"),
+        Err(Error::Format(FormatError::Rank { line: 1, .. }))
+    );
+    assert_matches!(
+        load("YQ== 0\nYg== 0"),
+        Err(Error::Format(FormatError::DuplicateRank(0)))
+    );
+    fs::remove_file(file).unwrap();
 }

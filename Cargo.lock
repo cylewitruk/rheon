@@ -2005,6 +2005,7 @@ dependencies = [
  "rheon-tokens",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -2260,6 +2261,7 @@ dependencies = [
  "base64 0.22.1",
  "rustc-hash",
  "serde_json",
+ "thiserror",
  "tiktoken-rs",
  "tokenizers",
 ]
