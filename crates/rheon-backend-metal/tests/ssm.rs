@@ -655,7 +655,7 @@ fn calls_that_do_not_fit_are_refused() {
             &mut [],
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
 }
 
@@ -811,6 +811,6 @@ fn sizes_that_overflow_are_refused() {
             &mut [],
             &mut out,
         );
-        assert_matches!(got, Err(Error::Shape(_)));
+        assert_matches!(got, Err(Error::Mismatch(_)));
     }
 }

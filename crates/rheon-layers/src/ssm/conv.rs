@@ -4,6 +4,31 @@ use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
 
 use crate::base::KeptTensor;
 
+/// Short convolution dimensions and history.
+#[derive(Debug, thiserror::Error)]
+pub enum ConvError {
+    /// The convolution dimensions are invalid.
+    #[error("a convolution of {params:?}")]
+    Channels {
+        /// Supplied settings.
+        params: ShortConvParams,
+    },
+    /// History storage overflows.
+    #[error("convolution window {window:?} overflows")]
+    Window {
+        /// Requested window.
+        window: TensorDesc,
+    },
+    /// History spans do not cover the input.
+    #[error("{total} rows of sequences for {rows}")]
+    Sequences {
+        /// Combined row count.
+        total: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// Sizes of a [`ShortConv`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShortConvParams {
@@ -27,7 +52,7 @@ impl ShortConvParams {
         let fits = self.channels > 0 && self.dilation > 0;
         reach
             .filter(|_| fits)
-            .ok_or_else(|| Error::Shape(format!("a convolution of {self:?}")))
+            .ok_or_else(|| Error::mismatch(ConvError::Channels { params: *self }))
     }
 
     /// The window that a sequence keeps: its last [`reach`](Self::reach) rows.
@@ -64,18 +89,18 @@ pub fn check_short_conv<B: Backend>(
     TensorDesc::new(DType::F32, [params.channels, params.taps]).check_bytes(weight.byte_len())?;
     let rows = TensorDesc::count_rows(params.dtype, params.channels, x.byte_len())?;
     TensorDesc::new(params.dtype, [rows, params.channels]).check_bytes(out.byte_len())?;
-    let bytes = window
-        .checked_byte_len()
-        .ok_or_else(|| Error::Shape(format!("{window:?}")))?;
+    let bytes = window.checked_byte_len().ok_or_else(|| {
+        Error::mismatch(ConvError::Window {
+            window: window.clone(),
+        })
+    })?;
     let mut total: usize = 0;
     for s in sequences {
         s.check(bytes)?;
         total = total.saturating_add(s.rows);
     }
     if total != rows {
-        return Err(Error::Shape(format!(
-            "{total} rows of sequences for {rows}"
-        )));
+        return Err(Error::mismatch(ConvError::Sequences { total, rows }));
     }
     Ok(())
 }

@@ -128,6 +128,15 @@ pub enum Error {
     /// A request, channel or collective failed.
     #[error(transparent)]
     Transport(#[from] TransportError),
+    /// A failure in a numbered layer.
+    #[error("layer {layer}: {source}")]
+    Layer {
+        /// Layer named by the model.
+        layer: u16,
+        /// The underlying failure, including any permanent fault.
+        #[source]
+        source: Box<Error>,
+    },
     /// A failure involving a particular rank.
     #[error("rank {rank}: {operation}: {source}")]
     Rank {
@@ -206,11 +215,20 @@ impl Error {
         TransportError::Lost(Cause::new(source)).into()
     }
 
+    /// Attach the model's layer number without changing the effect on engine health.
+    #[must_use]
+    pub fn at_layer(self, layer: u16) -> Self {
+        Self::Layer {
+            layer,
+            source: Box::new(self),
+        }
+    }
+
     /// The operation error, irrespective of upstream and aggregation wrappers.
     pub fn primary(&self) -> &Self {
         match self {
             Self::Upstream(error) => error.primary(),
-            Self::Rank { source, .. } => source.primary(),
+            Self::Rank { source, .. } | Self::Layer { source, .. } => source.primary(),
             Self::Combined(errors) => errors.first.primary(),
             _ => self,
         }
@@ -234,7 +252,7 @@ impl Error {
             | Self::Io(_)
             | Self::Operation(_) => None,
             Self::Transport(error) => error.is_lost().then_some(self),
-            Self::Rank { source, .. } => source.fault(),
+            Self::Rank { source, .. } | Self::Layer { source, .. } => source.fault(),
             Self::WorkerLost | Self::DeviceLost(_) | Self::UnpinPanic | Self::Integrity(_) => {
                 Some(self)
             }

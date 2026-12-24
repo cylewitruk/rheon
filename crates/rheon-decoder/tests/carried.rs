@@ -537,7 +537,7 @@ fn statistics_of_a_prompt_merge_the_rows_the_inference_does() {
 fn a_model_whose_settings_and_residual_read_mixes_otherwise_is_refused() {
     assert!(made([NONE, NONE, 0]).is_ok());
     for config in [[BOTH, NONE, 0], [NONE, BOTH, 0], [ENTRIES, BOTH, 0]] {
-        assert_matches!(made(config).map(|_| ()), Err(Error::InvalidConfig(_)));
+        assert_matches!(made(config).map(|_| ()), Err(Error::Request(_)));
     }
 }
 
@@ -568,9 +568,9 @@ fn a_plan_of_settings_that_read_mixes_otherwise_is_refused() {
             plan_of([NONE, NONE, 0], scored, PROMPT.len()),
         );
         assert!(toy.accepts(&own).is_ok());
-        assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
+        assert_matches!(toy.accepts(&other), Err(Error::Contract(_)));
         assert!(unmixed.accepts(&other).is_ok());
-        assert_matches!(unmixed.accepts(&own), Err(Error::InvalidConfig(_)));
+        assert_matches!(unmixed.accepts(&own), Err(Error::Contract(_)));
     }
 }
 
@@ -608,7 +608,7 @@ fn a_plan_that_reads_the_mix_of_another_part_is_refused() {
             };
             other.stages_mut()[at].inputs[1] = wrong;
             assert!(toy.accepts(&own).is_ok());
-            assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)), "{at}");
+            assert_matches!(toy.accepts(&other), Err(Error::Contract(_)), "{at}");
         }
         // The merge of the last rows' streams, given the last part's mix of every row.
         if scored == Scored::Last {
@@ -617,7 +617,7 @@ fn a_plan_that_reads_the_mix_of_another_part_is_refused() {
                 .position(|stage| matches!(stage.block, Block::ResidualMerge { .. }))
                 .unwrap();
             other.stages_mut()[merge].inputs[1] = mix_of(4);
-            assert_matches!(toy.accepts(&other), Err(Error::InvalidConfig(_)));
+            assert_matches!(toy.accepts(&other), Err(Error::Contract(_)));
         }
     }
 }
@@ -632,10 +632,7 @@ fn readers_first(plan: &StepPlan<Backend>) -> usize {
 
 #[test]
 fn a_layer_that_guesses_beside_carried_entries_guesses_alike_after_a_prompt_in_pieces() {
-    assert_matches!(
-        made([BOTH, BOTH, 1]).map(|_| ()),
-        Err(Error::Unsupported(_))
-    );
+    assert_matches!(made([BOTH, BOTH, 1]).map(|_| ()), Err(Error::Capability(_)));
     let toy = made([ENTRIES, ENTRIES, 1]).unwrap();
     let backend = Backend::new();
     let plan_for = |shape| Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -1075,7 +1072,7 @@ fn before_draft<B: rheon_core::Backend>(
 /// Fails unless `plan` is a valid plan that `toy` refuses.
 fn refused<B: rheon_core::Backend, A: rheon_core::Architecture<B>>(toy: &A, plan: &StepPlan<B>) {
     plan.validate().unwrap();
-    assert_matches!(toy.accepts(plan), Err(Error::InvalidConfig(_)));
+    assert_matches!(toy.accepts(plan), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -1151,16 +1148,16 @@ fn a_layer_that_guesses_of_other_rows_or_another_join_is_refused() {
     // Its streams' rows, or its join's, of another width than the trunk's.
     assert_matches!(
         refused(|draft| draft.shortcut.hidden *= 2),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Mismatch(_))
     );
     assert_matches!(
         refused(|draft| draft.join.0.hidden *= 2),
-        Err(Error::InvalidConfig(_))
+        Err(Error::Mismatch(_))
     );
     // Its join's matrix of as many values in another shape.
     assert_matches!(
         refused(|draft| draft.join.1.join = matrix(2 * HIDDEN, HIDDEN, 87)),
-        Err(Error::Shape(_))
+        Err(Error::Mismatch(_))
     );
 
     // Its own merge reading its last mix.
@@ -1168,7 +1165,7 @@ fn a_layer_that_guesses_of_other_rows_or_another_join_is_refused() {
     let mut loaded = loaded(config);
     loaded.draft.as_mut().unwrap().shortcut = hyper(BOTH);
     let refused = Decoder::new(Arc::new(Backend::new()), config, loaded).map(|_| ());
-    assert_matches!(refused, Err(Error::Unsupported(_)));
+    assert_matches!(refused, Err(Error::Capability(_)));
 }
 
 /// Feeds alone, as many as its settings say, and a probe over pairs after them that guesses if they ask for it.
@@ -1209,6 +1206,6 @@ fn a_trunk_of_more_parts_than_a_layer_that_guesses_can_follow_plans_without_one(
     };
     let most = usize::from(u16::MAX) + 1;
     assert!(plan((most, false)).is_ok());
-    assert_matches!(plan((most, true)), Err(Error::InvalidConfig(_)));
+    assert_matches!(plan((most, true)), Err(Error::Request(_)));
     assert!(plan((most - 1, true)).is_ok());
 }

@@ -1,6 +1,6 @@
 //! Reading of keys and values.
 
-use std::{fmt, iter, ops::Range};
+use std::{collections::TryReserveError, fmt, iter, ops::Range};
 
 use rheon_core::{Backend, DType, Error, Profile, Result, TensorDesc, backend::DeviceBuffer as _};
 
@@ -8,6 +8,182 @@ use crate::{
     attn::{CacheRows, Sources, check_rows},
     base::{Contribution, Unary},
 };
+
+/// Read operands, weights and pick ranges rejected before attention.
+#[derive(Debug, thiserror::Error)]
+pub enum AttendError {
+    /// Invalid head dimensions.
+    #[error("attention of {params:?}")]
+    Dimensions {
+        /// Supplied settings.
+        params: AttendParams,
+    },
+    /// Projected head widths overflow.
+    #[error("heads of {params:?}")]
+    HeadWidths {
+        /// Supplied settings.
+        params: AttendParams,
+    },
+    /// This read accepts only wide weights.
+    #[error("weights other than wide, of a read other than by picks")]
+    Weighting,
+    /// The requested range lies outside the cache.
+    #[error("row {place} reads {range:?} of {held} rows from {first}")]
+    CacheRange {
+        /// Query position.
+        place: usize,
+        /// Requested range.
+        range: Range<usize>,
+        /// Available rows.
+        held: usize,
+        /// First retained position.
+        first: usize,
+    },
+    /// The sequence spans do not cover the query rows.
+    #[error("{total:?} rows of sequences for {rows} rows")]
+    Sequences {
+        /// Combined row count.
+        total: Option<usize>,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Key and value row counts differ.
+    #[error("{keys} key rows for {values} value rows")]
+    KeyValues {
+        /// Keys.
+        keys: usize,
+        /// Number of values.
+        values: usize,
+    },
+    /// The gradient count differs from the sequence count.
+    #[error("gradients of {actual} sequences for {expected}")]
+    Gradients {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The number of picks overflows.
+    #[error("{rows} rows of {width} picks exceed the address space")]
+    PickCount {
+        /// Number of rows.
+        rows: usize,
+        /// Row width.
+        width: usize,
+    },
+    /// The pick buffer cannot be reserved.
+    #[error("cannot reserve {count} picks")]
+    Allocation {
+        /// Number of entries.
+        count: usize,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// A place collides with the missing-pick sentinel.
+    #[error("pick range ending at {end} exceeds the index space")]
+    PickIndex {
+        /// Exclusive end.
+        end: usize,
+    },
+    /// Weight blocks need a positive width and a floating-point type.
+    #[error("weights in blocks of {slots} slots, rounded to {rounded:?}")]
+    BlockWeights {
+        /// Number of slots.
+        slots: usize,
+        /// Rounding type.
+        rounded: DType,
+    },
+    /// The read has no sources.
+    #[error("a read of no sources")]
+    NoSources,
+    /// The query slice exceeds its buffer.
+    #[error("rows {start} + {rows} of {all} queries")]
+    Queries {
+        /// Starting offset.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Available query rows.
+        all: usize,
+    },
+    /// Sources disagree on the rows of the step.
+    #[error("sources of a read with other rows of the step")]
+    SourceRows,
+    /// A row has no picks.
+    #[error("rows that pick nothing")]
+    ZeroWidth,
+    /// The combined slot count overflows.
+    #[error("{rows} rows of sources of {slots} + {width} slots")]
+    Slots {
+        /// Number of rows.
+        rows: usize,
+        /// Number of slots.
+        slots: usize,
+        /// Row width.
+        width: usize,
+    },
+    /// A pick block is empty.
+    #[error("picks in blocks of no places")]
+    EmptyBlock,
+    /// Each row needs a range.
+    #[error("{actual} ranges of {expected} rows")]
+    Ranges {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// A range exceeds its row or width.
+    #[error("row {place} reads {range:?} of {width} places at most")]
+    ReadRange {
+        /// Query position.
+        place: usize,
+        /// Requested range.
+        range: Range<usize>,
+        /// Row width.
+        width: usize,
+    },
+    /// Latent reads require one source.
+    #[error("a latent read of {count} sources")]
+    LatentSources {
+        /// Number of entries.
+        count: usize,
+    },
+    /// Key and value heads cannot be shared.
+    #[error("latent attention needs one shared key and value head, got {params:?}")]
+    LatentHeads {
+        /// Supplied settings.
+        params: AttendParams,
+    },
+    /// The latent read has a sink or score steps.
+    #[error("a latent read with a sink or steps")]
+    LatentCombining,
+    /// The latent cache starts after the first place.
+    #[error("a latent read of keys from place {first}")]
+    LatentStart {
+        /// First retained position.
+        first: usize,
+    },
+    /// Keys and values use different cache rows.
+    #[error("a latent read of keys other than its values")]
+    LatentValues,
+    /// Read lengths do not fit the listed picks.
+    #[error("read lengths {lengths:?} of {rows} rows of {width} picks")]
+    Lengths {
+        /// Read lengths per row.
+        lengths: Vec<usize>,
+        /// Number of rows.
+        rows: usize,
+        /// Row width.
+        width: usize,
+    },
+    /// Staged weighting requires row lengths.
+    #[error("a staged read without its rows' lengths")]
+    MissingLengths,
+    /// Only staged weighting accepts row lengths.
+    #[error("read lengths of a read other than staged")]
+    UnexpectedLengths,
+}
 
 /// Sizes and settings of a [read](Attend).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,10 +220,10 @@ impl AttendParams {
     pub fn widths(&self) -> Result<HeadWidths> {
         let width = |heads: usize, width: usize| {
             let width = heads.checked_mul(width).filter(|&w| w > 0);
-            width.ok_or_else(|| Error::Shape(format!("attention of {self:?}")))
+            width.ok_or_else(|| Error::mismatch(AttendError::Dimensions { params: *self }))
         };
         if !self.heads.is_multiple_of(self.key_heads) {
-            return Err(Error::Shape(format!("heads of {self:?}")));
+            return Err(Error::mismatch(AttendError::HeadWidths { params: *self }));
         }
         Ok(HeadWidths {
             queries: width(self.heads, self.key)?,
@@ -122,9 +298,9 @@ impl Weighting {
 fn wide_only<B: Backend>(combining: &Combining<'_, B>) -> Result<()> {
     match combining.weighting {
         Weighting::Wide => Ok(()),
-        Weighting::Blocks { .. } | Weighting::Once { .. } | Weighting::Staged => Err(
-            Error::Unsupported("weights other than wide, of a read other than by picks"),
-        ),
+        Weighting::Blocks { .. } | Weighting::Once { .. } | Weighting::Staged => {
+            Err(Error::capability(AttendError::Weighting))
+        }
     }
 }
 
@@ -260,9 +436,12 @@ fn held_range(
     let within = |place: usize| place.checked_sub(first).filter(|&at| at <= held);
     match (within(range.start), within(range.end)) {
         (Some(start), Some(end)) => Ok(start..end),
-        _ => Err(Error::Shape(format!(
-            "row {place} reads {range:?} of {held} rows from {first}"
-        ))),
+        _ => Err(Error::mismatch(AttendError::CacheRange {
+            place,
+            range: range.clone(),
+            held,
+            first,
+        })),
     }
 }
 
@@ -287,16 +466,18 @@ fn check_read<B: Backend>(
         all.checked_add(s.rows)
     });
     if total != Some(rows) {
-        return Err(Error::Shape(format!(
-            "{total:?} rows of sequences for {rows} rows"
-        )));
+        return Err(Error::mismatch(AttendError::Sequences { total, rows }));
     }
     let held = sequences.iter().map(|s| {
         let held = check_rows(p.dtype, &s.keys, w.keys)?;
-        if check_rows(p.dtype, &s.values, w.values)? == held {
+        let values = check_rows(p.dtype, &s.values, w.values)?;
+        if values == held {
             Ok(held)
         } else {
-            Err(Error::Shape("keys and values of other rows".into()))
+            Err(Error::mismatch(AttendError::KeyValues {
+                keys: held,
+                values,
+            }))
         }
     });
     held.collect()
@@ -395,11 +576,10 @@ pub fn check_attend_back<S: Sources, B: Backend>(
     TensorDesc::new(DType::F32, [rows, w.read]).check_bytes(dy.byte_len())?;
     f32s([rows, w.queries], gradients.queries.as_ref())?;
     if gradients.sequences.len() != sequences.len() {
-        return Err(Error::Shape(format!(
-            "gradients of {} sequences for {}",
-            gradients.sequences.len(),
-            sequences.len()
-        )));
+        return Err(Error::mismatch(AttendError::Gradients {
+            actual: gradients.sequences.len(),
+            expected: sequences.len(),
+        }));
     }
     for (g, &held) in gradients.sequences.iter().zip(&held) {
         f32s([held, w.keys], g.keys.as_ref())?;
@@ -528,15 +708,22 @@ impl<'a, B: Backend> PickedSource<'a, B> {
 /// Rows of picks of `rows`, each at most `width` long, `width` words each: each range's places, ascending, then [`UNPICKED`]. Fails if
 /// a place isn't below [`UNPICKED`], or if memory can't hold the words. For a backend that reads ranges as picks.
 pub fn range_picks(rows: &[Range<usize>], width: usize) -> Result<Vec<u32>> {
-    let too_many = || Error::Unsupported("more picks than memory holds");
+    let too_many = || {
+        Error::capability(AttendError::PickCount {
+            rows: rows.len(),
+            width,
+        })
+    };
     let mut words = Vec::new();
     let count = rows.len().checked_mul(width).ok_or_else(too_many)?;
-    words.try_reserve_exact(count).map_err(|_| too_many())?;
+    words
+        .try_reserve_exact(count)
+        .map_err(|source| Error::capability(AttendError::Allocation { count, source }))?;
     for range in rows {
         // Places end where a `u32` does, so the last is below `UNPICKED`; an empty range names none.
         if !range.is_empty() {
             let Ok(end) = u32::try_from(range.end) else {
-                return Err(Error::Unsupported("picks of places from 2^32 - 1 on"));
+                return Err(Error::capability(AttendError::PickIndex { end: range.end }));
             };
             let start = u32::try_from(range.start).map_or(end, |start| start.min(end));
             words.extend(start..end);
@@ -583,14 +770,12 @@ pub fn check_attend_picked<B: Backend>(
     if let Weighting::Blocks { slots, rounded } = combining.weighting {
         let float = matches!(rounded, DType::F32 | DType::F16 | DType::BF16);
         if slots == 0 || !float {
-            return Err(Error::InvalidConfig(format!(
-                "weights in blocks of {slots} slots, rounded to {rounded:?}"
-            )));
+            return Err(Error::request(AttendError::BlockWeights { slots, rounded }));
         }
     }
     let first = sources
         .first()
-        .ok_or_else(|| Error::Shape("a read of no sources".into()))?;
+        .ok_or_else(|| Error::mismatch(AttendError::NoSources))?;
     if combining.weighting.latent() {
         check_latent_read(params, combining, sources)?;
     }
@@ -600,10 +785,11 @@ pub fn check_attend_picked<B: Backend>(
     let rows = queries.rows;
     let all = TensorDesc::count_rows(params.dtype, w.queries, queries.buffer.byte_len())?;
     if queries.start.checked_add(rows).is_none_or(|end| end > all) {
-        return Err(Error::Shape(format!(
-            "rows {} + {rows} of {all} queries",
-            queries.start
-        )));
+        return Err(Error::mismatch(AttendError::Queries {
+            start: queries.start,
+            rows,
+            all,
+        }));
     }
     TensorDesc::new(params.dtype, [all, w.read]).check_bytes(out.byte_len())?;
 
@@ -613,22 +799,18 @@ pub fn check_attend_picked<B: Backend>(
     let mut slots = 0_usize;
     for source in sources {
         if spans(source) != spans(first) {
-            return Err(Error::Shape(
-                "sources of a read with other rows of the step".into(),
-            ));
+            return Err(Error::mismatch(AttendError::SourceRows));
         }
         let held = check_read(params, combining, rows, source.sequences)?;
         let width = source.reads.width();
         if width == 0 {
-            return Err(Error::Shape("rows that pick nothing".into()));
+            return Err(Error::mismatch(AttendError::ZeroWidth));
         }
         // A row's slots, and those of all the call's rows, are sizes.
         slots = slots
             .checked_add(width)
             .filter(|&slots| slots.checked_mul(rows.max(1)).is_some())
-            .ok_or_else(|| {
-                Error::Shape(format!("{rows} rows of sources of {slots} + {width} slots"))
-            })?;
+            .ok_or_else(|| Error::mismatch(AttendError::Slots { rows, slots, width }))?;
         match source.reads {
             PickedReads::Listed {
                 picks: (picks, _),
@@ -637,7 +819,7 @@ pub fn check_attend_picked<B: Backend>(
             } => {
                 TensorDesc::new(DType::U32, [all, width]).check_bytes(picks.byte_len())?;
                 if order == (PickOrder::Blocks { block: 0 }) {
-                    return Err(Error::InvalidConfig("picks in blocks of no places".into()));
+                    return Err(Error::request(AttendError::EmptyBlock));
                 }
                 check_lengths(combining.weighting, lengths, width, rows)?;
             }
@@ -661,17 +843,18 @@ fn check_ranges<B: Backend>(
         (s.start..s.start + s.rows).map(move |place| (place, s.first, held))
     });
     if ranges.len() != places.clone().count() {
-        return Err(Error::Shape(format!(
-            "{} ranges of {} rows",
-            ranges.len(),
-            places.count()
-        )));
+        return Err(Error::mismatch(AttendError::Ranges {
+            actual: ranges.len(),
+            expected: places.count(),
+        }));
     }
     for (range, (place, first, held)) in ranges.iter().zip(places) {
         if range.start > range.end || range.end > place + 1 || range.len() > width {
-            return Err(Error::Shape(format!(
-                "row {place} reads {range:?} of {width} places at most"
-            )));
+            return Err(Error::mismatch(AttendError::ReadRange {
+                place,
+                range: range.clone(),
+                width,
+            }));
         }
         held_range(range, place, first, held)?;
     }
@@ -684,19 +867,21 @@ fn check_latent_read<B: Backend>(
     combining: &Combining<'_, B>,
     sources: &[PickedSource<'_, B>],
 ) -> Result<()> {
-    let refused = |what| Err(Error::Unsupported(what));
+    let refused = |reason| Err(Error::capability(reason));
     if sources.len() != 1 {
-        return refused("a latent read of several sources");
+        return refused(AttendError::LatentSources {
+            count: sources.len(),
+        });
     }
     if params.key_heads != 1 || params.key != params.value {
-        return refused("a latent read of other than one key head as wide as its values");
+        return refused(AttendError::LatentHeads { params: *params });
     }
     if combining.sink.is_some() || !combining.steps.is_empty() {
-        return refused("a latent read with a sink or steps");
+        return refused(AttendError::LatentCombining);
     }
     for s in sources[0].sequences {
         if s.first != 0 {
-            return refused("a latent read of keys from other than the first place");
+            return refused(AttendError::LatentStart { first: s.first });
         }
         let same = |a: &CacheRows<'_, B>, b: &CacheRows<'_, B>| {
             a.buffer.id() == b.buffer.id() && (a.start, a.rows) == (b.start, b.rows)
@@ -704,7 +889,7 @@ fn check_latent_read<B: Backend>(
         let keyed =
             s.keys.len() == s.values.len() && s.keys.iter().zip(&s.values).all(|(k, v)| same(k, v));
         if !keyed {
-            return refused("a latent read of keys other than its values");
+            return refused(AttendError::LatentValues);
         }
     }
     Ok(())
@@ -721,27 +906,27 @@ fn check_lengths(
     match (weighting, lengths) {
         (Weighting::Staged, Some(lengths)) => {
             if lengths.len() != rows || lengths.iter().any(|&length| length > width) {
-                return Err(Error::Shape(format!(
-                    "read lengths {lengths:?} of {rows} rows of {width} picks"
-                )));
+                return Err(Error::mismatch(AttendError::Lengths {
+                    lengths: lengths.to_vec(),
+                    rows,
+                    width,
+                }));
             }
             Ok(())
         }
-        (Weighting::Staged, None) => Err(Error::InvalidConfig(
-            "a staged read without its rows' lengths".into(),
-        )),
-        (_, Some(_)) => Err(Error::InvalidConfig(
-            "read lengths of a read other than staged".into(),
-        )),
+        (Weighting::Staged, None) => Err(Error::request(AttendError::MissingLengths)),
+        (_, Some(_)) => Err(Error::request(AttendError::UnexpectedLengths)),
         (_, None) => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::slice;
+    use std::{assert_matches, error::Error as _, ops::Range, slice};
 
-    use super::{PickOrder, UNPICKED, range_picks};
+    use rheon_core::Error;
+
+    use super::{AttendError, PickOrder, UNPICKED, range_picks};
 
     #[test]
     fn ranges_are_picks_of_their_places() {
@@ -766,8 +951,28 @@ mod tests {
         );
 
         // More words than memory holds, and more than a size.
-        assert!(range_picks(slice::from_ref(&(0..1)), usize::MAX).is_err());
-        assert!(range_picks(&[0..1, 0..1], usize::MAX).is_err());
+        let refused = |ranges: &[Range<usize>]| {
+            let Error::Capability(cause) = range_picks(ranges, usize::MAX).unwrap_err() else {
+                panic!("oversized picks should be a capability refusal");
+            };
+            cause
+        };
+        let allocation = refused(slice::from_ref(&(0..1)));
+        assert_matches!(
+            allocation.source().unwrap().downcast_ref(),
+            Some(AttendError::Allocation {
+                count: usize::MAX,
+                ..
+            })
+        );
+        let overflow = refused(&[0..1, 0..1]);
+        assert_matches!(
+            overflow.source().unwrap().downcast_ref(),
+            Some(AttendError::PickCount {
+                rows: 2,
+                width: usize::MAX
+            })
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ repository.workspace = true
 testing = ["dep:rheon-testing"]
 
 [dependencies]
+thiserror.workspace = true
 half.workspace = true
 rheon-core.workspace = true
 rheon-layers.workspace = true

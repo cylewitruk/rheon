@@ -6,6 +6,25 @@ use rheon_core::{Backend, DType, Error, Result, TensorDesc, backend::DeviceBuffe
 
 use crate::base::Contribution;
 
+/// Invalid rotation dimensions or positions.
+#[derive(Debug, thiserror::Error)]
+pub enum RotationError {
+    /// Rotation channels, width or stride are invalid.
+    #[error("a rotation of {params:?}")]
+    Channels {
+        /// Supplied settings.
+        params: RotateParams,
+    },
+    /// The position spans do not cover the input.
+    #[error("{spans:?} for {rows} rows")]
+    Positions {
+        /// Position spans.
+        spans: Vec<Span>,
+        /// Number of rows.
+        rows: usize,
+    },
+}
+
 /// Frequencies of a rotation, one per pair of a head's turned channels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frequencies {
@@ -158,7 +177,8 @@ pub fn check_rotate<B: Backend>(
     let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
     let turns = params.rotated.is_multiple_of(2) && (1..=params.dim).contains(&params.rotated);
     let width = width.filter(|_| turns && params.stride > 0);
-    let width = width.ok_or_else(|| Error::Shape(format!("a rotation of {params:?}")))?;
+    let width =
+        width.ok_or_else(|| Error::mismatch(RotationError::Channels { params: *params }))?;
     TensorDesc::new(DType::F32, [params.rotated / 2]).check_bytes(frequencies.byte_len())?;
     let rows = TensorDesc::count_rows(params.dtype, width, x.byte_len())?;
     TensorDesc::new(params.dtype, [rows, width]).check_bytes(out.byte_len())?;
@@ -168,7 +188,10 @@ pub fn check_rotate<B: Backend>(
         all.checked_add(span.rows)
     });
     if total != Some(rows) {
-        return Err(Error::Shape(format!("{spans:?} for {rows} rows")));
+        return Err(Error::mismatch(RotationError::Positions {
+            spans: spans.to_vec(),
+            rows,
+        }));
     }
     Ok(())
 }

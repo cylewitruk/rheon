@@ -132,6 +132,10 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   from the host only if one is given. `Infallible`, the default, is no such table.
 - **Lowering.** `lower::check` validates the plan and confirms a lowerer owns every stage; `lower::encode` hands each
   stage to the first owner in a tuple of `Lower`s, the architecture first, then each pass's lowerer.
+  An unowned block returns `Capability` with `LowerError::Unowned`. An owner's error is final, including a
+  shape mismatch or unsupported operation. Backend alternatives belong inside that owner.
+  Decoder loading, composition, plan checks and execution have separate causes. `Error::Layer` adds the
+  model's layer number while preserving the underlying failure and its effect on health.
 - **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
   unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
 

@@ -404,7 +404,7 @@ fn native_rows_that_round_in_stages_are_refused() {
         &mut sequences,
         &mut out,
     );
-    assert_matches!(got, Err(Error::InvalidConfig(_)));
+    assert_matches!(got, Err(Error::Request(_)));
 }
 
 /// GLM-5's index on its own: its scores against those worked out on the host, and its picks against the host's sort of the

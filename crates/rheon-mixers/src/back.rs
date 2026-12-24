@@ -29,6 +29,51 @@ use crate::{
     mixed,
 };
 
+/// Saved rows and gradients required to run attention backward.
+#[derive(Debug, thiserror::Error)]
+pub enum AttentionBackError {
+    /// A gradient refers to an inactive arm.
+    #[error("a term's gradient of an arm of a layer that didn't run")]
+    InactiveTerm,
+    /// A normalization input is missing.
+    #[error("a norm's backward without the heads it normed")]
+    MissingHeads,
+    /// A product was not recomputed.
+    #[error("a product's backward that wasn't made again")]
+    MissingProduct,
+    /// The saved places do not match the sequence count.
+    #[error("places for what {actual} sequences wrote, for {expected}")]
+    Places {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The gradient has the wrong tensor count.
+    #[error("the gradients of {count} tensors of rows")]
+    Tensors {
+        /// Number of entries.
+        count: usize,
+    },
+    /// The gradient differs from the written rows.
+    #[error("a sequence's gradient of what it wrote")]
+    Written,
+    /// Key and value gradients are required.
+    #[error("expected key and value gradients, got {count} tensors")]
+    KeyValues {
+        /// Joined gradient tensors.
+        count: usize,
+    },
+    /// The step exceeds the rows read.
+    #[error("a step of {step} rows of {all} read")]
+    Step {
+        /// Rows in this step.
+        step: usize,
+        /// Available query rows.
+        all: usize,
+    },
+}
+
 /// The places of what each sequence's step wrote ([`StateBack::Written`]), one for each sequence, empty until a contribution comes.
 pub type WrittenGrads<'a, B, S> = &'a mut [Option<<S as StateBack<B>>::Written>];
 
@@ -320,7 +365,7 @@ type ArmOf<AW, CW, W> = (
 );
 
 fn not_run() -> Error {
-    Error::InvalidConfig("a term's gradient of an arm of a layer that didn't run".into())
+    Error::contract(AttentionBackError::InactiveTerm)
 }
 
 /// The backward of [`HeadNorms`].
@@ -408,9 +453,7 @@ impl<B: RmsNormOnceBack> HeadNormsBack<B> for RmsHeads {
         let Some((weight, params)) = rms_heads_norm((attend, eps), weights, which) else {
             return Ok(dy);
         };
-        let heads = heads.ok_or_else(|| {
-            Error::InvalidConfig("a norm's backward without the heads it normed".into())
-        })?;
+        let heads = heads.ok_or_else(|| Error::contract(AttentionBackError::MissingHeads))?;
         let rows = TensorDesc::count_rows(DType::F32, params.width, dy.byte_len())?;
         let mut dx = backend.alloc_unset(&TensorDesc::new(DType::F32, [rows, params.width]))?;
         let written = Contribution::written(&mut dx);
@@ -903,7 +946,7 @@ where
         values: trained_slot(terms.values, &mut grads.values)?,
         output: None,
     };
-    let unmade = || Error::InvalidConfig("a product's backward that wasn't made again".into());
+    let unmade = || Error::contract(AttentionBackError::MissingProduct);
     if let Some(dq) = queries {
         let remade = made.queries.ok_or_else(unmade)?;
         let dq = rotate_back(batch, p.heads, dq)?;
@@ -1247,21 +1290,19 @@ fn check_written<B: Backend>(
         return Ok(());
     };
     if places.len() != held.len() {
-        return Err(Error::InvalidConfig(format!(
-            "places for what {} sequences wrote, for {}",
-            places.len(),
-            held.len()
-        )));
+        return Err(Error::contract(AttentionBackError::Places {
+            actual: places.len(),
+            expected: held.len(),
+        }));
     }
     for (place, held) in places.iter().zip(held) {
         let Some(tensors) = place else {
             continue;
         };
         if tensors.len() != widths.len() {
-            return Err(Error::Shape(format!(
-                "the gradients of {} tensors of rows",
-                tensors.len()
-            )));
+            return Err(Error::mismatch(AttentionBackError::Tensors {
+                count: tensors.len(),
+            }));
         }
         for (tensor, width) in tensors.iter().zip(widths) {
             TensorDesc::new(DType::F32, [held.at.rows, width]).check_bytes(tensor.byte_len())?;
@@ -1339,7 +1380,7 @@ fn writer_total<B: AddGradient + CopyRows>(
                 .as_ref()
                 .or_else(|| readers(n).map(|sum| &sum[tensor]))
                 .or_else(|| own[n].as_ref().map(|own| &own[tensor]))
-                .ok_or_else(|| Error::Shape("a sequence's gradient of what it wrote".into()))?;
+                .ok_or_else(|| Error::mismatch(AttentionBackError::Written))?;
             from.push(CacheRows {
                 buffer,
                 start: 0,
@@ -1350,9 +1391,11 @@ fn writer_total<B: AddGradient + CopyRows>(
         backend.copy_rows(batch, width * 4, &from, &mut out)?;
         joined.push(out);
     }
-    let [keys, values]: [B::Buffer; 2] = joined
-        .try_into()
-        .map_err(|_| Error::Shape("keys and values".into()))?;
+    let [keys, values]: [B::Buffer; 2] = joined.try_into().map_err(|joined: Vec<_>| {
+        Error::mismatch(AttentionBackError::KeyValues {
+            count: joined.len(),
+        })
+    })?;
     Ok(Some([keys, values]))
 }
 
@@ -1383,7 +1426,7 @@ fn step_rows<B: CopyRows>(
         let (all, step) = (held_rows(sequence), sequence.rows);
         let start = all
             .checked_sub(step)
-            .ok_or_else(|| Error::Shape(format!("a step of {step} rows of {all} read")))?;
+            .ok_or_else(|| Error::mismatch(AttentionBackError::Step { step, all }))?;
         let mut own = Vec::with_capacity(2);
         for (grads, width) in grads.iter().zip(widths) {
             let mut out = backend.alloc_unset(&TensorDesc::new(DType::F32, [step, width]))?;

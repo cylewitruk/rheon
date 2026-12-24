@@ -136,7 +136,7 @@ impl Memory {
 #[test]
 fn delta_slots_that_no_buffer_has_are_refused() {
     let memory = Memory::new(DType::F32);
-    assert_matches!(memory.slot_past_all(DType::F32), Err(Error::Shape(_)));
+    assert_matches!(memory.slot_past_all(DType::F32), Err(Error::Mismatch(_)));
 }
 
 #[test]

@@ -11,11 +11,14 @@ use std::{
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, DType, Dense, Drive, Error, Profile, Result, Sequence, TensorDesc,
-    TensorFile, TensorSource, TensorView, WeightArithmetic,
+    Architecture as _, DType, Dense, Drive, Profile, Result, Sequence, TensorDesc, TensorFile,
+    TensorSource, TensorView, WeightArithmetic,
     ir::{Effect, PlanCtx, StateUse, StepPlan, StepShape},
     lower::Arch,
 };
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::LayerLoadError;
+use rheon_decoder::spec::ResolveError;
 use rheon_decoder::{
     Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NGrams, NGramsParams,
     NGramsWeights, NoDraft, Part, Scaled, ScaledParams, ScaledWeights, Table, TableParams,
@@ -27,6 +30,7 @@ use rheon_decoder::{
         PlainSpec, RmsHeadsSpec, ScaledSpec, Spec, TableSpec, UsedState, build, build_shared, load,
     },
 };
+use rheon_layers::embed::EmbeddingError;
 use rheon_layers::{
     attn::{AttendParams, Frequencies, Scaling, Softmax, sources::All},
     base::{Loader, Product},
@@ -34,12 +38,14 @@ use rheon_layers::{
     residual::{NormRounding, Plain, PlainParams, PlainWeights},
     ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate},
 };
+use rheon_mixers::MixerError;
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
     RmsHeadsWeights,
 };
 use rheon_states::{self, KeptPaired, Recurrent, Rows, States};
+use rheon_testing::cause;
 use rheon_testing::host::HostRows;
 
 mod made;
@@ -806,9 +812,11 @@ fn a_rotation_wider_than_keys_or_of_odd_width_is_refused_before_loading() {
         let mut wide = attention();
         wide.rotation.dim = dim;
         let refused = LoadMixer::<_, _, Full>::load(&wide, &mut cx, "self_attn");
+        let error = refused.map(drop).unwrap_err();
         assert_matches!(
-            refused.map(|_| ()),
-            Err(Error::InvalidConfig(why)) if why == format!("heads of width 4 of which {dim} turn")
+            cause::<LayerLoadError>(&error),
+            LayerLoadError::Channels { key: 4, dim: actual }
+                if *actual == dim
         );
     }
 }
@@ -816,32 +824,27 @@ fn a_rotation_wider_than_keys_or_of_odd_width_is_refused_before_loading() {
 #[test]
 fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading() {
     let used = |name, effect| UsedState::named(name, effect);
-    let given = [
-        // A second run that reads what the first wrote.
-        (
-            vec![
-                Some(vec![used("delta", Effect::Writes)]),
-                Some(vec![used("delta", Effect::ReadsKept)]),
-            ],
-            "gated delta attention that doesn't write its own state",
-        ),
-        // A run that writes two states.
-        (
-            vec![Some(vec![UsedState::own(), used("more", Effect::Writes)])],
-            "a layer of one state, given 2",
-        ),
-    ];
-    for (runs, reason) in given {
+    let refused = |runs: Vec<Vec<UsedState>>| {
         let mut spec = bare::<Choices>().rows(T);
         let delta = spec.declare_mixer(Or::First(delta()), "delta", "norm");
-        for states in &runs {
-            spec.run_part(delta, states.clone(), Passed::default())
+        for states in runs {
+            spec.run_part(delta, Some(states), Passed::default())
                 .unwrap();
         }
         let resolved = spec.resolve().unwrap();
-        let refused = load(&resolved, &Backend::new(), &Dense, &Untouched, &InMemory).map(|_| ());
-        assert_matches!(refused, Err(Error::InvalidConfig(why)) if why == reason);
-    }
+        load(&resolved, &Backend::new(), &Dense, &Untouched, &InMemory)
+            .map(drop)
+            .unwrap_err()
+    };
+
+    let read = refused(vec![
+        vec![used("delta", Effect::Writes)],
+        vec![used("delta", Effect::ReadsKept)],
+    ]);
+    assert_matches!(cause::<LayerLoadError>(&read), LayerLoadError::DeltaWrite);
+
+    let two = refused(vec![vec![UsedState::own(), used("more", Effect::Writes)]]);
+    assert_matches!(cause::<MixerError>(&two), MixerError::States { count: 2 });
 }
 
 #[test]
@@ -871,10 +874,11 @@ fn gated_keys_of_sizes_that_overflow_are_refused_before_loading() {
         };
         let mut cx = LoadCx::new(loader, T, HIDDEN);
         let refused = GatedGroupedSpec::default().load(&mut cx, &attend, "attn");
+        let error = refused.map(drop).unwrap_err();
         assert_matches!(
-            refused.map(|_| ()),
-            Err(Error::Shape(why)) if why.starts_with("gated attention"),
-            "{attend:?}"
+            cause::<LayerLoadError>(&error),
+            LayerLoadError::Gate { attend: actual }
+                if *actual == attend
         );
     }
 }
@@ -1019,7 +1023,10 @@ fn a_part_of_tokens_given_states_or_passing_values_is_refused() {
     let part = one(&mut spec);
     spec.run_part(part, Some(Vec::new()), Passed::default())
         .unwrap();
-    assert_matches!(spec.resolve().map(drop), Err(Error::InvalidConfig(m)) if m.contains("is given states"));
+    assert_matches!(
+        cause::<ResolveError>(&spec.resolve().map(drop).unwrap_err()),
+        ResolveError::Kind { at: 0, .. }
+    );
 
     // Passing values, it is refused as the spec is resolved.
     let mut spec = bare::<Tokened>();
@@ -1029,7 +1036,10 @@ fn a_part_of_tokens_given_states_or_passing_values_is_refused() {
         writes: vec!["input".into()],
     };
     spec.run_part(part, None, writes).unwrap();
-    assert_matches!(spec.resolve().map(drop), Err(Error::InvalidConfig(m)) if m.contains("passes values"));
+    assert_matches!(
+        cause::<ResolveError>(&spec.resolve().map(drop).unwrap_err()),
+        ResolveError::Passing { part: 0, .. }
+    );
 
     // Run as asked, it resolves, though it names no entry into the streams.
     let mut spec = bare::<Tokened>();
@@ -1113,7 +1123,10 @@ fn tables_fewer_rows_than_their_hash_reads_are_refused_before_loading() {
         LoadTokens::<_, _, rheon_states::Either<Recurrent, Rows>, NGrams, Infallible>::load(
             &short, &mut cx, "ple", &InMemory,
         );
-    assert_matches!(refused.map(drop), Err(Error::Shape(m)) if m.contains("reads past"));
+    assert_matches!(
+        cause::<EmbeddingError>(&refused.map(drop).unwrap_err()),
+        EmbeddingError::Tables { .. }
+    );
 }
 
 #[test]
@@ -1140,5 +1153,8 @@ fn ranks_compare_ngrams_by_their_settings_not_by_their_tensors_names() {
         }
     });
     let error = spec::agree(&here, &compared(rehashed)).unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("declarations.0.tokens.settings.hash.multipliers.0"));
+    assert_eq!(
+        cause::<Difference>(&error).path,
+        "declarations.0.tokens.settings.hash.multipliers.0"
+    );
 }

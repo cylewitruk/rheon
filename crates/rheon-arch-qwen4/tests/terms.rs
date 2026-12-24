@@ -1,14 +1,7 @@
 //! Terms on a made-up Qwen4's products, its layer that guesses on: at their identity, every byte of the plain model; each alone, in
 //! `f32`, the model with that product's matrix merged with it; and what a model refuses of them.
 
-use std::{
-    assert_matches,
-    collections::BTreeMap,
-    env, fs,
-    panic::{self, AssertUnwindSafe},
-    process,
-    sync::Arc,
-};
+use std::{assert_matches, collections::BTreeMap, env, fs, process, sync::Arc};
 
 use rheon_arch_qwen4::Config;
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
@@ -16,6 +9,7 @@ use rheon_core::{
     DType, Dense, Drive, Error, ProductKey, Sequence, TensorDesc, TensorFile, WeightArithmetic,
     ir::{Scored, StepShape},
 };
+use rheon_decoder::DecoderError;
 use rheon_decoder::{
     DecoderTerms, GatedWeights, NGramsTerms, ScaledWeights, StreamJoinTerms, Work, spec::Described,
 };
@@ -24,6 +18,7 @@ use rheon_layers::{
     ffn::SwigluWeights,
 };
 use rheon_mixers::{AttentionTerms, GatedGroupedTerms, GroupedTerms, IndexedTerms, Or};
+use rheon_testing::cause;
 use rheon_weights_safetensors::{Safetensors, save};
 use serde_json::{Map, Value};
 
@@ -415,14 +410,14 @@ fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
         },
         AddAt::Rounded,
     ));
-    assert_matches!(refused(terms), Err(Error::Shape(_)));
+    assert_matches!(refused(terms), Err(Error::Mismatch(_)));
     // A part too few, and terms of another kind of part.
     let mut terms = identity(&plain);
     terms.parts.pop();
-    assert_matches!(refused(terms), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(terms), Err(Error::Request(_)));
     let mut terms = identity(&plain);
     terms.parts[0] = Work::Feed(ScaledWeights::default());
-    assert_matches!(refused(terms), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(terms), Err(Error::Request(_)));
     // The feed beside another layer's experts.
     let mut terms = identity(&plain);
     let at = (terms.parts.iter()).position(|part| matches!(part, Work::Experts(..)));
@@ -432,7 +427,7 @@ fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
     terms
         .parts
         .insert(at.unwrap(), Work::Experts(layer + 1, feed));
-    assert_matches!(refused(terms), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(terms), Err(Error::Request(_)));
     // A join's for a model without a layer that guesses.
     let mut trunk = config.clone();
     trunk.guessing = false;
@@ -440,7 +435,7 @@ fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
     let mut terms = identity(&alone);
     terms.join = Some(StreamJoinTerms::default());
     let joined = moe(&source, &trunk).with_terms(terms).map(|_| ());
-    assert_matches!(joined, Err(Error::InvalidConfig(_)));
+    assert_matches!(joined, Err(Error::Request(_)));
 }
 
 #[test]
@@ -456,17 +451,17 @@ fn a_model_with_terms_refuses_sequences_of_the_model_without() {
         next: Some((1, tokens[1])),
         ..Asked::default()
     };
-    let ran = panic::catch_unwind(AssertUnwindSafe(|| {
-        guessing(
-            (&adapted, adapted.config()),
-            &mut sequence,
-            &tokens[..1],
-            step,
-            asked,
-        )
-    }));
-    let message = ran.err().and_then(|why| why.downcast::<String>().ok());
-    assert!(message.is_some_and(|m| m.contains("a sequence of another model")));
+    let error = common::encode(
+        (&adapted, adapted.config()),
+        &mut sequence,
+        &tokens[..1],
+        (step.0, step.1),
+        asked,
+    )
+    .map(drop)
+    .unwrap_err();
+    assert_matches!(cause::<DecoderError>(&error), DecoderError::Sequence);
+    assert_eq!(sequence.position(), 0);
 }
 
 /// Each slot keeps where its term is added: added inside its product's rounding, a term gives other bytes than after it, but on the
@@ -705,25 +700,25 @@ fn files_that_dont_fit_are_refused() {
     let mut transposed = file.clone();
     let (desc, _) = transposed.tensors.get_mut("ends.head.a").unwrap();
     desc.shape.reverse();
-    assert_matches!(refused(&transposed), Err(Error::Shape(_)));
+    assert_matches!(refused(&transposed), Err(Error::Mismatch(_)));
     let mut ranked = file.clone();
     ranked.metadata.insert("ends.head.rank".into(), "3".into());
-    assert_matches!(refused(&ranked), Err(Error::Shape(_)));
+    assert_matches!(refused(&ranked), Err(Error::Mismatch(_)));
     let mut kind = file.clone();
     kind.metadata
         .insert("rheon.term".into(), "decomposed".into());
-    assert_matches!(refused(&kind), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(&kind), Err(Error::Request(_)));
     let mut other = file.clone();
     other
         .metadata
         .insert("rheon.base.revision".into(), "dense".into());
-    assert_matches!(refused(&other), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(&other), Err(Error::Request(_)));
     // A key of rheon's own it doesn't write.
     let mut unknown_global = file.clone();
     unknown_global
         .metadata
         .insert("rheon.made".into(), "today".into());
-    assert_matches!(refused(&unknown_global), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(&unknown_global), Err(Error::Request(_)));
     // Factors of the right rank for a wider product: read, then refused by the model.
     let mut wide = file.clone();
     let (desc, bytes) = wide.tensors.get_mut("ends.head.a").unwrap();
@@ -735,7 +730,7 @@ fn files_that_dont_fit_are_refused() {
     let (_, head) = records.iter().next().unwrap();
     let own = [(ProductKey::parse("rheon.head").unwrap(), *head)];
     let written = encode::<Backend, LowRank>(&Backend::new(), &set("0"), own);
-    assert_matches!(written, Err(Error::InvalidConfig(_)));
+    assert_matches!(written, Err(Error::Request(_)));
     // A record no slot of the model takes, and one missing a field.
     let mut unknown = file.clone();
     for (name, field) in [
@@ -751,10 +746,10 @@ fn files_that_dont_fit_are_refused() {
             .metadata
             .insert(format!("parts.999.gate.{field}"), value);
     }
-    assert_matches!(refused(&unknown), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(&unknown), Err(Error::Request(_)));
     let mut missing = file.clone();
     missing.tensors.remove("ends.head.b");
-    assert_matches!(refused(&missing), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused(&missing), Err(Error::Request(_)));
 }
 
 /// Two term sets on one base are two models; a file renamed and read again is the same one.

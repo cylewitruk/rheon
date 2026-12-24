@@ -43,25 +43,96 @@ use crate::base::NormParams;
 pub use rheon_core::CacheRows;
 
 pub use attend::{
-    Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combine, Combining,
-    HeadWidths, KeyedGradients, KeyedRows, PickOrder, PickedReads, PickedSource, ScoreStep, Sink,
-    Softmax, UNPICKED, Weighting, check_attend, check_attend_back, check_attend_picked,
-    range_picks,
+    Attend, AttendBack, AttendError, AttendGradients, AttendParams, AttendPicked, Combine,
+    Combining, HeadWidths, KeyedGradients, KeyedRows, PickOrder, PickedReads, PickedSource,
+    ScoreStep, Sink, Softmax, UNPICKED, Weighting, check_attend, check_attend_back,
+    check_attend_picked, range_picks,
 };
 pub use index::{
-    BlockOrder, DotOrder, ExpandBlocks, HeadSum, IndexScores, PoolKeys, RectifiedParams,
-    RectifiedScores, ScoreParams, ScoredRows, best_blocks, check_expand_blocks, check_index_scores,
-    check_pool_keys, check_rectified_scores,
+    BlockOrder, DotOrder, ExpandBlocks, HeadSum, IndexError, IndexScores, PoolKeys,
+    RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, best_blocks, check_expand_blocks,
+    check_index_scores, check_pool_keys, check_rectified_scores,
 };
 pub use pool::{
-    MaskBlocks, PickBest, PickParams, PoolGated, PoolParams, SumFrom, check_mask_blocks,
+    MaskBlocks, PickBest, PickParams, PoolError, PoolGated, PoolParams, SumFrom, check_mask_blocks,
     check_pick_best, check_pool_gated,
 };
 pub use rotate::{
-    Channels, Frequencies, Pairs, Rotate, RotateBack, RotateParams, Scaling, Span, Unrotate,
-    check_rotate,
+    Channels, Frequencies, Pairs, Rotate, RotateBack, RotateParams, RotationError, Scaling, Span,
+    Unrotate, check_rotate,
 };
 pub use sources::Sources;
+
+/// Cache, head and index requirements of latent attention.
+#[derive(Debug, thiserror::Error)]
+pub enum LatentError {
+    /// The pooled index has inconsistent dimensions.
+    #[error("invalid pooled index {params:?}")]
+    Index {
+        /// Supplied settings.
+        params: PooledIndex,
+    },
+    /// The row range exceeds storage.
+    #[error("rows {start} + {rows} of {held}")]
+    Rows {
+        /// Starting offset.
+        start: usize,
+        /// Number of rows.
+        rows: usize,
+        /// Available rows.
+        held: usize,
+    },
+    /// The unfinished block is absent from the cache.
+    #[error("the unfinished block isn't cached")]
+    MissingPartial,
+    /// The pooled count disagrees with the current position.
+    #[error("{blocks} pooled blocks for {start} positions")]
+    Blocks {
+        /// Blocks.
+        blocks: usize,
+        /// Starting offset.
+        start: usize,
+    },
+    /// Completed blocks have no output space.
+    #[error("nowhere to write {completed} pooled blocks")]
+    NoSpace {
+        /// Completed blocks.
+        completed: usize,
+    },
+    /// A projection size overflows.
+    #[error("latent attention of {params:?}")]
+    Dimensions {
+        /// Supplied settings.
+        params: LatentParams,
+    },
+    /// Each head needs key and value matrices.
+    #[error("{keys} key and {values} value matrices for {heads} heads")]
+    Matrices {
+        /// Attention head count.
+        heads: usize,
+        /// Keys.
+        keys: usize,
+        /// Number of values.
+        values: usize,
+    },
+    /// The index and its weights must be provided together.
+    #[error("an index needs weights, and weights an index")]
+    IndexWeights,
+    /// The index and its cache must be provided together.
+    #[error("an index needs its cache, and a cache its index")]
+    IndexCache,
+    /// Sequence spans do not cover the input.
+    #[error("{total} rows of sequences for {rows} rows")]
+    Sequences {
+        /// Combined row count.
+        total: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Native attention requires one rounding.
+    #[error("native attention that rounds in stages")]
+    NativeRounding,
+}
 
 /// Sizes and settings of a latent-attention layer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -183,7 +254,7 @@ impl PooledIndex {
         if !empty && sized && self.topk.is_multiple_of(self.block) {
             Ok(())
         } else {
-            Err(Error::Shape(format!("an index of {self:?}")))
+            Err(Error::mismatch(LatentError::Index { params: *self }))
         }
     }
 
@@ -379,10 +450,11 @@ pub fn check_rows<B: Backend>(
     for r in rows.iter().filter(|r| r.rows > 0) {
         let held = TensorDesc::count_rows(dtype, width, r.buffer.byte_len())?;
         if r.start.checked_add(r.rows).is_none_or(|end| end > held) {
-            return Err(Error::Shape(format!(
-                "rows {} + {} of {held}",
-                r.start, r.rows
-            )));
+            return Err(Error::mismatch(LatentError::Rows {
+                start: r.start,
+                rows: r.rows,
+                held,
+            }));
         }
         total = total.saturating_add(r.rows);
     }
@@ -438,14 +510,12 @@ fn check_index<B: Backend>(
     let begun = start % index.block;
     for rows in [&state.keys, &state.gates] {
         if check_rows(p.dtype, rows, index.dim)? < begun {
-            return Err(Error::Shape("the unfinished block isn't cached".into()));
+            return Err(Error::mismatch(LatentError::MissingPartial));
         }
     }
     let blocks = check_rows(p.dtype, &state.pooled, index.dim)?;
     if blocks != start / index.block {
-        return Err(Error::Shape(format!(
-            "{blocks} pooled blocks for {start} positions"
-        )));
+        return Err(Error::mismatch(LatentError::Blocks { blocks, start }));
     }
     for buffer in [&*state.next_keys, &*state.next_gates] {
         index.keys(p.dtype, rows).check_bytes(buffer.byte_len())?;
@@ -456,9 +526,7 @@ fn check_index<B: Backend>(
             .keys(p.dtype, completed)
             .check_bytes(buffer.byte_len()),
         None if completed == 0 => Ok(()),
-        None => Err(Error::Shape(format!(
-            "nowhere to write {completed} pooled blocks"
-        ))),
+        None => Err(Error::mismatch(LatentError::NoSpace { completed })),
     }
 }
 
@@ -482,7 +550,7 @@ pub fn check_latent<M, B: Backend>(
         (index[1], index[2]),
     ];
     if products.iter().any(|(a, b)| a.checked_mul(*b).is_none()) {
-        return Err(Error::Shape(format!("latent attention of {params:?}")));
+        return Err(Error::mismatch(LatentError::Dimensions { params: *params }));
     }
     let f32s = |buffer: &B::Buffer, len: usize| {
         TensorDesc::new(DType::F32, [len]).check_bytes(buffer.byte_len())
@@ -490,25 +558,24 @@ pub fn check_latent<M, B: Backend>(
     f32s(&w.q_norm, rank)?;
     f32s(&w.kv_norm, p.latent)?;
     if p.heads == 0 || [w.keys.len(), w.values.len()] != [p.heads; 2] {
-        return Err(Error::Shape(format!(
-            "a key and a value matrix for each of {} heads",
-            p.heads
-        )));
+        return Err(Error::mismatch(LatentError::Matrices {
+            heads: p.heads,
+            keys: w.keys.len(),
+            values: w.values.len(),
+        }));
     }
     match (&p.index, &w.index) {
         (None, None) => {}
         (Some(i), Some(w)) => {
             if i.block == 0 || i.topk == 0 || !i.topk.is_multiple_of(i.block) || i.heads == 0 {
-                return Err(Error::Shape(format!("an index of {i:?}")));
+                return Err(Error::mismatch(LatentError::Index { params: *i }));
             }
             f32s(&w.key_norm, i.dim)?;
             f32s(&w.key_bias, i.dim)?;
             TensorDesc::new(DType::F32, [i.block, i.dim]).check_bytes(w.offsets.byte_len())?;
         }
         _ => {
-            return Err(Error::Shape(
-                "an index needs weights, and weights an index".into(),
-            ));
+            return Err(Error::mismatch(LatentError::IndexWeights));
         }
     }
     let rows = TensorDesc::count_rows(p.dtype, p.hidden, x.byte_len())?;
@@ -527,17 +594,13 @@ pub fn check_latent<M, B: Backend>(
             (None, None) => {}
             (Some(index), Some(state)) => check_index(params, index, state, start, rows)?,
             _ => {
-                return Err(Error::Shape(
-                    "an index needs its cache, and a cache its index".into(),
-                ));
+                return Err(Error::mismatch(LatentError::IndexCache));
             }
         }
         total = total.saturating_add(rows);
     }
     if total != rows {
-        return Err(Error::Shape(format!(
-            "{total} rows of sequences for {rows} rows"
-        )));
+        return Err(Error::mismatch(LatentError::Sequences { total, rows }));
     }
     Ok(rows)
 }
@@ -549,9 +612,7 @@ pub fn check_rounding<B: Backend>(
 ) -> Result<()> {
     let mut chunks = sequences.iter().flat_map(|s| &s.chunks);
     if profile == Profile::Native && chunks.any(|c| c.rounding != Rounding::Once) {
-        return Err(Error::InvalidConfig(
-            "native attention that rounds in stages".into(),
-        ));
+        return Err(Error::request(LatentError::NativeRounding));
     }
     Ok(())
 }

@@ -18,28 +18,29 @@ pub use back::{
     LinearBack, LinearGrad, RmsNormBack, RmsNormOnceBack, Running, Shares,
 };
 pub use choose::{
-    Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
-    kernel_counts, kernel_settings,
+    ChoiceError, Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome,
+    kernel_chooses, kernel_counts, kernel_settings,
 };
 pub use files::{
-    Adapted, Fill, Gather, SavesTerms, SlotVisit, TermFile, TermRecords, Version, Written,
-    adapted_of, decode, encode, name_adapted, within,
+    Adapted, Fill, Gather, SavesTerms, SlotVisit, TermFile, TermFileError, TermRecords, Version,
+    Written, adapted_of, decode, encode, name_adapted, within,
 };
 pub use load::Loader;
 pub use reads::{
-    Checked, CheckedCell, Operand, Operation, Read, Reading, Reads, Usage, checked, read, read_all,
-    reading,
+    Checked, CheckedCell, Operand, Operation, Read, ReadError, Reading, Reads, Usage, checked,
+    read, read_all, reading,
 };
-pub use stacked::{Keep, Member, Stacked, StacksTerms, encode_group};
+pub use stacked::{GroupError, Keep, Member, Stacked, StacksTerms, encode_group};
 pub use stats::{TokenStats, TokenStatsBack};
 pub use term::{
     AddAt, AddTerm, ExactTerm, GroupTerm, LowRank, LowRankProduct, LowRankRecord, LowRankStacked,
-    NoTerm, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
+    NoTerm, Term, TermError, TermSlot, TermUse, borrow_slot, check_slot, product_with, rounded,
+    slot_use,
 };
 pub use term_back::{
     ExactTermBack, LowRankBack, LowRankGradient, LowRankGrads, LowRankOuts, ProductGrads,
-    TermAsked, TermBack, TermGrads, TermRows, TrainedSlot, check_base, product_again_with,
-    product_back_with, record_slot, trained_slot, trains,
+    TermAsked, TermBack, TermBackError, TermGrads, TermRows, TrainedSlot, check_base,
+    product_again_with, product_back_with, record_slot, trained_slot, trains,
 };
 
 use rheon_core::{
@@ -48,6 +49,67 @@ use rheon_core::{
     ir::{Block, Bound, Stage},
     lower::{Lower, LowerCx},
 };
+
+/// Optional product operations and buffer requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum ProductError {
+    /// The backend cannot add to the accumulator.
+    #[error("adding to a product's sums before its rounding")]
+    Accumulation,
+    /// The product cannot return wide outputs.
+    #[error("products with f32 outputs")]
+    WideOutputs,
+    /// The biased product cannot apply this term.
+    #[error("a term on a biased product added inside its rounding, or that reads its base output")]
+    BiasedTerm,
+    /// A token exceeds the vocabulary.
+    #[error("token {token} of {limit}")]
+    Token {
+        /// Token identifier.
+        token: u32,
+        /// Upper bound.
+        limit: usize,
+    },
+    /// Retained or output slots do not fit.
+    #[error(
+        "slot {slot}, {kept} retained and {next} output bytes for {rows} rows of {bytes} bytes"
+    )]
+    Slots {
+        /// Slot index.
+        slot: usize,
+        /// Bytes retained in the slot.
+        kept: usize,
+        /// Bytes needed for the output.
+        next: usize,
+        /// Byte count.
+        bytes: usize,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// Operand and output lengths differ.
+    #[error("{actual} and {expected} bytes")]
+    Bytes {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Packed values or scales have the wrong length.
+    #[error("{count} values packed in {packed:?} bytes, not {values} and {scales}")]
+    Packed {
+        /// Number of entries.
+        count: usize,
+        /// Expected value and scale bytes.
+        packed: (usize, usize),
+        /// Number of values.
+        values: usize,
+        /// Scale storage in bytes.
+        scales: usize,
+    },
+    /// The block width is zero.
+    #[error("blocks of no values")]
+    ZeroBlock,
+}
 
 /// Products with matrices in format `Q`. Each call says which weights it uses; one the backend can't compute fails.
 pub trait Linear<Q: QuantFormat>: Backend {
@@ -111,9 +173,7 @@ pub trait Linear<Q: QuantFormat>: Backend {
         out: &mut Self::Buffer,
     ) -> Result<()> {
         let _ = (batch, dtype, arithmetic, matrix, operands, out);
-        Err(Error::Unsupported(
-            "adding to a product's sums before its rounding",
-        ))
+        Err(Error::capability(ProductError::Accumulation))
     }
 
     /// Encodes `out = x · matrixᵀ` for rows `x` of type `dtype`, `out` `f32`, its sums accumulated in `f32` and not rounded. By default
@@ -128,7 +188,7 @@ pub trait Linear<Q: QuantFormat>: Backend {
         out: &mut Self::Buffer,
     ) -> Result<()> {
         let _ = (batch, dtype, arithmetic, matrix, x, out);
-        Err(Error::Unsupported("products with f32 outputs"))
+        Err(Error::capability(ProductError::WideOutputs))
     }
 }
 
@@ -251,9 +311,9 @@ impl<M, B: Backend> Product<M, B> {
         usage.check::<B, Q>(backend, &self.matrix)?;
         batch.atomically(|batch| match &self.bias {
             None => T::product::<Q>(backend, batch, usage, &self.matrix, record, x, out),
-            Some(_) if T::READS_BASE || usage.at != AddAt::Rounded => Err(Error::Unsupported(
-                "a term on a biased product added inside its rounding, or that reads its base output",
-            )),
+            Some(_) if T::READS_BASE || usage.at != AddAt::Rounded => {
+                Err(Error::capability(ProductError::BiasedTerm))
+            }
             Some(_) => {
                 self.encode::<Q>(backend, batch, usage.dtype, usage.arithmetic, x, out)?;
                 T::add(backend, batch, usage, record, x, out)
@@ -331,7 +391,7 @@ pub fn check_tokens(tokens: &[u8], limit: usize) -> Result<()> {
         if usize::try_from(token).is_ok_and(|token| token < limit) {
             continue;
         }
-        return Err(Error::Shape(format!("token {token} of {limit}")));
+        return Err(Error::mismatch(ProductError::Token { token, limit }));
     }
     Ok(())
 }
@@ -479,13 +539,13 @@ impl<B: Backend> KeptTensor<'_, B> {
         let wrote = self.slots().checked_mul(bytes);
         let kept = bytes == 0 || held.is_some_and(|held| self.slot < held);
         if !kept || wrote != Some(self.next.byte_len()) {
-            return Err(Error::Shape(format!(
-                "slot {} of {} and {} slots of {bytes} bytes for {} rows",
-                self.slot,
-                self.kept.byte_len(),
-                self.next.byte_len(),
-                self.rows
-            )));
+            return Err(Error::mismatch(ProductError::Slots {
+                slot: self.slot,
+                kept: self.kept.byte_len(),
+                next: self.next.byte_len(),
+                bytes,
+                rows: self.rows,
+            }));
         }
         Ok(())
     }
@@ -587,11 +647,10 @@ pub fn check_round_blocks<B: Backend>(
 ) -> Result<usize> {
     let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
     if out.byte_len() != x.byte_len() {
-        return Err(Error::Shape(format!(
-            "{} and {} bytes",
-            x.byte_len(),
-            out.byte_len()
-        )));
+        return Err(Error::mismatch(ProductError::Bytes {
+            actual: x.byte_len(),
+            expected: out.byte_len(),
+        }));
     }
     encoding.packed(count)?;
     Ok(count)
@@ -609,11 +668,12 @@ pub fn check_pack_blocks<B: Backend>(
     let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
     let packed = encoding.packed(count)?;
     if packed != (values.byte_len(), scales.byte_len()) {
-        return Err(Error::Shape(format!(
-            "{count} values packed in {packed:?} bytes, not {} and {}",
-            values.byte_len(),
-            scales.byte_len()
-        )));
+        return Err(Error::mismatch(ProductError::Packed {
+            count,
+            packed,
+            values: values.byte_len(),
+            scales: scales.byte_len(),
+        }));
     }
     Ok(count)
 }
@@ -641,7 +701,7 @@ pub fn check_row_block_max<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     if block == 0 {
-        return Err(Error::Shape("blocks of no values".into()));
+        return Err(Error::mismatch(ProductError::ZeroBlock));
     }
     let rows = TensorDesc::count_rows(DType::F32, width, x.byte_len())?;
     TensorDesc::new(DType::F32, [rows, width.div_ceil(block)]).check_bytes(out.byte_len())?;

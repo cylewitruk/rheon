@@ -10,7 +10,86 @@ use super::{
     FeedParams, FeedTerms, FeedWeights, MixerParams, MixerTerms, MixerWeights, Part, PartTerms,
     StateOf,
 };
-use crate::{Feed, FeedSlots, Model, TokenPart, Work};
+use crate::{Feed, FeedSlots, Model, TokenPart, Work, part_number};
+
+/// Shared declaration, term and slot agreement.
+#[derive(Debug, thiserror::Error)]
+pub enum SharedError {
+    /// A part-only decoder has no declaration terms.
+    #[error("a declaration's terms on a decoder of parts' own")]
+    Own,
+    /// The slot walk changed after resolution.
+    #[error("a part's walk of {at} slots, resolved for {expected}")]
+    Walk {
+        /// Part index.
+        at: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The declaration count differs from the part count.
+    #[error("declarations of {actual} parts for a model of {expected}")]
+    Parts {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Parts of one declaration have different kinds.
+    #[error("declaration {declaration} run by parts {first} and {other} of other kinds")]
+    Kinds {
+        /// Declaration index.
+        declaration: u32,
+        /// First part using this declaration.
+        first: u16,
+        /// Other part index.
+        other: u16,
+    },
+    /// A term targets a product this part does not run.
+    #[error("a term of declaration {declaration} at {name}, a product its part {part} doesn't run")]
+    Unused {
+        /// Declaration index.
+        declaration: u32,
+        /// Name in the input.
+        name: String,
+        /// Part index.
+        part: u16,
+    },
+    /// The shared and part slot walks differ.
+    #[error(
+        "part {part} walks the slots of declaration {declaration} as {shared:?}, and its own as {own:?}"
+    )]
+    Slots {
+        /// Declaration index.
+        declaration: u32,
+        /// Part index.
+        part: u16,
+        /// Shared term slots.
+        shared: Vec<String>,
+        /// Part term slots.
+        own: Vec<String>,
+    },
+    /// A product has both a shared term and its own.
+    #[error(
+        "part {part}'s product {name} with a term of its own and one of declaration {declaration}"
+    )]
+    Duplicate {
+        /// Part index.
+        part: u16,
+        /// Name in the input.
+        name: String,
+        /// Declaration index.
+        declaration: u32,
+    },
+    /// The terms have the wrong kind.
+    #[error("terms of another kind of part")]
+    TermKind,
+    /// The terms have the wrong kind for the part.
+    #[error("terms of another kind of part for part {at}")]
+    PartKind {
+        /// Part index.
+        at: u16,
+    },
+}
 
 /// How a decoder reads each part's terms: a type of its own, chosen when its terms are installed.
 pub trait TermsOf<M: Model, B: Backend>: 'static {
@@ -54,7 +133,7 @@ pub struct Overlay<'t, X> {
 
 /// A part of an own decoder has no declaration's terms.
 fn none_shared() -> Error {
-    Error::InvalidConfig("a declaration's terms on a decoder of parts' own".into())
+    Error::request(SharedError::Own)
 }
 
 impl<M: Model, B: Backend> TermsOf<M, B> for Own {
@@ -243,10 +322,10 @@ fn walked(at: usize, taken: &[bool]) -> Result<()> {
     if at == taken.len() {
         Ok(())
     } else {
-        Err(Error::InvalidConfig(format!(
-            "a part's walk of {at} slots, resolved for {}",
-            taken.len()
-        )))
+        Err(Error::contract(SharedError::Walk {
+            at,
+            expected: taken.len(),
+        }))
     }
 }
 
@@ -275,15 +354,14 @@ impl Runs {
             return Ok(Self::default());
         }
         if declared.len() != parts.len() {
-            return Err(Error::InvalidConfig(format!(
-                "declarations of {} parts for a model of {}",
-                declared.len(),
-                parts.len()
-            )));
+            return Err(Error::request(SharedError::Parts {
+                actual: declared.len(),
+                expected: parts.len(),
+            }));
         }
         let mut runs: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
         for (at, &declaration) in declared.iter().enumerate() {
-            let at = u16::try_from(at).map_err(|_| Error::InvalidConfig(format!("part {at}")))?;
+            let at = part_number(at)?;
             runs.entry(declaration).or_default().push(at);
         }
         let mut effects = vec![Box::default(); parts.len()];
@@ -294,10 +372,11 @@ impl Runs {
             if let Some(&other) = (at.iter()).find(|&&n| {
                 mem::discriminant(&parts[usize::from(n)].work) != mem::discriminant(first)
             }) {
-                return Err(Error::InvalidConfig(format!(
-                    "declaration {declaration} run by parts {} and {other} of other kinds",
-                    at[0]
-                )));
+                return Err(Error::request(SharedError::Kinds {
+                    declaration,
+                    first: at[0],
+                    other,
+                }));
             }
             // Only those run more than once, of a mixer or a feed, take terms of their own.
             if at.len() < 2 || !matches!(first, Work::Mixer(_) | Work::Feed(_)) {
@@ -439,9 +518,11 @@ where
             let walked = walk::<M, B, T::Record>(parts, terms, n, runs)?;
             for (name, _) in first.iter().filter(|(_, full)| *full) {
                 if !walked.iter().any(|(other, full)| other == name && *full) {
-                    return Err(Error::InvalidConfig(format!(
-                        "a term of declaration {declaration} at {name}, a product its part {n} doesn't run"
-                    )));
+                    return Err(Error::request(SharedError::Unused {
+                        declaration,
+                        name: name.clone(),
+                        part: n,
+                    }));
                 }
             }
             check::<M, B, T>(backend, &parts[usize::from(n)], terms, runs.effects(n))?;
@@ -450,17 +531,20 @@ where
             // and a product takes one term, its part's or its declaration's.
             let mine = walk::<M, B, T::Record>(parts, &own[usize::from(n)], n, runs)?;
             if !(walked.iter().map(|(name, _)| name)).eq(mine.iter().map(|(name, _)| name)) {
-                return Err(Error::InvalidConfig(format!(
-                    "part {n} walks the slots of declaration {declaration} as {:?}, and its own as {:?}",
-                    names(&walked),
-                    names(&mine)
-                )));
+                return Err(Error::request(SharedError::Slots {
+                    declaration,
+                    part: n,
+                    shared: names(&walked),
+                    own: names(&mine),
+                }));
             }
             for ((name, shared), (_, local)) in walked.iter().zip(&mine) {
                 if *shared && *local {
-                    return Err(Error::InvalidConfig(format!(
-                        "part {n}'s product {name} with a term of its own and one of declaration {declaration}"
-                    )));
+                    return Err(Error::request(SharedError::Duplicate {
+                        part: n,
+                        name: name.clone(),
+                        declaration,
+                    }));
                 }
             }
 
@@ -473,8 +557,8 @@ where
 }
 
 /// The names of `slots`, in order.
-fn names(slots: &[(String, bool)]) -> Vec<&str> {
-    slots.iter().map(|(name, _)| name.as_str()).collect()
+fn names(slots: &[(String, bool)]) -> Vec<String> {
+    slots.iter().map(|(name, _)| name.clone()).collect()
 }
 
 /// Fails unless each of `terms` fits the product that part `part` runs.
@@ -499,7 +583,7 @@ where
         (Work::Feed((params, weights)), Work::Feed(terms)) => {
             M::Feed::check_terms::<T>(backend, params, weights, terms)
         }
-        _ => Err(Error::InvalidConfig("terms of another kind of part".into())),
+        _ => Err(Error::request(SharedError::TermKind)),
     }
 }
 
@@ -532,9 +616,7 @@ where
             M::Feed::slots((params, weights), &mut terms, &mut note)?;
         }
         _ => {
-            return Err(Error::InvalidConfig(format!(
-                "terms of another kind of part for part {at}"
-            )));
+            return Err(Error::request(SharedError::PartKind { at }));
         }
     }
     Ok(slots)

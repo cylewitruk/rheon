@@ -369,7 +369,7 @@ fn a_term_inside_a_products_rounding_is_refused_on_metal() {
         values(2 * shape[1], 22, 1.0),
     );
     let got = product(&metal, (t, shape, &w), Some((&factors, AddAt::Inside)), &x);
-    assert_matches!(got, Err(Error::Unsupported(_)));
+    assert_matches!(got, Err(Error::Capability(_)));
     // In a layer, after its products have been encoded: the batch is left as it was.
     let (params, w, x) = layer(t, [64, 40], true, 2);
     let factors = [

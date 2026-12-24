@@ -381,7 +381,7 @@ fn block_rejects_experts_leased_for_another_route() {
     };
     let leased = Picks::all(&one(&[3, 5]));
     block(&one(&[3, 5]), &leased, 2, 2).unwrap();
-    assert_matches!(block(&one(&[5, 3]), &leased, 2, 2), Err(Error::Shape(_)));
+    assert_matches!(block(&one(&[5, 3]), &leased, 2, 2), Err(Error::Mismatch(_)));
 }
 
 #[test]
@@ -891,6 +891,6 @@ fn steps_refuse_experts_that_round_once_or_weigh_their_picks() {
         (SwigluRounding::Once, PickWeight::Activation),
     ] {
         let case = format!("{rounding:?}, {weight:?}");
-        assert_matches!(run(rounding, weight), Err(Error::Unsupported(_)), "{case}");
+        assert_matches!(run(rounding, weight), Err(Error::Capability(_)), "{case}");
     }
 }

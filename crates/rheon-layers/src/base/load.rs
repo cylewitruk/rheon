@@ -1,6 +1,10 @@
 //! Reading a checkpoint's tensors onto a backend.
 
-use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, TryReserveError},
+    ops::Range,
+};
 
 use rheon_core::{
     Backend, DType, Error, HostMatrix as _, Layout as _, Numbers, QuantFormat, Result, TensorDesc,
@@ -8,6 +12,139 @@ use rheon_core::{
 };
 
 use crate::base::{Linear, Product};
+
+/// Loading a product, joining shards or gathering their rows.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// Shard layout or width differs.
+    #[error(
+        "shard {shard} in {shards:?} of {held} × {width}, expected {cols} columns (same layout {same}, row-wise {row_wise})"
+    )]
+    Layout {
+        /// Matrices requested in concatenation order.
+        shards: Vec<String>,
+        /// Shard name.
+        shard: String,
+        /// Rows in this shard.
+        held: usize,
+        /// Row width.
+        width: usize,
+        /// Number of columns.
+        cols: usize,
+        /// Whether the layouts agree.
+        same: bool,
+        /// Whether rows can be read independently.
+        row_wise: bool,
+    },
+    /// The total row count overflows.
+    #[error("rows of {shards:?}")]
+    TotalRows {
+        /// Matrix shards.
+        shards: Vec<String>,
+    },
+    /// No shards were supplied.
+    #[error("a matrix of no shards")]
+    Empty,
+    /// The layout does not support row gathering.
+    #[error("rows of a matrix stored other than row by row")]
+    Gather,
+    /// Matrix dimensions differ.
+    #[error("{name} is {got:?}, not {want:?}")]
+    Matrix {
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        got: [usize; 2],
+        /// Required value.
+        want: [usize; 2],
+    },
+    /// Flattened tensor dimensions differ.
+    #[error("{name} is {got:?}, not {want:?}")]
+    Tensor {
+        /// Name in the input.
+        name: String,
+        /// Observed value.
+        got: Vec<usize>,
+        /// Required value.
+        want: Vec<usize>,
+    },
+    /// A shard lacks a required part.
+    #[error("{shard:?} lacks part {part}")]
+    MissingPart {
+        /// Shard name.
+        shard: Vec<String>,
+        /// Tensor part.
+        part: usize,
+    },
+    /// Shards disagree on the raw representation.
+    #[error("format of {name} differs between {desc:?} and {first_desc:?}")]
+    Format {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// First shard descriptor.
+        first_desc: TensorDesc,
+    },
+    /// Shards disagree on the stored dimensions.
+    #[error("{name}: {desc:?} beside {first_desc:?}")]
+    Dimensions {
+        /// Name in the input.
+        name: String,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+        /// First shard descriptor.
+        first_desc: TensorDesc,
+    },
+    /// The row count overflows.
+    #[error("rows of {name}")]
+    Rows {
+        /// Name in the input.
+        name: String,
+    },
+    /// The storage size overflows.
+    #[error("bytes of {name}")]
+    Bytes {
+        /// Name in the input.
+        name: String,
+    },
+    /// Storage for the joined or gathered tensor cannot be reserved.
+    #[error("cannot reserve {len} bytes for {name}")]
+    Allocation {
+        /// Requested length.
+        len: usize,
+        /// Name in the input.
+        name: String,
+        /// Original failure.
+        source: TryReserveError,
+    },
+    /// A row range is invalid or their total overflows.
+    #[error("rows {ranges:?} of {rows}")]
+    Ranges {
+        /// Requested row ranges.
+        ranges: Vec<Range<usize>>,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The source has a different row count.
+    #[error("{name} has {desc:?}, expected {rows} rows")]
+    RowCount {
+        /// Name in the input.
+        name: String,
+        /// Number of rows.
+        rows: usize,
+        /// Tensor descriptor.
+        desc: TensorDesc,
+    },
+    /// Selected rows exceed addressable storage.
+    #[error("{picked} rows of {name}")]
+    Selected {
+        /// Selected row count.
+        picked: usize,
+        /// Name in the input.
+        name: String,
+    },
+}
 
 /// Reads a checkpoint's tensors onto a backend.
 #[derive(Debug)]
@@ -66,20 +203,28 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             let own = stored.layout();
             let same = layout.get_or_insert_with(|| own.clone()) == &own;
             if !same || width != cols || (shards.len() > 1 && !own.row_wise()) {
-                return Err(Error::Shape(format!(
-                    "{shard}, {held} × {width}, among {shards:?}"
-                )));
+                return Err(Error::mismatch(LoadError::Layout {
+                    shards: shards.to_vec(),
+                    shard: shard.clone(),
+                    held,
+                    width,
+                    cols,
+                    same,
+                    row_wise: own.row_wise(),
+                }));
             }
-            total = total
-                .checked_add(held)
-                .ok_or_else(|| Error::Shape(format!("rows of {shards:?}")))?;
+            total = total.checked_add(held).ok_or_else(|| {
+                Error::mismatch(LoadError::TotalRows {
+                    shards: shards.to_vec(),
+                })
+            })?;
             parts.push(Q::part_names(&own, shard));
         }
         check_matrix("shards", [total, cols], [rows, cols])?;
         let joined = Joined::new(self.source, &parts)?;
         let first = shards
             .first()
-            .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
+            .ok_or_else(|| Error::mismatch(LoadError::Empty))?;
         let stored = self.format.matrix(&joined, first, Some(cols))?;
         check_matrix(first, stored.shape(), [rows, cols])?;
         self.backend.matrix(&stored)
@@ -100,9 +245,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         }
         let layout = stored.layout();
         if !layout.row_wise() {
-            return Err(Error::Unsupported(
-                "rows of a matrix stored other than row by row",
-            ));
+            return Err(Error::capability(LoadError::Gather));
         }
         let parts = Q::part_names(&layout, name);
         let gathered = Gathered::new(self.source, &parts, rows, ranges)?;
@@ -183,7 +326,11 @@ pub fn check_matrix(name: &str, got: [usize; 2], want: [usize; 2]) -> Result<()>
     if got == want {
         Ok(())
     } else {
-        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+        Err(Error::mismatch(LoadError::Matrix {
+            name: name.into(),
+            got,
+            want,
+        }))
     }
 }
 
@@ -194,7 +341,11 @@ fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
     if squeeze(got) == squeeze(want) {
         Ok(())
     } else {
-        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+        Err(Error::mismatch(LoadError::Tensor {
+            name: name.into(),
+            got: got.to_vec(),
+            want: want.to_vec(),
+        }))
     }
 }
 
@@ -265,14 +416,18 @@ impl<'a, T: TensorSource> Joined<'a, T> {
     fn new(source: &'a T, shards: &[Vec<String>]) -> Result<Self> {
         let first = shards
             .first()
-            .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
+            .ok_or_else(|| Error::mismatch(LoadError::Empty))?;
         let mut tensors = HashMap::with_capacity(first.len());
         for (part, name) in first.iter().enumerate() {
             let found = (shards.iter())
                 .map(|shard| {
                     let name = shard.get(part);
-                    let name =
-                        name.ok_or_else(|| Error::Shape(format!("{shard:?} lacks part {part}")))?;
+                    let name = name.ok_or_else(|| {
+                        Error::mismatch(LoadError::MissingPart {
+                            shard: shard.clone(),
+                            part,
+                        })
+                    })?;
                     Held::find(source, name)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -280,11 +435,11 @@ impl<'a, T: TensorSource> Joined<'a, T> {
             if let Some((other, _)) = found.iter().find(|(_, other)| {
                 other.as_ref().map(|(dtype, _)| dtype) != raw.as_ref().map(|(dtype, _)| dtype)
             }) {
-                return Err(Error::Shape(format!(
-                    "{name}: {:?} beside {:?}",
-                    other.desc(),
-                    found[0].0.desc()
-                )));
+                return Err(Error::mismatch(LoadError::Format {
+                    name: name.clone(),
+                    desc: other.desc().clone(),
+                    first_desc: found[0].0.desc().clone(),
+                }));
             }
             // A raw part's rows are those of its own shape, as an empty one's bytes don't give its rows' width.
             let shapes: Vec<(DType, Vec<usize>)> = (found.iter())
@@ -303,19 +458,27 @@ impl<'a, T: TensorSource> Joined<'a, T> {
                 let fits = *dtype == first_dtype && shape.get(1..) == first_shape.get(1..);
                 let some = shape.first().copied().filter(|_| fits);
                 let some = some.ok_or_else(|| {
-                    Error::Shape(format!("{name}: {desc:?} beside {first_desc:?}"))
+                    Error::mismatch(LoadError::Dimensions {
+                        name: name.clone(),
+                        desc: desc.clone(),
+                        first_desc: first_desc.clone(),
+                    })
                 })?;
                 rows = rows
                     .checked_add(some)
-                    .ok_or_else(|| Error::Shape(format!("rows of {name}")))?;
+                    .ok_or_else(|| Error::mismatch(LoadError::Rows { name: name.clone() }))?;
                 len = len
                     .checked_add(view.bytes().len())
-                    .ok_or_else(|| Error::Shape(format!("bytes of {name}")))?;
+                    .ok_or_else(|| Error::mismatch(LoadError::Bytes { name: name.clone() }))?;
             }
             let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(len)
-                .map_err(|e| Error::Shape(format!("{len} bytes of {name}: {e}")))?;
+            bytes.try_reserve_exact(len).map_err(|e| {
+                Error::backend(LoadError::Allocation {
+                    len,
+                    name: name.clone(),
+                    source: e,
+                })
+            })?;
             for view in &views {
                 bytes.extend_from_slice(view.bytes());
             }
@@ -361,19 +524,39 @@ impl<'a, T: TensorSource> Gathered<'a, T> {
                 .then(|| all.checked_add(range.len()))
                 .flatten()
         });
-        let picked = picked.ok_or_else(|| Error::Shape(format!("rows {ranges:?} of {rows}")))?;
+        let picked = picked.ok_or_else(|| {
+            Error::mismatch(LoadError::Ranges {
+                ranges: ranges.to_vec(),
+                rows,
+            })
+        })?;
         let tensors = names.iter().map(|name| {
             let (view, raw) = Held::find(source, name)?;
             let desc = view.desc();
             let row = (desc.shape.first() == Some(&rows) && rows > 0)
                 .then(|| view.bytes().len() / rows)
-                .ok_or_else(|| Error::Shape(format!("{name} isn't {rows} rows")))?;
+                .ok_or_else(|| {
+                    Error::mismatch(LoadError::RowCount {
+                        name: name.clone(),
+                        rows,
+                        desc: desc.clone(),
+                    })
+                })?;
             let len = picked.checked_mul(row);
-            let len = len.ok_or_else(|| Error::Shape(format!("{picked} rows of {name}")))?;
+            let len = len.ok_or_else(|| {
+                Error::mismatch(LoadError::Selected {
+                    picked,
+                    name: name.clone(),
+                })
+            })?;
             let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(len)
-                .map_err(|e| Error::Shape(format!("{picked} rows of {name}: {e}")))?;
+            bytes.try_reserve_exact(len).map_err(|e| {
+                Error::backend(LoadError::Allocation {
+                    len,
+                    name: name.clone(),
+                    source: e,
+                })
+            })?;
             for range in ranges {
                 bytes.extend_from_slice(&view.bytes()[range.start * row..range.end * row]);
             }

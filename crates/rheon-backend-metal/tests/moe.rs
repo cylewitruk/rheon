@@ -1783,7 +1783,7 @@ fn routes_that_cannot_be_are_refused() {
     let bad = RouterParams { top: 41, ..params };
     let mut large = backend.alloc(&bad.route(rows)).unwrap();
     let got = backend.route(&mut batch, &bad, &weights, &x, &mut large);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     for (matrix, bias) in [(40 * 63, 40), (40 * 64, 39)] {
         let bad = RouterWeights {
             matrix: buffer(matrix),
@@ -1803,7 +1803,7 @@ fn routes_that_cannot_be_are_refused() {
         .flat_map(u32::to_le_bytes)
         .collect();
     let route = backend.upload(&view(DType::U32, 1, &words)).unwrap();
-    assert_matches!(backend.read_route(&params, &route), Err(Error::Backend(_)));
+    assert_matches!(backend.read_route(&params, &route), Err(Error::Contract(_)));
 }
 
 /// Weights are divided by a sum that isn't zero, even where all scores are.
@@ -1864,7 +1864,7 @@ fn blocks_that_do_not_fit_record_nothing() {
     };
     let wider = params(DType::BF16, 128, 128, None);
     let got = call(&mut batch, &wider, leased(&route), &mut out, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     let got = call(
         &mut batch,
         &stack.params,
@@ -1876,7 +1876,7 @@ fn blocks_that_do_not_fit_record_nothing() {
     let far = one_each(&[1, 3, 0]);
     let mut long = backend.alloc(&stack.params.rows(3)).unwrap();
     let got = call(&mut batch, &stack.params, leased(&far), &mut long, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     // A record that is shorter than its layout.
     let mut slot = Slot::new(&backend, 0, &desc(DType::U8, 1, 64)).unwrap();
     Slot::assign(&mut slot, key(1), &backend)
@@ -1888,7 +1888,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         weights: Vec::new(),
     }];
     let got = call(&mut batch, &stack.params, experts, &mut out, Stored);
-    assert_matches!(got, Err(Error::Shape(_)));
+    assert_matches!(got, Err(Error::Mismatch(_)));
     assert!(!Slot::is_busy(&slot));
     assert!(!x.in_use() && !out.in_use() && !short.in_use());
     // All four slots are free again.

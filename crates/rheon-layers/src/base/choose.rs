@@ -8,6 +8,29 @@ use rheon_core::{
 };
 use rheon_sample::{Chooser, Mode, Penalties};
 
+/// Choice encoding and execution requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum ChoiceError {
+    /// The device returned an unknown status.
+    #[error("a choice of status {status}")]
+    Status {
+        /// Status word.
+        status: u32,
+    },
+    /// A setting cannot be encoded as a choice word.
+    #[error("{value} does not fit a choice word")]
+    Field {
+        /// Supplied value.
+        value: usize,
+    },
+    /// The backend cannot choose tokens on device.
+    #[error("choosing on the device")]
+    Device,
+    /// No chooser was provided.
+    #[error("a choice without its chooser")]
+    MissingChooser,
+}
+
 /// A pick to choose: the reply's chooser, the token's position in the conversation, and the reply's distinct ids with how many
 /// times each occurs, for penalties.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +74,7 @@ impl Outcome {
             1 => Ok(Self::NotNumbers),
             2 => Ok(Self::NothingLeft),
             3 => Ok(Self::OnHost),
-            _ => Err(Error::Shape(format!("a choice of status {status}"))),
+            _ => Err(Error::contract(ChoiceError::Status { status })),
         }
     }
 }
@@ -81,9 +104,8 @@ pub fn kernel_chooses(chooser: &Chooser, most: u32) -> bool {
 /// `rows`, `counted`, `sampled`, `top_k`, `frequency`, `presence`, `temperature`, `top_p`, `min_p`, `choice`, then the seed's and
 /// the position's low and high halves).
 pub fn kernel_settings(width: usize, rows: usize, choosing: &Choosing<'_>) -> Result<[u32; 15]> {
-    let word = |n: usize| {
-        u32::try_from(n).map_err(|_| Error::Shape(format!("{n} is too large for a choice")))
-    };
+    let word =
+        |n: usize| u32::try_from(n).map_err(|_| Error::mismatch(ChoiceError::Field { value: n }));
     let halves = |x: u64| [(x & 0xFFFF_FFFF) as u32, (x >> 32) as u32];
     let chooser = choosing.chooser;
     let (sampled, top_k, temperature, top_p, min_p, seed) = match chooser.mode {
@@ -187,7 +209,7 @@ impl<B: Backend> ChoosingOn<B> for OnHost {
         _: Choosing<'_>,
         _: &mut B::Buffer,
     ) -> Result<()> {
-        Err(Error::Unsupported("choosing on the device"))
+        Err(Error::capability(ChoiceError::Device))
     }
 }
 
@@ -261,7 +283,7 @@ impl<B: Backend, C: ChoosingOn<B>, S: SequenceState> Lower<B, S> for Choices<'_,
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()> {
         let choosing = self
             .choosing
-            .ok_or_else(|| Error::InvalidConfig("a choice without its chooser".into()))?;
+            .ok_or_else(|| Error::contract(ChoiceError::MissingChooser))?;
         let scores = cx.values.buffer(stage.inputs[0])?;
         let mut out = self
             .backend

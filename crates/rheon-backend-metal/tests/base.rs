@@ -419,7 +419,7 @@ fn unknown_tokens_fail_their_batch_and_nothing_after_them_runs() {
             .unwrap();
         batch.copy(&seven, &mut after).unwrap();
         let done = queue.commit(batch);
-        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Mismatch(_)));
         assert_eq!((before.to_bytes(), after.to_bytes()), (vec![7], vec![0]));
         assert!(out.to_bytes().iter().all(|&b| b == 0));
         assert!(!ids.in_use());

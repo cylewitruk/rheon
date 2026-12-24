@@ -41,25 +41,37 @@ mod load;
 mod resolve;
 mod tokens;
 
-pub use build::{Built, Described, Running, build, build_shared, build_with};
+pub use build::{AssemblyError, Built, Described, Running, build, build_shared, build_with};
 pub use compare::{
-    Compared, ComparedChoices, ComparedKind, Map, Value, agree, exact, frequencies, named,
-    ngram_hash, pooled_index, tree,
+    Compared, ComparedChoices, ComparedKind, Difference, Map, Value, agree, exact, frequencies,
+    named, ngram_hash, pooled_index, tree,
 };
 pub use experts::{
-    DenseKind, DescribesExpert, ExpertsChoice, ExpertsOn, ExpertsSpec, HostRouter, OfScoresSpec,
-    PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec, RoutedExperts, RoutedKind, RouterSpec,
-    RoutesSpec, TokenTable, WeighChoice,
+    CatalogMismatch, DenseKind, DescribesExpert, ExpertSpecError, ExpertsChoice, ExpertsOn,
+    ExpertsSpec, HostRouter, OfScoresSpec, PickChoice, PickSizes, RouteChoice, RouteOn, RouteSpec,
+    RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
-    DraftKind, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys, LoadMixer,
-    LoadReading, LoadRotation, LoadShortcut, LoadedDeclaration, LoadedDraftSpec, LoadedSpec,
-    RowType, SpecState, StateParamsOf, load,
+    DraftKind, LayerLoadError, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys,
+    LoadMixer, LoadReading, LoadRotation, LoadShortcut, LoadedDeclaration, LoadedDraftSpec,
+    LoadedSpec, RowType, SpecState, StateParamsOf, load,
 };
-pub use resolve::{Resolved, ResolvedDraft};
+pub use resolve::{ResolveError, Resolved, ResolvedDraft};
 pub use tokens::{
-    InMemory, LoadTokens, NGramsNames, NGramsSpec, OpenTables, TokenPartOf, TokensChoice,
+    InMemory, LoadTokens, NGramsNames, NGramsSpec, OpenTables, TokenLoadError, TokenPartOf,
+    TokensChoice,
 };
+
+/// Ownership of declarations by a spec.
+#[derive(Debug, thiserror::Error)]
+pub enum SpecError {
+    /// A declaration belongs to another spec.
+    #[error("declaration {declaration} is of another spec")]
+    Foreign {
+        /// Declaration index.
+        declaration: u32,
+    },
+}
 
 /// What a piece is, apart from any backend or format: plain data that a spec holds. The model's width and the type of its rows
 /// aren't a piece's; they are the spec's.
@@ -1718,10 +1730,9 @@ impl<C: Choices> Spec<C> {
         if part.spec == self.id {
             Ok(())
         } else {
-            Err(Error::InvalidConfig(format!(
-                "declaration {} is of another spec",
-                part.at
-            )))
+            Err(Error::request(SpecError::Foreign {
+                declaration: part.at,
+            }))
         }
     }
 

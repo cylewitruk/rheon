@@ -16,20 +16,21 @@ mod route;
 mod routed;
 
 pub use crate::base::{Binary, Elementwise, Unary};
-pub use cuts::{RouteBoundary, RoutedBlock, RoutedParts, boundaries};
+pub use cuts::{CutError, RouteBoundary, RoutedBlock, RoutedParts, boundaries};
 pub use parts::{
-    ByParts, ExactExpertSteps, ExactFormula, ExpertSteps, Formula, Steps, Values, check_take,
+    ByParts, ExactExpertSteps, ExactFormula, ExpertSteps, Formula, PartError, Steps, Values,
+    check_take,
 };
 pub use route::{
     Best, DeviceRoutes, ExactPackedRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores,
     OfScoresParams, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw,
-    RoundedSoftmax, RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus,
-    Table, Weigh, check_finish, check_logits, check_packed, check_route_sizes, packed_router,
-    parted_rows, router_values,
+    RoundedSoftmax, RouteError, RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks,
+    SqrtSoftplus, Table, Weigh, check_finish, check_logits, check_packed, check_route_sizes,
+    packed_router, parted_rows, router_values,
 };
 pub use routed::{
     Early, ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted,
-    OnHost, RunsRouted, Started, check_early, check_list, check_rest, check_routed,
+    OnHost, RoutedError, RunsRouted, Started, check_early, check_list, check_rest, check_routed,
 };
 
 use std::{collections::BTreeSet, ptr};
@@ -45,6 +46,88 @@ use crate::{
     base::{Operation, Reading, Reads, Usage, reading},
     ffn::SwigluParams,
 };
+
+/// Route encoding and expert records.
+#[derive(Debug, thiserror::Error)]
+pub enum MoeError {
+    /// A row has the wrong number of ids or weights.
+    #[error("{ids} ids and {weights} weights, expected {expected} of each")]
+    Picks {
+        /// Number of expert ids.
+        ids: usize,
+        /// Weight count.
+        weights: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// Encoded route storage overflows.
+    #[error("{rows} rows of {top} picks overflow the route")]
+    Rows {
+        /// Number of rows.
+        rows: usize,
+        /// Picks per row.
+        top: usize,
+    },
+    /// A decoded expert id is invalid.
+    #[error("route names expert {id} of {experts}")]
+    Expert {
+        /// Identifier.
+        id: u32,
+        /// Expert count.
+        experts: usize,
+    },
+    /// Router dimensions are invalid.
+    #[error("a router of {params:?}")]
+    Router {
+        /// Supplied settings.
+        params: RouterParams,
+    },
+    /// A pick refers to another expert.
+    #[error("expert {expert} for {pick:?}, which names another")]
+    Assignment {
+        /// Expert index.
+        expert: u16,
+        /// Expert pick.
+        pick: PickId,
+    },
+    /// The record does not fit the projections.
+    #[error("a record that isn't a SwiGLU of {params:?}")]
+    Swiglu {
+        /// Supplied settings.
+        params: SwigluParams,
+    },
+    /// A lease is too short for a record.
+    #[error("a {bytes}-byte record in {held} bytes")]
+    Record {
+        /// Byte count.
+        bytes: usize,
+        /// Available bytes.
+        held: usize,
+    },
+    /// A pick names a row outside the batch.
+    #[error("{pick:?} of {rows} rows")]
+    Pick {
+        /// Expert pick.
+        pick: PickId,
+        /// Number of rows.
+        rows: usize,
+    },
+    /// The sum cannot include a shared expert.
+    #[error("a shared expert in a sum that doesn't take one")]
+    Shared,
+    /// The landed values differ in length or precision.
+    #[error("{len} bytes of values of {value} landed for {rows:?} of {dtype:?}")]
+    Landing {
+        /// Requested length.
+        len: usize,
+        /// Supplied value.
+        value: usize,
+        /// Number of rows.
+        rows: Option<usize>,
+        /// Element type.
+        dtype: DType,
+    },
+}
 
 /// How a router turns scores into picks and weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,14 +185,19 @@ impl RouterParams {
     pub fn encode(&self, rows: &[RouteRow]) -> Result<Vec<u8>> {
         let picks = |row: &&RouteRow| row.ids.len() != self.top || row.weights.len() != self.top;
         if let Some(row) = rows.iter().find(picks) {
-            return Err(Error::Shape(format!(
-                "a route row of {} picks, not {}",
-                row.ids.len(),
-                self.top
-            )));
+            return Err(Error::mismatch(MoeError::Picks {
+                ids: row.ids.len(),
+                weights: row.weights.len(),
+                expected: self.top,
+            }));
         }
         let bytes = self.route(rows.len()).checked_byte_len();
-        let bytes = bytes.ok_or_else(|| Error::Shape(format!("{} rows", rows.len())))?;
+        let bytes = bytes.ok_or_else(|| {
+            Error::mismatch(MoeError::Rows {
+                rows: rows.len(),
+                top: self.top,
+            })
+        })?;
         let mut out = Vec::with_capacity(bytes);
         for row in rows {
             out.extend(row.ids.iter().flat_map(|&id| u32::from(id).to_le_bytes()));
@@ -136,7 +224,12 @@ impl RouterParams {
                     u16::try_from(id)
                         .ok()
                         .filter(|id| usize::from(*id) < self.experts)
-                        .ok_or_else(|| Error::Backend(format!("a route to expert {id}")))
+                        .ok_or_else(|| {
+                            Error::contract(MoeError::Expert {
+                                id,
+                                experts: self.experts,
+                            })
+                        })
                 });
                 Ok(RouteRow {
                     ids: ids.collect::<Result<_>>()?,
@@ -189,8 +282,8 @@ pub fn check_router<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
-    if params.top == 0 || params.top > params.experts || params.experts > 1 << 16 {
-        return Err(Error::Shape(format!("a router of {params:?}")));
+    if !route::valid_route_sizes(params.experts, params.top) {
+        return Err(Error::mismatch(MoeError::Router { params: *params }));
     }
     let matrix = TensorDesc::new(DType::F32, [params.experts, params.hidden]);
     matrix.check_bytes(weights.matrix.byte_len())?;
@@ -294,9 +387,10 @@ pub fn check_block<B: Backend>(
             .iter()
             .find(|p| route.rows[p.row].ids[p.position] != expert)
         {
-            return Err(Error::Shape(format!(
-                "expert {expert} for {pick:?}, which names another"
-            )));
+            return Err(Error::mismatch(MoeError::Assignment {
+                expert,
+                pick: *pick,
+            }));
         }
     }
     Ok(())
@@ -337,7 +431,7 @@ pub fn swiglu_record<'a, L: Layout>(
     let shapes = swiglu_shapes(params);
     matrices
         .filter(|m| params.intermediate > 0 && m.each_ref().map(|m| [m.rows, m.cols]) == shapes)
-        .ok_or_else(|| Error::Shape(format!("a record that isn't a SwiGLU of {params:?}")))
+        .ok_or_else(|| Error::mismatch(MoeError::Swiglu { params: *params }))
 }
 
 /// Fails unless `backend` reads every matrix of `record` in experts' products on activations of `dtype`, matrix `i` with the weights
@@ -412,13 +506,13 @@ pub fn check_experts<B: Backend, L: Layout>(
         let record = records.of(expert.lease.key())?;
         let held = expert.lease.buffer().byte_len();
         if held < record.size() {
-            return Err(Error::Shape(format!(
-                "a {}-byte record in {held} bytes",
-                record.size()
-            )));
+            return Err(Error::mismatch(MoeError::Record {
+                bytes: record.size(),
+                held,
+            }));
         }
         if let Some(pick) = expert.picks.iter().find(|p| p.row >= rows) {
-            return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
+            return Err(Error::mismatch(MoeError::Pick { pick: *pick, rows }));
         }
         check_weights(expert.picks.len(), expert.weights.len())?;
         picks += expert.picks.len();
@@ -494,9 +588,7 @@ impl<'a, B: Backend> Sum<'a, B> {
             (Self::Added { shared: None }, Some(shared)) => Ok(Self::Added {
                 shared: Some(shared),
             }),
-            _ => Err(Error::Unsupported(
-                "a shared expert in a sum that doesn't take one",
-            )),
+            _ => Err(Error::capability(MoeError::Shared)),
         }
     }
 
@@ -573,12 +665,12 @@ pub fn check_landed<B: Pins, H: Clone + Send + 'static>(
     if rows == Some(landed.len()) && landed.value() == activations.dtype.size_bytes() {
         Ok(())
     } else {
-        Err(Error::Shape(format!(
-            "{} bytes of values of {} landed for {rows:?} of {:?}",
-            landed.len(),
-            landed.value(),
-            activations.dtype
-        )))
+        Err(Error::mismatch(MoeError::Landing {
+            len: landed.len(),
+            value: landed.value(),
+            rows,
+            dtype: activations.dtype,
+        }))
     }
 }
 

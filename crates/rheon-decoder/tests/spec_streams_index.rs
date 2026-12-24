@@ -8,6 +8,7 @@ use rheon_core::{
     DType, Dense, Error, TensorDesc, TensorFile,
     ir::{Effect, StateUse},
 };
+use rheon_decoder::spec::LayerLoadError;
 use rheon_decoder::{
     Gated,
     spec::{
@@ -15,6 +16,7 @@ use rheon_decoder::{
         LoadCx, LoadMixer, LoadReading, LoadShortcut, Name, NormWeight, Spec, TableSpec,
     },
 };
+use rheon_layers::residual::ResidualError;
 use rheon_layers::{
     attn::{AttendParams, Frequencies, PooledIndex, Scaling, Softmax, sources::All},
     base::{Linear, Product, load::Loader},
@@ -22,6 +24,7 @@ use rheon_layers::{
     residual::GatedStreams,
 };
 use rheon_mixers::{Attention, Grouped, Indexed, IndexedParams, NoNorms, Rotary};
+use rheon_testing::cause;
 use rheon_testing::values;
 
 const HIDDEN: usize = 8;
@@ -168,7 +171,10 @@ fn an_index_writes_its_state_and_attention_over_all_rows_may_read_anothers() {
     assert_eq!(keys, Grouped::state(&attend, None).unwrap());
     assert_eq!(pooled, Indexed::state(DType::F32, &settings).unwrap());
     for effect in [Effect::ReadsStep, Effect::ReadsKept] {
-        assert_matches!(states(effect), Err(Error::InvalidConfig(m)) if m.contains("doesn't write"));
+        assert_matches!(
+            cause::<LayerLoadError>(&states(effect).unwrap_err()),
+            LayerLoadError::IndexWrite
+        );
     }
 
     // Attention over all rows that makes no keys reads another layer's, keeping nothing of its own.
@@ -178,7 +184,7 @@ fn an_index_writes_its_state_and_attention_over_all_rows_may_read_anothers() {
         assert!(states.is_empty(), "{effect:?}");
     }
     let writes = LoadMixer::<_, _, AllRows>::states(&reads, &cx, &[used(Effect::Writes)]);
-    assert_matches!(writes, Err(Error::InvalidConfig(_)));
+    assert_matches!(writes, Err(Error::Request(_)));
 }
 
 #[test]
@@ -255,7 +261,7 @@ fn an_index_reads_its_queries_and_key_of_one_matrix_and_turns_by_the_attentions_
         ..index()
     };
     let refused = LoadReading::<_, _, Indexed>::load(&wide, &mut cx, &attend, "a");
-    assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused.map(|_| ()), Err(Error::Request(_)));
 }
 
 #[test]
@@ -330,7 +336,11 @@ fn streams_or_a_rank_of_none_are_refused_before_anything_is_read() {
         let entry = LoadShortcut::<_, _, GatedStreams>::entry(&spec, &mut cx, "entry");
         let last = LoadShortcut::<_, _, GatedStreams>::last(&spec, &mut cx, "last");
         for loaded in [entry, last] {
-            assert_matches!(loaded.map(|_| ()), Err(Error::Shape(m)) if m.contains("streams of"), "{streams}, {rank}");
+            assert_matches!(
+                cause::<ResidualError>(&loaded.map(drop).unwrap_err()),
+                ResidualError::Gated { .. },
+                "{streams} streams, rank {rank}"
+            );
         }
     }
 }

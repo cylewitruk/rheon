@@ -7,6 +7,7 @@ use rheon_core::{
     Backend as Device, CacheRows, Completion as _, DType, ParamUse, Queue as _, Result, TensorDesc,
     ir::Block,
 };
+use rheon_decoder::PlanError;
 use rheon_layers::base::{
     CopyRows as _, ExactTerm, LowRankGradient, LowRankGrads, Stacked, Term, TermAsked, TermBack,
     TermGrads, TermRows, TermUse,
@@ -542,7 +543,10 @@ fn settings_that_wire_a_declaration_otherwise_than_the_model_are_refused() {
     let rewired = copied().config().clone();
     let trainer = trainer((model, rewired), &[SHARED]);
     assert_matches!(
-        trainer.gradients(&update()),
-        Err(Error::InvalidConfig(why)) if why.contains("part 6 runs declaration 0")
+        cause::<PlanError>(&trainer.gradients(&update()).map(drop).unwrap_err()),
+        PlanError::MissingStage {
+            part: 6,
+            declaration: 0
+        }
     );
 }

@@ -367,8 +367,8 @@ fn a_term_is_given_a_base_output_only_if_it_reads_it() {
             Ok(LowRank::back(b, batch, usage, &record, rows, asked))
         })
     };
-    assert_matches!(back(Some(&ones), false), Err(Error::InvalidConfig(_)));
-    assert_matches!(back(None, true), Err(Error::InvalidConfig(_)));
+    assert_matches!(back(Some(&ones), false), Err(Error::Contract(_)));
+    assert_matches!(back(None, true), Err(Error::Contract(_)));
     assert_matches!(back(None, false), Ok(()));
 }
 
@@ -404,7 +404,7 @@ fn a_refused_backward_leaves_its_batch_as_it_was() {
             rows,
             ProductGrads::input(written),
         );
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
         Ok(())
     });
     assert_eq!(read(F32, &before), [1.5, 2.5]);
@@ -435,7 +435,7 @@ fn a_matrix_gradient_of_other_sizes_is_refused_with_nothing_encoded() {
         };
         let back = product_back_with::<Backend, Dense, LowRank>;
         let refused = back(b, batch, (F32, STORED), &w, slot, rows, asked);
-        assert_matches!(refused, Err(Error::Shape(_)));
+        assert_matches!(refused, Err(Error::Mismatch(_)));
         LinearGrad::<Running>::finish(b, batch, fold)
     });
     assert_eq!(read(F32, &sum), [0.0]);

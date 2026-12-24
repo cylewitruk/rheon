@@ -877,7 +877,7 @@ fn a_gradient_for_a_product_without_a_term_is_refused_with_nothing_encoded() {
         &mut grads,
         Ask::Written,
     );
-    assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    assert_matches!(refused, Err(Error::Contract(_)));
     // Nothing was encoded into the queries' gradient: it finishes as zeros.
     let (name, zeros) = finished(&mut grads).remove(0);
     assert_eq!(name, "queries");
@@ -975,7 +975,7 @@ macro_rules! runs_as_arm {
 
         let mut other = Some(Or::$other(<$terms>::default()));
         let refused = arm_back::<$mixer>(layer, states, (&x, &dy), &mut other);
-        assert_matches!(refused, Err(Error::InvalidConfig(_)), $case);
+        assert_matches!(refused, Err(Error::Contract(_)), $case);
     }};
 }
 
@@ -1362,7 +1362,7 @@ fn an_attention_whose_keeping_is_refused_writes_nothing_and_keeps_what_was_kept(
         .unwrap();
     let refused =
         forward_as::<Plain, Stacked<LowRank>>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
-    assert_matches!(refused.map(|(out, _)| out), Err(Error::InvalidConfig(_)));
+    assert_matches!(refused.map(|(out, _)| out), Err(Error::Contract(_)));
     assert_eq!(keep.borrow().get("keys.queries").unwrap().to_f32s(), [7.0]);
     assert!(keep.borrow().get("keys.keys").is_none());
 }

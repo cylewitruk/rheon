@@ -206,15 +206,31 @@ pub fn agree(here: &Value, there: &Value) -> Result<()> {
     let Some((path, values)) = first_difference(Some(here), Some(there), String::new()) else {
         return Ok(());
     };
-    let [here, there] = values.map(|value| value.map_or("nothing".into(), Value::to_string));
-    if path == "rows" {
-        return Err(Error::InvalidConfig(format!(
-            "the ranks' rows differ: {here} here, {there} there"
-        )));
+    let [here, there] = values.map(Option::<&Value>::cloned);
+    Err(Error::request(Difference { path, here, there }))
+}
+
+/// First difference between the descriptions of two ranks. A missing value differs from JSON null.
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {} here, {} there", self.description(), .here.as_ref().map_or_else(|| "nothing".into(), Value::to_string), .there.as_ref().map_or_else(|| "nothing".into(), Value::to_string))]
+pub struct Difference {
+    /// Path in the compared description.
+    pub path: String,
+    /// Local setting, if present.
+    pub here: Option<Value>,
+    /// Peer setting, if present.
+    pub there: Option<Value>,
+}
+
+impl Difference {
+    /// Name the differing field in the peer diagnostic.
+    fn description(&self) -> String {
+        if self.path == "rows" {
+            "the ranks' rows differ".into()
+        } else {
+            format!("the ranks' specs differ at `{}`", self.path)
+        }
     }
-    Err(Error::InvalidConfig(format!(
-        "the ranks' specs differ at `{path}`: {here} here, {there} there"
-    )))
 }
 
 /// Where `here` and `there` first differ, under `path`, and what each is there, if it has anything: an object's keys in order, then
@@ -665,15 +681,16 @@ impl Compared for OfScores {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
-
     use rheon_layers::{
         attn::{Frequencies, PooledIndex, Scaling},
         ffn::SwigluArithmetic,
         residual::{HyperArithmetic, Merge, MixesFrom, NormRounding, PreFrom, WriteBack},
     };
 
+    use rheon_testing::cause;
+
     use super::*;
+
     use crate::spec::{GateUp, GatedStreamsSpec, HyperSpec, IndexedSpec, NormWeight, RmsHeadsSpec};
 
     /// A piece of one's own whose settings hold a `piece`.
@@ -732,7 +749,7 @@ mod tests {
 
         // A setting named as a piece is a setting.
         let error = agree(&tree::<Claims>(&()), &tree::<Claimed>(&())).unwrap_err();
-        assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `piece`"));
+        assert_eq!(cause::<Difference>(&error).path, "piece");
     }
 
     #[test]
@@ -759,7 +776,7 @@ mod tests {
             let here = tree::<Gated>(&gated(Some(ours)));
             let there = sent(&tree::<Gated>(&gated(Some(theirs))));
             let error = agree(&here, &there).unwrap_err();
-            assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `settings.clamp`"));
+            assert_eq!(cause::<Difference>(&error).path, "settings.clamp");
         }
     }
 
@@ -780,8 +797,11 @@ mod tests {
         for (at, here) in choices.into_iter().enumerate() {
             for there in choices.into_iter().skip(at + 1) {
                 let error = agree(&gated(here), &sent(&gated(there))).unwrap_err();
-                let path = format!("at `settings.gate_up`: \"{here:?}\" here, \"{there:?}\" there");
-                assert_matches!(error, Error::InvalidConfig(m) if m.contains(&path));
+
+                let diff = cause::<Difference>(&error);
+                assert_eq!(diff.path, "settings.gate_up");
+                assert_eq!(diff.here, Some(json!(format!("{here:?}"))));
+                assert_eq!(diff.there, Some(json!(format!("{there:?}"))));
             }
         }
     }
@@ -794,25 +814,42 @@ mod tests {
         let mut there = here.clone();
         there["declarations"][0]["feed"]["intermediate"] = 16.into();
         let error = agree(&here, &there).unwrap_err();
-        assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `declarations.0.feed.intermediate`: 8 here, 16 there"));
+        let diff = cause::<Difference>(&error);
+        assert_eq!(diff.path, "declarations.0.feed.intermediate");
+        assert_eq!(diff.here, Some(json!(8)));
+        assert_eq!(diff.there, Some(json!(16)));
 
         // A list longer there, a setting only one has, and one that is nothing on one and missing on the other.
         let mut there = here.clone();
         there["stops"] = json!([1, null]);
         let error = agree(&here, &there).unwrap_err();
-        assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `stops.1`: nothing here, null there"));
+        let diff = cause::<Difference>(&error);
+        assert_eq!(diff.path, "stops.1");
+        assert_eq!(diff.here, None);
+        assert_eq!(diff.there, Some(Value::Null));
         let mut there = here.clone();
         there["hidden"] = 8.into();
-        assert_matches!(agree(&here, &there), Err(Error::InvalidConfig(m)) if m.contains("at `hidden`: nothing here, 8 there"));
+        let error = agree(&here, &there).unwrap_err();
+        let diff = cause::<Difference>(&error);
+        assert_eq!(diff.path, "hidden");
+        assert_eq!(diff.here, None);
+        assert_eq!(diff.there, Some(json!(8)));
         let mut there = here.clone();
         there.as_object_mut().unwrap().remove("beside");
-        assert_matches!(agree(&here, &there), Err(Error::InvalidConfig(m)) if m.contains("at `beside`: null here, nothing there"));
+        let error = agree(&here, &there).unwrap_err();
+        let diff = cause::<Difference>(&error);
+        assert_eq!(diff.path, "beside");
+        assert_eq!(diff.here, Some(Value::Null));
+        assert_eq!(diff.there, None);
 
         // The rows' type, by name.
         let mut there = here.clone();
         there["rows"] = "BF16".into();
         let error = agree(&here, &there).unwrap_err();
-        assert_matches!(error, Error::InvalidConfig(m) if m == "the ranks' rows differ: \"F32\" here, \"BF16\" there");
+        let diff = cause::<Difference>(&error);
+        assert_eq!(diff.path, "rows");
+        assert_eq!(diff.here, Some(json!("F32")));
+        assert_eq!(diff.there, Some(json!("BF16")));
     }
 
     #[test]
@@ -859,7 +896,10 @@ mod tests {
         for [applied, less_one] in [both.map(heads), both.map(indexed), both.map(streams)] {
             agree(&applied, &sent(&applied)).unwrap();
             let error = agree(&applied, &sent(&less_one)).unwrap_err();
-            assert_matches!(error, Error::InvalidConfig(m) if m.contains("at `settings.norm`: \"AsApplied\" here, \"LessOne\" there"));
+            let diff = cause::<Difference>(&error);
+            assert_eq!(diff.path, "settings.norm");
+            assert_eq!(diff.here, Some(json!("AsApplied")));
+            assert_eq!(diff.there, Some(json!("LessOne")));
         }
     }
 
@@ -889,8 +929,11 @@ mod tests {
         ];
         for (choice, other) in others {
             let error = agree(&plain, &sent(&hyper(other))).unwrap_err();
-            let path = format!("at `settings.arithmetic.{choice}`");
-            assert_matches!(error, Error::InvalidConfig(m) if m.contains(&path), "{choice}");
+
+            assert_eq!(
+                cause::<Difference>(&error).path,
+                format!("settings.arithmetic.{choice}")
+            );
         }
     }
 }

@@ -275,7 +275,7 @@ fn lists_of_what_is_not_there_are_refused() {
         .collect();
     assert_matches!(
         list(backend, DType::F32, twice).err(),
-        Some(Error::InvalidConfig(_))
+        Some(Error::Contract(_))
     );
     // Too many, and of another type.
     let few = MoeRouted::<Swiglu, Dense>::list(
@@ -286,7 +286,7 @@ fn lists_of_what_is_not_there_are_refused() {
         store.stay(3).unwrap(),
         None,
     );
-    assert_matches!(few.err(), Some(Error::InvalidConfig(_)));
+    assert_matches!(few.err(), Some(Error::Contract(_)));
     assert!(list(backend, DType::U8, Vec::new()).is_err());
     // Still loading, then failed.
     let desc = TensorDesc::new(DType::U8, [layout(DType::F32).size()]);
@@ -295,7 +295,7 @@ fn lists_of_what_is_not_there_are_refused() {
     let leases = || vec![Slot::lease(&slot).unwrap()];
     assert_matches!(
         list(backend, DType::F32, leases()).err(),
-        Some(Error::InvalidConfig(_))
+        Some(Error::Contract(_))
     );
     load.finish(Err(Error::Abandoned));
     assert_matches!(
@@ -475,17 +475,17 @@ fn rests_that_do_not_fit_are_refused() {
     let mut twice = ask(|id| id == 1);
     let again = twice[0].picks[0];
     twice[0].picks.push(again);
-    assert_matches!(run(twice), Err(Error::Shape(_)));
+    assert_matches!(run(twice), Err(Error::Mismatch(_)));
     let mut outside = ask(|id| id == 1);
     outside[0].picks[0].position = TOP;
-    assert_matches!(run(outside), Err(Error::Shape(_)));
+    assert_matches!(run(outside), Err(Error::Mismatch(_)));
     let mut other = ask(|id| id == 1 || id == 2);
     other.swap(0, 1);
     let [a, b] = &mut other[..] else {
         panic!("two")
     };
     std::mem::swap(&mut a.picks, &mut b.picks);
-    assert_matches!(run(other), Err(Error::Shape(_)));
+    assert_matches!(run(other), Err(Error::Mismatch(_)));
 }
 
 /// A table is used again for the same experts in the same places, and only then.

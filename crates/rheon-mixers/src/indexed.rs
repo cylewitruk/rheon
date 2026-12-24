@@ -22,6 +22,37 @@ use crate::{
     picks::{IndexedRows, pick_places},
 };
 
+/// Index layout and pooled state requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexedError {
+    /// The index cannot select any rows.
+    #[error("an index of {index:?} whose rows read nothing")]
+    NoPicks {
+        /// Requested index.
+        index: PooledIndex,
+    },
+    /// The index block is empty.
+    #[error("an index of {index:?}")]
+    ZeroBlock {
+        /// Requested index.
+        index: PooledIndex,
+    },
+    /// The index must write its own state.
+    #[error("an index that doesn't write its state")]
+    Effect,
+    /// The pooled state differs from the settings.
+    #[error("an index of {own:?} and a state of {pooled:?}")]
+    State {
+        /// Local settings.
+        own: PooledParams,
+        /// Pooled state settings.
+        pooled: PooledParams,
+    },
+    /// The step has no writable index.
+    #[error("an index that doesn't write its state")]
+    MissingState,
+}
+
 /// Each row reads the best blocks of the rows it sees, by an index of their mean keys, and its unfinished block. The index has query
 /// heads and a key of its own, normed and turned as the attention's are, by as many channels; a block's key is the mean of its rows'
 /// keys, normed, and turned at its first place. A call none of whose rows sees more complete blocks than it keeps reads, for each row,
@@ -70,12 +101,10 @@ impl Indexed {
         let index = &params.index;
         index.check()?;
         if index.picks() == 0 {
-            return Err(Error::InvalidConfig(format!(
-                "an index of {index:?} whose rows read nothing"
-            )));
+            return Err(Error::request(IndexedError::NoPicks { index: *index }));
         }
         let block = NonZeroUsize::new(index.block)
-            .ok_or_else(|| Error::InvalidConfig(format!("an index of {index:?}")))?;
+            .ok_or_else(|| Error::request(IndexedError::ZeroBlock { index: *index }))?;
         let keys = RowTensor {
             dtype,
             width: index.dim,
@@ -140,15 +169,14 @@ where
         effect: Effect,
     ) -> Result<()> {
         if effect != Effect::Writes {
-            return Err(Error::InvalidConfig(
-                "an index that doesn't write its state".into(),
-            ));
+            return Err(Error::request(IndexedError::Effect));
         }
         let own = Self::state(attend.dtype, params)?;
         if *pooled != own {
-            return Err(Error::InvalidConfig(format!(
-                "an index of {own:?} and a state of {pooled:?}"
-            )));
+            return Err(Error::request(IndexedError::State {
+                own,
+                pooled: pooled.clone(),
+            }));
         }
         Ok(())
     }
@@ -175,9 +203,7 @@ where
             .iter()
             .any(|held| !matches!(held.step, Access::Write(_)))
         {
-            return Err(Error::InvalidConfig(
-                "an index that doesn't write its state".into(),
-            ));
+            return Err(Error::contract(IndexedError::MissingState));
         }
         let (queries, carried) = make(batch, &mut keyed)?;
         let index = Index::<B, Q> {

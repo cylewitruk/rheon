@@ -1088,7 +1088,7 @@ mod unquantized {
         let model = whole::<Stepped>(by_expert(), WEIGHING);
         let (plan, routes) = planned(&two_layers());
         let made = run_on(&plan, &(Arch(&model),), &bytes(&ROWS), &routes);
-        assert_matches!(made, Err(Error::Unsupported(_)));
+        assert_matches!(made, Err(Error::Capability(_)));
     }
 
     /// An expert that no crate of rheon has: `down · (relu(gate · x) + up · x)`.

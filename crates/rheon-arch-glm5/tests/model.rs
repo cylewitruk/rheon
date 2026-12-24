@@ -29,8 +29,11 @@ use rheon_core::{
     pass::{self, Pass, Takes},
     quant::QuantError,
 };
+use rheon_decoder::DecoderError;
+use rheon_decoder::PlanError;
 use rheon_decoder::{Landing, Never};
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
+use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::CacheRows,
     base::{ExactTerm, NoTerm, load},
@@ -43,6 +46,7 @@ use rheon_layers::{
 use rheon_parallel_expert::{Copied, Exchange, ExpertParallel, FromCatalog, Has, Placement, hear};
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
+use rheon_testing::cause;
 use rheon_transport::{
     Requests, Serves,
     inproc::{self, Requester, Server},
@@ -1314,7 +1318,7 @@ fn choices_reach_the_matrices_that_the_expert_names() {
             *arithmetic = [fused; 3].into();
         }
     }
-    assert_matches!(model.accepts(&plan), Err(Error::InvalidConfig(_)));
+    assert_matches!(model.accepts(&plan), Err(Error::Contract(_)));
 }
 
 #[test]
@@ -1467,7 +1471,7 @@ fn a_sequence_of_another_model_is_refused() {
     let mut foreign = sequence(&other);
     let shape = StepShape::Decode { sequences: 1 };
     let got = step(&one, shape, &[1], &mut [&mut foreign], &[1], &[1]);
-    assert_matches!(got, Err(Error::InvalidConfig(_)));
+    assert_matches!(got, Err(Error::Contract(_)));
     assert_eq!(foreign.position(), 0);
 }
 
@@ -1495,7 +1499,10 @@ fn weights_with_swapped_axes_are_refused() {
             },
             (catalog(), loaded::experts::<Backend>()),
         );
-        assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
+        let error = loaded.err().unwrap();
+        assert_matches!(cause::<LoadError>(&error),
+            LoadError::Tensor {name: key,..} | LoadError::Matrix {name:key,..}
+                if key.trim_end_matches(".weight") == name.trim_end_matches(".weight"), "{name}");
     }
     let mut weights = made::weights();
     let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
@@ -1510,7 +1517,7 @@ fn weights_with_swapped_axes_are_refused() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+    assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -1554,7 +1561,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         },
         (catalog(), loaded::experts::<Backend>()),
     );
-    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+    assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -1615,7 +1622,7 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
         .err()
     };
     assert!(load([1, HIDDEN]).is_none());
-    assert_matches!(load([HIDDEN, 1]), Some(Error::Shape(_)));
+    assert_matches!(load([HIDDEN, 1]), Some(Error::Mismatch(_)));
 }
 
 #[test]
@@ -2230,7 +2237,10 @@ mod quantized {
             let mut step = Step::new(&queue);
             step.stage(&mut sequence, tokens.len()).unwrap();
             let got = step.encode(&foreign, &(Arch(&model),), &mut values, &[&sequence]);
-            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains("weights"));
+            assert_matches!(
+                cause::<PlanError>(&got.unwrap_err()),
+                PlanError::Weights { .. }
+            );
 
             // Nothing was encoded, so the same step takes the model's own plan; its routers aren't read here.
             let own_plan = Quantized::plan(own, shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -2244,7 +2254,7 @@ mod quantized {
                     *arithmetic = other_choice(&kept);
                 }
             }
-            assert_matches!(model.accepts(&lost), Err(Error::InvalidConfig(_)));
+            assert_matches!(model.accepts(&lost), Err(Error::Contract(_)));
         }
     }
 
@@ -3305,13 +3315,13 @@ mod terms {
         // A layer too few.
         let mut few = identity();
         few.parts.pop();
-        assert_matches!(refused(few), Err(Error::InvalidConfig(_)));
+        assert_matches!(refused(few), Err(Error::Request(_)));
         // A join's for a model without a layer that guesses.
         let alone = loaded::model::<Backend>(DType::F32);
         let mut joined = Terms::<LowRank>::empty(alone.loaded());
         joined.join = Some(Some((lora([HIDDEN, 2 * HIDDEN], 1, true), AddAt::Rounded)));
         let alone = alone.with_terms::<LowRank>(joined).map(|_| ());
-        assert_matches!(alone, Err(Error::InvalidConfig(_)));
+        assert_matches!(alone, Err(Error::Request(_)));
     }
 
     /// A layer with routed experts and no shared ones has no feed-forward layer of its own: it takes no terms of one.
@@ -3336,7 +3346,7 @@ mod terms {
         };
         gated.parts[3] = Work::Experts(1, Some(feed));
         let refused = model.with_terms::<LowRank>(gated).map(|_| ());
-        assert_matches!(refused, Err(Error::InvalidConfig(_)));
+        assert_matches!(refused, Err(Error::Request(_)));
     }
 
     #[test]
@@ -3354,10 +3364,8 @@ mod terms {
             1,
             &[],
         );
-        let Err(Error::InvalidConfig(why)) = ran.map(|_| ()) else {
-            panic!("a sequence of the model without terms ran");
-        };
-        assert!(why.contains("another model"), "{why}");
+        let error = ran.map(drop).unwrap_err();
+        assert_matches!(cause::<DecoderError>(&error), DecoderError::Sequence);
     }
 
     /// A term kind of no tensors, its records in metadata alone, written and read back: the same model.
@@ -3546,7 +3554,7 @@ mod terms {
             &x,
             &mut out,
         );
-        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert_matches!(got, Err(Error::Capability(_)));
     }
 
     /// Terms written to a file and read back give the same records and the same model, at addresses of GLM-5's own.

@@ -27,6 +27,12 @@ use rheon_core::{
     lower::{Lower, LowerCx, LowerError},
     sequence::{self, StepError},
 };
+use rheon_testing::cause;
+
+use rheon_layers::base::{
+    ProductError,
+    load::{self, LoadError},
+};
 
 type Sequence = rheon_core::Sequence<Kv, Backend>;
 
@@ -1096,6 +1102,69 @@ fn only_the_owner_lowers_a_stage() {
         .unwrap()
         .finish(&mut [&mut seq], &[1])
         .unwrap();
+}
+
+/// An owner that refuses its first stage. Asking it again is a dispatch bug.
+struct Refusing(Cell<Option<Error>>);
+
+impl Lower<Backend, Kv> for Refusing {
+    fn owns(&self, block: &Block) -> bool {
+        *block == Block::Embed
+    }
+
+    fn lower(&self, _: &Stage, _: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
+        Err(self.0.take().unwrap())
+    }
+}
+
+/// Ownership is final, even when the owner lacks the requested capability.
+#[test]
+fn a_refusal_never_selects_a_second_owner() {
+    let queue = queue();
+    let plan = plan(1);
+    let mut seq = Sequence::new(Kv::default());
+    let mut refused = |error| {
+        let first = Refusing(Cell::new(Some(error)));
+        let second = Noting {
+            values: Vec::new(),
+            seen: RefCell::default(),
+        };
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+
+        let error = step
+            .encode(
+                &plan,
+                &(NotMine, first, &second),
+                &mut Bindings::new(&plan),
+                &[&seq],
+            )
+            .unwrap_err();
+        assert!(second.seen.borrow().is_empty());
+        error
+    };
+
+    let unsupported = Error::capability(ProductError::WideOutputs);
+    let error = refused(unsupported);
+    assert_matches!(error, Error::Capability(_));
+    assert_matches!(cause::<ProductError>(&error), ProductError::WideOutputs);
+
+    let mismatch = load::check_matrix("tokens", [2, 4], [4, 2]).unwrap_err();
+    let error = refused(mismatch);
+    assert_matches!(error, Error::Mismatch(_));
+    assert_matches!(
+        cause::<LoadError>(&error),
+        LoadError::Matrix { name, got: [2, 4], want: [4, 2] } if name == "tokens"
+    );
+
+    let fault = Error::device_lost(io::Error::other("disconnected")).at_layer(7);
+    let error = Arc::new(refused(fault));
+    assert_matches!(error.primary(), Error::DeviceLost(_));
+    assert_matches!(
+        error.shared_fault().as_deref(),
+        Some(Error::Layer { layer: 7, .. })
+    );
+    assert_eq!(seq.position(), 0);
 }
 
 /// A queue whose commits panic after the first `allowed`.

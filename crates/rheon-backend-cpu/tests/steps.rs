@@ -891,7 +891,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
             &mut out,
         )
     });
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
     let still = RotateParams {
         rotated: 2,
         stride: 0,
@@ -902,7 +902,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         let one = Buffer::from_f32s(&[1.0]);
         b.rotate(batch, &still, &one, &[span(0, 1)], &x, &mut out)
     });
-    assert_matches!(refused, Err(Error::Shape(_)));
+    assert_matches!(refused, Err(Error::Mismatch(_)));
 
     let mut out = empty(&TensorDesc::new(t, [1, 2]));
     for (biases, fits) in [(2, true), (1, false), (3, false)] {
@@ -990,7 +990,7 @@ fn reads_whose_sizes_dont_fit_are_refused() {
         (AttendParams { value: 0, ..good }, 0, [7, 7], 2, 3),
     ] {
         let refused = keyed(p, first, held, rows, window);
-        assert_matches!(refused, Err(Error::Shape(_)), "{p:?} {first} {held:?}");
+        assert_matches!(refused, Err(Error::Mismatch(_)), "{p:?} {first} {held:?}");
     }
 }
 

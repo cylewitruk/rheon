@@ -4,6 +4,31 @@ use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
 
 use crate::attn::{BlockOrder, UNPICKED};
 
+/// Block pooling and selection dimensions.
+#[derive(Debug, thiserror::Error)]
+pub enum PoolError {
+    /// Block dimensions are zero or overflow.
+    #[error("blocks of {params:?}")]
+    Blocks {
+        /// Supplied settings.
+        params: PoolParams,
+    },
+    /// The requested selection does not fit.
+    #[error("a choice of {params:?}")]
+    Choice {
+        /// Supplied settings.
+        params: PickParams,
+    },
+    /// The mask does not divide into blocks.
+    #[error("blocks of {block} places, {params:?}")]
+    Mask {
+        /// Block size.
+        block: usize,
+        /// Supplied settings.
+        params: PickParams,
+    },
+}
+
 /// Sizes and arithmetic of a [`PoolGated`] reduction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolParams {
@@ -74,7 +99,7 @@ pub fn check_pool_gated<B: Backend>(
         .width
         .checked_mul(params.block)
         .filter(|&row| row > 0)
-        .ok_or_else(|| Error::Shape(format!("blocks of {params:?}")))?;
+        .ok_or_else(|| Error::mismatch(PoolError::Blocks { params: *params }))?;
     let blocks = TensorDesc::count_rows(params.inputs, row, values.byte_len())?;
     params
         .inputs(blocks * params.block)
@@ -125,7 +150,7 @@ pub fn check_pick_best<B: Backend>(
 ) -> Result<usize> {
     // A place must fit a pick.
     if params.places == 0 || params.keep == 0 || params.places > UNPICKED as usize {
-        return Err(Error::Shape(format!("a choice of {params:?}")));
+        return Err(Error::mismatch(PoolError::Choice { params: *params }));
     }
     let rows = TensorDesc::count_rows(DType::F32, params.places, scores.byte_len())?;
     TensorDesc::new(DType::U32, [rows]).check_bytes(counts.byte_len())?;
@@ -158,9 +183,10 @@ pub fn check_mask_blocks<B: Backend>(
     out: &B::Buffer,
 ) -> Result<usize> {
     if block == 0 || params.keep == 0 {
-        return Err(Error::Shape(format!(
-            "blocks of {block} places, {params:?}"
-        )));
+        return Err(Error::mismatch(PoolError::Mask {
+            block,
+            params: *params,
+        }));
     }
     let rows = TensorDesc::count_rows(DType::U32, params.keep, picks.byte_len())?;
     TensorDesc::new(DType::U8, [rows, params.places]).check_bytes(out.byte_len())?;

@@ -9,6 +9,9 @@ use rheon_core::{
     CombineOrder, Dense, Error, ExpertArithmetic, ExpertCatalog, RecordArithmetic, Result,
     TensorFile, WeightArithmetic, records::RecordError,
 };
+use rheon_decoder::spec::CatalogMismatch;
+use rheon_decoder::spec::Difference;
+use rheon_decoder::spec::ResolveError;
 use rheon_decoder::{
     Gated, NoDraft, NoTokens, ProductsOf, Table,
     spec::{
@@ -18,12 +21,14 @@ use rheon_decoder::{
     },
 };
 use rheon_experts::Resident;
+use rheon_layers::ffn::SwigluParams;
 use rheon_layers::{
     ffn::SwigluArithmetic,
     moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
     residual::{NormRounding, Plain},
 };
 use rheon_mixers::Attention;
+use rheon_testing::cause;
 
 use made::{
     Experts,
@@ -261,7 +266,11 @@ fn a_catalog_may_lack_optional_records_alone_but_holds_them_whole_and_of_their_s
     let wider = tensors(&[0, 1, 2, 3], 6);
     let other = catalog(with_records(dormant_of(6)), &wider);
     let got = built(records(), &wider, Some(other)).map(drop);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("layer 1's experts in the catalog"));
+    let error = got.unwrap_err();
+    let mismatch = cause::<CatalogMismatch<SwigluParams>>(&error);
+    assert_eq!(mismatch.layer, 1);
+    assert_eq!(mismatch.actual_params.intermediate, 6);
+    assert_eq!(mismatch.expected_params.intermediate, INNER);
 
     // Required, absent: refused.
     let required = with_records(ExpertsSpec {
@@ -324,7 +333,10 @@ fn records_alone_are_numbered_apart_from_every_other_experts() {
         spec.declare_records(dormant_of(INNER), Name::root("extra"), 0);
     });
     let error = twice.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("two declarations of experts numbered 0"));
+    assert_matches!(
+        cause::<ResolveError>(&error),
+        ResolveError::Duplicate { layer: 0 }
+    );
 
     // Without the spec's routes.
     let mut unrouted = Spec::<Choices>::new(HIDDEN)
@@ -342,7 +354,7 @@ fn records_alone_are_numbered_apart_from_every_other_experts() {
         .last("norm");
     unrouted.declare_records(dormant_of(INNER), Name::root("extra"), RECORDS);
     let error = unrouted.resolve().unwrap_err();
-    assert_matches!(error, Error::InvalidConfig(m) if m.contains("without its routes"));
+    assert_matches!(cause::<ResolveError>(&error), ResolveError::Routes);
 }
 
 #[test]
@@ -369,23 +381,34 @@ fn ranks_compare_records_alone_by_their_kind_key_and_expert() {
 
     // Of other weights, or numbered otherwise.
     let fused = compared(with_records(dormant(INNER, WeightArithmetic::Fused)));
-    let error = spec::agree(&here, &fused).unwrap_err().to_string();
-    assert!(error.contains("declarations.0.records.settings"), "{error}");
+    let error = spec::agree(&here, &fused).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0.records.settings"),
+        "{error}"
+    );
     let renumbered = described(&running(), |spec| {
         spec.declare_records(dormant_of(INNER), Name::root("extra"), 7);
     });
-    let error = spec::agree(&here, &compared(renumbered))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("declarations.0.key"), "{error}");
+    let error = spec::agree(&here, &compared(renumbered)).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0.key"),
+        "{error}"
+    );
 
     // Experts declared to run, though none does, aren't records alone.
     let declared = described(&running(), |spec| {
         let (name, entry) = (Name::root("extra"), Name::root("extra_norm"));
         spec.declare_experts(dormant_of(INNER), name, entry, RECORDS);
     });
-    let error = spec::agree(&here, &compared(declared))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("declarations.0"), "{error}");
+    let error = spec::agree(&here, &compared(declared)).unwrap_err();
+    assert!(
+        cause::<Difference>(&error)
+            .path
+            .starts_with("declarations.0"),
+        "{error}"
+    );
 }

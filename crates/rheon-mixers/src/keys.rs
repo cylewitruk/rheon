@@ -14,6 +14,33 @@ use rheon_states::{Access, Held, RowTensor, Rows, RowsParams, State};
 
 use crate::Which;
 
+/// Key and value weights, terms and cache requirements.
+#[derive(Debug, thiserror::Error)]
+pub enum KeysError {
+    /// A writer has no keys.
+    #[error("a layer that writes keys has none")]
+    Missing,
+    /// A term refers to absent key or value weights.
+    #[error("terms of keys or values for a layer that makes none")]
+    Terms,
+    /// The cache tensors differ from the projections.
+    #[error("a layer with {expected:?} and a state with {actual:?}")]
+    Tensors {
+        /// Required value.
+        expected: Vec<RowTensor>,
+        /// Observed value.
+        actual: Vec<RowTensor>,
+    },
+    /// The read window exceeds the retained rows.
+    #[error("a layer that reads {window:?} rows of {kept:?}")]
+    Window {
+        /// Requested window.
+        window: Option<NonZeroUsize>,
+        /// Retained window, if bounded.
+        kept: Option<NonZeroUsize>,
+    },
+}
+
 /// What [`Keys`] work with.
 pub struct KeysCx<'a, B: Backend> {
     /// The backend.
@@ -157,7 +184,7 @@ impl Grouped {
 }
 
 pub fn no_keys() -> Error {
-    Error::InvalidConfig("a layer that writes keys has none".into())
+    Error::request(KeysError::Missing)
 }
 
 /// Weights of [`Grouped`].
@@ -226,9 +253,7 @@ where
                 values.check_slot::<Q, T>(backend, &terms.values)
             }
             _ if terms.keys.is_none() && terms.values.is_none() => Ok(()),
-            _ => Err(Error::InvalidConfig(
-                "terms of keys or values for a layer that makes none".into(),
-            )),
+            _ => Err(Error::request(KeysError::Terms)),
         }
     }
 
@@ -241,16 +266,14 @@ where
     ) -> Result<()> {
         let own = Self::state(p, window)?;
         if state.tensors != own.tensors {
-            return Err(Error::InvalidConfig(format!(
-                "a layer with {:?} and a state with {:?}",
-                own.tensors, state.tensors
-            )));
+            return Err(Error::request(KeysError::Tensors {
+                expected: own.tensors,
+                actual: state.tensors.clone(),
+            }));
         }
         let kept = state.window;
         if kept.is_some_and(|kept| window.is_none_or(|reads| reads > kept)) {
-            return Err(Error::InvalidConfig(format!(
-                "a layer that reads {window:?} rows of {kept:?}"
-            )));
+            return Err(Error::request(KeysError::Window { window, kept }));
         }
         if effect == Effect::Writes && weights.keyed.is_none() {
             return Err(no_keys());

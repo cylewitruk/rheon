@@ -16,6 +16,57 @@ use crate::{
     ExactPiece, Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart,
 };
 
+/// Tables and persisted n-gram hash inputs.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenLoadError {
+    /// Persisted hash parameters differ from the description.
+    #[error("{name} is {stored:?}, but the description makes {derived:?}")]
+    Hash {
+        /// Name in the input.
+        name: String,
+        /// Persisted hash values.
+        stored: Vec<u64>,
+        /// Computed hash values.
+        derived: Vec<u64>,
+    },
+    /// The opened table has the wrong number of rows.
+    #[error("tables of {actual} rows, not {expected}")]
+    Rows {
+        /// Observed value.
+        actual: u64,
+        /// Required value.
+        expected: usize,
+    },
+    /// The tensor is not a signed 64-bit integer tensor.
+    #[error("{name} is {dtype:?}, not I64")]
+    Element {
+        /// Name in the input.
+        name: String,
+        /// Element type.
+        dtype: DType,
+    },
+    /// The raw tensor has the wrong element type.
+    #[error("{name} is {dtype}, not I64")]
+    Raw {
+        /// Name in the input.
+        name: String,
+        /// Element type.
+        dtype: String,
+    },
+    /// The tensor shape or byte length disagrees with the table.
+    #[error("{name} is {shape:?} of {bytes} bytes, not [{len}]")]
+    Length {
+        /// Name in the input.
+        name: String,
+        /// Requested shape.
+        shape: Vec<usize>,
+        /// Byte count.
+        bytes: usize,
+        /// Requested length.
+        len: usize,
+    },
+}
+
 /// A choice of the part that reads the step's tokens: whether it may read tables, and the part that runs, of the rows of its tables
 /// that the host gathers, `H`, which building chooses as it does the experts' store.
 pub trait TokensChoice: Describe {
@@ -240,9 +291,11 @@ impl NGramsSpec {
             if let Some(stored) = longs(source, &name, derived.len())?
                 && stored != *derived
             {
-                return Err(Error::InvalidConfig(format!(
-                    "{name} is {stored:?}, but the description makes {derived:?}"
-                )));
+                return Err(Error::request(TokenLoadError::Hash {
+                    name,
+                    stored,
+                    derived: derived.clone(),
+                }));
             }
         }
         Ok(())
@@ -273,11 +326,10 @@ impl NGramsSpec {
         };
         if let Some(opened) = open.open(&names)? {
             if opened.rows() != self.rows as u64 {
-                return Err(Error::Shape(format!(
-                    "tables of {} rows, not {}",
-                    opened.rows(),
-                    self.rows
-                )));
+                return Err(Error::mismatch(TokenLoadError::Rows {
+                    actual: opened.rows(),
+                    expected: self.rows,
+                }));
             }
             return Ok(Tables::FromHost(opened));
         }
@@ -295,21 +347,26 @@ impl NGramsSpec {
 fn longs(source: &impl TensorSource, name: &str, len: usize) -> Result<Option<Vec<u64>>> {
     let Some((dtype, shape, bytes)) = source.raw(name) else {
         return match source.tensor(name) {
-            Some(view) => Err(Error::InvalidConfig(format!(
-                "{name} is {:?}, not I64",
-                view.desc().dtype
-            ))),
+            Some(view) => Err(Error::request(TokenLoadError::Element {
+                name: name.into(),
+                dtype: view.desc().dtype,
+            })),
             None => Ok(None),
         };
     };
     if dtype != "I64" {
-        return Err(Error::InvalidConfig(format!("{name} is {dtype}, not I64")));
+        return Err(Error::request(TokenLoadError::Raw {
+            name: name.into(),
+            dtype: dtype.into(),
+        }));
     }
     if shape != [len] || bytes.len() != len * 8 {
-        return Err(Error::Shape(format!(
-            "{name} is {shape:?} of {} bytes, not [{len}]",
-            bytes.len()
-        )));
+        return Err(Error::mismatch(TokenLoadError::Length {
+            name: name.into(),
+            shape: shape.to_vec(),
+            bytes: bytes.len(),
+            len,
+        }));
     }
     let values = (bytes.as_chunks::<8>().0.iter()).map(|word| u64::from_le_bytes(*word));
     Ok(Some(values.collect()))
