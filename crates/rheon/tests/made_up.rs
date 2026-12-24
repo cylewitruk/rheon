@@ -8,7 +8,7 @@ use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
     Backend as _, Dense, Engine, Error, Result,
-    builder::{BuildError, BuildResult, Ready, sections::DenseSettings},
+    builder::{BuildError, BuildResult, ModelError, Ready, sections::DenseSettings},
     chat::{
         Choosing, Finish,
         testing::{self as made, Scripted},
@@ -16,14 +16,16 @@ use rheon::{
     cpu::Backend,
     family::Tensors,
     safetensors::Checkpoint,
-    sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends},
+    sample::{
+        Chooser, Limit, Mode, Penalties, Sampling, SettingsFileError, TokenEngine, checkpoint_ends,
+    },
     sched_single::{self, Settings as EngineSettings},
     settings::{Error as SettingsError, Layers, Settings},
     testing::{self, Config, DENSE, MadeUp, picks},
     timed,
     tokens::Specials,
 };
-use rheon_testing::folder::Folder as Made;
+use rheon_testing::{cause, folder::Folder as Made};
 use serde_json::{Value, json};
 
 /// The prompt every run reads.
@@ -55,13 +57,13 @@ fn built(made: &Made, settings: Settings) -> Vec<u8> {
 }
 
 /// Why the builder refuses the model in `made`.
-fn refused(made: &Made) -> String {
+fn refused(made: &Made) -> BuildError {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let got = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .using_backend(Backend::new())
         .build();
-    got.err().expect("refused").to_string()
+    got.err().expect("refused")
 }
 
 /// A construction failure belongs to the attempted build alone.
@@ -213,10 +215,10 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
         .with_tensors(folder.stored_as::<Dense>())
         .using_backend(Backend::new())
         .build();
-    let error = got.err().expect("refused").to_string();
-    assert!(
-        error.contains("made-up reads no folder of experts"),
-        "{error}"
+    let error = got.err().expect("refused");
+    assert_matches!(
+        cause::<ModelError>(&error),
+        ModelError::ExpertFolder("made-up")
     );
 }
 
@@ -230,7 +232,7 @@ fn a_folder_the_family_cant_load_is_refused_saying_why() {
     let unread = MadeUp::folder();
     fs::write(unread.0.join("config.json"), r#"{"vocab": "many"}"#).unwrap();
     let error = refused(&unread);
-    assert!(error.contains("made-up's config"), "{error}");
+    assert!(error.to_string().contains("made-up's config"), "{error}");
     // Sizes that don't fit each other, or no heads at all.
     for heads in [3, 0] {
         let odd = Config {
@@ -238,12 +240,15 @@ fn a_folder_the_family_cant_load_is_refused_saying_why() {
             ..Config::dense()
         };
         let error = refused(&testing::folder_of(&odd, DENSE, |_| false));
-        assert!(error.contains("a made-up model"), "{heads}: {error}");
+        assert!(
+            error.to_string().contains("a made-up model"),
+            "{heads}: {error}"
+        );
     }
     // A tensor the model reads that the folder lacks is named.
     let lacking = testing::folder_of(&Config::dense(), DENSE, |name| name == "norm.weight");
     let error = refused(&lacking);
-    assert!(error.contains("norm.weight"), "{error}");
+    assert!(error.to_string().contains("norm.weight"), "{error}");
 }
 
 /// The engine's end ids of the model in `made`.
@@ -276,7 +281,10 @@ fn the_engine_ends_where_the_checkpoint_says() {
     )
     .unwrap();
     let error = refused(&made);
-    assert!(error.contains("eos_token_id"), "{error}");
+    assert_matches!(
+        cause::<SettingsFileError>(&error),
+        SettingsFileError::EndToken { document: "generation_config.json", value } if **value == "</s>"
+    );
 }
 
 /// `new` greedy picks of `engine` after `prompt`, or as many as come before it ends.

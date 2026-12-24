@@ -235,7 +235,8 @@ where
         )?;
 
         // No folder's end tokens: the spec's alone.
-        let engine = parts::engine_settings(&settings.engine, Ending::Own, &[])?;
+        let engine =
+            parts::engine_settings(&settings.engine, Ending::Own, &[]).map_err(ModelError::from)?;
         let on_device = settings.engine.choose_on_device;
         ReadyOn::new((backend, hold), (loaded, &tables), (engine, on_device), ())
     }

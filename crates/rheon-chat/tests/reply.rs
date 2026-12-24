@@ -6,7 +6,8 @@ use std::{env, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rheon_chat::{
-    Call, Cause, Conversation, Event, Grammar, Reader as _, Reply, Tagged, Tags, Trim,
+    Call, Cause, Conversation, Event, Grammar, Problem, RawCall, Reader as _, Reply, Tagged, Tags,
+    Trim, Violation, testing,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Value, json};
@@ -39,26 +40,15 @@ const END: u32 = 260;
 struct Simple;
 
 impl Grammar for Simple {
-    fn parse(
-        &self,
-        tokens: &Tokens,
-        ids: &[u32],
-    ) -> Result<(String, Vec<(String, String)>), String> {
-        let text = tokens.decode(ids);
-        let mut words = text.split_whitespace();
-        let name = words.next().ok_or("no name")?.to_owned();
-        let arguments = words
-            .map(|word| {
-                word.split_once('=')
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .ok_or_else(|| format!("not key=value: {word}"))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((name, arguments))
+    type ParseError = testing::SimpleError;
+    type ValueError = serde_json::Error;
+
+    fn parse(&self, tokens: &Tokens, ids: &[u32]) -> Result<RawCall, Self::ParseError> {
+        testing::Simple.parse(tokens, ids)
     }
 
-    fn convert(&self, raw: &str, _schema: Option<&Value>) -> Result<Value, String> {
-        serde_json::from_str(raw).map_err(|_| "not JSON".to_owned())
+    fn convert(&self, raw: &str, _schema: Option<&Value>) -> Result<Value, Self::ValueError> {
+        serde_json::from_str(raw)
     }
 }
 
@@ -141,21 +131,27 @@ fn calls_are_read_converted_and_validated() {
         json!({"n": 1, "s": "x"})
     );
     assert_eq!(calls[0].arguments_json(), r#"{"n": 1, "s": "x"}"#);
-    assert_eq!(calls[0].problems, Vec::<String>::new());
+    assert_eq!(calls[0].problems, Vec::<Problem>::new());
     // A value against its schema, a missing required argument, and an unknown name are reported; the calls are kept.
     assert!(
-        calls[1]
-            .problems
-            .iter()
-            .any(|p| p.contains("isn't of type string")),
+        calls[1].problems.iter().any(|p| matches!(
+            p,
+            Problem::Schema {
+                violation: Violation::Type { .. },
+                ..
+            }
+        )),
         "{:?}",
         calls[1].problems
     );
     assert!(
-        calls[1]
-            .problems
-            .iter()
-            .any(|p| p.contains("missing required")),
+        calls[1].problems.iter().any(|p| matches!(
+            p,
+            Problem::Schema {
+                violation: Violation::Required(_),
+                ..
+            }
+        )),
         "{:?}",
         calls[1].problems
     );
@@ -163,7 +159,7 @@ fn calls_are_read_converted_and_validated() {
         calls[2]
             .problems
             .iter()
-            .any(|p| p.contains("no tool named")),
+            .any(|p| matches!(p, Problem::UnknownTool(_))),
         "{:?}",
         calls[2].problems
     );
@@ -171,7 +167,13 @@ fn calls_are_read_converted_and_validated() {
     let reply = Reply::from_events(read("</think><call>f n=x</call>", EXACT, Cause::End(END)));
     let call = reply.calls().next().unwrap();
     assert_eq!(call.arguments["n"], json!("x"));
-    assert!(call.problems.iter().any(|p| p.contains("not JSON")));
+    let error = Simple.convert("x", None).unwrap_err();
+    assert!(error.is_syntax());
+    // One conversion error and the schema violation for the retained text.
+    assert_matches!(
+        call.problems.as_slice(),
+        [Problem::Argument { key, .. }, Problem::Schema { violation: Violation::Type { .. }, .. }] if key == "n"
+    );
 }
 
 #[test]

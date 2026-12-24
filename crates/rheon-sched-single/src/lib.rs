@@ -31,7 +31,8 @@ use rheon_layers::base::{
 };
 pub use rheon_sample::Read;
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Penalties, Pick, Reading, TokenEngine, choose_counted, counts,
+    ChooseError, Chooser, Limit, Logprobs, Penalties, Pick, Reading, TokenEngine, choose_counted,
+    counts,
 };
 
 /// Settings of an [`Engine`].
@@ -1535,6 +1536,13 @@ impl Picking {
             &self.counts,
             self.position,
         )
+        .map_err(|error| match error {
+            ChooseError::Forced { token, width } => {
+                Error::request(RequestError::ForcedToken { token, width })
+            }
+            ChooseError::NotNumbers => Error::contract(StepError::NotNumbers),
+            ChooseError::NothingLeft => Error::contract(StepError::NoChoice),
+        })
     }
 
     /// The pick from what the device's choice gave, if it chose: its pick, checked, or the host's errors; else, or if it left the

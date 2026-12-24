@@ -355,7 +355,7 @@ impl<'a> Outputs<'a> {
                 return self.kept(written);
             }
             Event::Call(call) => {
-                json!({"name": call.name, "arguments": call.arguments, "raw": call.raw, "problems": call.problems})
+                json!({"name": call.name, "arguments": call.arguments, "raw": call.raw, "problems": call.problems.iter().map(ToString::to_string).collect::<Vec<_>>()})
             }
             Event::Malformed { raw, reason } => json!({"malformed": raw, "reason": reason}),
             Event::Unfinished(raw) => json!({"unfinished": raw}),

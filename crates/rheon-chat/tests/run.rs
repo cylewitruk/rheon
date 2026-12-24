@@ -4,8 +4,8 @@ use std::assert_matches;
 
 use rheon_chat::testing::{CALL, END, Made, Scripted, script};
 use rheon_chat::{
-    Choosing, Conversation, Defaults, Event, Finish, Listen, Raw, Reply, Request, Tool, ToolChoice,
-    prepare, prepare_raw, run, run_prepared,
+    Choosing, ConfigError, Conversation, Defaults, Error, Event, Finish, Listen, Raw, Reply,
+    Request, RequestError, Tool, ToolChoice, prepare, prepare_raw, run, run_prepared,
 };
 use rheon_sample::{Fallback, Limit, Mode, Pick};
 use serde_json::json;
@@ -297,7 +297,10 @@ fn a_prompt_that_fills_the_context_gets_no_reply() {
         context: Some(probe.prompt.len() - 1),
         ..asking(vec![], ToolChoice::Auto)
     };
-    assert!(run(&format, &mut Scripted::new(vec![END]), &over, |_| {}).is_err());
+    assert_matches!(
+        run(&format, &mut Scripted::new(vec![END]), &over, |_| {}),
+        Err(Error::Context { prompt, context }) if prompt == probe.prompt.len() && context + 1 == prompt
+    );
 }
 
 #[test]
@@ -333,7 +336,10 @@ fn defaults_follow_transformers_and_refuse_malformed_settings() {
         r#"{"do_sample": "yes"}"#,
     )
     .unwrap();
-    assert!(Defaults::from_folder(&dir, Fallback::ConfigJson).is_err());
+    assert_matches!(
+        Defaults::from_folder(&dir, Fallback::ConfigJson),
+        Err(Error::Config(ConfigError::Sampling { key: "do_sample", value })) if *value == "yes"
+    );
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -445,12 +451,15 @@ fn a_raw_prompt_is_read_as_it_is_with_no_mark_and_its_seed_resolved() {
     assert_eq!(prepared.encoded().prefix, 2);
     assert!(!prepared.request().mark_prefix);
     assert!(prepared.request().choosing.seed.is_some());
-    for prompt in [Raw::Ids(Vec::new()), Raw::Ids(vec![u32::from(b'a'), 9999])] {
-        assert_matches!(
-            prepare_raw(&format, &prompt, &request).err(),
-            Some(rheon_chat::Error::Request(_))
-        );
-    }
+    let check = |ids| prepare_raw(&format, &Raw::Ids(ids), &request).err();
+    assert_matches!(
+        check(Vec::new()),
+        Some(Error::Request(RequestError::EmptyPrompt))
+    );
+    assert_matches!(
+        check(vec![u32::from(b'a'), 9999]),
+        Some(Error::Request(RequestError::Token(9999)))
+    );
 }
 
 /// What a run tells, in order.

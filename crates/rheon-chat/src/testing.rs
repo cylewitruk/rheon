@@ -25,9 +25,9 @@ use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
-    Args, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar, HeaderLimits,
-    Headers, JsonOrText, Reader as _, Reply, Result, Settings, Tagged, Tags, Template, Tool,
-    ToolChoice, Trim, Typing as _, header_limits, special_tokens,
+    Args, ArgumentError, Cause, Conversation, Defaults, DeveloperAs, Encoded, Format, Grammar,
+    HeaderLimits, Headers, JsonOrText, RawCall, Reader as _, Reply, Result, Settings, Tagged, Tags,
+    Template, Tool, ToolChoice, Trim, Typing as _, header_limits, special_tokens,
 };
 
 /// `<think>`.
@@ -79,26 +79,44 @@ pub fn tokens() -> Tokens {
 #[derive(Clone)]
 pub struct Simple;
 
+/// Malformed input to the test grammar.
+#[derive(Debug, thiserror::Error)]
+pub enum SimpleError {
+    /// The input is empty.
+    #[error("no name")]
+    Name,
+    /// An argument lacks a separator.
+    #[error("not key=value: {0}")]
+    Pair(String),
+}
+
 impl Grammar for Simple {
+    type ParseError = SimpleError;
+    type ValueError = ArgumentError;
+
     fn parse(
         &self,
         tokens: &Tokens,
         ids: &[u32],
-    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
+    ) -> std::result::Result<RawCall, Self::ParseError> {
         let text = tokens.decode(ids);
         let mut words = text.split_whitespace();
-        let name = words.next().ok_or("no name")?.to_owned();
+        let name = words.next().ok_or(SimpleError::Name)?.to_owned();
         let arguments = words
             .map(|w| {
                 w.split_once('=')
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                    .ok_or_else(|| format!("not key=value: {w}"))
+                    .ok_or_else(|| SimpleError::Pair(w.to_owned()))
             })
             .collect::<std::result::Result<_, _>>()?;
         Ok((name, arguments))
     }
 
-    fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
+    fn convert(
+        &self,
+        raw: &str,
+        schema: Option<&Value>,
+    ) -> std::result::Result<Value, Self::ValueError> {
         JsonOrText::default().value(raw, schema)
     }
 }

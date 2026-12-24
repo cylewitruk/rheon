@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use rheon_chat::{
-    Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format, Grammar, HeaderLimits,
-    Headers, JsonOrText, Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim,
-    Typing as _, header_limits, tag,
+    ArgumentError, Conversation, Defaults, DeveloperAs, Encoded, Error, Fallback, Format, Grammar,
+    HeaderLimits, Headers, JsonOrText, RawCall, Result, Settings, Tagged, Tags, Templated, Tool,
+    ToolChoice, Trim, Typing as _, Unsupported, header_limits, tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Map, Value};
@@ -57,18 +57,12 @@ impl Glm5 {
 /// or another effort is refused, where its template would think at `max`.
 pub fn args(settings: &Settings) -> rheon_chat::Result<Map<String, Value>> {
     if settings.thinking == Some(false) {
-        return Err(Error::Unsupported {
-            field: "thinking",
-            why: "GLM-5.3-Flash always thinks".into(),
-        });
+        return Err(Unsupported::Thinking.into());
     }
     if let Some(effort) =
         (settings.reasoning_effort.as_deref()).filter(|e| !["low", "high", "max"].contains(e))
     {
-        return Err(Error::Unsupported {
-            field: "reasoning_effort",
-            why: format!("GLM-5.3-Flash's efforts are low, high and max, not {effort:?}"),
-        });
+        return Err(Unsupported::Level(effort.to_owned()).into());
     }
     let mut out = Map::new();
     if let Some(effort) = &settings.reasoning_effort {
@@ -154,12 +148,38 @@ pub struct Calls {
     value: (u32, u32),
 }
 
+/// A malformed tool call in the tagged argument grammar.
+#[derive(Debug, thiserror::Error)]
+pub enum CallError {
+    /// A call without a name.
+    #[error("a call without a name")]
+    NoName,
+    /// Text outside `<arg_key>`/`<arg_value>` pairs.
+    #[error("text outside `<arg_key>`/`<arg_value>` pairs")]
+    Outside,
+    /// An `<arg_key>` without its end.
+    #[error("an `<arg_key>` without its end")]
+    KeyEnd,
+    /// A key without a value.
+    #[error("a key without a value")]
+    NoValue,
+    /// Text between a key and its value.
+    #[error("text between a key and its value")]
+    Separator,
+    /// An `<arg_value>` without its end.
+    #[error("an `<arg_value>` without its end")]
+    ValueEnd,
+}
+
 impl Grammar for Calls {
+    type ParseError = CallError;
+    type ValueError = ArgumentError;
+
     fn parse(
         &self,
         tokens: &Tokens,
         ids: &[u32],
-    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
+    ) -> std::result::Result<RawCall, Self::ParseError> {
         let (key_open, key_close) = self.key;
         let (value_open, value_close) = self.value;
         let first = ids
@@ -168,7 +188,7 @@ impl Grammar for Calls {
             .unwrap_or(ids.len());
         let name = tokens.decode(&ids[..first]).trim().to_owned();
         if name.is_empty() {
-            return Err("a call without a name".into());
+            return Err(CallError::NoName);
         }
         let mut arguments = Vec::new();
         let mut rest = &ids[first..];
@@ -179,27 +199,27 @@ impl Grammar for Calls {
                 .position(|&id| id == key_open)
                 .unwrap_or(rest.len());
             if !tokens.decode(&rest[..open]).trim().is_empty() || open == rest.len() {
-                return Err("text outside `<arg_key>`/`<arg_value>` pairs".into());
+                return Err(CallError::Outside);
             }
             let after = &rest[open + 1..];
             let close = after
                 .iter()
                 .position(|&id| id == key_close)
-                .ok_or("an `<arg_key>` without its end")?;
+                .ok_or(CallError::KeyEnd)?;
             let key = tokens.decode(&after[..close]);
             let after = &after[close + 1..];
             let value_at = after
                 .iter()
                 .position(|&id| id == value_open)
-                .ok_or("a key without a value")?;
+                .ok_or(CallError::NoValue)?;
             if !tokens.decode(&after[..value_at]).trim().is_empty() {
-                return Err("text between a key and its value".into());
+                return Err(CallError::Separator);
             }
             let after = &after[value_at + 1..];
             let end = after
                 .iter()
                 .position(|&id| id == value_close)
-                .ok_or("an `<arg_value>` without its end")?;
+                .ok_or(CallError::ValueEnd)?;
             arguments.push((key, tokens.decode(&after[..end])));
             rest = &after[end + 1..];
             if tokens.decode(rest).trim().is_empty() {
@@ -211,7 +231,11 @@ impl Grammar for Calls {
 
     /// With a schema type of string, the raw text; otherwise JSON if the text is JSON, else the raw text: the template writes text
     /// as it is and anything else as JSON.
-    fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
+    fn convert(
+        &self,
+        raw: &str,
+        schema: Option<&Value>,
+    ) -> std::result::Result<Value, Self::ValueError> {
         let typing = JsonOrText {
             text_if_string: true,
         };
@@ -232,7 +256,7 @@ mod tests {
             value: (2, 3),
         };
         let (number, string) = ("99999999999999999999", json!({"type": "string"}));
-        assert_eq!(calls.convert(number, Some(&string)), Ok(json!(number)));
+        assert_eq!(calls.convert(number, Some(&string)).unwrap(), json!(number));
         for schema in [None, Some(&json!({"type": "integer"}))] {
             assert!(calls.convert(number, schema).is_err());
         }

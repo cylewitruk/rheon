@@ -6,11 +6,25 @@ use regex::Regex;
 use serde::de::IgnoredAny;
 use serde_json::{Number, Value};
 
+/// A JSON value that cannot be represented without changing it.
+#[derive(Debug, thiserror::Error)]
+pub enum ArgumentError {
+    /// Whole number outside the integer range supported by JSON values.
+    #[error("{0} is a whole number past what JSON numbers here hold")]
+    Integer(String),
+    /// The input is JSON but cannot be read into a value.
+    #[error("unrepresentable JSON value: {0}")]
+    Json(#[source] serde_json::Error),
+}
+
 /// A rule that reads an argument's raw text as a value, given its schema if the tool offers one; `Err` keeps the raw text, saying
 /// why.
 pub trait Typing {
+    /// The rule's failure when an argument cannot be represented.
+    type Error: std::error::Error;
+
     /// `raw` as a value.
-    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, String>;
+    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, Self::Error>;
 }
 
 /// By the schema, as transformers' `_coerce` reads a value: the first type the schema declares that the text reads as, else the
@@ -19,7 +33,9 @@ pub trait Typing {
 pub struct BySchema;
 
 impl Typing for BySchema {
-    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, String> {
+    type Error = ArgumentError;
+
+    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, Self::Error> {
         schema.map_or_else(
             || Ok(Value::String(raw.to_owned())),
             |schema| coerce(raw, &types(schema)),
@@ -36,7 +52,9 @@ pub struct JsonOrText {
 }
 
 impl Typing for JsonOrText {
-    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, String> {
+    type Error = ArgumentError;
+
+    fn value(&self, raw: &str, schema: Option<&Value>) -> Result<Value, Self::Error> {
         let string =
             || schema.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("string");
         if self.text_if_string && string() {
@@ -74,13 +92,13 @@ fn types(schema: &Value) -> Vec<String> {
 }
 
 /// Why a whole number written as `digits` is refused.
-fn too_large(digits: &str) -> String {
-    format!("{digits} is a whole number past what JSON numbers here hold")
+fn too_large(digits: &str) -> ArgumentError {
+    ArgumentError::Integer(digits.to_owned())
 }
 
 /// `raw` as JSON, if it is JSON; `Err` if it holds what a value here can't, such as a number past a float's range or a whole one
 /// that would be rounded to a float. Every number written counts, also one that a later duplicate key replaces.
-fn json(raw: &str) -> Option<Result<Value, String>> {
+fn json(raw: &str) -> Option<Result<Value, ArgumentError>> {
     /// A string, or a number, in JSON.
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#""(?:[^"\\]|\\.)*"|-?[0-9][0-9.eE+-]*"#).unwrap_or_else(|_| unreachable!())
@@ -95,7 +113,7 @@ fn json(raw: &str) -> Option<Result<Value, String>> {
     });
     Some(match rounded {
         Some(digits) => Err(too_large(digits)),
-        None => read.map_err(|e| format!("{raw} is JSON no value here holds: {e}")),
+        None => read.map_err(ArgumentError::Json),
     })
 }
 
@@ -106,7 +124,7 @@ fn is_whole(text: &str) -> bool {
 }
 
 /// transformers' `_coerce`: the first declared type the text reads as; else the text.
-fn coerce(raw: &str, types: &[String]) -> Result<Value, String> {
+fn coerce(raw: &str, types: &[String]) -> Result<Value, ArgumentError> {
     for name in types {
         match name.as_str() {
             "integer" => {

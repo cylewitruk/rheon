@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::{Error, Result};
+use crate::{MessageField, RequestError, Result};
 
 /// A conversation to encode: its messages and the tools offered.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -199,11 +199,11 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     value.get(key).filter(|v| !v.is_null())
 }
 
-fn text(value: &Value, what: &str) -> Result<String> {
+fn text(value: &Value, what: MessageField) -> Result<String> {
     value
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| Error::Request(format!("{what} isn't text")))
+        .ok_or_else(|| RequestError::Text(what).into())
 }
 
 fn content(value: Option<&Value>) -> Result<Content> {
@@ -215,16 +215,12 @@ fn content(value: Option<&Value>) -> Result<Content> {
             .map(
                 |part| match (part.get("type").and_then(Value::as_str), part.get("text")) {
                     (Some("text"), Some(Value::String(text))) => Ok(Part::Text(text.clone())),
-                    _ => Err(Error::Request(format!(
-                        "a content part rheon doesn't take: {part}"
-                    ))),
+                    _ => Err(RequestError::Part.into()),
                 },
             )
             .collect::<Result<_>>()
             .map(Content::Parts),
-        Some(other) => Err(Error::Request(format!(
-            "content that isn't text or parts: {other}"
-        ))),
+        Some(_) => Err(RequestError::Content.into()),
     }
 }
 
@@ -240,7 +236,7 @@ fn message(value: &Value) -> Result<Message> {
         "tool" => Message::Tool(ToolResult {
             call_id: field(value, "tool_call_id")
                 .or_else(|| field(value, "id"))
-                .map(|id| text(id, "a tool_call_id"))
+                .map(|id| text(id, MessageField::ResultId))
                 .transpose()?,
             content: body()?,
         }),
@@ -250,7 +246,7 @@ fn message(value: &Value) -> Result<Message> {
                 .iter()
                 .find_map(|key| field(value, key));
             if let Some(reasoning) = reasoning {
-                parts.push(Piece::Reasoning(text(reasoning, "reasoning")?));
+                parts.push(Piece::Reasoning(text(reasoning, MessageField::Reasoning)?));
             }
             // Text parts stay apart: an encoding may write each as its own segment.
             match body()? {
@@ -274,9 +270,7 @@ fn message(value: &Value) -> Result<Message> {
             Message::Assistant(Assistant { parts })
         }
         other => {
-            return Err(Error::Request(format!(
-                "a role rheon doesn't take: {other:?}"
-            )));
+            return Err(RequestError::Role(other.to_owned()).into());
         }
     })
 }
@@ -285,7 +279,7 @@ fn tool_call(value: &Value) -> Result<ToolCall> {
     let function = field(value, "function").unwrap_or(value);
     let name = text(
         field(function, "name").unwrap_or(&Value::Null),
-        "a tool call's name",
+        MessageField::Function,
     )?;
     let arguments = match field(function, "arguments") {
         None => Arguments::Json(Value::Object(Map::new())),
@@ -294,7 +288,7 @@ fn tool_call(value: &Value) -> Result<ToolCall> {
     };
     Ok(ToolCall {
         id: field(value, "id")
-            .map(|id| text(id, "a tool call's id"))
+            .map(|id| text(id, MessageField::CallId))
             .transpose()?,
         name,
         arguments,
@@ -304,14 +298,11 @@ fn tool_call(value: &Value) -> Result<ToolCall> {
 fn tool(value: &Value) -> Result<Tool> {
     let function = field(value, "function").unwrap_or(value);
     Ok(Tool {
-        name: text(
-            field(function, "name").unwrap_or(&Value::Null),
-            "a tool's name",
-        )?,
-        function: function
-            .as_object()
-            .cloned()
-            .ok_or_else(|| Error::Request(format!("a tool that isn't a mapping: {value}")))?,
+        name: field(function, "name")
+            .and_then(Value::as_str)
+            .ok_or(RequestError::Tool)?
+            .to_owned(),
+        function: function.as_object().cloned().ok_or(RequestError::Tool)?,
     })
 }
 

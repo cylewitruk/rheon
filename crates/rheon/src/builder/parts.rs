@@ -155,13 +155,12 @@ pub fn engine_settings(
     settings: &EngineSettings,
     ending: Ending<'_>,
     model: &[u32],
-) -> Result<rheon_sched_single::Settings> {
+) -> Result<rheon_sched_single::Settings, rheon_sample::SettingsFileError> {
     let ends = match ending {
         Ending::Own => None,
         Ending::Files(dir) => rheon_sample::checkpoint_ends(dir)?,
         Ending::Given(dir) => {
-            let generation =
-                rheon_sample::settings(dir, "generation_config.json").map_err(Error::request)?;
+            let generation = rheon_sample::settings(dir, "generation_config.json")?;
             let given = Fallback::Given(model);
             rheon_sample::ends_after(dir, &generation.unwrap_or_default(), given)?
         }
