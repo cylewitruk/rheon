@@ -11,7 +11,7 @@ repository.workspace = true
 jaccl-rs.workspace = true
 rheon.workspace = true
 rheon-core.workspace = true
-rheon-topology.workspace = true
+thiserror.workspace = true
 rheon-transport.workspace = true
 serde_json.workspace = true
 
@@ -24,7 +24,6 @@ fake = ["jaccl-rs/fake"]
 
 [target.'cfg(unix)'.dev-dependencies]
 rheon-backend-cpu.workspace = true
-rheon-topology = { workspace = true, features = ["testing"] }
 rheon-transport-jaccl = { path = ".", features = ["fake"] }
 
 [lints]
