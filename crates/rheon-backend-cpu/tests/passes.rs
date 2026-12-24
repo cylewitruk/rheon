@@ -15,6 +15,20 @@ fn decode() -> StepPlan<Backend> {
     StepPlan::new(StepShape::Decode { sequences: 1 })
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture refused to plan this operation.
+    #[error("planned by the test")]
+    Planned,
+    /// This stage has no test implementation.
+    #[error("{name}")]
+    Stage {
+        /// Name in the input.
+        name: &'static str,
+    },
+}
+
 /// Appends its block, which makes a row of a row, to the plan's last value. Its lowerer is itself: for that block alone, each value
 /// as its function makes it.
 struct Maps(Block, fn(f32) -> f32);
@@ -59,7 +73,7 @@ impl Architecture<Backend> for Bare {
     type Experts = Set<NoExpert, Dense, ()>;
 
     fn plan(&(): &(), _: StepShape, _: &mut PlanCtx<'_, Backend>) -> Result<StepPlan<Backend>> {
-        Err(Error::Unsupported("planned by the test"))
+        Err(Error::capability(FixtureError::Planned))
     }
 
     fn owns(&self, _: &Block) -> bool {
@@ -67,7 +81,9 @@ impl Architecture<Backend> for Bare {
     }
 
     fn lower(&self, stage: &Stage, _: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        Err(Error::Unsupported(stage.block.name()))
+        Err(Error::capability(FixtureError::Stage {
+            name: stage.block.name(),
+        }))
     }
 }
 

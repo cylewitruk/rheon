@@ -6,6 +6,16 @@
 
 #![cfg(unix)]
 
+use rheon::testing::rejection;
+use rheon::{
+    builder::{
+        BuildError, ModelError, TextError, parts::AgreementError, placement::PlacementError,
+    },
+    ranks::RankError,
+    records::RecordError,
+    settings::Error as SettingsError,
+};
+use rheon_testing::cause;
 use std::{
     collections::BTreeMap,
     fs,
@@ -306,10 +316,12 @@ fn the_store_is_as_its_settings_say() {
     contiguous::write(&catalog, &made.0, &Ways::default(), &copy, &writing).unwrap();
     let only = format!("store.sources=[{copy:?}]");
     let refused = built!(made, tensors, settings(&[&only])).map(drop);
-    let refused = refused.unwrap_err().to_string();
-    assert!(
-        refused.contains("isn't among what rank 0 holds"),
-        "{refused}"
+    std::assert_matches!(
+        refused,
+        Err(BuildError::Placement(PlacementError::Missing {
+            rank: 0,
+            ..
+        }))
     );
     // With the folder after it, each is read: layer 0's experts from the folder, which alone holds them, and layer 1's from the
     // copy, the first that holds them, one reader reading one at a time.
@@ -321,8 +333,11 @@ fn the_store_is_as_its_settings_say() {
     // `store.copies` is refused, naming what replaced it.
     let copies = format!("store.copies=[{copy:?}]");
     let refused = built!(made, tensors, settings(&[&copies])).map(drop);
-    let refused = refused.unwrap_err().to_string();
-    assert!(refused.contains("store.sources"), "{refused}");
+    std::assert_matches!(
+        refused,
+        Err(BuildError::Settings(SettingsError::Setting { path, .. }))
+            if path == "store.copies"
+    );
     // Its recording is saved where the settings say, once it ends.
     let out = Made::new("recording");
     let file = out.0.join("store.jsonl");
@@ -375,10 +390,10 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
         .build()
         .map(drop);
     for refused in [none, roomless] {
-        let refused = refused.unwrap_err().to_string();
-        assert!(
-            refused.contains("store") && refused.contains("`gib`"),
-            "{refused}"
+        std::assert_matches!(
+            refused,
+            Err(BuildError::Settings(SettingsError::Setting { path, .. }))
+                if path == "store"
         );
     }
     // The room alone: everything else has its default, and the steps may come in another order.
@@ -416,8 +431,13 @@ fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
     }
     let mut gone = settings(&["migrate.palette=true"]);
     let gone = RoutedSettings::<Backend, MadeUpRouted>::read(&mut gone).map(drop);
-    let gone = gone.unwrap_err().to_string();
-    assert!(gone.contains("migrate.encoding"), "{gone}");
+    std::assert_matches!(
+        gone,
+        Err(BuildError::Settings(SettingsError::Removed {
+            path: "migrate.palette",
+            ..
+        }))
+    );
 }
 
 #[test]
@@ -448,11 +468,15 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
         .with_settings(settings(&[]))
         .build()
         .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("not Made-Up-6x2: its experts is 6, and this config's 5"),
-        "{refused}"
+        .unwrap_err();
+    std::assert_matches!(
+        cause(cause::<Error>(&refused)),
+        ModelError::Size {
+            model: "Made-Up-6x2",
+            name: "experts",
+            release: 6,
+            config: 5
+        }
     );
     alone(&other.0, settings(&[]));
 }
@@ -528,10 +552,12 @@ fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
     assert!(served.unwrap().answered > 0);
     // What neither holds is named, and the routing rank lets the other go.
     let (got, served) = two_ranks((&part.0, settings(&[])), (&part.0, settings(&[])));
-    let got = got.unwrap_err().to_string();
-    assert!(got.contains("layers.0.experts.0.gate"), "{got}");
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("stopped first"), "{served}");
+    std::assert_matches!(
+        cause(&got.unwrap_err()),
+        RecordError::Gap { layer: 0, expert: 0, matrices }
+            if matrices[0] == "layers.0.experts.0.gate"
+    );
+    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
 }
 
 #[test]
@@ -544,23 +570,15 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
     };
     let other = testing::folder_of(&other, ROUTED, |_| false);
     let (got, served) = two_ranks((&made.0, settings(&[])), (&other.0, settings(&[])));
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("model settings differ"), "{got}");
-    assert!(served.contains("model settings differ"), "{served}");
+    let local = rejection((got, served));
+    std::assert_matches!(cause(&local), AgreementError::Model);
     // The same model, run as other settings say.
     let (got, served) = two_ranks(
         (&made.0, settings(&[])),
         (&made.0, settings(&["model.clamp=0.25"])),
     );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("model differ"), "{got}");
-    assert!(served.contains("model differ"), "{served}");
+    let local = rejection((got, served));
+    std::assert_matches!(cause(&local), AgreementError::Setting { key, .. } if key == "model");
     // Shared, it changes what both run, and they are one again.
     let clamped = || settings(&["model.clamp=0.25"]);
     let want = alone(&made.0, clamped());
@@ -596,7 +614,7 @@ fn fails_after_linking(
     helper: &Path,
     lead: &Tensors<'_, Checkpoint<Vec<u8>>>,
     text: Option<&Path>,
-) -> String {
+) -> BuildError {
     let (asks, answers) = inproc::link();
     let seen = Arc::new(Seen::default());
     let tensors = Checkpoint::read(helper).unwrap();
@@ -626,12 +644,11 @@ fn fails_after_linking(
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("stopped first"), "{served}");
-    let got = got.unwrap_err().to_string();
+    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+    let got = got.unwrap_err();
     // Aborted first, for the routing rank's own failure, so that a link shared with other ranks lets them go at once.
     let aborted = seen.aborted.lock().unwrap().clone();
-    assert_eq!(aborted.as_deref(), Some(&*got));
+    assert_eq!(aborted, Some(got.to_string()));
     got
 }
 
@@ -685,17 +702,14 @@ fn a_routing_rank_that_fails_once_linked_lets_the_other_go() {
     // It is given a folder of experts, which the family doesn't read.
     let own = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
     let got = fails_after_linking(&made.0, &own, None);
-    assert!(
-        got.contains("made-up-routed reads no folder of experts"),
-        "{got}"
-    );
+    std::assert_matches!(cause(&got), ModelError::ExpertFolder("made-up-routed"));
     // Its text files end at other ids than its engine, which it finds once its model is loaded.
     let text = Made::new("other-ends");
     made::write_tokens(&text.0);
     let other = json!({"eos_token_id": [7]}).to_string();
     fs::write(text.0.join("generation_config.json"), other).unwrap();
     let got = fails_after_linking(&made.0, &Tensors::new(&made.0, &tensors), Some(&text.0));
-    assert!(got.contains("the engine ends at"), "{got}");
+    std::assert_matches!(got, BuildError::Text(TextError::Ends { format, .. }) if format == [7]);
 }
 
 /// A request for the most likely reply to `prompt`, of at most [`NEW`] ids.
@@ -808,11 +822,10 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
     // Ends that aren't the engine's are refused, naming both.
     let other = json!({"eos_token_id": [7]}).to_string();
     fs::write(text.0.join("generation_config.json"), other).unwrap();
-    let refused = from(&text.0).map(drop).unwrap_err().to_string();
-    let end = made::END;
-    assert!(
-        refused.contains(&format!("the engine ends at [{end}]")) && refused.contains("at [7]"),
-        "{refused}"
+    std::assert_matches!(
+        from(&text.0).map(drop),
+        Err(BuildError::Text(TextError::Ends { engine, format, .. }))
+            if engine == [made::END] && format == [7]
     );
     // The model's folder ending there too, they agree: its generation settings are the engine's and the format's.
     fs::copy(
@@ -825,12 +838,11 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
     ready.finish(Ok(())).unwrap();
     // A folder without text files has no chat format: the refusal names the family, the folder and the raw path.
     let none = Made::new("no-text");
-    let refused = from(&none.0).map(drop).unwrap_err().to_string();
-    assert!(
-        refused.contains("made-up-routed's chat format in"),
-        "{refused}"
+    std::assert_matches!(
+        from(&none.0).map(drop),
+        Err(BuildError::Text(TextError::Format { model: "made-up-routed", path, .. }))
+            if path == none.0
     );
-    assert!(refused.contains("raw path (`with_tokenizer`)"), "{refused}");
 }
 
 #[test]

@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+use rheon_arch_glm5::ConfigError;
+use rheon_testing::cause;
 use std::{collections::BTreeMap, fs, path::Path, thread};
 
 use rheon::{
@@ -532,9 +534,5 @@ fn options_that_guess_migrate_a_folder_without_a_layer_that_does() {
         .with_settings(drafting.settings().unwrap())
         .build()
         .map(drop);
-    let refused = got.unwrap_err().to_string();
-    assert!(
-        refused.contains("guessing without a layer that guesses"),
-        "{refused}"
-    );
+    std::assert_matches!(cause(&got.unwrap_err()), ConfigError::MissingDraft);
 }

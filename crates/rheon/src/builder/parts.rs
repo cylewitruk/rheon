@@ -347,6 +347,7 @@ pub fn agrees<C: PartialEq>(theirs: &C, config: &C) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use rheon_testing::cause;
     use std::assert_matches;
 
     use serde_json::json;
@@ -377,20 +378,16 @@ mod tests {
             &NONE,
             &none,
         );
-        let error = check(&other, same, &shared, &NONE, &none)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("model settings"), "{error}");
+        let error = check(&other, same, &shared, &NONE, &none).unwrap_err();
+        assert_matches!(cause(&error), AgreementError::Model);
         let other = agreement(
             &config,
             &json!({"model": {"profile": "replay"}, "tables": {"threads": 4}}),
             &NONE,
             &none,
         );
-        let error = check(&other, same, &shared, &NONE, &none)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("model differ"), "{error}");
+        let error = check(&other, same, &shared, &NONE, &none).unwrap_err();
+        assert_matches!(cause(&error), AgreementError::Setting { key, .. } if key == "model");
         // A setting left out by either host differs.
         let more = json!({"model": {"profile": "native"}, "tables": {"threads": 4}, "x": 1});
         let error = (check(
@@ -400,9 +397,8 @@ mod tests {
             &NONE,
             &none,
         ))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("x differ"), "{error}");
+        .unwrap_err();
+        assert_matches!(cause(&error), AgreementError::Setting { key, .. } if key == "x");
         assert!(check(&theirs, same, &more, &NONE, &none).is_err());
         assert!(check(b"not json", same, &shared, &NONE, &none).is_err());
     }
@@ -416,15 +412,21 @@ mod tests {
         trusts(&trusting()).unwrap();
 
         // Levels that differ are refused, either way, naming both.
-        let error = trusts(&strict).unwrap_err().to_string();
-        assert!(
-            error.contains(r#"validation differ: "trust" here, "strict" there"#),
-            "{error}"
+        let error = trusts(&strict).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            AgreementError::Level {
+                here: Validation::Trust,
+                there: Validation::Strict
+            }
         );
-        let error = (check(&trusting(), same, &shared, &NONE, &none).unwrap_err()).to_string();
-        assert!(
-            error.contains(r#"validation differ: "strict" here, "trust" there"#),
-            "{error}"
+        let error = check(&trusting(), same, &shared, &NONE, &none).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            AgreementError::Level {
+                here: Validation::Strict,
+                there: Validation::Trust
+            }
         );
     }
 
@@ -458,11 +460,13 @@ mod tests {
             all(1, eight),
             of_layer(1, &[(four, [0, 2]), (eight, [3, 5])]),
         ] {
-            let error = (check(&[all(0, four), all(1, four)], &[all(0, four), ours]).unwrap_err())
-                .to_string();
-            assert!(
-                error.contains("layer 1") && error.contains(four) && error.contains(eight),
-                "{error}"
+            let error = check(&[all(0, four), all(1, four)], &[all(0, four), ours]).unwrap_err();
+            assert_matches!(
+                cause(&error),
+                AgreementError::Expert {
+                    key: ExpertKey { layer: 1, .. },
+                    ..
+                }
             );
         }
     }
@@ -472,8 +476,14 @@ mod tests {
         // The routing rank has a layer 9 the serving rank lacks, and gives it one of its experts.
         let placement = Placement::by_rule(0, [(3, 4), (9, 2)], |key| u16::from(key.expert == 1));
         let has = |key: ExpertKey| key.layer == 3;
-        let error = holds(&placement, 1, has).unwrap_err().to_string();
-        assert!(error.contains("layer: 9"), "{error}");
+        let error = holds(&placement, 1, has).unwrap_err();
+        assert_matches!(
+            error,
+            PlacementError::Missing {
+                key: ExpertKey { layer: 9, .. },
+                rank: 1
+            }
+        );
         holds(&placement, 1, |_| true).unwrap();
         holds(&placement, 0, |key| key.expert != 1).unwrap();
     }
@@ -524,8 +534,11 @@ mod tests {
             for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
                 let catalog = fixture::experts(scales);
                 let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused]));
-                let message = got.unwrap_err().to_string();
-                assert!(message.starts_with(first), "{scales:?}: {message}");
+                assert_matches!(
+                    got,
+                    Err(BuildError::Expert(ExpertError::Matrix { name, .. }))
+                        if name == first, "{scales:?}"
+                );
                 let got = reads(
                     &backend,
                     &catalog,

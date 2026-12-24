@@ -1587,6 +1587,7 @@ dependencies = [
  "rheon",
  "rheon-arch-qwen4",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -2129,7 +2130,9 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-sample",
  "rheon-sched-single",
+ "rheon-testing",
  "rheon-transport",
+ "thiserror",
 ]
 
 [[package]]
@@ -2175,6 +2178,7 @@ name = "rheon-queue"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -2215,6 +2219,7 @@ dependencies = [
  "rheon-tokens",
  "serde_json",
  "sha2",
+ "thiserror",
  "tokio",
  "tower",
 ]
@@ -2253,6 +2258,7 @@ dependencies = [
  "rheon-sample",
  "rheon-states",
  "rheon-weights-safetensors",
+ "thiserror",
 ]
 
 [[package]]
@@ -2287,6 +2293,7 @@ name = "rheon-transport"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-testing",
  "thiserror",
 ]
 

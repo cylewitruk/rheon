@@ -14,6 +14,17 @@ use crate::{
     request::{Asked, counted, needed, unpack},
 };
 
+/// An expert request cannot be served.
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    /// Unreadable request.
+    #[error("a request that can't be read")]
+    Request,
+    /// The rows were not made available.
+    #[error("rows neither landed nor uploaded")]
+    Rows,
+}
+
 /// Answers requests on `link` with `store`'s experts of `catalog`, on `backend` and its `queue`, until the rank that routes stops.
 /// Returns how many it answered. A request that can't be answered is answered with its failure, and the loop goes on.
 pub fn serve<B, X, S, V>(
@@ -101,7 +112,7 @@ where
             R::in_place(link, &request, at..at + asked.x.len())
         });
         let reply = asked
-            .ok_or_else(|| Error::Shape("a request that can't be read".into()))
+            .ok_or_else(|| Error::mismatch(ServeError::Request))
             .and_then(|asked| {
                 answer(
                     backend,
@@ -182,7 +193,7 @@ where
     let x = match (landed, &uploaded) {
         (Some(landed), _) => &**landed,
         (None, Some(uploaded)) => uploaded,
-        (None, None) => return Err(Error::Unsupported("rows neither landed nor uploaded")),
+        (None, None) => return Err(Error::contract(ServeError::Rows)),
     };
     X::By::experts(
         backend,

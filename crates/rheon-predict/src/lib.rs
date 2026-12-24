@@ -762,6 +762,7 @@ impl<B: Backend, S> Drop for Lookahead<B, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rheon_testing::cause;
 
     use rheon_layers::moe::{Best, Raw, Sigmoid, Softmax, Table};
 
@@ -896,10 +897,15 @@ mod tests {
 
         // Measured beyond what is guessed: layer 3, three ahead of 0, is.
         let measured = far(vec![1], Some(2), 64);
-        let got = fits(&measured, &Order::numeric(), &widths, 0, rows(8))
-            .unwrap_err()
-            .to_string();
-        assert!(got.contains("layer 3's gate scores rows of 4"), "{got}");
+        let got = fits(&measured, &Order::numeric(), &widths, 0, rows(8)).unwrap_err();
+        std::assert_matches!(
+            cause(&got),
+            PredictionError::Width {
+                target: 3,
+                width: 4,
+                ..
+            }
+        );
 
         // Every step a prompt, which scores no gate.
         assert!(

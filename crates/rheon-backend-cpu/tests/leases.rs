@@ -27,6 +27,17 @@ fn slot_at(index: u32) -> Arc<Slot<Backend>> {
     Slot::new(&Backend::new(), index, &TensorDesc::new(DType::F32, [2])).unwrap()
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture rejected a checksum.
+    #[error("checksum mismatch")]
+    Checksum,
+    /// Reading the fixture failed.
+    #[error("read failed")]
+    Read,
+}
+
 /// Assigns `slot` to `expert` and finishes the load at once.
 fn load(slot: &mut Arc<Slot<Backend>>, expert: u16) {
     Slot::assign(slot, key(expert), &Backend::new())
@@ -233,7 +244,7 @@ fn failed_load_fails_its_reader_and_still_unpins() {
     batch.wait(lease.loaded());
     batch.retain(lease);
     let done = queue.commit(batch);
-    fill.finish(Err(Error::Backend("checksum mismatch".into())));
+    fill.finish(Err(Error::backend(FixtureError::Checksum)));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert!(!Slot::is_busy(&slot));
 }
@@ -258,7 +269,7 @@ fn failed_load_serves_no_one_and_a_retry_loads_afresh() {
     let mut slots = vec![slot_at(0), slot_at(1)];
     let fill = Slot::assign(&mut slots[0], key(1), &backend).unwrap();
     let early = Slot::lease(&slots[0]).unwrap();
-    fill.finish(Err(Error::Backend("read failed".into())));
+    fill.finish(Err(Error::backend(FixtureError::Read)));
 
     assert_eq!(slots[0].status(), SlotStatus::Failed(key(1)));
     assert!(Slot::serving(&slots, key(1)).is_none());

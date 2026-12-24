@@ -26,6 +26,17 @@ use experts::{ORDERS, choices, key, one_each, params, three_each, written};
 
 mod experts;
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The requested expert is absent.
+    #[error("no such expert")]
+    Expert,
+    /// The requested part is absent.
+    #[error("no such part")]
+    Part,
+}
+
 /// Experts each with a layout of its own: dense `bf16` ones, plain or escaped, their escape counts differing.
 #[derive(Clone)]
 struct Each {
@@ -75,7 +86,7 @@ impl Records<DenseLayout> for Each {
     fn of(&self, key: ExpertKey) -> Result<&RecordLayout<DenseLayout>> {
         self.layouts
             .get(usize::from(key.expert))
-            .ok_or(Error::InvalidConfig("no such expert".into()))
+            .ok_or(Error::request(FixtureError::Expert))
     }
 
     fn layouts(&self) -> &[RecordLayout<DenseLayout>] {
@@ -101,7 +112,7 @@ impl Reader for Each {
             .parts(key)?
             .get(part)
             .cloned()
-            .ok_or(Error::InvalidConfig("no such part".into()))?;
+            .ok_or(Error::request(FixtureError::Part))?;
         Ok(Cow::Borrowed(&self.records[usize::from(key.expert)][range]))
     }
 }

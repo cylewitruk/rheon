@@ -16,12 +16,13 @@ mod serve;
 pub mod testing;
 
 pub use hello::{
-    Acknowledged, Answers, ExpertTensors, FromCatalog, Has, MatrixTensors, Quantized, Runs, Told,
-    agree, ask, described, differing, has, hear, of_rank, peers_agree, quantized, tell,
+    Acknowledged, Answers, ExpertTensors, FromCatalog, HandshakeError, Has, MatrixTensors,
+    Quantized, Runs, Told, agree, ask, described, differing, has, hear, of_rank, peers_agree,
+    quantized, tell,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
-pub use pass::{ExpertParallel, Lowerer, Peers};
+pub use pass::{ExchangeError, ExpertParallel, Lowerer, ObservationError, Peers, SplitError};
 pub use placement::Placement;
 pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
-pub use serve::{serve, serve_by, serve_in_place, serve_with};
+pub use serve::{ServeError, serve, serve_by, serve_in_place, serve_with};

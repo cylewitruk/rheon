@@ -62,7 +62,7 @@ use engine::{Ended, Job, Out, Queue, Refused, Stop};
 use log::Log;
 use progress::Progress;
 use seal::Sealer;
-pub use seal::SealingKey;
+pub use seal::{SealError, SealingKey};
 use store::Store;
 
 /// The request header whose value a request's telemetry line gives as its label, so that a run's requests can be told from others'.
@@ -147,31 +147,45 @@ struct Shared<F: Format> {
 
 /// The server's routes, with its engine thread started: it makes the engine with `make` and runs requests on it with `format`.
 ///
-/// # Panics
-///
-/// If no sealing key is given and the OS has no random source to make one.
-pub fn router<F, E, M>(config: Config, format: F, make: M) -> Router
+/// Returns an error before starting the engine if the OS cannot supply a missing sealing key.
+pub fn router<F, E, M>(config: Config, format: F, make: M) -> Result<Router, SealError>
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     E: TokenEngine + 'static,
     M: FnOnce() -> Result<E, Cause> + Send + 'static,
 {
-    router_with_inspection(config, format, make, |_| {}).0
+    router_with_inspection(config, format, make, |_| {}).map(|(router, _)| router)
 }
 
 /// Starts a router with a local inspection handle. The engine thread invokes
 /// `on_fault` once after releasing queued callers, before waiting for shutdown.
 /// The handle can outlive both the router and the engine.
 ///
-/// # Panics
-///
-/// If no sealing key is given and the OS has no random source to make one.
+/// Returns an error before starting the engine if the OS cannot supply a missing sealing key.
 pub fn router_with_inspection<F, E, M>(
+    config: Config,
+    format: F,
+    make: M,
+    on_fault: impl FnOnce(&mut E) + Send + 'static,
+) -> Result<(Router, Arc<Inspection>), SealError>
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+    E: TokenEngine + 'static,
+    M: FnOnce() -> Result<E, Cause> + Send + 'static,
+{
+    let sealer = Sealer::new(config.sealing_key, &config.model)?;
+    Ok(start(config, format, make, on_fault, sealer))
+}
+
+/// Starts the engine and mounts the handlers with an initialized sealer.
+fn start<F, E, M>(
     mut config: Config,
     format: F,
     make: M,
     on_fault: impl FnOnce(&mut E) + Send + 'static,
+    sealer: Sealer,
 ) -> (Router, Arc<Inspection>)
 where
     F: Format + Send + Sync + 'static,
@@ -196,8 +210,6 @@ where
     let body_limit = config
         .body_limit
         .map_or_else(DefaultBodyLimit::disable, DefaultBodyLimit::max);
-    let sealer = Sealer::new(config.sealing_key, &config.model)
-        .expect("a sealing key from the OS's random source");
     let shared = Arc::new(Shared {
         created: config.stamps.now(),
         started: Instant::now(),
@@ -303,6 +315,12 @@ impl Trace {
         if let Some((_, record)) = &mut self.record {
             record[key] = value();
         }
+    }
+
+    /// Keeps sealing diagnostics in the local trace only.
+    fn seal_error(&mut self, error: &SealError) -> ApiError {
+        self.traced("sealing_error", || json!(error.to_string()));
+        ApiError::execution()
     }
 
     /// Whether traces are written.
@@ -739,7 +757,15 @@ where
             (prepare(&*format), started.elapsed())
         })
         .await
-        .map_err(|error| ApiError::engine(error.to_string()))?;
+        .map_err(|error| {
+            trace.traced("preparation_task", || {
+                json!({
+                    "panic": error.is_panic(),
+                    "cancelled": error.is_cancelled(),
+                })
+            });
+            ApiError::execution()
+        })?;
         trace.set("encoding_s", json!(took.as_secs_f64()));
         prepared?
     };
@@ -1010,7 +1036,66 @@ where
 mod tests {
     use std::sync::mpsc;
 
+    use axum::{
+        body::{self, Body},
+        http::Request as HttpRequest,
+    };
+    use rheon_chat::testing::{Made, Scripted, script};
+    use tower::ServiceExt as _;
+
     use super::*;
+
+    /// Whole and streamed responses hide the cause that the local trace records.
+    #[tokio::test]
+    async fn sealing_failure_stays_local() {
+        for stream in [false, true] {
+            let (sender, traces) = mpsc::channel();
+            let mut config = Config::new("made");
+            config.traces = Some(Lines::To(sender));
+            let output = script("why</think>Hello.<end>");
+            let (router, _) = start(
+                config,
+                Made::new(),
+                move || Ok(Scripted::new(output)),
+                |_| {},
+                Sealer::failing(),
+            );
+
+            let request = json!({
+                "model": "made", "input": "hi", "stream": stream,
+                "include": ["reasoning.encrypted_content"],
+            });
+            let request = HttpRequest::post("/v1/responses")
+                .header("content-type", "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap();
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+
+            if stream {
+                assert_eq!(status, StatusCode::OK);
+                assert!(text.contains("response.failed"));
+                assert!(text.contains("the engine failed"));
+            } else {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    ApiError::execution().body()
+                );
+            }
+            assert!(!text.contains("no nonce"));
+
+            let local = traces
+                .try_iter()
+                .find(|line| line.get("sealing_error").is_some())
+                .unwrap();
+            assert_eq!(local["sealing_error"], "no nonce");
+        }
+    }
 
     /// The line of a request dropped unanswered, its engine having ended it as `ended`, if it has, with `stop` set as it is.
     fn dropped(stop: Stop, ended: Option<Ended>) -> Value {

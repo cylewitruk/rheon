@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+use rheon::{builder::tensors::FormatError, quant::QuantError};
 use std::{assert_matches, collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use rheon::{
@@ -166,10 +167,9 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
         .with_tensors(folder.stored_as::<Dense>())
         .using_backend(Backend::new())
         .build();
-    let error = got.err().expect("refused").to_string();
-    assert!(
-        error.contains("llama reads no folder of experts"),
-        "{error}"
+    assert_matches!(
+        cause(&got.err().expect("refused")),
+        ModelError::ExpertFolder("llama")
     );
 }
 
@@ -341,7 +341,7 @@ fn a_llama_given_its_config_holds_to_the_tensors_it_reads() {
         ..read.clone()
     };
     let refused = given(&made.0, ConfigSource::Overridden(more)).unwrap_err();
-    assert!(refused.to_string().contains("model.layers.3"), "{refused}");
+    assert_matches!(cause(&refused), QuantError::MissingWeight { name } if name.starts_with("model.layers.3."));
 
     // Tied over a head of its own that differs, both are read.
     let want = given(&made.0, ConfigSource::Read).unwrap();
@@ -365,8 +365,5 @@ fn a_llama_given_its_config_holds_to_the_tensors_it_reads() {
     let config = fs::read_to_string(made.0.join("config.json")).unwrap();
     let odd = folder("llama-odd", &config, &file);
     let refused = given(&odd.0, ConfigSource::Overridden(read)).unwrap_err();
-    assert!(
-        refused.to_string().contains("model.layers.0.mlp.extra"),
-        "{refused}"
-    );
+    assert_matches!(cause(&refused), FormatError::Matrix { name, .. } if name == "model.layers.0.mlp.extra");
 }

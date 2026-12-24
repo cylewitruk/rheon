@@ -34,7 +34,7 @@ use rheon_core::{
     Activations, Backend, CombineOrder, DType, Dense as Stored, Error, Expert as _,
     ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore, Experts as ExpertSet,
     FromFiles, LayerNames, QuantFormat, ReadBack, RecordArithmetic, Result, Set, TensorDesc,
-    TensorFile, TensorSource, TensorView,
+    TensorFile, TensorSource, TensorView, TransportError,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -68,7 +68,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::builder::{
-    Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
+    BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
         self, Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Family, FromFolder,
         LoadDense, LoadRouted, Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, Told,
@@ -79,6 +79,50 @@ use crate::builder::{
     placement::{AssignExperts, Held, Owners},
     text::{HasText, HasTokenizer},
 };
+
+/// Checks a two-rank build's remote refusal and returns the serving rank's local error.
+#[track_caller]
+pub fn rejection<T, S>((routing, serving): (BuildResult<T>, BuildResult<S>)) -> BuildError {
+    let error = routing
+        .map(drop)
+        .expect_err("the build was rejected by its peer");
+    let BuildError::Rank(Error::Rank {
+        rank: 1, source, ..
+    }) = error
+    else {
+        panic!("expected the serving rank's refusal, got {error:?}");
+    };
+    std::assert_matches!(
+        source.primary(),
+        Error::Transport(TransportError::Rejected(_))
+    );
+
+    serving
+        .map(drop)
+        .expect_err("the serving rank rejected the build")
+}
+
+/// An invalid configuration or unsupported operation of the made-up model.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    /// Invalid model dimensions or settings.
+    #[error("a made-up model of {config:?}")]
+    Configuration {
+        /// Rejected model configuration.
+        config: Box<Config>,
+    },
+    /// The layer count exceeds the index type.
+    #[error("{count} layers: {source}")]
+    Layers {
+        /// Number of entries.
+        count: usize,
+        /// Original failure.
+        source: std::num::TryFromIntError,
+    },
+    /// This family has no token parts.
+    #[error("a made-up model with token parts")]
+    TokenParts,
+}
 
 /// The facade's fixtures, such as the ids GLM-5's checkpoint gives the mixed prompts.
 pub fn fixtures() -> Fixtures {
@@ -149,7 +193,9 @@ impl Config {
         if fits {
             return Ok(());
         }
-        Err(Error::InvalidConfig(format!("a made-up model of {self:?}")))
+        Err(Error::request(ModelError::Configuration {
+            config: Box::new(self.clone()),
+        }))
     }
 
     /// Its attention: every head a query's and a key's.
@@ -237,8 +283,12 @@ impl<Q: QuantFormat> Model for Choices<Q> {
         config.validate()?;
         let mut layout = Layout::new();
         for layer in 0..config.layers {
-            let state = u16::try_from(layer)
-                .map_err(|_| Error::InvalidConfig(format!("{} layers", config.layers)))?;
+            let state = u16::try_from(layer).map_err(|source| {
+                Error::request(ModelError::Layers {
+                    count: config.layers,
+                    source,
+                })
+            })?;
             let effect = Effect::Writes;
             layout.push(Work::Mixer(StateUse { state, effect }.into()));
             layout.push(if config.experts == 0 {
@@ -406,8 +456,12 @@ fn router_name(layer: usize) -> String {
 pub fn expert_names(config: &Config) -> Result<Vec<LayerNames>> {
     (0..config.layers)
         .map(|layer| {
-            let at =
-                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            let at = u16::try_from(layer).map_err(|source| {
+                Error::request(ModelError::Layers {
+                    count: config.layers,
+                    source,
+                })
+            })?;
             let matrices = |expert| {
                 ["gate", "up", "down"]
                     .map(|part| format!("{}.experts.{expert}.{part}", layer_name(layer)))
@@ -525,7 +579,7 @@ fn loaded<B: Ops<Q>, Q: QuantFormat>(
                 routers.insert(layer, router);
                 ("feed_norm", Work::Experts(layer, None))
             }
-            Work::Tokens(_) => return Err(Error::Unsupported("a made-up model with token parts")),
+            Work::Tokens(_) => return Err(Error::capability(ModelError::TokenParts)),
         };
         let shortcut = PlainWeights {
             norm: loader.tensor(&format!("{name}.{norm}.weight"), &[c.hidden])?,

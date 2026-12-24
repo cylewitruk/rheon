@@ -4,6 +4,7 @@
 
 #![cfg(unix)]
 
+use rheon::{builder::TextError, tensor::TensorError};
 use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
@@ -200,10 +201,20 @@ fn settings_are_read_in_layers_and_what_nobody_reads_is_named() {
     assert_eq!(unread, ["store"]);
     // A wrong type fails.
     let wrong = read(layers().change("engine.chunk=\"many\"").unwrap()).map(drop);
-    assert_matches!(wrong, Err(BuildError::Settings(m)) if m.to_string().contains("engine.chunk"));
+    assert_matches!(
+        wrong,
+        Err(BuildError::Settings(SettingsError::Setting { path, .. }))
+            if path == "engine.chunk"
+    );
     // A setting that is gone is refused, naming what replaced it, though the model migrates nothing.
     let gone = read(layers().change("migrate.palette=true").unwrap()).map(drop);
-    assert_matches!(gone, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
+    assert_matches!(
+        gone,
+        Err(BuildError::Settings(SettingsError::Removed {
+            path: "migrate.palette",
+            ..
+        }))
+    );
 }
 
 #[test]
@@ -232,7 +243,13 @@ fn a_folder_the_family_cant_load_is_refused_saying_why() {
     let unread = MadeUp::folder();
     fs::write(unread.0.join("config.json"), r#"{"vocab": "many"}"#).unwrap();
     let error = refused(&unread);
-    assert!(error.to_string().contains("made-up's config"), "{error}");
+    assert_matches!(
+        error,
+        BuildError::Model(ModelError::Family {
+            family: "made-up",
+            ..
+        })
+    );
     // Sizes that don't fit each other, or no heads at all.
     for heads in [3, 0] {
         let odd = Config {
@@ -240,15 +257,12 @@ fn a_folder_the_family_cant_load_is_refused_saying_why() {
             ..Config::dense()
         };
         let error = refused(&testing::folder_of(&odd, DENSE, |_| false));
-        assert!(
-            error.to_string().contains("a made-up model"),
-            "{heads}: {error}"
-        );
+        assert_matches!(cause(&error), testing::ModelError::Configuration { config } if config.heads == heads);
     }
     // A tensor the model reads that the folder lacks is named.
     let lacking = testing::folder_of(&Config::dense(), DENSE, |name| name == "norm.weight");
     let error = refused(&lacking);
-    assert!(error.to_string().contains("norm.weight"), "{error}");
+    assert_matches!(cause(&error), TensorError::Missing { name } if name == "norm.weight");
 }
 
 /// The engine's end ids of the model in `made`.
@@ -359,11 +373,12 @@ fn a_tokenizer_is_read_from_the_folder_named_and_refused_where_there_is_none() {
         .with_tokenizer()
         .build()
         .map(drop)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("made-up's tokenizer in"), "{refused}");
-    let dir = made.0.display().to_string();
-    assert!(refused.contains(&dir), "{refused}");
+        .unwrap_err();
+    assert_matches!(
+        refused,
+        BuildError::Text(TextError::Tokenizer { model: "made-up", path, .. })
+            if path == made.0
+    );
     // Another folder's, then.
     let text = Made::new("text");
     made::write_tokens(&text.0);
@@ -443,9 +458,6 @@ fn what_is_built_reports_and_ends_as_any_does() {
     assert_eq!(report["tables"]["gathers"], 0, "{report}");
     let (outcome, link) = Ready::finish(ready, Ok(5)).unwrap();
     assert_eq!((outcome, link), (5, Value::Null));
-    let failed = Ready::finish(
-        build(),
-        Err::<(), _>(Error::Shape("a run that failed".into())),
-    );
-    assert_matches!(failed, Err(Error::Shape(m)) if m.contains("a run that failed"));
+    let failed = Ready::finish(build(), Err::<(), _>(Error::Busy));
+    assert_matches!(failed, Err(Error::Busy));
 }

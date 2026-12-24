@@ -957,10 +957,7 @@ pub fn an_oversized_row_is_read_or_refused<B: AttendPicked + ReadBack>(backend: 
     let fits = read(WIDTH).unwrap();
     match read(usize::MAX) {
         Ok(got) => assert_eq!(got, fits),
-        Err(error) => assert_matches!(
-            error,
-            Error::Capability(_) | Error::Mismatch(_) | Error::Unsupported(_) | Error::Shape(_)
-        ),
+        Err(error) => assert_matches!(error, Error::Capability(_) | Error::Mismatch(_)),
     }
 }
 

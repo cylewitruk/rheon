@@ -967,7 +967,7 @@ mod tests {
                     &mut out,
                 )?;
                 if fails {
-                    return Err(Error::Backend("later".into()));
+                    return Err(Error::Abandoned);
                 }
                 Ok(())
             });

@@ -343,7 +343,7 @@ fn a_cache_that_does_not_fit_is_refused() {
         let got = run(latents, unfinished, pooled, rows, room);
         assert_matches!(
             got,
-            Err(Error::Shape(_) | Error::Mismatch(_)),
+            Err(Error::Mismatch(_)),
             "{latents} {unfinished} {pooled} {rows} {room}"
         );
     }

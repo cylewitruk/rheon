@@ -1094,7 +1094,11 @@ mod tests {
         let queue = Queue::spawn().unwrap();
         let mut batch = queue.batch();
         batch.run(Command::Panic, Uses::default());
-        assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
+        assert_matches!(
+            queue.commit(batch).wait_host(),
+            Err(Error::Upstream(e))
+                if matches!(*e, Error::Operation(_))
+        );
 
         let mut out = Buffer::from_f32s(&[0.0]);
         let mut batch = queue.batch();

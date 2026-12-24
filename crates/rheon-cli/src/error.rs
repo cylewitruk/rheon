@@ -187,6 +187,9 @@ pub enum OutputError {
 /// A server resource or worker failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
+    /// The server could not initialize reasoning encryption.
+    #[error("{0}")]
+    Seal(#[from] rheon_serve::SealError),
     /// The model folder has no name.
     #[error("--id, as the text folder has no name")]
     Id,

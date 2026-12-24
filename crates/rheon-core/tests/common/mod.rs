@@ -9,7 +9,9 @@ use rheon_core::{
 };
 
 /// What the stand-in answers to anything that would hold or run something.
-const NOTHING: Error = Error::Unsupported("a stand-in backend holds and runs nothing");
+#[derive(Debug, thiserror::Error)]
+#[error("a stand-in backend holds and runs nothing")]
+struct Nothing;
 
 /// Gives out no memory, queues or completions.
 #[derive(Debug)]
@@ -43,19 +45,19 @@ impl backend::Backend for Backend {
     type Signal = Never;
 
     fn alloc(&self, _: &TensorDesc) -> Result<Buffer> {
-        Err(NOTHING)
+        Err(Error::capability(Nothing))
     }
 
     fn upload(&self, _: &TensorView<'_>) -> Result<Buffer> {
-        Err(NOTHING)
+        Err(Error::capability(Nothing))
     }
 
     fn new_queue(&self) -> Result<Never> {
-        Err(NOTHING)
+        Err(Error::capability(Nothing))
     }
 
     fn host_completion(&self) -> Result<(Never, Never)> {
-        Err(NOTHING)
+        Err(Error::capability(Nothing))
     }
 }
 
@@ -85,7 +87,7 @@ impl BufferWriter for Writer {
     }
 
     fn write(&self, _: usize, _: &[u8]) -> Result<()> {
-        Err(NOTHING)
+        Err(Error::capability(Nothing))
     }
 }
 

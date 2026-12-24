@@ -347,17 +347,18 @@ mod tests {
     use rheon::{
         DType, Described, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
         builder::{
-            BuildError, BuildResult, parts,
+            BuildError, BuildResult, ModelError, parts,
             sections::{DenseSettings, RoutedSettings, TableSettings},
         },
         cpu,
         family::{FromFolder, Model as _, Tensors},
         parallel_expert::{self as parallel, Quantized},
         quant_mlx::Affine,
-        settings::Layers,
+        settings::{Error as SettingsError, Layers},
     };
 
     use super::*;
+    use rheon_testing::cause;
 
     /// The tuning with a host's room and each of `changes`.
     fn layers(changes: &[&str]) -> Layers {
@@ -391,12 +392,22 @@ mod tests {
         assert!(read(Layers::new().toml(TUNING)).is_err());
         // The setting that `migrate.encoding` replaced is refused, naming it.
         let got = read(layers(&["migrate.palette=true"])).map(drop);
-        assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains("migrate.encoding"));
+        assert_matches!(
+            &got,
+            Err(BuildError::Settings(SettingsError::Removed {
+                path: "migrate.palette",
+                ..
+            }))
+        );
         // So are those the files took the place of, with experts or without.
         for gone in ["model.bits=4", "model.group_size=64"] {
             let name = gone.split('=').next().unwrap();
             let refused = |got: BuildResult<()>| {
-                assert_matches!(&got, Err(BuildError::Settings(m)) if m.to_string().contains(name) && m.to_string().contains("the files say"));
+                assert_matches!(
+                    &got,
+                    Err(BuildError::Settings(SettingsError::Removed { path, .. }))
+                        if *path == name
+                );
             };
             refused(read(layers(&[gone])).map(drop));
             let mut given = Layers::new().change(gone).unwrap().settings().unwrap();
@@ -486,14 +497,27 @@ mod tests {
         other["text_config"]["num_experts_per_tok"] = 10.into();
         let other = config(&other);
         assert!(<Qwen4Moe>::fits(&other) && !Qwen4_35B_A3B::fits(&other));
-        let error = Qwen4_35B_A3B::check(&other).unwrap_err().to_string();
-        let named = "not Qwen4-35B-A3B: its num_experts is 256, and this config's 512";
-        assert!(error.contains(named), "{error}");
+        let error = Qwen4_35B_A3B::check(&other).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                model: "Qwen4-35B-A3B",
+                name: "num_experts",
+                release: 256,
+                config: 512
+            }
+        );
         // So is one without experts.
         let dense = include_str!("../tests/fixtures/dense.json");
         let dense = config(&serde_json::from_str(dense).unwrap());
-        let error = Qwen4_35B_A3B::check(&dense).unwrap_err().to_string();
-        assert!(error.contains("num_experts"), "{error}");
+        let error = Qwen4_35B_A3B::check(&dense).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            ModelError::Size {
+                name: "num_experts",
+                ..
+            }
+        );
     }
 
     #[test]
@@ -618,7 +642,7 @@ mod tests {
         let same = |c: &Value| parts::agrees(c, &config);
         let error =
             parts::check(&theirs, same, &shared(DType::BF16), &Numbers::new(), &none).unwrap_err();
-        assert!(error.to_string().contains("activations differ"), "{error}");
+        assert_matches!(cause(&error), parts::AgreementError::Setting { key, .. } if key == "activations");
         parts::check(&theirs, same, &shared(DType::F16), &Numbers::new(), &none).unwrap();
 
         // Nor do hosts that guess and don't.
@@ -780,8 +804,14 @@ mod tests {
         }
         agree(&plain(1), &four).unwrap();
         for (theirs, ours) in [(plain(0), &four), (packed(8), &four)] {
-            let error = agree(&theirs, ours).unwrap_err().to_string();
-            assert!(error.contains("layer 0"), "{error}");
+            let error = agree(&theirs, ours).unwrap_err();
+            assert_matches!(
+                cause(&error),
+                parts::AgreementError::Expert {
+                    key: ExpertKey { layer: 0, .. },
+                    ..
+                }
+            );
         }
     }
 

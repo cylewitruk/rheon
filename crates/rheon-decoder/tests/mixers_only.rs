@@ -42,6 +42,14 @@ mod made;
 
 // ---- the model ----
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The residual has no mix.
+    #[error("a plain residual has no mix")]
+    Residual,
+}
+
 /// A recurrent mixer a layer, nothing else.
 struct MixersOnly;
 
@@ -249,7 +257,7 @@ impl ssm::GatedDelta<Dense> for Slim {
 fn unit<B: Backend>(mix: &Mix<Slim>) -> Result<Mix<B>> {
     match mix {
         Mix::Unit => Ok(Mix::Unit),
-        Mix::Buffers(_) => Err(Error::Shape("a plain residual has no mix".into())),
+        Mix::Buffers(_) => Err(Error::mismatch(FixtureError::Residual)),
     }
 }
 

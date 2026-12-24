@@ -136,6 +136,7 @@ version = "0.1.0"
 dependencies = [
  "rheon",
  "rheon-testing",
+ "thiserror",
 ]
 
 [[package]]
@@ -913,6 +914,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-transport",
+ "thiserror",
 ]
 
 [[package]]
@@ -930,6 +932,7 @@ name = "rheon-queue"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "thiserror",
 ]
 
 [[package]]
@@ -984,6 +987,7 @@ dependencies = [
  "rheon-sample",
  "rheon-states",
  "rheon-weights-safetensors",
+ "thiserror",
 ]
 
 [[package]]

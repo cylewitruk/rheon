@@ -17,6 +17,7 @@ testing = [
 ]
 
 [dependencies]
+thiserror.workspace = true
 rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-predict = { workspace = true, optional = true }
@@ -25,6 +26,7 @@ rheon-sched-single = { workspace = true, optional = true }
 rheon-transport.workspace = true
 
 [dev-dependencies]
+rheon-testing.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-experts.workspace = true

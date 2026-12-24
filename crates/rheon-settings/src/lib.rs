@@ -597,13 +597,11 @@ mod tests {
     #[test]
     fn nothing_is_converted() {
         for value in [json!(2.7), json!("3"), json!(true), json!(-1), json!(null)] {
-            let error = files(TOML, &json!({ "count": value }))
-                .unwrap_err()
-                .to_string();
-            assert!(error.starts_with("setting count: "), "{error}");
+            let error = files(TOML, &json!({ "count": value })).unwrap_err();
+            assert_matches!(error, Error::Setting { path, .. } if path == "count");
         }
         let error = files(TOML, &json!({"list": [{"name": "a"}, {"name": 1}]})).unwrap_err();
-        assert!(error.to_string().contains("list[1].name"), "{error}");
+        assert_matches!(error, Error::Setting { path, .. } if path == "list[1].name");
         let large = toml()
             .set("large", json!(u64::MAX))
             .unwrap()
@@ -712,19 +710,13 @@ mod tests {
         // Not given, it has its defaults, or names what has none.
         let mut none = Layers::new().settings().unwrap();
         assert_eq!(none.section::<Kept>().unwrap(), Kept::default());
-        let error = none.section::<Room>().unwrap_err().to_string();
-        assert!(
-            error.contains("store") && error.contains("`gib`"),
-            "{error}"
-        );
+        let error = none.section::<Room>().unwrap_err();
+        assert_matches!(error, Error::Setting { path, .. } if path == "store");
         assert_eq!(none.unread(), [""; 0]);
         // Nothing is converted, and the whole path is named.
         let wrong = Layers::new().change("store.gib=2.5").unwrap();
         let error = wrong.settings().unwrap().section::<Room>().unwrap_err();
-        assert!(
-            error.to_string().starts_with("setting store.gib: "),
-            "{error}"
-        );
+        assert_matches!(error, Error::Setting { path, .. } if path == "store.gib");
     }
 
     #[test]
@@ -786,11 +778,14 @@ mod tests {
     #[test]
     fn a_number_that_json_has_not_is_an_error() {
         for (line, what) in [
-            ("share = nan", "share is NaN"),
-            ("inner = { a = [1, inf] }", "inner.a is inf"),
+            ("share = nan", "share"),
+            ("inner = { a = [1, inf] }", "inner.a"),
         ] {
             let error = files(&format!("count = 1\n{line}"), &json!({})).unwrap_err();
-            assert!(error.to_string().contains(what), "{error}");
+            let Error::File { source, .. } = error else {
+                panic!("expected a file error, got {error}");
+            };
+            assert_matches!(*source, Error::NonFinite { path, value } if path == what && !value.is_finite());
         }
     }
 

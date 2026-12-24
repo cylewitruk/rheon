@@ -64,6 +64,14 @@ fn stored(slots: u32, experts: impl IntoIterator<Item = (ExpertKey, Vec<f32>)>) 
     OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Reading the fixture failed.
+    #[error("read failed")]
+    Read,
+}
+
 /// Experts 3 and 5, each `gate [1×2]`, `up [1×2]`, `down [2×1]`.
 fn store() -> Store {
     stored(
@@ -543,7 +551,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     fill.writer()
         .write(0, &dense_record(&PARAMS, &[1.0; 6]))
         .unwrap();
-    fill.finish(Err(Error::Backend("read failed".into())));
+    fill.finish(Err(Error::backend(FixtureError::Read)));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert_eq!(out.to_f32s(), [7.0; 2]);
     assert!(!Slot::is_busy(&slot));

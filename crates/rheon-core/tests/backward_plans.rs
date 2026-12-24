@@ -29,6 +29,20 @@ fn feed(sublayer: u16) -> Block {
     }
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture refused to plan this operation.
+    #[error("planned by the test")]
+    Planned,
+    /// The fixture cannot encode this operation.
+    #[error("encoded by no test")]
+    Encode,
+    /// Training is unsupported by this fixture.
+    #[error("trained by no test")]
+    Train,
+}
+
 /// The blocks of `plan`'s backward stages, as the forward blocks they are the backward of.
 fn backs(plan: &StepPlan<Backend>) -> Vec<Block> {
     let stages = plan.stages().iter().filter_map(|s| match &s.block {
@@ -723,7 +737,7 @@ impl Architecture<Backend> for Stateful {
     type Experts = Set<Kind, Dense, ()>;
 
     fn plan(&(): &(), _: StepShape, _: &mut PlanCtx<'_, Backend>) -> Result<StepPlan<Backend>> {
-        Err(Error::Unsupported("planned by the test"))
+        Err(Error::capability(FixtureError::Planned))
     }
 
     fn owns(&self, block: &Block) -> bool {
@@ -738,7 +752,7 @@ impl Architecture<Backend> for Stateful {
     }
 
     fn lower(&self, _: &Stage, _: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        Err(Error::Unsupported("encoded by no test"))
+        Err(Error::capability(FixtureError::Encode))
     }
 }
 
@@ -748,7 +762,7 @@ impl Stats<Backend> for Stateful {
     }
 
     fn lower_stats(&self, _: &Stage, _: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        Err(Error::Unsupported("encoded by no test"))
+        Err(Error::capability(FixtureError::Encode))
     }
 
     fn statistics(&self, _: usize) -> Result<Training> {
@@ -767,11 +781,11 @@ impl Trains<Backend> for Stateful {
     }
 
     fn uses(&self, _: &[ParamKey], _: usize) -> Result<Training> {
-        Err(Error::Unsupported("trained by no test"))
+        Err(Error::capability(FixtureError::Train))
     }
 
     fn grads(&self, _: &ParamKey) -> Result<Infallible> {
-        Err(Error::Unsupported("trained by no test"))
+        Err(Error::capability(FixtureError::Train))
     }
 
     fn finish(
@@ -787,11 +801,11 @@ impl Trains<Backend> for Stateful {
     }
 
     fn params(&self, _: &ParamKey) -> Result<Vec<&Buffer>> {
-        Err(Error::Unsupported("trained by no test"))
+        Err(Error::capability(FixtureError::Train))
     }
 
     fn rebuilt(&self, _: &ParamKey, _: Vec<Buffer>) -> Result<Infallible> {
-        Err(Error::Unsupported("trained by no test"))
+        Err(Error::capability(FixtureError::Train))
     }
 
     fn publish(&mut self, _: Vec<(ParamKey, Infallible)>) -> Result<()> {
@@ -808,7 +822,7 @@ impl Trains<Backend> for Stateful {
         _: &impl Lent<Infallible, Infallible>,
         _: &mut LowerCx<'_, Backend, ()>,
     ) -> Result<()> {
-        Err(Error::Unsupported("encoded by no test"))
+        Err(Error::capability(FixtureError::Encode))
     }
 }
 

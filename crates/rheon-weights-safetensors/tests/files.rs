@@ -36,16 +36,16 @@ fn one_byte(name: &str, byte: u8) -> Vec<u8> {
     write([(name, tensor)], &BTreeMap::new()).unwrap()
 }
 
-/// The message of the error from parsing a file with `header` and `data`.
-fn rejected(header: &str, data: &[u8]) -> String {
+/// The error from parsing a file with `header` and `data`.
+fn rejected(header: &str, data: &[u8]) -> Error {
     match Safetensors::parse(raw(header, data)) {
-        Err(error) => error.to_string(),
+        Err(error) => error,
         other => panic!("expected a rejection, got {other:?}"),
     }
 }
 
 /// [`rejected`] for a file with a single tensor `t`.
-fn rejected_tensor(dtype: &str, shape: &str, offsets: &str, data: &[u8]) -> String {
+fn rejected_tensor(dtype: &str, shape: &str, offsets: &str, data: &[u8]) -> Error {
     rejected(
         &format!(r#"{{"t":{{"dtype":"{dtype}","shape":{shape},"data_offsets":{offsets}}}}}"#),
         data,
@@ -138,11 +138,14 @@ fn malformed_headers_are_rejected() {
         Err(Error::Header(HeaderError::TooLarge(_)))
     );
 
-    assert!(rejected(" {}", &[]).contains("start"));
-    assert!(rejected("[1]", &[]).contains("start"));
-    assert!(rejected("{oops", &[]).contains("JSON"));
+    assert_matches!(rejected(" {}", &[]), Error::Header(HeaderError::Start));
+    assert_matches!(rejected("[1]", &[]), Error::Header(HeaderError::Start));
+    assert_matches!(rejected("{oops", &[]), Error::Header(HeaderError::Json(_)));
     // Entries are objects, not arrays of the same fields.
-    assert!(rejected(r#"{"t":["U8",[1],[0,1]]}"#, &[0]).contains("object"));
+    assert_matches!(
+        rejected(r#"{"t":["U8",[1],[0,1]]}"#, &[0]),
+        Error::Header(HeaderError::Json(_))
+    );
 }
 
 /// As MLX writes it.
@@ -156,31 +159,65 @@ fn metadata_may_be_null() {
     assert_eq!(file.metadata(), &BTreeMap::new());
     assert_eq!(file.get("t").unwrap().bytes(), [7]);
     let m = r#""__metadata__":null"#;
-    assert!(rejected(&format!("{{{m},{m}}}"), &[]).contains("repeated"));
+    assert_matches!(
+        rejected(&format!("{{{m},{m}}}"), &[]),
+        Error::Header(HeaderError::Json(_))
+    );
 }
 
 #[test]
 fn repeated_keys_are_rejected() {
     let t = r#""t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}"#;
-    assert!(rejected(&format!("{{{t},{t}}}"), &[0]).contains("repeated"));
+    assert_matches!(
+        rejected(&format!("{{{t},{t}}}"), &[0]),
+        Error::Header(HeaderError::Json(_))
+    );
     let m = r#""__metadata__":{}"#;
-    assert!(rejected(&format!("{{{m},{m}}}"), &[]).contains("repeated"));
-    assert!(rejected(r#"{"__metadata__":{"a":"1","a":"2"}}"#, &[]).contains("repeated"));
+    assert_matches!(
+        rejected(&format!("{{{m},{m}}}"), &[]),
+        Error::Header(HeaderError::Json(_))
+    );
+    assert_matches!(
+        rejected(r#"{"__metadata__":{"a":"1","a":"2"}}"#, &[]),
+        Error::Header(HeaderError::Json(_))
+    );
 }
 
 #[test]
 fn bad_tensor_entries_are_rejected() {
-    assert!(rejected_tensor("C64", "[1]", "[0,8]", &[0; 8]).contains("C64"));
-    assert!(rejected_tensor("I64", "[2]", "[0,8]", &[0; 8]).contains("bytes for"));
-    assert!(rejected_tensor("F32", "[2]", "[0,4]", &[0; 4]).contains("bytes for"));
-    assert!(rejected_tensor("F32", "[1]", "[0,4]", &[0; 2]).contains("outside"));
-    assert!(rejected_tensor("F32", "[1]", "[4,0]", &[0; 4]).contains("outside"));
-    assert!(rejected_tensor("F32", "[-1]", "[0,4]", &[0; 4]).contains("JSON"));
+    assert_matches!(
+        rejected_tensor("C64", "[1]", "[0,8]", &[0; 8]),
+        Error::Tensor(TensorError::Dtype { .. })
+    );
+    assert_matches!(
+        rejected_tensor("I64", "[2]", "[0,8]", &[0; 8]),
+        Error::Tensor(TensorError::Dimensions { .. })
+    );
+    assert_matches!(
+        rejected_tensor("F32", "[2]", "[0,4]", &[0; 4]),
+        Error::Tensor(TensorError::Dimensions { .. })
+    );
+    assert_matches!(
+        rejected_tensor("F32", "[1]", "[0,4]", &[0; 2]),
+        Error::Tensor(TensorError::Range { .. })
+    );
+    assert_matches!(
+        rejected_tensor("F32", "[1]", "[4,0]", &[0; 4]),
+        Error::Tensor(TensorError::Range { .. })
+    );
+    assert_matches!(
+        rejected_tensor("F32", "[-1]", "[0,4]", &[0; 4]),
+        Error::Header(HeaderError::Json(_))
+    );
     // Sizes and offsets that would overflow if they were multiplied or added unchecked.
     let max = usize::MAX;
-    assert!(rejected_tensor("F32", &format!("[{max},2]"), "[0,4]", &[0; 4]).contains("bytes for"));
-    assert!(
-        rejected_tensor("U8", "[1]", &format!("[{},{max}]", max - 1), &[0]).contains("outside")
+    assert_matches!(
+        rejected_tensor("F32", &format!("[{max},2]"), "[0,4]", &[0; 4]),
+        Error::Tensor(TensorError::Dimensions { .. })
+    );
+    assert_matches!(
+        rejected_tensor("U8", "[1]", &format!("[{},{max}]", max - 1), &[0]),
+        Error::Tensor(TensorError::Range { .. })
     );
 }
 
@@ -195,14 +232,29 @@ fn tensors_must_cover_the_data_exactly() {
             data,
         )
     };
-    assert!(two("[0,2]", "[1,3]", &[0; 3]).contains("overlaps"));
-    assert!(two("[0,2]", "[3,5]", &[0; 5]).contains("gap"));
-    assert!(two("[1,3]", "[3,5]", &[0; 5]).contains("gap"));
-    assert!(two("[0,2]", "[2,4]", &[0; 5]).contains("past its last"));
+    assert_matches!(
+        two("[0,2]", "[1,3]", &[0; 3]),
+        Error::Tensor(TensorError::Overlap(_))
+    );
+    assert_matches!(
+        two("[0,2]", "[3,5]", &[0; 5]),
+        Error::Tensor(TensorError::Gap(_))
+    );
+    assert_matches!(
+        two("[1,3]", "[3,5]", &[0; 5]),
+        Error::Tensor(TensorError::Gap(_))
+    );
+    assert_matches!(
+        two("[0,2]", "[2,4]", &[0; 5]),
+        Error::Header(HeaderError::TrailingData)
+    );
     // An empty tensor inside another one.
     let inside = r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},
                     "e":{"dtype":"U8","shape":[0],"data_offsets":[1,1]}}"#;
-    assert!(rejected(inside, &[0; 2]).contains("overlaps"));
+    assert_matches!(
+        rejected(inside, &[0; 2]),
+        Error::Tensor(TensorError::Overlap(_))
+    );
 }
 
 /// A fresh directory for one test, removed when dropped.
@@ -237,10 +289,10 @@ impl TempDir {
         &self.0
     }
 
-    /// The message of the error from reading this directory as a checkpoint.
-    fn rejected(&self) -> String {
+    /// The error from reading this directory as a checkpoint.
+    fn rejected(&self) -> Error {
         match Checkpoint::read(self.path()) {
-            Err(error) => error.to_string(),
+            Err(error) => error,
             other => panic!("expected a rejection, got {other:?}"),
         }
     }
@@ -313,7 +365,7 @@ fn inconsistent_checkpoints_are_rejected() {
     let dir = TempDir::new("twice");
     dir.put("a.safetensors", &one_byte("x", 1));
     dir.put("b.safetensors", &one_byte("x", 2));
-    assert!(dir.rejected().contains("both"));
+    assert_matches!(dir.rejected(), Error::Index(IndexError::Duplicate { .. }));
 
     let dir = TempDir::new("absent");
     dir.put("a.safetensors", &one_byte("x", 1));
@@ -335,7 +387,11 @@ fn an_index_cannot_reach_outside_its_directory() {
         "",
     ] {
         dir.index(&[("x", shard)]);
-        assert!(dir.rejected().contains("plain file name"), "{shard:?}");
+        assert_matches!(
+            dir.rejected(),
+            Error::File { source, .. }
+                if matches!(*source, Error::Index(IndexError::Shard(_)))
+        );
     }
 }
 

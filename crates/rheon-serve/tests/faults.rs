@@ -75,7 +75,8 @@ async fn a_late_fault_wakes_the_owner_without_a_request_or_teardown() {
             released.send(owner).unwrap();
             blocked.recv_timeout(WAIT).unwrap();
         },
-    );
+    )
+    .unwrap();
     assert_eq!(handle.state(), EngineState::Starting);
     start.send(()).unwrap();
     health_until(&server, |health| health["status"] == "ready").await;
@@ -126,7 +127,8 @@ async fn an_existing_fault_drains_a_full_queue_before_the_peer_hook() {
             released.send(()).unwrap();
             blocked.recv_timeout(WAIT).unwrap();
         },
-    );
+    )
+    .unwrap();
 
     let queued = common::pending_stream(&server);
     health_until(&server, |health| health["waiting"] == 1).await;
@@ -166,7 +168,8 @@ async fn private_causes_never_reach_a_json_or_streaming_response() {
                 signal.complete(Err(Error::Upstream(Arc::new(failure))));
                 Ok(Scripted::new(script("</think>abcdef<end>"))
                     .failure_after(picks, done.wait_host().unwrap_err()))
-            });
+            })
+            .unwrap();
             let (status, reply) = post_at(&server, path, request.to_string()).await;
             assert!(!reply.contains("private-sentinel"), "{path}: {reply}");
             if picks == 0 {
@@ -204,7 +207,8 @@ async fn queue_shutdown_cannot_hide_a_fault_already_published() {
             })
         },
         move |_| released.send(()).unwrap(),
-    );
+    )
+    .unwrap();
     health_until(&server, |health| health["status"] == "ready").await;
 
     // Queue closure wins the wake race. A producer may still hold its slot.

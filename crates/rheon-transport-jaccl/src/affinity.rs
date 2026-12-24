@@ -5,15 +5,59 @@
 
 use std::{io, mem};
 
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Result, error::Cause};
+
+/// Linux router CPU selection and affinity failures.
+#[derive(Debug, thiserror::Error)]
+pub enum AffinityError {
+    /// Reading the affinity mask failed.
+    #[error("reading CPUs: {source}")]
+    Read {
+        /// Original failure.
+        source: Cause,
+    },
+    /// Setting the affinity mask failed.
+    #[error("setting CPUs {cpus:?}: {source}")]
+    Set {
+        /// Requested affinity mask.
+        cpus: Vec<usize>,
+        /// Original failure.
+        source: io::Error,
+    },
+    /// The applied mask differs from the requested mask.
+    #[error("CPUs {now:?} once set to {cpus:?}")]
+    Changed {
+        /// Observed CPU affinity.
+        now: Vec<usize>,
+        /// Requested affinity mask.
+        cpus: Vec<usize>,
+    },
+    /// The selected CPU is outside the mask.
+    #[error("the router's CPU {cpu} isn't one of this rank's, {original:?}")]
+    Unavailable {
+        /// Requested router CPU.
+        cpu: usize,
+        /// CPUs available before reservation.
+        original: Vec<usize>,
+    },
+    /// The selected CPU is the only available one.
+    #[error("the router's CPU {cpu} is this rank's only one")]
+    Only {
+        /// Requested router CPU.
+        cpu: usize,
+    },
+}
 
 /// Bits of a word of a mask of CPUs.
 const BITS: usize = usize::BITS as usize;
 
 /// The CPUs the calling thread may run on, in order, as `jaccl-rs` reads them (masks of any size).
 pub fn allowed() -> Result<Vec<usize>> {
-    jaccl_rs::affinity::allowed_cpus()
-        .map_err(|error| Error::Backend(format!("reading CPUs: {error}")))
+    jaccl_rs::affinity::allowed_cpus().map_err(|error| {
+        Error::backend(AffinityError::Read {
+            source: Cause::new(error),
+        })
+    })
 }
 
 /// Lets the calling thread run on `cpus` only, and checks that it then does.
@@ -28,14 +72,17 @@ pub fn set(cpus: &[usize]) -> Result<()> {
         libc::sched_setaffinity(0, mem::size_of_val(mask.as_slice()), mask.as_ptr().cast())
     };
     if done != 0 {
-        return Err(Error::Backend(format!(
-            "setting CPUs {cpus:?}: {}",
-            io::Error::last_os_error()
-        )));
+        return Err(Error::backend(AffinityError::Set {
+            source: io::Error::last_os_error(),
+            cpus: cpus.to_vec(),
+        }));
     }
     let now = allowed()?;
     if now != cpus {
-        return Err(Error::Backend(format!("CPUs {now:?} once set to {cpus:?}")));
+        return Err(Error::backend(AffinityError::Changed {
+            now,
+            cpus: cpus.to_vec(),
+        }));
     }
     Ok(())
 }
@@ -45,15 +92,11 @@ pub fn set(cpus: &[usize]) -> Result<()> {
 pub fn keep_for_router(cpu: usize) -> Result<Vec<usize>> {
     let original = allowed()?;
     if !original.contains(&cpu) {
-        return Err(Error::InvalidConfig(format!(
-            "the router's CPU {cpu} isn't one of this rank's, {original:?}"
-        )));
+        return Err(Error::request(AffinityError::Unavailable { cpu, original }));
     }
     let rest: Vec<usize> = original.into_iter().filter(|&other| other != cpu).collect();
     if rest.is_empty() {
-        return Err(Error::InvalidConfig(format!(
-            "the router's CPU {cpu} is this rank's only one"
-        )));
+        return Err(Error::request(AffinityError::Only { cpu }));
     }
     set(&rest)?;
     Ok(rest)

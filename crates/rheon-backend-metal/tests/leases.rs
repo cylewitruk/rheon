@@ -17,6 +17,14 @@ const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// The fixture rejected a checksum.
+    #[error("checksum mismatch")]
+    Checksum,
+}
+
 /// Assigns `slot` to `expert`, fills it with `bytes`, and finishes the load.
 fn load(backend: &Backend, slot: &mut Arc<Slot<Backend>>, expert: u16, bytes: &[u8]) {
     let fill = Slot::assign(slot, key(expert), backend).unwrap();
@@ -142,7 +150,7 @@ fn failed_load_fails_its_reader_and_still_unpins() {
     batch.copy(lease.buffer(), &mut out).unwrap();
     batch.retain(lease);
     let done = queue.commit(batch);
-    fill.finish(Err(Error::Backend("checksum mismatch".into())));
+    fill.finish(Err(Error::backend(FixtureError::Checksum)));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert!(!Slot::is_busy(&slot));
     assert_eq!(out.to_bytes(), [0, 0]);

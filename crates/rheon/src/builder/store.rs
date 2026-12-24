@@ -607,8 +607,9 @@ mod tests {
         assert_matches!(both, Err(ref error) if matches!(cause::<VerificationError>(error),VerificationError::OriginFile {..}));
         // `copies` is refused, naming its replacement.
         let got = serde_json::from_value::<SourceSettings>(json!({"copies": [copy]}));
-        let got = got.unwrap_err().to_string();
-        assert!(got.contains("store.sources"), "{got}");
+        let error = got.unwrap_err();
+        assert!(error.is_data());
+        assert!(error.to_string().contains("store.sources"), "{error}");
         serde_json::from_value::<SourceSettings>(json!({"copies": null})).unwrap();
     }
 

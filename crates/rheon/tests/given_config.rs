@@ -5,6 +5,10 @@
 
 #![cfg(unix)]
 
+use rheon::Error;
+use rheon::builder::parts::AgreementError;
+use rheon::testing::rejection;
+use rheon_testing::cause;
 use std::{assert_matches, fs, path::Path, thread};
 
 use rheon::{
@@ -153,8 +157,14 @@ fn a_release_given_its_config_is_held_to_its_sizes() {
         top: 3,
         ..Config::routed()
     };
-    let refused = built(three).unwrap_err().to_string();
-    assert!(refused.contains("not Made-Up-6x2"), "{refused}");
+    let error = built(three).unwrap_err();
+    assert_matches!(
+        cause(cause::<Error>(&error)),
+        ModelError::Size {
+            model: "Made-Up-6x2",
+            ..
+        }
+    );
 }
 
 #[test]
@@ -169,8 +179,10 @@ fn a_config_json_is_json_and_one_the_family_cant_read_is_overridden() {
         ConfigSource::Given(read.clone()),
         ConfigSource::Overridden(read.clone()),
     ] {
-        let refused = dense(&made.0, source).unwrap_err().to_string();
-        assert!(refused.contains("config.json"), "{refused}");
+        assert_matches!(
+            dense(&made.0, source).map(drop),
+            Err(BuildError::Model(ModelError::Document(_)))
+        );
     }
 
     // JSON the family can't read: given, refused; overridden, taken.
@@ -180,7 +192,6 @@ fn a_config_json_is_json_and_one_the_family_cant_read_is_overridden() {
     )
     .unwrap();
     let refused = dense(&made.0, ConfigSource::Given(read.clone())).unwrap_err();
-    assert!(refused.to_string().contains("override_config"));
     assert_matches!(refused, BuildError::Model(ModelError::Given(source))
         if matches!(*source, ModelError::Family { ref path, .. } if path == &made.0.join("config.json")));
     assert_eq!(
@@ -350,8 +361,7 @@ fn ranks_agree_on_the_config_each_selected() {
         (&made.0, ConfigSource::Overridden(clamped.clone())),
         (&made.0, ConfigSource::Overridden(clamped.clone())),
     );
-    let got = got.unwrap_err().to_string();
-    assert!(got.contains("folder's config.json"), "{got}");
+    assert_matches!(cause(&got.unwrap_err()), AgreementError::Different);
     assert!(served.is_err());
 
     // One that serves another config is refused by both.
@@ -359,10 +369,6 @@ fn ranks_agree_on_the_config_each_selected() {
         (&made.0, ConfigSource::Read),
         (&made.0, ConfigSource::Overridden(clamped)),
     );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("model settings differ"), "{got}");
-    assert!(served.contains("model settings differ"), "{served}");
+    let local = rejection((got, served));
+    assert_matches!(cause(&local), AgreementError::Model);
 }

@@ -23,6 +23,57 @@ use rheon_transport::once_free;
 
 use crate::{Copies, Holds, Link, lost, options};
 
+use std::num::ParseIntError;
+
+/// Invalid routed environment or peer selection.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteConfigError {
+    /// Required variable unavailable.
+    #[error("reading {name}: {source}")]
+    Variable {
+        /// Name in the input.
+        name: &'static str,
+        /// Original failure.
+        source: env::VarError,
+    },
+    /// Invalid peer identifier.
+    #[error("a peer {peer:?}: {source}")]
+    Peer {
+        /// Peer text from the launcher.
+        peer: String,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// Invalid generation.
+    #[error("a generation {generation:?}: {source}")]
+    Generation {
+        /// Generation text from the launcher.
+        generation: String,
+        /// Original failure.
+        source: ParseIntError,
+    },
+    /// A forwarding rank has logical peers.
+    #[error("a rank that only forwards has no logical peers: {peers:?}")]
+    Relay {
+        /// Configured logical peers.
+        peers: Vec<usize>,
+    },
+    /// Unknown peer.
+    #[error("rank {peer} isn't a peer of rank {rank}")]
+    Unknown {
+        /// Remote rank.
+        peer: usize,
+        /// Rank index.
+        rank: usize,
+    },
+    /// Link already taken.
+    #[error("the link to rank {peer} was taken already")]
+    Taken {
+        /// Remote rank.
+        peer: usize,
+    },
+}
+
 /// Routed channel set failures.
 #[derive(Debug, thiserror::Error)]
 pub enum RoutedError {
@@ -101,23 +152,37 @@ impl Routed {
     /// `RHEON_ROUTED_PEERS` (ranks, by commas; none if unset, as a rank that only forwards has) and `RHEON_ROUTED_GENERATION`.
     pub fn from_env() -> Result<Self> {
         let config = Config::from_env().map_err(Error::backend)?;
-        let var = |name: &str| {
-            env::var(name).map_err(|_| Error::InvalidConfig(format!("{name} isn't set")))
+        let var = |name: &'static str| {
+            env::var(name)
+                .map_err(|source| Error::request(RouteConfigError::Variable { name, source }))
         };
         let peers = match env::var("RHEON_ROUTED_PEERS") {
             Ok(peers) => peers,
             Err(env::VarError::NotPresent) => String::new(),
-            Err(error) => return Err(Error::InvalidConfig(format!("RHEON_ROUTED_PEERS: {error}"))),
+            Err(error) => {
+                return Err(Error::request(RouteConfigError::Variable {
+                    name: "RHEON_ROUTED_PEERS",
+                    source: error,
+                }));
+            }
         };
         let peers = (peers
             .split(',')
             .map(str::trim)
             .filter(|peer| !peer.is_empty()))
-        .map(|peer| (peer.parse()).map_err(|_| Error::InvalidConfig(format!("a peer {peer:?}"))))
+        .map(|peer| {
+            (peer.parse()).map_err(|source| {
+                Error::request(RouteConfigError::Peer {
+                    peer: peer.to_owned(),
+                    source,
+                })
+            })
+        })
         .collect::<Result<Vec<usize>>>()?;
         let generation = var("RHEON_ROUTED_GENERATION")?;
-        let generation = (generation.parse())
-            .map_err(|_| Error::InvalidConfig(format!("a generation {generation:?}")))?;
+        let generation = (generation.parse()).map_err(|source| {
+            Error::request(RouteConfigError::Generation { generation, source })
+        })?;
         Ok(Self::new(config, generation, peers))
     }
 
@@ -231,10 +296,9 @@ impl Routed {
         if self.peers.is_empty() {
             return Ok(());
         }
-        Err(Error::InvalidConfig(format!(
-            "a rank that only forwards has no logical peers: {:?}",
-            self.peers
-        )))
+        Err(Error::request(RouteConfigError::Relay {
+            peers: self.peers.clone(),
+        }))
     }
 }
 
@@ -325,10 +389,10 @@ impl<P: JacclLink + 'static> Set<P> {
         // A set that has failed gives no more links.
         (shared.domain.check()).map_err(lost)?;
         if !self.peers.contains(&peer) {
-            return Err(Error::InvalidConfig(format!(
-                "rank {peer} isn't a peer of rank {}",
-                self.rank
-            )));
+            return Err(Error::request(RouteConfigError::Unknown {
+                peer,
+                rank: self.rank,
+            }));
         }
         if !self
             .taken
@@ -336,9 +400,7 @@ impl<P: JacclLink + 'static> Set<P> {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(peer)
         {
-            return Err(Error::InvalidConfig(format!(
-                "the link to rank {peer} was taken already"
-            )));
+            return Err(Error::request(RouteConfigError::Taken { peer }));
         }
         shared
             .set
@@ -1167,8 +1229,8 @@ mod tests {
                 second.close(soon()).unwrap();
             });
             let link = first.link(1).unwrap();
-            assert_matches!(first.link(1).map(drop), Err(Error::InvalidConfig(_)));
-            assert_matches!(first.link(0).map(drop), Err(Error::InvalidConfig(_)));
+            assert_matches!(first.link(1).map(drop), Err(Error::Request(_)));
+            assert_matches!(first.link(0).map(drop), Err(Error::Request(_)));
             link.stop(soon()).unwrap();
             link.close(soon()).unwrap();
             first.close(soon()).unwrap();

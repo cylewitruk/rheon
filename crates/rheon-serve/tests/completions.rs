@@ -35,7 +35,8 @@ fn telling(text: &str) -> (Router, mpsc::Receiver<Vec<u32>>) {
     let script = script(text);
     let server = router(config(), Made::new(), move || {
         Ok(Scripted::new(script).telling(prompts))
-    });
+    })
+    .unwrap();
     (server, told)
 }
 
@@ -257,7 +258,7 @@ async fn log_probabilities_are_legacy_with_offsets_in_characters() {
     for lead in [0xff, 0xc3] {
         for stream in [false, true] {
             let invalid = vec![lead, u32::from(b'a'), END];
-            let server = router(config(), Made::new(), move || Ok(Scripted::new(invalid)));
+            let server = router(config(), Made::new(), move || Ok(Scripted::new(invalid))).unwrap();
             let request = if stream {
                 streamed(&scored(0))
             } else {
@@ -299,7 +300,8 @@ async fn refusals_name_their_field_before_the_engine_runs() {
     let (config, lines) = traced();
     let server = router(config, Made::new(), || -> Result<Scripted, Cause> {
         Err(Cause::new(Error::WorkerLost))
-    });
+    })
+    .unwrap();
     let with = |key: &str, value: Value| {
         let mut request = asking(json!("hi"));
         request[key] = value;
@@ -407,7 +409,8 @@ async fn an_engine_failure_mid_stream_is_an_error_event_with_no_done() {
     let script = script("abc<end>");
     let server = router(config(), Made::new(), move || {
         Ok(Scripted::new(script).failing_after(1))
-    });
+    })
+    .unwrap();
     let (status, body) = post(&server, &streamed(&asking(json!("hi")))).await;
     assert_eq!(status, StatusCode::OK);
     let events = events_of(&body);

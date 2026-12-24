@@ -20,20 +20,26 @@ use std::{
 
 use rheon::{
     Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, Experts, Result, TensorFile,
+    TransportError,
     builder::{
         BuildError, BuildResult, MakeRequesting, Ready, Requesting, Served, StoreError,
         link::MakeLink,
-        placement::{AssignExperts, ByUse, Held, HelperShare, Owners},
+        parts::{AgreementError, ExpertError},
+        placement::{AssignExperts, ByUse, Held, HelperShare, Owners, PlacementError},
         sections::PlacementSettings,
         store::{Faded, Given, OnDemand},
     },
     cpu,
     experts_ssd::contiguous::{self, Writing},
-    experts_store::Ways,
+    experts_store::{PolicyError, Ways},
     family::Tensors,
-    parallel_expert::Copied,
-    quant_mlx::{Affine, AffineParams},
+    parallel_expert::{Copied, HandshakeError},
+    quant_mlx::{Affine, AffineParams, MetadataError},
+    ranks::RankError,
+    records::RecordError,
     safetensors::Checkpoint,
+    sched_single::SettingsError,
+    tensor::TensorError,
     testing::{
         self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
@@ -41,8 +47,22 @@ use rheon::{
     },
     transport::{Requests, inproc},
 };
-use rheon_testing::folder::Folder;
+use rheon_testing::{cause, folder::Folder};
 use serde_json::{Value, json};
+
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Unplaced expert.
+    #[error("{key:?} is nowhere")]
+    Missing {
+        /// Requested key.
+        key: ExpertKey,
+    },
+    /// The fixture rejected the operation.
+    #[error("no placement today")]
+    Refused,
+}
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -399,7 +419,7 @@ impl AssignExperts for Fewest {
             let rank = holding
                 .map(|(rank, _)| rank)
                 .min_by_key(|&rank| given[usize::from(rank)]);
-            let rank = rank.ok_or_else(|| Error::InvalidConfig(format!("{key:?} is nowhere")))?;
+            let rank = rank.ok_or_else(|| Error::request(FixtureError::Missing { key }))?;
             given[usize::from(rank)] += 1;
             owners.entry(key.layer).or_default().push(rank);
         }
@@ -605,43 +625,32 @@ fn a_rank_runs_its_own_copy_of_what_another_has_in_another_encoding() {
     }
 }
 
-/// Checks that each of `served` ended because the routing rank stopped, but for those that `fails` gives a reason of their own.
-#[track_caller]
-fn let_go(served: Vec<BuildResult<Served>>, fails: &[(usize, &str)]) {
-    for (rank, served) in (1..).zip(served) {
-        let own = fails.iter().find(|(at, _)| *at == rank);
-        match (served, own) {
-            // It had heard everything, and no request came.
-            (Ok(served), None) => assert_eq!(served.answered, 0, "rank {rank}"),
-            (Ok(_), Some(why)) => panic!("rank {rank} didn't fail: {why:?}"),
-            (Err(error), own) => {
-                let why = own.map_or("stopped first", |(_, why)| why);
-                let error = error.to_string();
-                assert!(error.contains(why), "rank {rank}: {error}: {why}");
-            }
-        }
-    }
-}
+/// The one rank expected to report a local failure and how to check it.
+type LocalFailure = (usize, fn(&BuildError));
 
-/// Runs `ranks`, whose routing rank must fail saying each of `why`, all of them soon, the serving ranks as [`let_go`] checks.
+/// Runs a failed build. Only the named serving rank may fail independently.
 #[track_caller]
 fn refused<T>(
-    why: &[&str],
-    fails: &[(usize, &str)],
+    local: Option<LocalFailure>,
     ranks: impl FnOnce() -> (BuildResult<T>, Vec<BuildResult<Served>>),
-) {
+) -> BuildError {
     let begun = Instant::now();
     let (got, served) = ranks();
     let took = begun.elapsed();
-    let Err(got) = got else {
-        panic!("not refused: {why:?}")
-    };
-    let got = got.to_string();
-    for why in why {
-        assert!(got.contains(why), "{got}: {why}");
-    }
-    let_go(served, fails);
+    let error = got.map(drop).unwrap_err();
     assert!(took < SOON, "{took:?}");
+
+    for (rank, served) in (1..).zip(served) {
+        if let Some((_, check)) = local.filter(|(at, _)| *at == rank) {
+            check(&served.map(drop).unwrap_err());
+        } else {
+            match served {
+                Ok(served) => assert_eq!(served.answered, 0, "rank {rank}"),
+                Err(error) => assert_matches!(cause(&error), RankError::Stopped),
+            }
+        }
+    }
+    error
 }
 
 /// The model with each layer's experts stacked as MLX stacks them, of the products that `parts` names, where `held` says, and none of
@@ -710,9 +719,12 @@ fn ranks_reading_experts_from_the_tensors_given_run_what_their_stacks_hold() {
     }
     // A rank whose stacks hold only some of a record's matrices is refused, naming one of them.
     let part = stacked_holding([true, false], &["gate.", "up."]);
-    refused(&["layer 0's expert 0", "layers.0.experts.0."], &[], || {
-        given_ranks(Rank(&part.0, &[]), &helpers)
-    });
+    let error = refused(None, || given_ranks(Rank(&part.0, &[]), &helpers));
+    assert_matches!(
+        cause(&error),
+        RecordError::Incomplete { layer: 0, expert: 0, matrix, .. }
+            if matrix == "layers.0.experts.0.gate"
+    );
 }
 
 #[test]
@@ -726,32 +738,47 @@ fn what_ranks_hold_must_agree_and_be_everything() {
         holding([&[3], &[0]]),
     ]
     .map(|folder| (rank(&folder), folder));
-    refused(
-        &["layer 1's expert 3", "layers.1.experts.3.gate"],
-        &[],
-        || {
-            let helpers = [Rank(&b.0, &[]), Rank(&c.0, &[])];
-            ranks(Rank(&a.0, &[]), &helpers, HelperShare)
-        },
+    let helpers = [Rank(&b.0, &[]), Rank(&c.0, &[])];
+    let error = refused(None, || ranks(Rank(&a.0, &[]), &helpers, HelperShare));
+    assert_matches!(
+        cause(&error),
+        RecordError::Gap { layer: 1, expert: 3, matrices }
+            if matrices[0] == "layers.1.experts.3.gate"
     );
-    // A strategy names a rank that isn't there, gives a rank what its disks lack, or leaves an expert out.
-    let written = |first: [u16; 6], second: &[u16]| Written(vec![first.into(), second.into()]);
-    for (placed, why) in [
-        (
-            written([0, 1, 2, 0, 3, 0], &[0; 6]),
-            "layer 0's expert 4 to rank 3, of 3 ranks",
-        ),
-        (
-            written([0, 1, 0, 2, 2, 0], &[0; 6]),
-            "ExpertKey { layer: 0, expert: 4 } isn't among what rank 2 holds",
-        ),
-        (written([0; 6], &[1; 4]), "layer 1's expert 4 to no rank"),
-    ] {
-        refused(&[why], &[], || {
-            let helpers = [Rank(&whole.0, &[]), Rank(&c.0, &[])];
-            ranks(Rank(&whole.0, &[]), &helpers, placed)
-        });
-    }
+
+    // The placement names an absent rank, assigns an absent expert or skips an expert.
+    let written = |first: [u16; 6], second: &[u16]| {
+        let placed = Written(vec![first.into(), second.into()]);
+        let helpers = [Rank(&whole.0, &[]), Rank(&c.0, &[])];
+        refused(None, || ranks(Rank(&whole.0, &[]), &helpers, placed))
+    };
+    assert_matches!(
+        written([0, 1, 2, 0, 3, 0], &[0; 6]),
+        BuildError::Placement(PlacementError::Unknown {
+            layer: 0,
+            expert: 4,
+            rank: 3,
+            ranks: 3
+        })
+    );
+    assert_matches!(
+        written([0, 1, 0, 2, 2, 0], &[0; 6]),
+        BuildError::Placement(PlacementError::Missing {
+            key: ExpertKey {
+                layer: 0,
+                expert: 4
+            },
+            rank: 2
+        })
+    );
+    assert_matches!(
+        written([0; 6], &[1; 4]),
+        BuildError::Placement(PlacementError::Unassigned {
+            layer: 1,
+            expert: 4
+        })
+    );
+
     // Two ranks have an expert quantized otherwise, which the routing rank lacks; or which it has too.
     let (four, eight) = (quantized(bits(4)), quantized(bits(8)));
     let lead = affine_folder(&four, bits(4), [&[0, 1, 2], ALL]);
@@ -759,20 +786,16 @@ fn what_ranks_hold_must_agree_and_be_everything() {
     let placed = || [vec![0, 0, 0, 1, 1, 1], vec![0; 6]];
     // The numbers of the experts alone are other ones: their other matrices go unread.
     let other = affine_folder(&eight, bits(8), [&[4], &[]]);
-    refused(
-        &[
-            "layer 0's expert 4",
-            "affine of bits 4, group_size 32",
-            "on rank 1",
-            "affine of bits 8, group_size 32",
-            "on rank 2",
-        ],
-        &[],
-        || {
-            let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
-            affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
-        },
+    let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
+    let error = refused(None, || {
+        affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
+    });
+    assert_matches!(
+        cause(&error),
+        HandshakeError::Disagree { layer: 0, expert: 4, a: 1, b: 2, one, other }
+            if one != other
     );
+
     // Ranks that trust each other don't compare it: the first that has it describes it, held to the routing rank's format, and they
     // give one rank's bytes.
     let want = alone!(Affine, &affine_folder(&four, bits(4), [ALL, ALL]).0);
@@ -784,13 +807,26 @@ fn what_ranks_hold_must_agree_and_be_everything() {
         served.unwrap();
     }
     let other = affine_folder(&eight, bits(8), [&[1], &[]]);
-    refused(
-        &["rank 2", "experts of layer 0 differ", "expert 1"],
-        &[(2, "experts of layer 0 differ")],
-        || {
-            let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
-            affine_ranks(Rank(&lead.0, &[]), &helpers, placed())
-        },
+    let helpers = [Rank(&one.0, &[]), Rank(&other.0, &[])];
+    let error = refused(
+        Some((2, |error| {
+            assert_matches!(
+                cause(error),
+                AgreementError::Expert {
+                    key: ExpertKey {
+                        layer: 0,
+                        expert: 1
+                    },
+                    ..
+                }
+            );
+        })),
+        || affine_ranks(Rank(&lead.0, &[]), &helpers, placed()),
+    );
+    assert_matches!(
+        error,
+        BuildError::Rank(Error::Rank { rank: 2, source, .. })
+            if matches!(source.primary(), Error::Transport(TransportError::Rejected(_)))
     );
 }
 
@@ -821,35 +857,18 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
     let placed = || [vec![0, 1, 0, 0, 1, 0], vec![0; 6]];
     let (four, eight, wider) = (bits(4), bits(8), AffineParams::new(4, 64).unwrap());
     let same_product = bits(8);
-    // What the routing rank's config says, how the other rank's expert is quantized, and what must be named of both sides.
-    let cases = [
-        (
-            block(four),
-            Some(eight),
-            ["8 bits in groups of 32", "4 bits in groups of 32"],
-        ),
+    // The declared and stored quantization differ in size, grouping or presence.
+    for (said, theirs, expected) in [
+        (block(four), Some(eight), Some(four)),
         (
             entry(block(four), &block(wider)),
             Some(same_product),
-            ["8 bits in groups of 32", "4 bits in groups of 64"],
+            Some(wider),
         ),
-        (
-            entry(block(four), &block(eight)),
-            Some(four),
-            ["4 bits in groups of 32", "8 bits in groups of 32"],
-        ),
-        (
-            entry(block(four), &false.into()),
-            Some(four),
-            ["4 bits in groups of 32", "said not to be"],
-        ),
-        (
-            entry(block(four), &block(four)),
-            None,
-            ["isn't quantized", "4 bits in groups of 32"],
-        ),
-    ];
-    for (said, theirs, sides) in cases {
+        (entry(block(four), &block(eight)), Some(four), Some(eight)),
+        (entry(block(four), &false.into()), Some(four), None),
+        (entry(block(four), &block(four)), None, Some(four)),
+    ] {
         let file = unlike(theirs);
         let lead = said_folder(&file, &said, held);
         // Its own config says what its expert is.
@@ -858,10 +877,28 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
             None => block(four),
         };
         let helper = said_folder(&file, &own, [ALL, ALL]);
-        let named = ["layer 0's expert 4", "rank 1", "layers.0.experts.4.gate"];
-        refused(&[&named[..], &sides].concat(), &[], || {
+        let error = refused(None, || {
             affine_ranks(Rank(&lead.0, &[]), &[Rank(&helper.0, &[])], placed())
         });
+        assert_matches!(&error, BuildError::Rank(Error::Rank { rank: 1, .. }));
+        assert_matches!(
+            cause(&error),
+            ExpertError::Description {
+                key: ExpertKey {
+                    layer: 0,
+                    expert: 4
+                },
+                ..
+            }
+        );
+        let (name, stored, declared) = match cause(&error) {
+            MetadataError::Parameters { name, stored, said } => (name, Some(*stored), Some(*said)),
+            MetadataError::Dense { name, params } => (name, None, Some(*params)),
+            MetadataError::Quantized { name, stored } => (name, *stored, None),
+            other => panic!("unexpected metadata error: {other:?}"),
+        };
+        assert_eq!(name, "layers.0.experts.4.gate");
+        assert_eq!((stored, declared), (theirs, expected));
     }
     // Said as it is, or not at all, it is taken.
     let file = unlike(Some(eight));
@@ -899,10 +936,13 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
             .routing_over(asks, |ranks| ranks)
             .with_settings(settings(&[]))
             .build();
-        let error = built.map(drop).unwrap_err().to_string();
-        for part in ["layer 0's expert 4", "rank 1", "8 bits in groups of 32"] {
-            assert!(error.contains(part), "{error}: {part}");
-        }
+        let error = built.map(drop).unwrap_err();
+        assert_matches!(&error, BuildError::Rank(Error::Rank { rank: 1, .. }));
+        assert_matches!(
+            cause(&error),
+            MetadataError::Parameters { name, stored, .. }
+                if name == "layers.0.experts.4.gate" && *stored == eight
+        );
     });
 }
 
@@ -920,11 +960,7 @@ fn a_rank_that_routes_over_no_links_is_told_to_leave_the_step_out() {
     let array = builder().routing_over(none, |ranks| ranks).build();
     let list = builder().routing_over(Vec::<inproc::Requester>::new(), |ranks| ranks);
     for refused in [array.map(drop), list.build().map(drop)] {
-        let refused = refused.unwrap_err().to_string();
-        assert!(
-            refused.contains("`routing_over`") && refused.contains("leaves that step out"),
-            "{refused}"
-        );
+        assert_matches!(refused, Err(BuildError::NoLinks));
     }
 }
 
@@ -1042,19 +1078,23 @@ fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
                     })
                     .collect()
             };
-            refused(
-                &[&format!("rank {breaking}: "), "the link broke"],
-                &[],
-                || {
-                    let outcome =
-                        over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links);
-                    if at == 0 {
-                        assert_matches!(&outcome.0, Err(BuildError::Rank(Error::Rank {rank,operation:"connect",source}))
-                            if *rank == breaking && source.is_lost());
-                    }
-                    outcome
-                },
-            );
+            let error = refused(None, || {
+                over_ranks!(Dense, Rank(&lead.0, &[]), &helpers, |ranks| ranks, links)
+            });
+            let BuildError::Rank(Error::Rank {
+                rank,
+                source,
+                operation,
+            }) = &error
+            else {
+                panic!("unexpected link failure: {error:?}");
+            };
+            assert_eq!(*rank, breaking);
+            assert!(source.is_lost());
+            if at == 0 {
+                assert_eq!(*operation, "connect");
+            }
+            assert_eq!(cause::<io::Error>(&error).kind(), io::ErrorKind::BrokenPipe);
         }
     }
     // None breaks.
@@ -1066,9 +1106,6 @@ fn a_link_that_breaks_at_any_message_lets_every_rank_go() {
     }
 }
 
-/// Why a store that fades backwards isn't made.
-const FADING: &str = "half_lives: [-1.0, 1.0]";
-
 /// Fails to place anything.
 struct Fails;
 
@@ -1076,7 +1113,7 @@ impl AssignExperts for Fails {
     type Settings = ();
 
     fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
-        Err(Error::InvalidConfig("no placement today".into()))
+        Err(Error::request(FixtureError::Refused))
     }
 }
 
@@ -1088,16 +1125,20 @@ fn a_rank_that_fails_at_any_stage_lets_every_other_go() {
     let unread = Rank(&whole.0, &["store.sources=[\"nowhere\"]"]);
     let unmade = Rank(&whole.0, &["store.fading=[-1.0, 1.0, 0.5]"]);
     let lacks = folder_of(&Config::routed(), ROUTED, |name| name == "norm.weight");
-    for (lead, why) in [
-        (unread, "No such file"),
-        (unmade, FADING),
-        (Rank(&lacks.0, &[]), "norm.weight"),
-    ] {
-        refused(&[why], &[], || ranks(lead, &[good; 3], HelperShare));
-    }
-    refused(&["no placement today"], &[], || {
-        ranks(good, &[good; 3], Fails)
-    });
+    let failed = |lead| refused(None, || ranks(lead, &[good; 3], HelperShare));
+    assert_eq!(
+        cause::<io::Error>(&failed(unread)).kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_matches!(cause(&failed(unmade)), PolicyError::Fading { .. });
+    assert_matches!(cause(&failed(Rank(&lacks.0, &[]))), TensorError::Missing { name } if name == "norm.weight");
+    assert_matches!(
+        failed(Rank(&whole.0, &["engine.chunk=0"])),
+        BuildError::Scheduler(SettingsError::ZeroChunk)
+    );
+    let error = refused(None, || ranks(good, &[good; 3], Fails));
+    assert_matches!(cause(&error), FixtureError::Refused);
+
     // Each serving rank in turn: before it links, at what it is asked to agree to, and making its store once it is told the placement,
     // when the others may be ready.
     let other = Config {
@@ -1106,38 +1147,55 @@ fn a_rank_that_fails_at_any_stage_lets_every_other_go() {
     };
     let other = folder_of(&other, ROUTED, |_| false);
     for at in 1..=3 {
-        let named = format!("rank {at}: ");
-        for (rank, whys, own) in [
-            (
-                unread,
-                &[&*named, "the peer has stopped"][..],
-                "No such file",
-            ),
-            (
-                Rank(&other.0, &[]),
-                &[&*named, "model settings differ"],
-                "model settings differ",
-            ),
-            (unmade, &[&*named, FADING], FADING),
-        ] {
+        let fail = |rank, check: fn(&BuildError)| {
             let mut helpers = [good; 3];
             helpers[at - 1] = rank;
-            refused(whys, &[(at, own)], || ranks(good, &helpers, HelperShare));
+            let error = refused(Some((at, check)), || ranks(good, &helpers, HelperShare));
+            let BuildError::Rank(Error::Rank { rank, source, .. }) = error else {
+                panic!("unexpected rank error: {error}")
+            };
+            assert_eq!(rank, at);
+            source
+        };
+        let lost = fail(unread, |error| {
+            assert_eq!(cause::<io::Error>(error).kind(), io::ErrorKind::NotFound);
+        });
+        assert!(lost.is_lost());
+        let model = fail(Rank(&other.0, &[]), |error| {
+            assert_matches!(cause(error), AgreementError::Model);
+        });
+        let policy = fail(unmade, |error| {
+            assert_matches!(cause(error), PolicyError::Fading { .. });
+        });
+        for error in [model, policy] {
+            assert_matches!(
+                error.primary(),
+                Error::Transport(TransportError::Rejected(_))
+            );
         }
     }
     // Two of them: the first to fail is told of, and the other may have been let go before it was told the placement.
     let (got, served) = ranks(good, &[good, unmade, unmade], HelperShare);
-    let got = got.map(drop).unwrap_err().to_string();
-    assert!(got.contains(FADING), "{got}");
-    let told = |at: usize| got.contains(&format!("rank {at}: "));
-    assert!(told(2) || told(3), "{got}");
-    let failed = |at: usize| {
-        let own = served[at - 1].as_ref().err();
-        told(at) || own.is_some_and(|error| error.to_string().contains(FADING))
+    let got = got.map(drop).unwrap_err();
+    let BuildError::Rank(Error::Rank { rank, source, .. }) = got else {
+        panic!("unexpected routing error: {got}")
     };
-    let own = [2, 3].into_iter().filter(|&at| failed(at));
-    let own: Vec<_> = own.map(|at| (at, FADING)).collect();
-    let_go(served, &own);
+    assert_matches!(rank, 2 | 3);
+    assert_matches!(
+        source.primary(),
+        Error::Transport(TransportError::Rejected(_))
+    );
+    for (at, result) in (1..).zip(served) {
+        match result {
+            Ok(served) if at == 1 => assert_eq!(served.answered, 0),
+            Err(error) if at == rank => assert_matches!(cause(&error), PolicyError::Fading { .. }),
+            Err(error @ BuildError::Component(Error::Contract(_))) => {
+                assert_matches!(cause(&error), RankError::Stopped);
+            }
+            Err(error) if at != 1 => assert_matches!(cause(&error), PolicyError::Fading { .. }),
+            other => panic!("unexpected result on rank {at}: {:?}", other.map(drop)),
+        }
+    }
 }
 
 #[test]

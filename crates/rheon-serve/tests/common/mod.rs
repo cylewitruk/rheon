@@ -36,7 +36,7 @@ pub fn config() -> Config {
 /// A server whose model wants to write `text`, each request going on where the last left off.
 pub fn serving(text: &str, config: Config) -> Router {
     let script = script(text);
-    router(config, Made::new(), move || Ok(Scripted::new(script)))
+    router(config, Made::new(), move || Ok(Scripted::new(script))).unwrap()
 }
 
 pub async fn send(server: &Router, request: Request<Body>) -> (StatusCode, String) {

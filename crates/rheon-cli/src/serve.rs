@@ -136,6 +136,7 @@ where
     let runtime = tokio::runtime::Runtime::new()?;
     let address = args.address.as_deref().unwrap_or("127.0.0.1:8000");
     let listener = runtime.block_on(tokio::net::TcpListener::bind(address))?;
+    let local = listener.local_addr()?;
     // The files the engine writes, apart from each other and the files it reads; then the traces, made new, so apart from all of
     // them.
     let model = &args.model;
@@ -160,17 +161,8 @@ where
         None => None,
     };
 
-    let local = listener.local_addr()?;
-    writeln!(
-        io.stderr,
-        "{}",
-        head.report(json!({"listening": local.to_string()}))
-    )?;
-    if let Some(listening) = io.listening.take() {
-        let _ = listening.send(local);
-    }
     let (finished, ended) = mpsc::channel();
-    let (router, _) = rheon_serve::router_with_inspection(
+    let router = rheon_serve::router_with_inspection(
         config,
         format,
         move || match make() {
@@ -189,8 +181,21 @@ where
         },
         Served::release_peers,
     );
-    let stop = io.stop.take();
+
     let served = runtime.block_on(async {
+        // Even startup errors must reach the trace writer join below.
+        let (router, _) =
+            router.map_err(|error| opened.made.undone(ServeError::Seal(error).into()))?;
+        writeln!(
+            io.stderr,
+            "{}",
+            head.report(json!({"listening": local.to_string()}))
+        )
+        .map_err(|error| opened.made.undone(error.into()))?;
+        if let Some(listening) = io.listening.take() {
+            let _ = listening.send(local);
+        }
+        let stop = io.stop.take();
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 if let Some(stop) = stop {

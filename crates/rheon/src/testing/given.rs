@@ -2,8 +2,8 @@
 
 use std::{fmt::Debug, fs, path::Path};
 
-use crate::builder::BuildResult;
-use rheon_core::{Drive, ReadBack};
+use crate::builder::{BuildError, BuildResult, ModelError};
+use rheon_core::{Drive, Error, ReadBack};
 use rheon_states::States;
 use rheon_testing::{
     baselines::{self, KeptBytes, Naming, Read},
@@ -102,7 +102,7 @@ pub fn holds_given_config<C: Clone + Debug, R: PartialEq + Debug>(
 
     // A setting the tensors allow.
     let refused = run(dir, ConfigSource::Given(allowed.clone()));
-    assert_names(refused, "override_config", allowed);
+    std::assert_matches!(refused, Err(BuildError::Model(ModelError::Conflict(path))) if path == dir);
     let taken = run(dir, ConfigSource::Overridden(allowed.clone())).unwrap();
     assert_ne!(taken, want, "{allowed:?} runs as read");
 
@@ -120,8 +120,9 @@ pub fn holds_given_config<C: Clone + Debug, R: PartialEq + Debug>(
     taken
 }
 
-/// Fails unless `got` failed, saying `what`.
+/// Checks the shape rejection and that the diagnostic identifies the input tensor.
 fn assert_names<C: Debug, R: Debug>(got: BuildResult<R>, what: &str, config: &C) {
-    let error = got.expect_err(&format!("{config:?} taken")).to_string();
-    assert!(error.contains(what), "{config:?}: {error}");
+    let error = got.expect_err(&format!("{config:?} taken"));
+    std::assert_matches!(&error, BuildError::Component(Error::Mismatch(_)));
+    assert!(error.to_string().contains(what), "{config:?}: {error}");
 }

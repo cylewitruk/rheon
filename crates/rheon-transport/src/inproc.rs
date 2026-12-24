@@ -230,6 +230,7 @@ enum End {
 
 /// The first failure shared by members of an in-process group.
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub enum GroupError {
     /// A rank dropped its end.
     #[error("rank {0} has left the group")]
@@ -498,6 +499,8 @@ mod tests {
     use rheon_core::DType;
 
     use super::*;
+    use crate::SumType;
+    use rheon_testing::cause;
 
     #[test]
     fn requests_get_their_replies_and_failures() {
@@ -608,14 +611,12 @@ mod tests {
         })
     }
 
-    /// Checks that `result` failed with the group, for a reason that says `why`.
+    /// Checks that the original group failure survives on all outstanding tickets.
     #[track_caller]
-    fn assert_lost<V>(result: Result<V>, why: &str) {
-        match result {
-            Err(error) if error.is_lost() => assert!(error.to_string().contains(why), "{error}"),
-            Err(error) => panic!("{error:?}"),
-            Ok(_) => panic!("nothing failed"),
-        }
+    fn assert_lost<V>(result: Result<V>, expected: &GroupError) {
+        let error = result.err().expect("the group has failed");
+        assert!(error.is_lost(), "{error:?}");
+        assert_eq!(cause::<Arc<GroupError>>(&error).as_ref(), expected);
     }
 
     #[test]
@@ -673,10 +674,10 @@ mod tests {
         thread::scope(|scope| {
             let waiting = scope.spawn(|| a.wait(first, &mut [0; 3], later()));
             drop(c);
-            assert_lost(waiting.join().unwrap(), "rank 2 has left");
+            assert_lost(waiting.join().unwrap(), &GroupError::Left(2));
         });
-        assert_lost(b.wait(second, &mut [0; 3], later()), "rank 2 has left");
-        assert_lost(b.submit(3, &[], &[0; 3], later()), "rank 2 has left");
+        assert_lost(b.wait(second, &mut [0; 3], later()), &GroupError::Left(2));
+        assert_lost(b.submit(3, &[], &[0; 3], later()), &GroupError::Left(2));
         // Every part of this one was in.
         for (end, ticket) in [&a, &b].into_iter().zip(whole) {
             let mut into = [0; 3];
@@ -692,12 +693,18 @@ mod tests {
         let lacking = a.submit(2, &[4], &[1; 2], later()).unwrap();
         b.fail("out of paper");
         for ticket in whole.into_iter().chain([lacking]) {
-            assert_lost(a.wait(ticket, &mut [0; 2], later()), "out of paper");
+            assert_lost(
+                a.wait(ticket, &mut [0; 2], later()),
+                &GroupError::Aborted("out of paper".into()),
+            );
         }
         // The first reason stays.
         a.fail("another");
         drop(b);
-        assert_lost(a.submit(3, &[], &[0; 2], later()), "out of paper");
+        assert_lost(
+            a.submit(3, &[], &[0; 2], later()),
+            &GroupError::Aborted("out of paper".into()),
+        );
     }
 
     #[test]
@@ -723,7 +730,7 @@ mod tests {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let first = a.submit(1, &[1], &[1; 2], later()).unwrap();
         // The last part, which would complete it.
-        let why = "rank 1 ran out of time to give its part to gather 1";
+        let why = &GroupError::SubmitDeadline { rank: 1, tag: 1 };
         assert_lost(b.submit(1, &[1], &[1; 2], Instant::now()), why);
         assert_lost(a.wait(first, &mut [0; 2], later()), why);
         assert_lost(a.submit(2, &[1], &[1; 2], later()), why);
@@ -733,7 +740,11 @@ mod tests {
     fn a_wait_past_its_deadline_fails_though_every_part_is_in() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let [first, second] = [&a, &b].map(|end| end.submit(1, &[1], &[1; 2], later()).unwrap());
-        let why = "rank 0 ran out of time for gather 1";
+        let why = &GroupError::WaitDeadline {
+            rank: 0,
+            tag: 1,
+            missing: vec![],
+        };
         assert_lost(a.wait(first, &mut [0; 2], Instant::now()), why);
         assert_lost(b.wait(second, &mut [0; 2], later()), why);
     }
@@ -744,10 +755,35 @@ mod tests {
             (
                 &[1, 2][..],
                 &[1, 2, 2][..],
-                "the lengths [1, 2, 2], not [1, 2, 3]",
+                &GroupError::Layout {
+                    rank: 1,
+                    tag: 1,
+                    lengths: vec![1, 2, 2],
+                    others: vec![1, 2, 3],
+                },
             ),
-            (&[1], &[1, 2, 3], "1 bytes and the lengths [1, 2, 3]"),
-            (&[1, 2], &[1, 2], "rank 1 of 3"),
+            (
+                &[1],
+                &[1, 2, 3],
+                &GroupError::Part {
+                    rank: 1,
+                    ranks: 3,
+                    tag: 1,
+                    given: 1,
+                    lengths: vec![1, 2, 3],
+                },
+            ),
+            (
+                &[1, 2],
+                &[1, 2],
+                &GroupError::Part {
+                    rank: 1,
+                    ranks: 3,
+                    tag: 1,
+                    given: 2,
+                    lengths: vec![1, 2],
+                },
+            ),
         ] {
             let [a, b, c] = <[Member; 3]>::try_from(group(3)).ok().unwrap();
             let ticket = a.submit(1, &[1], &[1, 2, 3], later()).unwrap();
@@ -761,8 +797,14 @@ mod tests {
     fn a_tag_under_way_takes_one_part_of_each_rank() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let _first = a.submit(1, &[1], &[1; 2], later()).unwrap();
-        assert_lost(a.submit(1, &[1], &[1; 2], later()), "two parts");
-        assert_lost(b.submit(1, &[1], &[1; 2], later()), "two parts");
+        assert_lost(
+            a.submit(1, &[1], &[1; 2], later()),
+            &GroupError::Duplicate { rank: 0, tag: 1 },
+        );
+        assert_lost(
+            b.submit(1, &[1], &[1; 2], later()),
+            &GroupError::Duplicate { rank: 0, tag: 1 },
+        );
     }
 
     #[test]
@@ -771,7 +813,12 @@ mod tests {
             let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
             let [first, second] =
                 [&a, &b].map(|end| end.submit(1, &[1], &[1; 2], later()).unwrap());
-            let why = format!("2 bytes with room for {room}");
+            let why = GroupError::Destination {
+                rank: 0,
+                tag: 1,
+                bytes: 2,
+                room,
+            };
             assert_lost(a.wait(first, &mut vec![0; room], later()), &why);
             assert_lost(b.wait(second, &mut [0; 2], later()), &why);
         }
@@ -818,7 +865,24 @@ mod tests {
     fn a_sum_of_whole_numbers_ends_the_group() {
         let [a, b] = <[Member; 2]>::try_from(group(2)).ok().unwrap();
         let [first, second] = [&a, &b].map(|end| end.submit_sum(1, &[1.0], later()).unwrap());
-        assert_lost(a.wait_sum(first, DType::U32, &mut [0.0], later()), "U32");
-        assert_lost(b.wait_sum(second, DType::F32, &mut [0.0], later()), "U32");
+        let error = a
+            .wait_sum(first, DType::U32, &mut [0.0], later())
+            .unwrap_err();
+        assert!(error.is_lost());
+        assert_matches!(
+            cause(&error),
+            SumType {
+                rank: 0,
+                dtype: DType::U32
+            }
+        );
+        let peer = b
+            .wait_sum(second, DType::F32, &mut [0.0], later())
+            .unwrap_err();
+        assert!(peer.is_lost());
+        assert_matches!(
+            cause::<Arc<GroupError>>(&peer).as_ref(),
+            GroupError::Aborted(_)
+        );
     }
 }

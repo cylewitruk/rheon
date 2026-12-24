@@ -68,6 +68,14 @@ fn activations_equal_mlxs() {
     }
 }
 
+/// Failure produced by this test fixture.
+#[derive(Debug, thiserror::Error)]
+enum FixtureError {
+    /// Short read.
+    #[error("short read")]
+    ShortRead,
+}
+
 /// The CPU's answers are MLX's here too, but for rounding.
 #[test]
 fn activations_of_odd_values_equal_mlxs() {
@@ -1984,7 +1992,7 @@ fn experts_wait_for_their_loads_and_hold_their_leases() {
         assert!(done.poll().is_none());
         assert!(slots.iter().all(Slot::is_busy));
         second.finish(if fails {
-            Err(Error::Backend("short read".into()))
+            Err(Error::backend(FixtureError::ShortRead))
         } else {
             Ok(())
         });

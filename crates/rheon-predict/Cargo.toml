@@ -19,3 +19,6 @@ rheon-testing = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rheon-testing.workspace = true
