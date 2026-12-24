@@ -55,6 +55,7 @@ Every backend uses the host completions of `rheon_core::host`:
 An operation and its engine can fail for different reasons. [`Error::primary`](../../crates/rheon-core/src/error.rs)
 follows the earliest failing part in execution order, keeping the first diagnostic on ties. `Error::fault` reports
 the first observed cause that prevents reuse. An upstream wait preserves both, even when unpinning also fails.
+`Error::request` rejects invalid input. `Error::contract` reports an invariant failure with known committed state.
 A backend can attach a typed source with `Error::backend`, `Error::device_lost` or `Error::integrity`.
 Use the typed distinction for recovery and the source chain for diagnostics.
 
@@ -70,6 +71,10 @@ guard. A late fault is visible before the sequence becomes available, even witho
 subscribers wake outside completion locks. Keep the subscription alive to receive the notification. Subscriptions
 for the same task share a wake. Dropping the last cancels it. Subscribing after a fault wakes immediately.
 Marking during retirement saves the logical checkpoint, including any pending rollback.
+
+The single-sequence scheduler distinguishes invalid construction settings, refused requests and step contract
+violations. A missing landing identifies the cut stage. A failure before publication discards the step. After
+publication a result that cannot be reconciled with the conversation is an integrity fault.
 
 ## Step IR
 
@@ -204,7 +209,10 @@ Optional cut preparation and landings for passes, for KV pages fetched from stor
 - **Cancellation never blocks.** Dropping a `Submitted`, or a `Step` with committed segments, while any segment is
   unresolved hands its staged state to the sequence's retirement list; the sequence stays busy (`stage` and `restore`
   are refused) until they resolve. Dropping a `Step` that committed nothing discards its steps. A refused `restore`
-  hands the checkpoint back.
+  hands the checkpoint back as `RestoreError::Busy` during retirement or `Incompatible` on state rejection.
+  An explicit scheduler restore returns the whole point on either refusal or a prior engine fault. Only an internal
+  rollback may wait for retirement. Incompatible rollback or an uncertain publication faults the engine and stops
+  retries. An incompatible caller point alone leaves the conversation unchanged.
 - **Dropping a sequence mid-flight** may return its memory to a pool early. This is deliberately not prevented by
   having the queue own retired state, which would need type erasure on the data plane. Safety comes from the
   memory-reuse rule: memory is not reused while its buffer is `in_use`.

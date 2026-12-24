@@ -114,7 +114,8 @@ where
     )
     .guessing(guesses);
     let marks = pass.marks();
-    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())?;
+    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())
+        .map_err(Error::request)?;
     let acknowledged = rheon_parallel_expert::tell(&links, &told)?;
     let engine = engine.choosing(on);
 

@@ -161,7 +161,7 @@ pub fn what_the_device_s_choice_gives_at_a_landing_is_checked<S: Drafting>(subje
         TokenEngine::decode(&mut guessing, &greedy, &Limit::None).unwrap();
         assert_matches!(
             TokenEngine::decode(&mut guessing, &sampler(1), &Limit::None),
-            Err(Error::Shape(_)),
+            Err(Error::Contract(_)),
             "{outcome:?}"
         );
     }

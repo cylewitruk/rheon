@@ -67,7 +67,9 @@ pub use records::{
     LayerExperts, LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
     encode_record,
 };
-pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
+pub use sequence::{
+    Boundary, Cut, RestoreError, Sequence, Staged, Step, StepSequence, StepSequences, Submitted,
+};
 pub use table::{GatherRows, TableRows};
 pub use tensor::{
     Described, Layered, Listed, Numbers, TensorDesc, TensorFile, TensorSource, TensorView,

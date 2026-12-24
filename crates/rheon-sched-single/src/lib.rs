@@ -5,8 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+mod error;
 #[cfg(feature = "testing")]
 pub mod testing;
+
+pub use error::{PointError, RequestError, SettingsError, StepError};
 
 use std::sync::{
     Arc,
@@ -16,7 +19,8 @@ use std::sync::{
 use half::{bf16, f16};
 use rheon_core::{
     Architecture, Backend, Commit, Completion as _, DType, Draft, Drive, EngineApi, Error, Health,
-    NOT_A_NUMBER, Queue, ReadBack, Result, Sequence, SequenceState, Step, Submitted, best_token,
+    NOT_A_NUMBER, Queue, ReadBack, RestoreError, Result, Sequence, SequenceState, Step, Submitted,
+    best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::{Arch, Lower},
     pass::{self, Pass, Takes},
@@ -146,6 +150,9 @@ struct Saved<C> {
 
 type CheckpointOf<B, A> = <<A as Architecture<B>>::State as SequenceState>::Checkpoint;
 
+/// A refused sequence restore carrying the whole scheduler point.
+type ApplyError<B, A> = RestoreError<Box<Point<CheckpointOf<B, A>>>>;
+
 /// A submitted step: its rows' picks, what it decided in the step if it did (rows read, tokens returned), the model's guess after
 /// them, and the step.
 struct Ran<B: Backend, A: Architecture<B>> {
@@ -222,9 +229,9 @@ where
         passes: P,
         settings: Settings,
         observe: O,
-    ) -> Result<Self> {
+    ) -> Result<Self, SettingsError> {
         if settings.chunk == 0 {
-            return Err(Error::InvalidConfig("chunks of no tokens".into()));
+            return Err(SettingsError::ZeroChunk);
         }
         let sequence = Sequence::new(state);
         let start = Point {
@@ -467,10 +474,11 @@ where
             self.hold(pick);
             return Ok(0);
         }
-        let target = self.tokens.clone();
+        let here = self.checkpoint();
+        let target = &here.tokens;
         let before = target.len().saturating_sub(1);
         let eligible = |point: &&Point<CheckpointOf<B, A>>| {
-            point.tokens.len() <= before && fits(&target, (&point.tokens, point.held, point.bound))
+            point.tokens.len() <= before && fits(target, (&point.tokens, point.held, point.bound))
         };
         let point = (self.points.iter().map(|saved| &saved.point))
             .chain(self.round_start.as_ref())
@@ -478,8 +486,10 @@ where
             .max_by_key(|point| point.tokens.len())
             .map_or_else(|| self.start.clone(), Clone::clone);
         self.go_to(point)?;
-        let rest = target[self.tokens.len()..].to_vec();
-        self.append(&rest, None)?;
+        let rest = &target[self.tokens.len()..];
+        if let Err(error) = self.append(rest, None) {
+            return Err(self.rollback_after(here, error));
+        }
         Ok(rest.len())
     }
 
@@ -540,7 +550,7 @@ where
         if self.tokens.len() < end {
             return Ok(false);
         }
-        self.hold(pick.ok_or_else(|| Error::Shape("a prompt without a pick".into()))?);
+        self.hold(pick.ok_or_else(|| Error::contract(StepError::MissingPromptPick))?);
         self.save();
         Ok(true)
     }
@@ -572,7 +582,6 @@ where
             };
             let picking = (last && !self.choice.on_device()).then(|| self.picking(chunk));
             let ran = self.submit(chunk, shape, scoring, need, None, picking.as_ref())?;
-            self.scores = None;
             if last {
                 let chosen = match &picking {
                     None => Pick {
@@ -583,15 +592,15 @@ where
                 };
                 pick = Some(chosen);
             }
-            let kept_scores = ran.last.clone();
-            self.finish(ran.submitted, chunk.len())?;
+            let kept_scores = ran.last;
+            if self.finish(ran.submitted, chunk.len())? == Commit::Replay {
+                return Err(Error::integrity(StepError::UnexpectedReplay));
+            }
             self.tokens.extend_from_slice(chunk);
             self.held = Held::Nothing;
             // A prompt's last row waits for the token after it, and guesses nothing; no round is gone back to past it.
             (self.guess, self.bound, self.round_start) = (None, false, None);
-            if last {
-                self.scores = kept_scores.map(Arc::from);
-            }
+            self.scores = kept_scores.map(Arc::from);
         }
         Ok(pick)
     }
@@ -613,7 +622,7 @@ where
             Held::Ready(_) => {
                 self.fit_held()?;
                 let Held::Ready(token) = self.held else {
-                    return Err(Error::Shape("a pick chosen again without a pick".into()));
+                    return Err(Error::contract(StepError::MissingHeldPick));
                 };
                 self.held = Held::Returned(token);
                 Ok(Pick {
@@ -644,12 +653,10 @@ where
                 let token = kept
                     .first()
                     .copied()
-                    .ok_or_else(|| Error::Shape("a round without a pick".into()))?;
+                    .ok_or_else(|| Error::contract(StepError::MissingRoundPick))?;
                 Ok(Pick { token, logprobs })
             }
-            Held::Nothing => Err(Error::InvalidConfig(
-                "nothing to decode after: read first".into(),
-            )),
+            Held::Nothing => Err(Error::request(RequestError::DecodeBeforeRead)),
         }
     }
 
@@ -668,9 +675,7 @@ where
             Held::Ready(pick) => (vec![pick], pick),
             Held::Returned(token) => (Vec::new(), token),
             Held::Nothing => {
-                return Err(Error::InvalidConfig(
-                    "nothing to check after: read first".into(),
-                ));
+                return Err(Error::request(RequestError::CheckBeforeRead));
             }
         };
         if draft.is_empty() || self.ends().contains(&held) {
@@ -706,7 +711,6 @@ where
             Some(draft),
             picking.as_ref(),
         )?;
-        self.scores = None;
         // Decided in the step, with the model's guess; or now, from the picks or with the choice.
         let bound = ran.decided.is_some();
         let mut logprobs = ran.chosen.and_then(|pick| pick.logprobs);
@@ -720,19 +724,13 @@ where
             }
         };
         if self.finish(ran.submitted, read)? == Commit::Replay {
-            let before =
-                before.ok_or_else(|| Error::InvalidConfig("a round of one row replayed".into()))?;
-            let replayed = self.go_to(before.clone());
-            if let Err(error) =
-                replayed.and_then(|()| self.prefill(&rows[..read], false, None).map(drop))
-            {
-                // The round isn't published: back to before it, now or once the sequence is free.
-                if self.go_to(before.clone()).is_err() {
-                    self.pending = Some(before);
-                }
-                return Err(error);
+            let before = before.ok_or_else(|| Error::integrity(StepError::UnexpectedReplay))?;
+            self.rollback(before.clone())?;
+            if let Err(error) = self.prefill(&rows[..read], false, None) {
+                return Err(self.rollback_after(before, error));
             }
         } else {
+            self.scores = None;
             self.tokens.extend_from_slice(&rows[..read]);
             (self.guess, self.bound) = (ran.guess, bound);
             if before.is_some() {
@@ -745,7 +743,7 @@ where
 
     fn not_ended(&self, token: u32) -> Result<()> {
         if self.ends().contains(&token) {
-            return Err(Error::InvalidConfig("the reply has ended".into()));
+            return Err(Error::request(RequestError::ReplyEnded));
         }
         Ok(())
     }
@@ -767,26 +765,23 @@ where
         let picking = planned.picking;
         let mut values = Bindings::new(&plan);
         let upload = |tokens: &[u32]| load::u32s(&*self.backend, tokens);
-        let input = (self.model.input(&plan))
-            .ok_or_else(|| Error::InvalidConfig("a plan without tokens".into()))?;
+        let input =
+            (self.model.input(&plan)).ok_or_else(|| Error::contract(StepError::MissingInput))?;
         values.bind(input, Bound::Buffer(upload(tokens)?))?;
         let (head, kept) = self.read_values(&plan, planned, need);
         for value in head.into_iter().chain(kept) {
             values.keep(value);
         }
         let (decide, guess) = self.drafting(&plan, (picking, head), tokens, &mut values)?;
+        let (cuts, landings) = self.cuts(&plan, decide.map(|(stage, ..)| stage))?;
         let mut step = Step::new(&self.queue);
         if matches!(shape, StepShape::Verify { .. }) {
             step.stage_checked(&mut self.sequence, tokens.len())?;
         } else {
             step.stage(&mut self.sequence, tokens.len())?;
         }
-        let (cuts, landings) = self.cuts(&plan, decide.map(|(stage, ..)| stage));
         // The stages where the host takes part, in order: the model's landings, and the decision.
-        let mut lands = (cuts.iter()).filter_map(|cut| match cut {
-            Cut::Land(stage) => Some(*stage),
-            Cut::Submit(_) => None,
-        });
+        let mut lands = landing_stages(&cuts);
         let mut landings = landings.iter();
         let (read, picker) = self.readers(picking, kept);
         let choices = self.choices(choosing);
@@ -822,18 +817,19 @@ where
                     let (kept, returned) = decision(drafts.unwrap_or(&[]), &picks, ends)?;
                     let next = *returned
                         .last()
-                        .ok_or_else(|| Error::Shape("a round without a pick".into()))?;
+                        .ok_or_else(|| Error::contract(StepError::MissingRoundPick))?;
                     let after_rows = model.decided_after(state, tokens, kept, next)?;
                     values.bind(after, Bound::Buffer(upload(&after_rows)?))?;
                     decided = Some((kept, returned));
                     Ok(())
                 }
-                _ => {
-                    let landing = landings
-                        .next()
-                        .ok_or_else(|| Error::InvalidConfig("a cut without its landing".into()))?;
+                (Some(at_stage), _) => {
+                    let landing = landings.next().ok_or_else(|| {
+                        Error::contract(StepError::MissingLanding { stage: at_stage })
+                    })?;
                     model.land(at, landing, values)
                 }
+                (None, _) => Err(Error::contract(StepError::UnexpectedBoundary)),
             },
         )?;
         let submitted = step.submit(&self.queue)?;
@@ -874,11 +870,8 @@ where
             Some(Draft::Decided { stage, .. }) => Some(stage),
             _ => None,
         };
-        let (cuts, _) = self.cuts(&plan, decide);
-        Ok(cuts
-            .iter()
-            .filter(|cut| matches!(cut, Cut::Land(_)))
-            .count())
+        let (cuts, _) = self.cuts(&plan, decide)?;
+        Ok(landing_stages(&cuts).count())
     }
 
     /// What the caller of a step of `plan` reads, if it reads anything: the model's result, or the device's choice where it chooses,
@@ -940,13 +933,18 @@ where
     }
 
     /// Where `plan` is cut: the model's cuts, and a landing at stage `decide` for the host's decision, if there is one.
-    fn cuts(&self, plan: &StepPlan<B>, decide: Option<usize>) -> (Vec<Cut>, Vec<A::Landing>) {
+    fn cuts(
+        &self,
+        plan: &StepPlan<B>,
+        decide: Option<usize>,
+    ) -> Result<(Vec<Cut>, Vec<A::Landing>)> {
         let (mut cuts, landings) = self.model.cuts(plan);
+        check_landings(&cuts, landings.len()).map_err(Error::contract)?;
         if let Some(stage) = decide {
             cuts.push(Cut::Land(stage));
             cuts.sort_by_key(|cut| cut.stage());
         }
-        (cuts, landings)
+        Ok((cuts, landings))
     }
 
     /// The plan of a step of `shape`, scoring as `scored` asks where the model can, rewritten by the passes, with the device's choice
@@ -1001,8 +999,7 @@ where
                 after,
                 guess,
             }) => {
-                let head =
-                    head.ok_or_else(|| Error::InvalidConfig("a decision without picks".into()))?;
+                let head = head.ok_or_else(|| Error::contract(StepError::MissingHead))?;
                 values.keep(guess);
                 Ok((Some((stage, after, head)), Some(guess)))
             }
@@ -1014,10 +1011,7 @@ where
     fn finish(&mut self, submitted: Submitted<A::State, B>, kept: usize) -> Result<Commit> {
         let commits = submitted.finish(&mut [&mut self.sequence], &[kept])?;
         self.observe.finished(kept);
-        commits
-            .first()
-            .copied()
-            .ok_or_else(|| Error::InvalidConfig("a step of no sequence".into()))
+        published(&commits)
     }
 
     /// The current point of the conversation.
@@ -1036,19 +1030,51 @@ where
         }
     }
 
-    /// Goes back to `point`.
-    pub fn restore(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
-        self.mutate(|engine| {
-            engine.go_to(point)?;
-            (engine.pending, engine.round_start) = (None, None);
-            Ok(())
+    /// Restores a caller's point or returns it intact. Only internal rollback can be deferred.
+    pub fn restore(
+        &mut self,
+        point: Point<CheckpointOf<B, A>>,
+    ) -> Result<(), PointError<CheckpointOf<B, A>>> {
+        let busy = self.sequence.is_busy();
+        if let Some(cause) = self.health().fault() {
+            return Err(PointError::Faulted {
+                cause: Arc::clone(cause),
+                point: Box::new(point),
+            });
+        }
+        if busy {
+            return Err(PointError::Busy(Box::new(point)));
+        }
+
+        self.apply(point).map_err(|error| match error {
+            RestoreError::Busy(point) => PointError::Busy(point),
+            RestoreError::Incompatible(point) => PointError::Incompatible(point),
+        })?;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// An engine-owned saved point must fit the current sequence.
+    fn go_to(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
+        self.apply(point).map_err(|error| match error {
+            RestoreError::Busy(_) => Error::Busy,
+            RestoreError::Incompatible(_) => Error::contract(StepError::IncompatibleCheckpoint),
         })
     }
 
-    fn go_to(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
-        self.sequence
-            .restore(point.checkpoint)
-            .map_err(|_| Error::InvalidConfig("a point of another model".into()))?;
+    /// Commit scheduler state only after the sequence accepts the checkpoint.
+    fn apply(&mut self, mut point: Point<CheckpointOf<B, A>>) -> Result<(), ApplyError<B, A>> {
+        match self.sequence.restore(point.checkpoint) {
+            Ok(()) => {}
+            Err(RestoreError::Busy(checkpoint)) => {
+                point.checkpoint = checkpoint;
+                return Err(RestoreError::Busy(Box::new(point)));
+            }
+            Err(RestoreError::Incompatible(checkpoint)) => {
+                point.checkpoint = checkpoint;
+                return Err(RestoreError::Incompatible(Box::new(point)));
+            }
+        }
         self.tokens = point.tokens;
         self.held = point.held;
         (self.guess, self.bound) = (point.guess, point.bound);
@@ -1098,15 +1124,59 @@ where
         })
     }
 
-    /// Goes to the point that waited for the sequence to be free, if one did.
-    fn go_to_pending(&mut self) -> Result<()> {
-        if let Some(point) = self.pending.take()
-            && let Err(error) = self.go_to(point.clone())
-        {
-            self.pending = Some(point);
-            return Err(error);
+    /// Preserve the step failure even if the rollback itself faults.
+    fn rollback_after(&mut self, point: Point<CheckpointOf<B, A>>, error: Error) -> Error {
+        match self.rollback(point) {
+            Ok(()) => error,
+            Err(rollback) => error.followed_by(rollback),
         }
-        Ok(())
+    }
+
+    /// Only busy work can defer rollback. An incompatible rollback leaves
+    /// the published state and the conversation out of agreement.
+    fn rollback(&mut self, point: Point<CheckpointOf<B, A>>) -> Result<()> {
+        match self.apply(point) {
+            Ok(()) => Ok(()),
+            Err(RestoreError::Busy(point)) => {
+                self.pending = Some(*point);
+                Err(Error::Busy)
+            }
+            Err(RestoreError::Incompatible(_)) => {
+                Err(Error::integrity(StepError::IncompatibleCheckpoint))
+            }
+        }
+    }
+
+    /// Completes a deferred rollback before the next inference.
+    fn go_to_pending(&mut self) -> Result<()> {
+        match self.pending.take() {
+            Some(point) => self.rollback(point),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The stages that require a host callback, in execution order.
+fn landing_stages(cuts: &[Cut]) -> impl Iterator<Item = usize> {
+    cuts.iter().filter_map(|cut| match cut {
+        Cut::Land(stage) => Some(*stage),
+        Cut::Submit(_) => None,
+    })
+}
+
+/// Check model landings before staging work or adding the scheduler's own cut.
+fn check_landings(cuts: &[Cut], available: usize) -> Result<(), StepError> {
+    match landing_stages(cuts).nth(available) {
+        Some(stage) => Err(StepError::MissingLanding { stage }),
+        None => Ok(()),
+    }
+}
+
+/// After publication, an unexpected result leaves the sequence's position uncertain.
+fn published(commits: &[Commit]) -> Result<Commit> {
+    match commits {
+        [commit] => Ok(*commit),
+        _ => Err(Error::integrity(StepError::CommitCount(commits.len()))),
     }
 }
 
@@ -1203,9 +1273,8 @@ impl<B: ReadBack> Reader<'_, B> {
             });
         };
         let words = words(&self.backend.read_back(values.buffer(value)?)?);
-        let words: [u32; 2] = (words.try_into()).map_err(|words: Vec<u32>| {
-            Error::Shape(format!("a choice of {} words", words.len()))
-        })?;
+        let words: [u32; 2] = (words.try_into())
+            .map_err(|words: Vec<u32>| Error::contract(StepError::ChoiceWords(words.len())))?;
         let chosen = Outcome::from_words(words)?;
         let last = match chosen {
             Outcome::OnHost => {
@@ -1270,9 +1339,9 @@ impl<B: ReadBack> Reader<'_, B> {
 /// A pick that a decision uses: there, and of scores that are numbers.
 fn valid(pick: Option<u32>) -> Result<u32> {
     match pick {
-        Some(NOT_A_NUMBER) => Err(Error::Shape("a pick of scores that aren't numbers".into())),
+        Some(NOT_A_NUMBER) => Err(Error::contract(StepError::NotNumbers)),
         Some(pick) => Ok(pick),
-        None => Err(Error::Shape("a step without a pick".into())),
+        None => Err(Error::contract(StepError::MissingPick)),
     }
 }
 
@@ -1303,7 +1372,7 @@ fn scores(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
             .iter()
             .map(|v| f16::from_le_bytes(*v).to_f32())
             .collect(),
-        _ => return Err(Error::Unsupported("scores of that type")),
+        _ => return Err(Error::contract(StepError::ScoreType(dtype))),
     })
 }
 
@@ -1314,14 +1383,14 @@ fn picks(bytes: &[u8], dtype: DType, width: usize) -> Result<Vec<u32>> {
         DType::F32 => |v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]),
         DType::BF16 => |v| bf16::from_le_bytes([v[0], v[1]]).to_f32(),
         DType::F16 => |v| f16::from_le_bytes([v[0], v[1]]).to_f32(),
-        _ => return Err(Error::Unsupported("scores of that type")),
+        _ => return Err(Error::contract(StepError::ScoreType(dtype))),
     };
     let row = width * size;
     if row == 0 || !bytes.len().is_multiple_of(row) {
-        return Err(Error::Shape(format!(
-            "{} bytes of rows of {row}",
-            bytes.len()
-        )));
+        return Err(Error::contract(StepError::ScoreRows {
+            bytes: bytes.len(),
+            row,
+        }));
     }
     let rows = bytes.chunks_exact(row);
     Ok(rows
@@ -1448,16 +1517,17 @@ impl Picking {
     fn pick(&self, row: Option<&[f32]>) -> Result<Pick> {
         if let Some(token) = self.choice.bare() {
             if token as usize >= self.width {
-                return Err(Error::InvalidConfig(format!(
-                    "a forced id {token} past the vocabulary"
-                )));
+                return Err(Error::request(RequestError::ForcedToken {
+                    token,
+                    width: self.width,
+                }));
             }
             return Ok(Pick {
                 token,
                 logprobs: None,
             });
         }
-        let row = row.ok_or_else(|| Error::Shape("a pick without its scores".into()))?;
+        let row = row.ok_or_else(|| Error::contract(StepError::MissingScores))?;
         choose_counted(
             row,
             &self.choice.chooser,
@@ -1475,15 +1545,12 @@ impl Picking {
                 token,
                 logprobs: None,
             }),
-            Some(Outcome::Pick(token)) => Err(Error::Shape(format!(
-                "a choice {token} past the vocabulary"
-            ))),
-            Some(Outcome::NotNumbers) => {
-                Err(Error::Shape("a pick of scores that aren't numbers".into()))
-            }
-            Some(Outcome::NothingLeft) => {
-                Err(Error::Shape("a pick with nothing left to choose".into()))
-            }
+            Some(Outcome::Pick(token)) => Err(Error::contract(StepError::InvalidPick {
+                token,
+                width: self.width,
+            })),
+            Some(Outcome::NotNumbers) => Err(Error::contract(StepError::NotNumbers)),
+            Some(Outcome::NothingLeft) => Err(Error::contract(StepError::NoChoice)),
             Some(Outcome::OnHost) | None => self.pick(row),
         }
     }
@@ -1568,10 +1635,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_landing_identifies_its_cut_before_publication() {
+        let cuts = [Cut::Land(1), Cut::Submit(4), Cut::Land(7)];
+        check_landings(&cuts, 2).unwrap();
+        let error = check_landings(&cuts, 1).unwrap_err();
+        assert_matches!(error, StepError::MissingLanding { stage: 7 });
+        assert!(Error::contract(error).fault().is_none());
+    }
+
+    #[test]
     fn picks_that_scores_that_are_not_numbers_give_are_refused() {
         assert_eq!(valid(Some(7)).unwrap(), 7);
-        assert_matches!(valid(Some(NOT_A_NUMBER)), Err(Error::Shape(_)));
-        assert_matches!(valid(None), Err(Error::Shape(_)));
+        assert_matches!(valid(Some(NOT_A_NUMBER)), Err(Error::Contract(_)));
+        assert_matches!(valid(None), Err(Error::Contract(_)));
     }
 
     #[test]
@@ -1582,7 +1658,7 @@ mod tests {
             .collect();
         assert_eq!(picks(&rows[..12], DType::F32, 3).unwrap(), [1]);
         assert_eq!(picks(&rows, DType::F32, 3).unwrap(), [1, NOT_A_NUMBER]);
-        assert_matches!(picks(&rows[..8], DType::F32, 3), Err(Error::Shape(_)));
+        assert_matches!(picks(&rows[..8], DType::F32, 3), Err(Error::Contract(_)));
         let half: Vec<u8> = [1.0_f32, 4.0]
             .iter()
             .flat_map(|v| bf16::from_f32(*v).to_le_bytes())

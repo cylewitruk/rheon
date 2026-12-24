@@ -62,6 +62,17 @@ impl<S: SequenceState + fmt::Debug, B: Backend> fmt::Debug for Sequence<S, B> {
     }
 }
 
+/// A refused restore always returns the caller's checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError<C> {
+    /// A staged or retiring step still owns the sequence.
+    #[error("sequence is busy")]
+    Busy(C),
+    /// The state rejected this checkpoint.
+    #[error("incompatible checkpoint")]
+    Incompatible(C),
+}
+
 impl<S: SequenceState, B: Backend> Sequence<S, B> {
     /// Wraps `state`.
     pub fn new(state: S) -> Self {
@@ -111,11 +122,16 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
 
     /// Returns to `checkpoint`. While the sequence [is busy](Self::is_busy), or if `checkpoint` doesn't fit its
     /// state, refuses and hands `checkpoint` back.
-    pub fn restore(&mut self, checkpoint: S::Checkpoint) -> std::result::Result<(), S::Checkpoint> {
+    pub fn restore(
+        &mut self,
+        checkpoint: S::Checkpoint,
+    ) -> Result<(), RestoreError<S::Checkpoint>> {
         if self.is_busy() {
-            return Err(checkpoint);
+            return Err(RestoreError::Busy(checkpoint));
         }
-        self.state.restore(checkpoint)
+        self.state
+            .restore(checkpoint)
+            .map_err(RestoreError::Incompatible)
     }
 
     fn owns(&self, staged: &Staged<S, B>) -> bool {

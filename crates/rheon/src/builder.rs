@@ -738,16 +738,9 @@ where
         } = loaded;
 
         let queue = backend.new_queue()?;
-        let engine = rheon_sched_single::Engine::new(
-            backend,
-            model,
-            config,
-            state,
-            queue,
-            (),
-            settings,
-            (),
-        )?;
+        let engine =
+            rheon_sched_single::Engine::new(backend, model, config, state, queue, (), settings, ())
+                .map_err(Error::request)?;
         Ok(Self {
             engine: engine.choosing(on_device.then_some(OnDevice)),
             tables: tables.tables().clone(),
