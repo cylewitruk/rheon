@@ -6,11 +6,11 @@
   an unlisted expert runs where the routing is. It is given explicitly (`Placement::new`, or `by_rule` from a function
   of the expert key).
 - **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog and what
-  each rank holds, as that rank says, it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
+  each target [offers](#what-a-target-offers), it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
   but for a share, and spreads the rest over the ranks that hold it, evenly or by `placement.weights`. `ByUse`, which the program
   takes, first gives the experts that a recorded run picked, the most picked first (`placement.uses`, from its report), to the first ranks
-  that hold them and have room (`placement.rooms`, a number of experts for each rank), and the rest as `HelperShare` does; without a
-  recording it is `HelperShare`. A placement says who runs an expert, not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
+  that hold them and have room (`placement.rooms`, a number of experts for each rank; in a pool, without it, each device's slots), and the rest as `HelperShare` does;
+  without a recording it is `HelperShare`. A placement says who runs an expert, not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
 - **The builder links any number of ranks.** `LinkedExperts::over` takes what makes one link, or a list of them, whose ranks are numbered
   in its order from 1. It is what [provides the experts](#what-provides-experts) that the routing rank doesn't run. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
@@ -93,6 +93,30 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 - **It ends as links do:** told that nothing more comes (`stop`), or made to fail whoever waits (`abort`), then ended once the engine has
   let go of it (`finish`), all by one deadline.
 
+### What a target offers
+
+Before anything is assigned, each target says what it could run, the model's own device first. An `Offer` (`rheon-parallel-expert`) is plain
+data:
+
+| It says | From |
+| ---- | ---- |
+| The experts that it holds | What its store reads from (`MakeStore::has`) |
+| Those of them that the model runs and it can't, each with why | Its backend, for every choice of weights that the model makes, and the experts' way of running |
+| Its slots, if they are a fixed number | `MakeStore::slots`: those that any expert may use, whichever it will run |
+
+- **What is unsaid isn't held to.** Ranks over links tell only what they hold. `StoredExperts::offer` makes the whole of one for a store on any
+  backend.
+- **`HelperShare` and `ByUse` give an expert to those that can run it.** Where none can, to one that holds it, which then says why it can't.
+- **`can_run`** is one function over offers, a placement and which experts the model runs. Every target has to hold what it is given, to be
+  able to run what of it the model runs, and to have the slots for all that it runs of any one layer: one step may ask for them all and hold them
+  at once. Over all layers it may be given more, and loads them as it runs.
+- **An expert that the model doesn't run,** as of a layer that guesses where the model doesn't, needs a target that holds it, and nothing more.
+- **In a pool every device says all of it,** the model's own too if it is in it, so what can't run is refused, with the device's name, before
+  any store is made. Without a pool a target says only what it holds: a backend that can't run an expert is refused as its store is made, and
+  a step that asks for more than a store has slots fails.
+- **As many slots as a layer asks for are enough.** A layer asks once the one before it has run, and a batch lets go of its experts before it
+  says that it has.
+
 ### Several devices of one host
 
 - **A device beside the model's** has its backend, a queue, a store and a guesser of its own, on a thread that serves as a rank does, over a
@@ -107,6 +131,9 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 - **The host's memory is counted once,** before any store takes its room (`MakeStore::size`): where the host says `memory_gib`, the stores of
   the devices that work in it, and the rows of a whole chunk, with as many picks as a device can get, on their way there and back, have to
   fit together. A check of more guesses than a chunk has rows isn't counted. Without it each store's own setting is all there is.
+- **A device's own memory is counted too,** where the device says how much of it may be used (`own_memory_gib`), in a pool or not: its store, the
+  rows that it is sent and makes, and on the model's device what the host's others make for it. On a rank that serves over a link it is the
+  store. The model itself, its parts elsewhere and what links keep aren't counted, in the host's memory either.
 - **What a device beside the model's keeps outlasts the work there.** Its hold ends once nobody has its backend any more, neither its thread nor a
   read still under way: finishing waits for them a while, then fails, and the hold ends when they have (`Devices::outlast`).
 - **Each store records in a file of its own,** or the build is refused.

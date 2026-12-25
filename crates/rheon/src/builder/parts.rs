@@ -11,13 +11,13 @@ use rheon_layers::{
     base::Reads,
     moe::{MoeCombine, RunsExperts, check_reads},
 };
-use rheon_parallel_expert::{Placement, Quantized, differing};
+use rheon_parallel_expert::{CannotRun, Placement, Quantized, differing};
 use rheon_sample::Fallback;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
 use super::sections::{EngineSettings, Validation};
-use super::{BuildResult, placement::PlacementError};
+use super::{BuildError, BuildResult};
 
 /// A disagreement between the local model and a peer.
 #[derive(Debug, thiserror::Error)]
@@ -178,9 +178,47 @@ pub fn holds(
     placement: &Placement,
     rank: u16,
     has: impl Fn(ExpertKey) -> bool,
-) -> Result<(), PlacementError> {
+) -> Result<(), CannotRun> {
     let lacked = placement.keys_of(rank).find(|&key| !has(key));
-    lacked.map_or(Ok(()), |key| Err(PlacementError::Missing { key, rank }))
+    lacked.map_or(Ok(()), |key| Err(CannotRun::Missing { key, target: rank }))
+}
+
+/// Those of the experts of `catalog` that `keys` name, by layer, that `backend` can't run, each with why: it doesn't read them
+/// ([`reads`]), or their way of running refuses their layer ([`runs`]).
+pub fn refused<B, X>(
+    backend: &B,
+    catalog: &ExpertCatalog<X>,
+    keys: &[ExpertKey],
+    arithmetic: &impl ExpertArithmetic<X>,
+) -> BuildResult<BTreeMap<ExpertKey, String>>
+where
+    B: MoeCombine + Reads<ExpertLayout<X>>,
+    X: Experts<By: RunsExperts<B, X>>,
+{
+    let mut refused = BTreeMap::new();
+    for layer in keys.chunk_by(|a, b| a.layer == b.layer) {
+        if let Some(why) = refusal(runs::<B, X>(catalog, layer))? {
+            refused.extend(layer.iter().map(|&key| (key, why.clone())));
+            continue;
+        }
+        let records = arithmetic.expert_arithmetic(layer[0].layer);
+        for &key in layer {
+            let why = refusal(reads_expert(backend, catalog, key, &records))?;
+            refused.extend(why.map(|why| (key, why)));
+        }
+    }
+    Ok(refused)
+}
+
+/// Why `checked` refuses an expert, if it does. Fails if it failed otherwise, as when its device is lost.
+fn refusal(checked: BuildResult<()>) -> BuildResult<Option<String>> {
+    match checked {
+        Err(BuildError::Expert(
+            ref why @ (ExpertError::Matrix { ref source, .. }
+            | ExpertError::Layer { ref source, .. }),
+        )) if source.fault().is_none() => Ok(Some(why.to_string())),
+        other => other.map(|()| None),
+    }
 }
 
 /// Fails if a matrix of one of the experts of `catalog` that `keys` name, those a rank runs, is stored as no kernel of `backend`
@@ -194,22 +232,33 @@ pub fn reads<B: Reads<ExpertLayout<X>>, X: Experts>(
 ) -> BuildResult<()> {
     let mut layers: BTreeMap<u16, Vec<RecordArithmetic>> = BTreeMap::new();
     for key in keys {
-        let dtype = X::Kind::activations(catalog.layer(key.layer)?.params()).dtype;
         let records =
             (layers.entry(key.layer)).or_insert_with(|| arithmetic.expert_arithmetic(key.layer));
-        let (layout, names) = (catalog.layout(key)?, catalog.matrices(key)?);
-        for record in records.iter() {
-            check_reads(backend, layout, dtype, record).map_err(|(at, e)| {
-                let (name, matrix) = (&names[at], &layout.matrices()[at]);
-                ExpertError::Matrix {
-                    name: name.to_owned(),
-                    layout: format!("{:?}", matrix.layout),
-                    weights: record.at(at),
-                    dtype,
-                    source: e,
-                }
-            })?;
-        }
+        reads_expert(backend, catalog, key, records)?;
+    }
+    Ok(())
+}
+
+/// As [`reads`], of the expert `key` alone, with each of `records`.
+fn reads_expert<B: Reads<ExpertLayout<X>>, X: Experts>(
+    backend: &B,
+    catalog: &ExpertCatalog<X>,
+    key: ExpertKey,
+    records: &[RecordArithmetic],
+) -> BuildResult<()> {
+    let dtype = X::Kind::activations(catalog.layer(key.layer)?.params()).dtype;
+    let (layout, names) = (catalog.layout(key)?, catalog.matrices(key)?);
+    for record in records {
+        check_reads(backend, layout, dtype, record).map_err(|(at, e)| {
+            let (name, matrix) = (&names[at], &layout.matrices()[at]);
+            ExpertError::Matrix {
+                name: name.to_owned(),
+                layout: format!("{:?}", matrix.layout),
+                weights: record.at(at),
+                dtype,
+                source: e,
+            }
+        })?;
     }
     Ok(())
 }
@@ -347,6 +396,11 @@ mod tests {
     use super::*;
     use crate::migrate::fixture::catalog;
 
+    /// A failure made up.
+    #[derive(Debug, thiserror::Error)]
+    #[error("made up")]
+    struct Failed;
+
     /// No arithmetic of a format's own.
     const NONE: Numbers = Numbers::new();
 
@@ -463,6 +517,23 @@ mod tests {
         }
     }
 
+    /// What a device can't run others may; a device that is lost ends the build.
+    #[test]
+    fn a_lost_device_does_not_only_refuse_an_expert() {
+        let layer = |source| Err(BuildError::Expert(ExpertError::Layer { layer: 3, source }));
+        let why = refusal(layer(Error::backend(Failed))).unwrap().unwrap();
+        assert!(why.contains("layer 3's experts"), "{why}");
+        assert_eq!(refusal(Ok(())).unwrap(), None);
+        let lost = refusal(layer(Error::DeviceLost(Cause::new(Failed)))).unwrap_err();
+        assert_matches!(
+            lost,
+            BuildError::Expert(ExpertError::Layer {
+                source: Error::DeviceLost(_),
+                ..
+            })
+        );
+    }
+
     #[test]
     fn a_rank_lacks_what_the_placement_gives_it_from_layers_it_never_had() {
         // The routing rank has a layer 9 the serving rank lacks, and gives it one of its experts.
@@ -471,9 +542,9 @@ mod tests {
         let error = holds(&placement, 1, has).unwrap_err();
         assert_matches!(
             error,
-            PlacementError::Missing {
+            CannotRun::Missing {
                 key: ExpertKey { layer: 9, .. },
-                rank: 1
+                target: 1
             }
         );
         holds(&placement, 1, |_| true).unwrap();
@@ -488,7 +559,7 @@ mod tests {
         let placement = Placement::by_rule(0, counts, |_| 0);
         holds(&placement, 0, |_| true).unwrap();
         let got = holds(&placement, 0, |key| key.expert == 0);
-        assert_matches!(got, Err(PlacementError::Missing { rank: 0, .. }));
+        assert_matches!(got, Err(CannotRun::Missing { target: 0, .. }));
     }
 
     /// Of a catalog's experts, which ones a rank runs with its weights' choices: those of the paletted affine format.

@@ -391,7 +391,7 @@ where
         let made = opened(&device, &settings.backend)?;
         let (Own((stored, guessing)), linking) = &settings.parts;
         let parts = (stored, guessing, linking);
-        serve(&own, made, parts, link, self.experts)
+        serve(&own, (device.id(), made), parts, link, self.experts)
     }
 }
 

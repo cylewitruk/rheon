@@ -18,7 +18,7 @@ use rheon::{
     Dense, Engine, Error, Result,
     builder::{
         BuildError, BuildResult, LinkedExperts, Ready, Served,
-        placement::{HelperShare, PlacementError},
+        placement::{CannotRun, HelperShare, PlacementError},
     },
     experts_store::PolicyError,
     family::Tensors,
@@ -415,7 +415,10 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
     all_fail(began, ranks(&fabric, &line, roles, says), 0, |error| {
         std::assert_matches!(
             error,
-            BuildError::Placement(PlacementError::Missing { rank: 2, .. })
+            BuildError::Placement(PlacementError::CannotRun(CannotRun::Missing {
+                target: 2,
+                ..
+            }))
         );
     });
 

@@ -26,7 +26,7 @@ use rheon::{
         StoreError,
         link::MakeLink,
         parts::{AgreementError, ExpertError},
-        placement::{AssignExperts, ByUse, Held, HelperShare, Owners, PlacementError},
+        placement::{AssignExperts, ByUse, CannotRun, HelperShare, Offer, Owners, PlacementError},
         sections::PlacementSettings,
         store::{Faded, Given, OnDemand},
     },
@@ -400,7 +400,7 @@ fn a_run_is_placed_by_what_another_counted() {
 
 /// Gives each expert to the rank that holds it and has been given the fewest, and checks what it is told that they hold.
 #[derive(Clone)]
-struct Fewest(Vec<Held>);
+struct Fewest(Vec<Offer>);
 
 impl AssignExperts for Fewest {
     type Settings = ();
@@ -408,14 +408,14 @@ impl AssignExperts for Fewest {
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        held: &[Held],
+        offers: &[Offer],
         (): &(),
     ) -> Result<Owners> {
-        assert_eq!(held, self.0);
-        let mut given = vec![0; held.len()];
+        assert_eq!(offers, self.0);
+        let mut given = vec![0; offers.len()];
         let mut owners = Owners::new();
         for key in catalog.keys() {
-            let holding = (0_u16..).zip(held).filter(|(_, held)| held.contains(&key));
+            let holding = (0_u16..).zip(offers).filter(|(_, offer)| offer.takes(key));
             let rank = holding
                 .map(|(rank, _)| rank)
                 .min_by_key(|&rank| given[usize::from(rank)]);
@@ -428,16 +428,14 @@ impl AssignExperts for Fewest {
 }
 
 /// The experts of `layers`, as a rank holds them.
-fn held(layers: [&[usize]; 2]) -> Held {
-    (0..)
-        .zip(layers)
-        .flat_map(|(layer, held)| {
-            held.iter().map(move |&expert| ExpertKey {
-                layer,
-                expert: u16::try_from(expert).unwrap(),
-            })
+fn held(layers: [&[usize]; 2]) -> Offer {
+    let keys = (0..).zip(layers).flat_map(|(layer, held)| {
+        held.iter().map(move |&expert| ExpertKey {
+            layer,
+            expert: u16::try_from(expert).unwrap(),
         })
-        .collect()
+    });
+    Offer::holding(keys)
 }
 
 /// A copy of layer `layer`'s `experts` alone of the folder `made`, beside `at`.
@@ -481,14 +479,14 @@ fn what_assigns_experts_is_told_what_each_ranks_disks_hold() {
 }
 
 /// How `HelperShare` places `layers` of six experts over ranks that hold `held`.
-fn shared(held: &[Held], share: f64) -> Owners {
+fn shared(offers: &[Offer], share: f64) -> Owners {
     let config = Config::routed();
     let catalog = testing::catalog(&config, &Dense, &weights(&config)).unwrap();
     let settings = PlacementSettings {
         helper_share: share,
         ..PlacementSettings::default()
     };
-    HelperShare.assign(&catalog, held, &settings).unwrap()
+    HelperShare.assign(&catalog, offers, &settings).unwrap()
 }
 
 #[test]
@@ -513,7 +511,7 @@ fn a_share_is_spread_over_the_ranks_that_hold_it() {
                 expert,
             };
             assert_eq!(owner == 0, alone == 0, "{key:?}");
-            assert!(sets[usize::from(owner)].contains(&key), "{key:?}");
+            assert!(sets[usize::from(owner)].holds.contains(&key), "{key:?}");
         }
     }
     // All given away, each rank runs some.
@@ -763,13 +761,13 @@ fn what_ranks_hold_must_agree_and_be_everything() {
     );
     assert_matches!(
         written([0, 1, 0, 2, 2, 0], &[0; 6]),
-        BuildError::Placement(PlacementError::Missing {
+        BuildError::Placement(PlacementError::CannotRun(CannotRun::Missing {
             key: ExpertKey {
                 layer: 0,
                 expert: 4
             },
-            rank: 2
-        })
+            target: 2
+        }))
     );
     assert_matches!(
         written([0; 6], &[1; 4]),
@@ -1116,7 +1114,7 @@ struct Fails;
 impl AssignExperts for Fails {
     type Settings = ();
 
-    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Offer], (): &()) -> Result<Owners> {
         Err(Error::request(FixtureError::Refused))
     }
 }

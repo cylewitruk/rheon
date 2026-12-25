@@ -19,6 +19,8 @@ or another host's disks and GPU should share the work; the split changes no byte
   with what assigns experts (`rheon::builder::placement::AssignExperts`, by default `HelperShare`; `ByUse` places the most picked
   first); to place otherwise, implement
   that, as [`choices.rs`](../rheon/tests/choices.rs)' and [`ranks.rs`](../rheon/tests/ranks.rs)' `Written` and `Fewest` do.
+- **`Offer`** is what a target could run, before any expert is assigned: the experts that it holds, those that it can't run, and its slots.
+  **`can_run`** holds a placement to the offers of its targets.
 - **The handshake** (`agree`, `has`, `described`, `tell`, `hear`) runs before any request: ranks agree on the model,
   settings and quantization, say which experts they hold, and learn the placement, which each acknowledges with what its guesser
   observes and the layers it is placed in whose rows its guesser can't score (`Acknowledged`).

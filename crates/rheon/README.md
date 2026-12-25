@@ -90,6 +90,9 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
     .build()?;
 ```
 
+Each is given only what its backend can run, and no more of a layer than its store has slots; what can't work is refused here, with the
+device's name.
+
 `with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
 
 A model composed in code, over tensors in memory (`tests/composed.rs`):

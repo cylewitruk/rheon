@@ -3,16 +3,17 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
 };
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_parallel_expert::Placement;
+pub use rheon_parallel_expert::{CannotRun, Offer};
 use rheon_settings::Sections;
 
-use super::{parts::holds, sections::PlacementSettings};
+use super::sections::PlacementSettings;
 
 /// Failures assigning experts to ranks.
 #[derive(Debug, thiserror::Error)]
@@ -53,23 +54,15 @@ pub enum PlacementError {
         /// Number of ranks.
         ranks: usize,
     },
-    /// The rank lacks the assigned weights.
-    #[error("{key:?} isn't among what rank {rank} holds")]
-    Missing {
-        /// Missing expert.
-        key: ExpertKey,
-        /// Selected owner.
-        rank: u16,
-    },
+    /// An owner can't run what it is given.
+    #[error("{0}")]
+    CannotRun(#[from] CannotRun),
 }
-
-/// The experts that a rank holds, in what its store reads from.
-pub type Held = HashSet<ExpertKey>;
 
 /// The target that runs each expert, by layer and number: a rank, of [`LinkedExperts`](super::LinkedExperts).
 pub type Owners = BTreeMap<u16, Vec<u16>>;
 
-/// What says which rank runs which expert, once it is known which experts each rank holds.
+/// What says which rank runs which expert, once it is known what each could run.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't say which rank runs which expert",
     label = "chosen with `placed_by`",
@@ -79,19 +72,21 @@ pub trait AssignExperts {
     /// What it reads of the settings.
     type Settings: Sections;
 
-    /// An owner for every expert of `catalog`, one of the targets that `held` lists by their number, each with what it holds, as it
-    /// says; 0 is the model's own device, and the others are ranks. Building fails if an expert has no owner or one that isn't there, or a
-    /// target lacks one it is given.
+    /// An owner for every expert of `catalog`, one of the targets that `offers` lists by their number, each with what it says that it could
+    /// run; 0 is the model's own device, and the others are ranks. Building fails if an expert has no owner or one that isn't there, or if a
+    /// target can't run what it is given, by what it offers ([`can_run`](rheon_parallel_expert::can_run)). In a [pool](super::ExpertPool)
+    /// offers say all that they can; without one, only what each target holds.
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &Self::Settings,
     ) -> Result<Owners>;
 }
 
 /// The rank that routes runs the experts it holds, but for a share of them (`placement.helper_share`), spread evenly over every layer's;
-/// the others run the rest, each expert on one that holds it, spread over them evenly or by their `placement.weights`.
+/// the others run the rest, each expert on one that holds it, spread over them evenly or by their `placement.weights`. A target that
+/// says it can't run an expert isn't given it, unless none that holds it can.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HelperShare;
 
@@ -101,15 +96,16 @@ impl AssignExperts for HelperShare {
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &PlacementSettings,
     ) -> Result<Owners> {
         let owner = |key: ExpertKey| {
-            let holding: Vec<u16> = (0..=u16::MAX)
-                .zip(held)
-                .filter_map(|(rank, held)| held.contains(&key).then_some(rank))
-                .collect();
-            match &*holding {
+            // Where nobody can run it, one that holds it says why.
+            let mut among = targets(offers, |offer| offer.takes(key));
+            if among.is_empty() {
+                among = targets(offers, |offer| offer.holds.contains(&key));
+            }
+            match &*among {
                 [0, ..] if !in_share(key, settings.helper_share) => 0,
                 [0, others @ ..] | others => {
                     let chosen = if settings.weights.is_empty() {
@@ -130,9 +126,9 @@ impl AssignExperts for HelperShare {
     }
 }
 
-/// The experts that a recorded run used (`placement.uses`), the most used first, each to the first rank, by number, that holds it and
-/// has room for it among those it runs so (`placement.rooms`); the rest, those that the recording doesn't tell of among them, as
-/// [`HelperShare`] places them. Without a recording, all are.
+/// The experts that a recorded run used (`placement.uses`), the most used first, each to the first rank, by number, that holds it, can
+/// run it, and has room for it among those it runs so (`placement.rooms`, or without it as many as the slots that a target says it has);
+/// the rest, those that the recording doesn't tell of among them, as [`HelperShare`] places them. Without a recording, all are.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ByUse;
 
@@ -142,10 +138,10 @@ impl AssignExperts for ByUse {
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &PlacementSettings,
     ) -> Result<Owners> {
-        let mut owners = HelperShare.assign(catalog, held, settings)?;
+        let mut owners = HelperShare.assign(catalog, offers, settings)?;
         let Some(path) = &settings.uses else {
             return Ok(owners);
         };
@@ -156,15 +152,16 @@ impl AssignExperts for ByUse {
             .collect();
         used.sort_by_key(|&(key, count)| (Reverse(count), key.layer, key.expert));
 
-        let mut rooms = settings.rooms.clone();
+        let slots = || offers.iter().map(|offer| offer.slots.unwrap_or(0));
+        let mut rooms = (settings.rooms.clone()).unwrap_or_else(|| slots().collect());
         for (key, _) in used {
             // None for an expert that this model doesn't have.
             let owner = (owners.get_mut(&key.layer))
                 .and_then(|ranks| ranks.get_mut(usize::from(key.expert)));
             let kept = (0..=u16::MAX)
-                .zip(held)
+                .zip(offers)
                 .zip(&mut rooms)
-                .find(|((_, held), room)| **room > 0 && held.contains(&key));
+                .find(|((_, offer), room)| **room > 0 && offer.takes(key));
             if let (Some(owner), Some(((rank, _), room))) = (owner, kept) {
                 *owner = rank;
                 *room -= 1;
@@ -172,6 +169,14 @@ impl AssignExperts for ByUse {
         }
         Ok(owners)
     }
+}
+
+/// The targets, by number, whose offer is one of those that `which` says.
+fn targets(offers: &[Offer], which: impl Fn(&Offer) -> bool) -> Vec<u16> {
+    let ranks = (0..=u16::MAX).zip(offers);
+    ranks
+        .filter_map(|(rank, offer)| which(offer).then_some(rank))
+        .collect()
 }
 
 /// How often each expert was used, as the file `path` says: `[[layer, expert, count], …]`, the counts of one told of again added.
@@ -259,14 +264,13 @@ fn fraction(mixed: u64) -> f64 {
     at
 }
 
-/// The placement of the experts of `catalog` that `owners` say, over the ranks of `held`, each with what it holds, of which rank 0
-/// routes. Fails, naming the first, if an expert has no owner, or one that isn't there, or that doesn't hold it.
+/// The placement of the experts of `catalog` that `owners` say, over `ranks` ranks, of which rank 0 routes. Fails, naming the first, if an
+/// expert has no owner, or one that isn't there.
 pub fn placed<X: Experts>(
     catalog: &ExpertCatalog<X>,
     owners: Owners,
-    held: &[Held],
+    ranks: usize,
 ) -> Result<Placement, PlacementError> {
-    let ranks = held.len();
     for (layer, experts) in catalog.layers() {
         let listed = owners.get(&layer).map_or(0, Vec::len);
         if listed < experts.count() {
@@ -287,11 +291,7 @@ pub fn placed<X: Experts>(
             });
         }
     }
-    let placement = Placement::new(0, owners);
-    for (rank, held) in (0..=u16::MAX).zip(held) {
-        holds(&placement, rank, |key| held.contains(&key))?;
-    }
-    Ok(placement)
+    Ok(Placement::new(0, owners))
 }
 
 #[cfg(test)]
@@ -316,11 +316,8 @@ mod tests {
 
     /// The owners of the fixture's two experts of layer 0.
     fn shared(held: &[&[u16]], share: f64) -> Vec<u16> {
-        let held: Vec<Held> = (held.iter())
-            .map(|held| {
-                let keys = held.iter().map(|&expert| ExpertKey { layer: 0, expert });
-                keys.collect()
-            })
+        let held: Vec<Offer> = (held.iter())
+            .map(|held| Offer::holding(held.iter().map(|&expert| ExpertKey { layer: 0, expert })))
             .collect();
         let settings = PlacementSettings {
             helper_share: share,
@@ -345,6 +342,44 @@ mod tests {
             .filter(|&key| one_of(key, &[1, 2, 3]) == Some(1))
             .count();
         assert!((70..=122).contains(&first), "{first}");
+    }
+
+    /// An expert goes to those that can run it, of those that hold it; where none can, to one that says why.
+    #[test]
+    fn a_rank_isnt_given_what_it_cannot_run() {
+        let key = |expert| ExpertKey { layer: 0, expert };
+        let offer = |refused: &[u16]| Offer {
+            refused: (refused.iter())
+                .map(|&expert| (key(expert), "too wide".into()))
+                .collect(),
+            slots: Some(2),
+            ..Offer::holding([key(0), key(1)])
+        };
+        let owners = |offers: &[Offer], share| {
+            let settings = PlacementSettings {
+                helper_share: share,
+                ..PlacementSettings::default()
+            };
+            HelperShare.assign(&catalog(), offers, &settings).unwrap()[&0].clone()
+        };
+        assert_eq!(owners(&[offer(&[1]), offer(&[])], 0.0), [0, 1]);
+        assert_eq!(owners(&[offer(&[]), offer(&[1])], 1.0), [1, 0]);
+        assert_eq!(owners(&[offer(&[]), offer(&[0]), offer(&[1])], 1.0), [2, 1]);
+        // Neither can run the second: the one that would be given it if both could.
+        assert_eq!(owners(&[offer(&[1]), offer(&[1])], 0.0), [0, 0]);
+        assert_eq!(owners(&[Offer::default(), offer(&[1])], 0.0), [1, 1]);
+
+        // Nor however much it is used.
+        let folder = Folder::new("refused");
+        let uses = folder.path().join("uses.json");
+        fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
+        let settings = PlacementSettings {
+            uses: Some(uses),
+            ..PlacementSettings::default()
+        };
+        let offers = [offer(&[1]), offer(&[])];
+        let owners = ByUse.assign(&catalog(), &offers, &settings).unwrap();
+        assert_eq!(owners[&0], [0, 1]);
     }
 
     #[test]
@@ -375,13 +410,8 @@ mod tests {
         assert_eq!(count(&[0.0, f64::INFINITY, -1.0, 1.0], 3), 13_824);
 
         // The weights reach the builder's placement through its settings.
-        let held: Vec<Held> = (0..3)
-            .map(|_| {
-                (0..2)
-                    .map(|expert| ExpertKey { layer: 0, expert })
-                    .collect()
-            })
-            .collect();
+        let both = (0..2).map(|expert| ExpertKey { layer: 0, expert });
+        let held = vec![Offer::holding(both); 3];
         let settings = PlacementSettings {
             helper_share: 1.0,
             weights: vec![0.0, 0.0, 1.0],
@@ -394,7 +424,7 @@ mod tests {
     #[test]
     fn the_most_used_fill_the_ranks_with_room_in_order() {
         let key = |expert| ExpertKey { layer: 0, expert };
-        let held = vec![Held::from([key(0), key(1)]); 3];
+        let held = vec![Offer::holding([key(0), key(1)]); 3];
         let folder = Folder::new("uses");
         let uses = folder.path().join("uses.json");
         fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
@@ -403,7 +433,7 @@ mod tests {
                 helper_share: 1.0,
                 weights: vec![0.0, 0.0, 1.0],
                 uses: uses.map(ToOwned::to_owned),
-                rooms,
+                rooms: Some(rooms),
             };
             ByUse.assign(&catalog(), &held, &settings).unwrap()[&0].clone()
         };
@@ -415,6 +445,24 @@ mod tests {
         assert_eq!(place(vec![0, 1], Some(&uses)), [2, 1]);
         assert_eq!(place(vec![], Some(&uses)), [2, 2]);
         assert_eq!(place(vec![0, 1, 1], None), [2, 2]);
+
+        // Without rooms, as many as each says that it has slots.
+        let slots = [None, Some(1), Some(2)].map(|slots| Offer {
+            slots,
+            ..held[0].clone()
+        });
+        let place_in = |rooms: Option<Vec<usize>>| {
+            let settings = PlacementSettings {
+                uses: Some(uses.clone()),
+                rooms,
+                ..PlacementSettings::default()
+            };
+            ByUse.assign(&catalog(), &slots, &settings).unwrap()[&0].clone()
+        };
+        assert_eq!(place_in(None), [2, 1]);
+        assert_eq!(place_in(Some(vec![0, 0, 1])), [0, 2]);
+        // An empty list gives nobody any.
+        assert_eq!(place_in(Some(vec![])), [0, 0]);
 
         // Room is for what was used alone: what a recording doesn't tell of, or tells was never used, goes as without one, and what
         // this model doesn't have takes none.
@@ -429,12 +477,8 @@ mod tests {
 
     #[test]
     fn a_placement_names_ranks_that_are_there_for_every_expert() {
-        // Rank 1 lacks expert 1.
-        let key = |expert| ExpertKey { layer: 0, expert };
-        let held = [Held::from([key(0), key(1)]), Held::from([key(0)])];
-        let of = |owners: &[(u16, Vec<u16>)]| {
-            placed(&catalog(), owners.iter().cloned().collect(), &held)
-        };
+        let of =
+            |owners: &[(u16, Vec<u16>)]| placed(&catalog(), owners.iter().cloned().collect(), 2);
         assert_eq!(
             of(&[(0, vec![1, 0])]).unwrap(),
             Placement::new(0, [(0, vec![1, 0])].into())
@@ -450,10 +494,6 @@ mod tests {
                 rank: 2,
                 ranks: 2
             })
-        );
-        assert_matches!(
-            of(&[(0, vec![0, 1])]),
-            Err(PlacementError::Missing { rank: 1, .. })
         );
     }
 }

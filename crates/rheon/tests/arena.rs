@@ -23,7 +23,7 @@ use rheon::{
     Experts, Fill, Lease, Priority, Resource, Result, Slot, SlotStatus,
     builder::{
         LinkedExperts,
-        placement::{AssignExperts, Held, Owners},
+        placement::{AssignExperts, Offer, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Made, MakeReader as _, MakeStore},
     },
@@ -465,7 +465,12 @@ struct Written(Vec<u16>);
 impl AssignExperts for Written {
     type Settings = ();
 
-    fn assign<X: Experts>(self, catalog: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+    fn assign<X: Experts>(
+        self,
+        catalog: &ExpertCatalog<X>,
+        _: &[Offer],
+        (): &(),
+    ) -> Result<Owners> {
         let layers = catalog.layers().map(|(layer, _)| layer);
         Ok(layers.map(|layer| (layer, self.0.clone())).collect())
     }

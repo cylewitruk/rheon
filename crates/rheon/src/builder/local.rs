@@ -18,8 +18,8 @@ use rheon_core::{
 use rheon_devices::Opens;
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
-    self as parallel, Acknowledged, Linked, Marks, Never, Placement, Provides, Share, SplitError,
-    StillUsed, Told, packed_len,
+    self as parallel, Acknowledged, Linked, Marks, Never, Offer, Placement, Provides, Share,
+    SplitError, StillUsed, Told, packed_len,
 };
 use rheon_settings::{self as settings, Sections as _, Settings};
 use rheon_topology::{Device, DeviceId, DeviceRef, InMemory};
@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 use super::{
     BuildResult, ExpertBackend,
     guesser::{Lookahead, MakeGuesser, NoGuesses},
-    placement::{AssignExperts as _, Held, HelperShare, Owners},
+    placement::{AssignExperts as _, HelperShare, Owners},
     provider::{ExpertProvider, Names, ProviderError, Reports, Room, Start, StoredExperts, called},
     sections::PlacementSettings,
     store::{MakeStore, OnDemand},
@@ -109,6 +109,8 @@ pub struct LocalStarted<B, S, G, O> {
 struct Beside<B, S, G, O> {
     device: DeviceId,
     backend: Arc<B>,
+    /// Whether a pool started it, whose rule goes by all that it could run.
+    pooled: bool,
     /// Until it has opened what it reads.
     store: Option<S>,
     guesser: G,
@@ -188,6 +190,7 @@ where
                 Some(Beside {
                     device: id.clone(),
                     backend,
+                    pooled: on.is_pooled(),
                     store: Some(self.store),
                     guesser: self.guesser,
                     opened: None,
@@ -202,32 +205,35 @@ where
     }
 
     /// Opens what it reads the experts of `catalog` from.
-    fn hold(
+    fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
-    ) -> BuildResult<Vec<Held>> {
+    ) -> BuildResult<Vec<Offer>> {
         let (Some(beside), Some((_, stored, _))) = (&mut started.beside, &settings.device) else {
             return Ok(Vec::new());
         };
         let store = beside.store.take();
         let store = store.ok_or_else(|| Error::contract(LocalError::Reopened))?;
         let opened = own.open::<D::Backend, S>(catalog, store, stored)?;
-        let held = catalog.keys().filter(|&key| S::has(&opened, key));
-        let held = held.collect();
+        let offer = if beside.pooled {
+            own.offer::<D::Backend, S>((&beside.backend, catalog), &opened, stored)?
+        } else {
+            Offer::holding(catalog.keys().filter(|&key| S::has(&opened, key)))
+        };
         beside.opened = Some(opened);
-        Ok(vec![held])
+        Ok(vec![offer])
     }
 
     /// As [`HelperShare`] does, which a pool's rule takes the place of.
     fn assign(
         _: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &Self::Settings,
     ) -> Result<Owners> {
-        HelperShare.assign(catalog, held, &settings.placement)
+        HelperShare.assign(catalog, offers, &settings.placement)
     }
 
     /// Its store, and the rows of the step that asks the most of it, of the experts that the model runs: every pick of every row one of
@@ -358,22 +364,22 @@ where
         LocalExperts::on(self).start(on, settings)
     }
 
-    fn hold(
+    fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
-    ) -> BuildResult<Vec<Held>> {
-        LocalExperts::<D>::hold(started, own, catalog, settings)
+    ) -> BuildResult<Vec<Offer>> {
+        LocalExperts::<D>::offers(started, own, catalog, settings)
     }
 
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &Self::Settings,
     ) -> Result<Owners> {
-        <LocalExperts<D> as ExpertProvider<B, E>>::assign(started, catalog, held, settings)
+        <LocalExperts<D> as ExpertProvider<B, E>>::assign(started, catalog, offers, settings)
     }
 
     fn rooms(

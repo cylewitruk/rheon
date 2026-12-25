@@ -9,8 +9,9 @@
 use rheon::testing::rejection;
 use rheon::{
     builder::{
-        BuildError, LinkedExperts, ModelError, TextError, parts::AgreementError,
-        placement::PlacementError,
+        BuildError, LinkedExperts, ModelError, TextError,
+        parts::AgreementError,
+        placement::{CannotRun, PlacementError},
     },
     ranks::RankError,
     records::RecordError,
@@ -320,10 +321,9 @@ fn the_store_is_as_its_settings_say() {
     let refused = built!(made, tensors, settings(&[&only])).map(drop);
     std::assert_matches!(
         refused,
-        Err(BuildError::Placement(PlacementError::Missing {
-            rank: 0,
-            ..
-        }))
+        Err(BuildError::Placement(PlacementError::CannotRun(
+            CannotRun::Missing { target: 0, .. }
+        )))
     );
     // With the folder after it, each is read: layer 0's experts from the folder, which alone holds them, and layer 1's from the
     // copy, the first that holds them, one reader reading one at a time.
