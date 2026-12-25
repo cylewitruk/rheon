@@ -300,6 +300,9 @@ fn a_guess_let_go_of_before_its_read_is_abandoned_and_never_checked() {
     let mut experts: Vec<_> = got.iter().map(|(_, l)| l.key().expert).collect();
     experts.sort_unstable();
     assert_eq!(experts, [1, 3]);
+
+    // A load's end is noted after its completion is published.
+    assert!(recording.settled(Duration::from_secs(5)));
     let lines = lines(&recording);
     let issued = of(&lines, "issued");
     let load_of =

@@ -1098,6 +1098,13 @@ fn buffered(buffer: usize, budget: Option<Duration>) -> (Router, mpsc::Receiver<
     (serving(&text, config), lines)
 }
 
+/// A request with no reply to make: its one chunk always finds room, so it spends none of a send budget however slowly it is read.
+fn replyless() -> Value {
+    let mut request = asking(&hi());
+    request["max_completion_tokens"] = json!(0);
+    request
+}
+
 /// The rest of a streamed body, as text.
 async fn rest(mut body: axum::body::BodyDataStream) -> String {
     let mut text = String::new();
@@ -1139,7 +1146,7 @@ async fn a_reader_behind_past_the_send_budget_is_cancelled_and_the_next_request_
     assert_eq!(line["status"], 503, "{line}");
     assert!(line["blocked_s"].as_f64().unwrap() >= 0.05, "{line}");
     // The engine took the next request.
-    let (status, body) = post(&server, &asking(&hi())).await;
+    let (status, body) = post(&server, &replyless()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -1149,22 +1156,25 @@ async fn the_send_budget_counts_every_wait_of_a_request() {
     let mut body = open(&server, &streamed(&asking(&hi()))).await;
     let next = tokio::spawn({
         let server = server.clone();
-        async move { post(&server, &asking(&hi())).await }
+        async move { post(&server, &replyless()).await }
     });
-    // A reader that never waits as long as the budget, but often: the waits add up past it, and the queued request is served while
-    // this one is still being read.
+    // A reader that never waits as long as the budget, but often: the waits add up past it, and the queued request is served.
     let deadline = Instant::now() + WAIT;
     while !next.is_finished() {
         assert!(
             Instant::now() < deadline,
             "the queued request was never served"
         );
-        body.next().await.unwrap().unwrap();
+        // The cut reply may end before the queued request is answered.
+        let Some(frame) = body.next().await else {
+            break;
+        };
+        frame.unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     let (status, reply) = next.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{reply}");
-    // Dropped unread, its line still says the engine spent its budget.
+    // Whatever of it was left unread, its line says the engine spent its budget.
     drop(body);
     let mut lines: Vec<Value> = (0..2).map(|_| lines.recv_timeout(WAIT).unwrap()).collect();
     lines.sort_by_key(|line| line["id"].as_str().map(str::to_owned));
