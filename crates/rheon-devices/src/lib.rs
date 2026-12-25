@@ -28,7 +28,7 @@ use rheon_topology::{DeviceId, DeviceRef, Driver};
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't open a device here",
     label = "nothing in this program drives it",
-    note = "rheon's own open with the feature of their backend: `Metal` with `backend-metal` on macOS, `Cpu` with `backend-cpu`, `Cuda` with `backend-cuda`",
+    note = "rheon's own open with the feature of their backend: `Metal` with `backend-metal` on macOS, `Cpu` with `backend-cpu`, `Cuda` with `backend-cuda`, `Vulkan` with `backend-vulkan` on Linux",
     note = "a backend of one's own has a driver that implements `rheon::builder::Opens`"
 )]
 pub trait Opens: Driver + Clone + Send + Sync + 'static {

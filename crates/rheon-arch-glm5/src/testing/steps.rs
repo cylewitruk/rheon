@@ -156,9 +156,8 @@ pub fn guessing(mut config: Config) -> Config {
     config
 }
 
-/// Delta attention and a dense layer, then both kinds of attention with experts.
-pub fn config(dtype: DType) -> Config {
-    let document = r#"{
+/// The text configuration shared by the step model and its checkpoint fixtures.
+pub const DOCUMENT: &str = r#"{
         "hidden_size": 64, "num_hidden_layers": 4, "vocab_size": 37, "rms_norm_eps": 1e-5,
         "layer_types": ["linear_attention", "deepseek_sparse_attention", "linear_attention", "deepseek_sparse_attention"],
         "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
@@ -168,7 +167,10 @@ pub fn config(dtype: DType) -> Config {
         "n_routed_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 32, "intermediate_size": 64,
         "n_shared_experts": 1, "routed_scaling_factor": 1.5, "swiglu_limit": 4.0, "hc_mult": 4
     }"#;
-    let config: Config = serde_json::from_str(document).unwrap();
+
+/// Delta attention and a dense layer, then both kinds of attention with experts.
+pub fn config(dtype: DType) -> Config {
+    let config: Config = serde_json::from_str(DOCUMENT).unwrap();
     config.with_dtype(dtype)
 }
 

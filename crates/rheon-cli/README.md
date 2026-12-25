@@ -27,7 +27,7 @@ go to standard error and exit with 2. A failed command exits with 1. With no inp
 reads standard input. Repeated `--set` and `--alias` values keep their order.
 
 ```text
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
@@ -73,8 +73,23 @@ names none and runs `rheon relay`, which reads no model. `link.router_cpu` keeps
 rank's own threads; `link.mapped`, `link.routed_frames` and `link.measure` are the set's too. Ranks of mixed platforms keep
 `build.validation` strict, as trusting skips the agreement on arithmetic.
 
-A model's roles are built for one backend together, so the program offers a model only on a backend that runs
-all of it, even for a helper, which the builder asks for its experts' ops alone.
+The lead needs a backend that runs the whole model. A helper on a routed set can use a backend
+that serves only its experts.
+
+### Linux Vulkan
+
+Build with `cargo build --locked --release -p rheon-cli --features backend-vulkan`.
+On a helper of a routed set (`JACCL_RS_ROUTED`), set `MODEL` to the checkpoint folder and
+`SETTINGS` to a settings file with the helper's `store.gib` budget. Then run
+
+```sh
+target/release/rheon run --model "$MODEL" --role helper --backend vulkan --settings "$SETTINGS"
+```
+
+The helper opens the first hardware GPU in Vulkan enumeration order. Its report includes
+`settings.vulkan` with the requested tuning. The lead routes and combines. Use compatible affine experts with BF16 rows, fused 4-bit products
+and hidden and intermediate widths divisible by 256. See [device requirements and settings](../../docs/design/backends.md#vulkan-expert-serving).
+An explicit selection fails if unavailable. The default backend stays the same.
 
 ### Linux CUDA
 

@@ -1762,6 +1762,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-chat",
  "rheon-core",
  "rheon-decoder",
