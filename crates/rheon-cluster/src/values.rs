@@ -35,7 +35,7 @@ pub enum Remote {}
 /// A computer. Its devices, ports, controllers and disks are made from it, and belong to it: there is no other way to have one.
 ///
 /// ```
-/// use rheon_topology::{Host, testing::{MadeUp, Wire}};
+/// use rheon_cluster::{Host, testing::{MadeUp, Wire}};
 ///
 /// let desk = Host::local("desk").memory_gib(40);
 /// desk.device("gpu").driven_by(MadeUp(0)).host_memory();
@@ -43,30 +43,30 @@ pub enum Remote {}
 ///
 /// let described = desk.description()?;
 /// assert!(described.devices.contains_key("gpu") && described.ports.contains_key("left"));
-/// # Ok::<_, rheon_topology::Error>(())
+/// # Ok::<_, rheon_cluster::Error>(())
 /// ```
 ///
 /// Only the host itself says what its device is:
 ///
 /// ```compile_fail,E0599
-/// use rheon_topology::{Host, testing::MadeUp};
+/// use rheon_cluster::{Host, testing::MadeUp};
 ///
 /// let tower = Host::remote("tower");
 /// tower.device("gpu").driven_by(MadeUp(0));
 /// ```
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// Host::remote("tower").device("gpu").host_memory();
 /// ```
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::{Host, testing::Wire};
+/// # use rheon_cluster::{Host, testing::Wire};
 /// Host::remote("tower").port("left").offers(Wire);
 /// ```
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// Host::remote("tower").memory_gib(24);
 /// ```
 pub struct Host<W> {
@@ -322,21 +322,21 @@ pub enum InMemory {}
 /// (`M`), each of which is said once:
 ///
 /// ```compile_fail,E0599
-/// use rheon_topology::{Host, testing::MadeUp};
+/// use rheon_cluster::{Host, testing::MadeUp};
 ///
 /// let desk = Host::local("desk");
 /// desk.device("gpu").driven_by(MadeUp(0)).driven_by(MadeUp(1));
 /// ```
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// Host::local("desk").device("gpu").host_memory().own_memory();
 /// ```
 ///
 /// One driver's device isn't taken for another's, though their types differ by a lifetime alone:
 ///
 /// ```compile_fail,E0308
-/// # use rheon_topology::{Device, InMemory};
+/// # use rheon_cluster::{Device, InMemory};
 /// fn widened(gpu: Device<fn(&()), InMemory>) -> Device<fn(&'static ()), InMemory> {
 ///     gpu
 /// }
@@ -425,7 +425,7 @@ impl<D: Driver + Clone> Device<D, InMemory> {
 /// [`Device::reference`] gives one.
 ///
 /// ```
-/// use rheon_topology::{Host, testing::MadeUp};
+/// use rheon_cluster::{Host, testing::MadeUp};
 ///
 /// let (desk, tower) = (Host::local("desk"), Host::local("desk"));
 /// let gpu = desk.device("gpu").driven_by(MadeUp(0)).host_memory();
@@ -439,12 +439,12 @@ impl<D: Driver + Clone> Device<D, InMemory> {
 /// A device that hasn't said both has none:
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::{Host, testing::MadeUp};
+/// # use rheon_cluster::{Host, testing::MadeUp};
 /// Host::local("desk").device("gpu").driven_by(MadeUp(0)).reference();
 /// ```
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// Host::local("desk").device("gpu").host_memory().reference();
 /// ```
 #[derive(Clone)]
@@ -542,7 +542,7 @@ pub enum Led {}
 /// said what it leads to (`T`), which is said once:
 ///
 /// ```compile_fail,E0599
-/// use rheon_topology::Host;
+/// use rheon_cluster::Host;
 ///
 /// let desk = Host::local("desk");
 /// desk.port("left").leads_to(&Host::remote("tower")).leads_to(&Host::remote("shelf"));
@@ -551,14 +551,14 @@ pub enum Led {}
 /// What another host's leads to is that host's to say:
 ///
 /// ```compile_fail,E0599
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// Host::remote("tower").port("left").leads_to(&Host::remote("shelf"));
 /// ```
 ///
 /// A device is no port:
 ///
 /// ```compile_fail,E0277
-/// # use rheon_topology::Host;
+/// # use rheon_cluster::Host;
 /// # let desk = Host::local("desk");
 /// desk.port("left").leads_to(desk.device("gpu"));
 /// ```

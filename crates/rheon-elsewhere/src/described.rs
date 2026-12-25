@@ -2,6 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
+use rheon_cluster::{Device, DeviceRef, InMemory};
 use rheon_core::{
     Backend, DType, QuantFormat, ReadBack, RecordArithmetic, Result, TableRows, TensorSource,
     ir::StateUse,
@@ -19,7 +20,6 @@ use rheon_devices::{Opens, VisitDevices};
 use rheon_layers::{base::CopyRows, residual::ResidualKind};
 use rheon_mixers::TokenMixer;
 use rheon_states::State;
-use rheon_topology::{Device, DeviceRef, InMemory};
 
 use crate::{Carry, Crossing, Elsewhere, ElsewhereParams, StateParams};
 
@@ -55,7 +55,7 @@ pub trait Beside: Named + Sized {
     ///
     /// ```compile_fail,E0277
     /// use rheon_elsewhere::Beside;
-    /// use rheon_topology::{Device, Driver, InMemory};
+    /// use rheon_cluster::{Device, Driver, InMemory};
     ///
     /// #[derive(Clone)]
     /// struct Named;

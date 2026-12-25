@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 
+use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_core::{
     Backend, Error, Expert as _, ExpertCatalog, ExpertKey, Experts, ReadBack, RecordArithmetic,
     Result, WeightArithmetic, error::Cause, prepare::Prepare,
@@ -22,7 +23,6 @@ use rheon_parallel_expert::{
     SplitError, StillUsed, Told, packed_len,
 };
 use rheon_settings::{self as settings, Sections as _, Settings};
-use rheon_topology::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_transport::{
     TransportError,
     inproc::{self, Requester},

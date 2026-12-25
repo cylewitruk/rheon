@@ -1,13 +1,13 @@
 //! Hosts in plain data: read strictly from a file, held to what they name, and priced by a profile that is held to them.
 
-use rheon_settings::{Layers, Result};
-use rheon_topology::{
+use rheon_cluster::{
     EachWay, GbitsS, Host, LaneCosts, Micros, Network, Priced, Profile, Rate, SharedLane, Switch,
     Topology,
     description::{self, Offer, Port, To},
     json,
     testing::{self, Direct, FewestHops, Inside, Kinds, MadeUp, Socket, Wire},
 };
+use rheon_settings::{Layers, Result};
 use serde_json::Value;
 
 /// Every key there is.

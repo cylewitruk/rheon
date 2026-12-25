@@ -17,12 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rheon_cluster::{DeviceId, DeviceRef, Driver};
 use rheon_core::{
     Error, Result,
     prepare::{Hold, Prepare},
     unwind,
 };
-use rheon_topology::{DeviceId, DeviceRef, Driver};
 
 /// A driver that opens the device it drives.
 #[diagnostic::on_unimplemented(
@@ -376,10 +376,10 @@ mod tests {
     };
 
     use rheon_backend_cpu::Backend;
+    use rheon_cluster::{Device, Host, InMemory, Local};
     use rheon_core::prepare::BackendSettings;
     use rheon_settings::Settings;
     use rheon_testing::cause;
-    use rheon_topology::{Device, Host, InMemory, Local};
 
     use super::*;
 

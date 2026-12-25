@@ -41,6 +41,7 @@
 
 use std::{collections::BTreeMap, iter, sync::Arc, time::Instant};
 
+use rheon_cluster::DeviceId;
 use rheon_core::{
     Activations, Backend, Error, ExpertCatalog, ExpertKey, Experts, PickId, Result, Routing,
 };
@@ -49,7 +50,6 @@ use rheon_parallel_expert::{
     self as parallel, Acknowledged, CannotRun, Offer, Placed, Placement, Provides, Share, Underway,
 };
 use rheon_settings::{self as settings, Sections as _, Settings};
-use rheon_topology::DeviceId;
 use serde_json::{Map, Value};
 
 use super::{

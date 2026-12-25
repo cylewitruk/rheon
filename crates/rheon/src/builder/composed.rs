@@ -58,6 +58,7 @@ use std::{
     sync::Arc,
 };
 
+use rheon_cluster::DeviceRef;
 use rheon_core::{
     Architecture, Backend, Drive, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey,
     ExpertStore, Experts, FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set,
@@ -82,7 +83,6 @@ use rheon_layers::{
 use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
 use rheon_settings::Settings;
-use rheon_topology::DeviceRef;
 
 use super::{
     Agreement, Build, BuildResult, Builder, EngineOn, ExpertBackend, ExpertChoices, ExpertProvider,

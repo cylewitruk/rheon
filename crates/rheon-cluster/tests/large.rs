@@ -1,6 +1,6 @@
 //! Many hosts in code.
 
-use rheon_topology::{
+use rheon_cluster::{
     Host, Profile, Topology,
     testing::{FewestHops, MadeUp, Wire},
 };

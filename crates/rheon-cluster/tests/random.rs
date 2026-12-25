@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use rheon_topology::{
+use rheon_cluster::{
     Gathered, Leg, MissingHost, Priced, Profile, Resolved, Topology, Ways,
     description::To,
     testing::{Costs, Kinds, Numbers, made_up},

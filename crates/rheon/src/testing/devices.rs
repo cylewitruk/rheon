@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rheon_cluster::{Device, Driver, Host, InMemory};
 use rheon_core::{Error, Result, prepare::Prepare};
 use rheon_devices::Opens;
-use rheon_topology::{Device, Driver, Host, InMemory};
 
 #[cfg(feature = "backend-cpu")]
 use crate::cluster::Cpu;

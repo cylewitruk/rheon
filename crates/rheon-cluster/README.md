@@ -1,4 +1,4 @@
-# rheon-topology
+# rheon-cluster
 
 Hosts that say what they are and what their ports lead to, the cluster that makes, and the ways between them. In code a host is a
 value; in plain data it is a document, which a file can say too. Use it to say what hardware there is, real or made up, and to find how a
@@ -30,10 +30,10 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 A desk, a tower beside it, and a shelf that only the tower is cabled to. Each says so in a program or a file of its own:
 
 ```rust
-use rheon_topology::{Host, Profile, Topology};
-use rheon_topology::testing::{Direct, FewestHops, MadeUp, Wire};
+use rheon_cluster::{Host, Profile, Topology};
+use rheon_cluster::testing::{Direct, FewestHops, MadeUp, Wire};
 
-# fn main() -> rheon_topology::Result<()> {
+# fn main() -> rheon_cluster::Result<()> {
 let desk = Host::local("desk").memory_gib(40);
 desk.device("gpu").driven_by(MadeUp(0)).host_memory();
 desk.disk("internal").at("/");
@@ -51,10 +51,10 @@ shelf.port("left").offers(Wire).leads_to(&Host::remote("tower"));
 
 // Put together, the leader's first.
 let hosts = [desk, tower, shelf].map(|host| Ok(host.description()?.connecting::<FewestHops>()));
-let topology = Topology { hosts: hosts.into_iter().collect::<rheon_topology::Result<_>>()? };
+let topology = Topology { hosts: hosts.into_iter().collect::<rheon_cluster::Result<_>>()? };
 # let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
 # let file = readme.split("```").find_map(|block| block.strip_prefix("toml")).unwrap();
-# assert_eq!(rheon_topology::testing::read::<Topology>(file), topology);
+# assert_eq!(rheon_cluster::testing::read::<Topology>(file), topology);
 
 let resolved = topology.resolve::<(Direct, FewestHops)>(&Profile::default())?;
 assert_eq!(resolved.networks()[0].name, "fewest-hops:desk.left");

@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use rheon_cluster::DeviceRef;
 use rheon_core::{
     Backend, DType, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
     FromFiles, LayerNames, Listed, Result, TensorSource, error::Cause,
@@ -31,7 +32,6 @@ use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
 use rheon_tokens::Tokens;
-use rheon_topology::DeviceRef;
 use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::{Map, Value};
 

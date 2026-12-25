@@ -23,7 +23,7 @@ rheon-train = { path = "crates/rheon-train" }
 rheon-testing = { path = "crates/rheon-testing" }
 rheon-tokens = { path = "crates/rheon-tokens" }
 rheon-chat = { path = "crates/rheon-chat" }
-rheon-topology = { path = "crates/rheon-topology" }
+rheon-cluster = { path = "crates/rheon-cluster" }
 rheon-transport = { path = "crates/rheon-transport" }
 rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }
 rheon-predict = { path = "crates/rheon-predict" }

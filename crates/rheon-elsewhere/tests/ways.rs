@@ -6,6 +6,7 @@ use std::sync::{
 };
 
 use rheon_backend_cpu::Backend;
+use rheon_cluster::{Driver, Host};
 use rheon_core::{
     DType, Dense, Result, TensorFile,
     prepare::{BackendSettings, Hold as _, Prepare as _},
@@ -14,7 +15,6 @@ use rheon_decoder::spec::{LoadCx, LoadOn};
 use rheon_devices::{Devices, Opens, Works};
 use rheon_layers::base::load::Loader;
 use rheon_settings::Settings;
-use rheon_topology::{Driver, Host};
 
 /// Opens the CPU.
 #[derive(Clone)]

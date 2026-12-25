@@ -11,12 +11,12 @@ use std::{
 };
 
 use jaccl_rs::fake::{Fabric, FakeLink};
-use rheon_testing::cause;
-use rheon_topology::{
+use rheon_cluster::{
     Host, NetworkInterface as _, NetworkKind as _, Pair, Path, Profile, Resolved, Topology,
     description::{self, To},
     testing::{self, Direct},
 };
+use rheon_testing::cause;
 use rheon_transport::{Request as _, Requests as _, Serves as _};
 use rheon_transport_jaccl::{
     JacclPair, JacclRouted, PairError, Rdma, Routed, Set, in_process_routed,

@@ -18,13 +18,13 @@ links over a routed set through `builder::RoutedRdma::peers` (one value per logi
 any backend, with `link.routed_frames`, `link.measure`, `link.mapped` and `link.router_cpu`; `OnFabric` connects them on `jaccl-rs`'s
 in-process fabric for tests. A link of
 one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
-[`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-topology`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
+[`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-cluster`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
 copies](../../docs/design/cluster.md#without-copies) own the subject.
 
 Over a routed set (`Routed`), each rank connects once, with every other rank of the graph, and takes from its `Set` a `PeerLink` to
 each logical peer, which implements the same traits and copies. A rank with no logical peers only forwards (`Set::relay`).
 
-Where [hosts describe themselves](../rheon-topology), `JacclRouted` and `JacclPair` are the kinds of network that these two connect, one
+Where [hosts describe themselves](../rheon-cluster), `JacclRouted` and `JacclPair` are the kinds of network that these two connect, one
 of all cables that hang together and one of each cable: the paths their messages take, and what a leg is held to, four requests under
 way, which each channel has room for. `Rdma` is what they find at a port: its device, and on Linux the address that stands for its end.
 Nothing connects them from there yet.

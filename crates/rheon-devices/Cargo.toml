@@ -12,7 +12,7 @@ testing = []
 
 [dependencies]
 rheon-core.workspace = true
-rheon-topology.workspace = true
+rheon-cluster.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

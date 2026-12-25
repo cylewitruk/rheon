@@ -26,7 +26,7 @@ use rheon_decoder::spec::{Composed, Describe, Named, Spec};
 use rheon_devices::Opens;
 use rheon_elsewhere::{Beside, Elsewhere};
 use rheon_mixers::{Attention, Either, Or};
-use rheon_topology::{Device, InMemory};
+use rheon_cluster::{Device, InMemory};
 
 type Description = <Attention as Describe>::Description;
 
