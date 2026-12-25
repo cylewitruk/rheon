@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod batches;
 pub mod device;
 pub mod freed;
 pub mod grant;
