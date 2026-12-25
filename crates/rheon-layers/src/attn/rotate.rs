@@ -101,6 +101,17 @@ pub enum Pairs {
 }
 
 impl RotateParams {
+    /// Native turn at a position. Round the angle in f32, then use f64 trigonometry.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "specified f32 rounding points"
+    )]
+    pub fn turn(place: usize, frequency: f32, sign: f32) -> (f32, f32) {
+        let angle = f64::from(place as f32 * frequency);
+        (sign * angle.sin() as f32, angle.cos() as f32)
+    }
+
     /// The channels of a head, `dim` wide, that turn, and pair `i`'s first and second of them.
     pub fn pair(&self, i: usize) -> (usize, usize) {
         let start = match self.channels {

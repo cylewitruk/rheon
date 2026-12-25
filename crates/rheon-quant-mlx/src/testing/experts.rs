@@ -139,7 +139,11 @@ pub fn record(
 }
 
 /// A set of experts of `params`' shapes in groups of `group`, quantized or paletted: a store of them, and their records' layout.
-fn store<B: Experts>(
+///
+/// # Panics
+///
+/// If the records are invalid or the test store cannot be created.
+pub fn store<B: Experts>(
     backend: &Arc<B>,
     params: &SwigluParams,
     count: u16,

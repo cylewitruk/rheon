@@ -1,4 +1,4 @@
-//! Device batches of commands and waits, without host checks.
+//! Device batches of commands and waits, with optional host checks.
 
 use std::{convert::Infallible, sync::Arc};
 
@@ -10,29 +10,34 @@ use rheon_core::{
 use crate::{
     device,
     kept::Kept,
-    worker::{Commits, HandOver, Step},
+    worker::{Commits, HandOver, HostCheck, Step},
 };
 
 /// What a batch holds until it resolves.
 type Pins<B> = (Vec<Lease<B>>, Kept);
 
 /// Commands and leases recorded for one commit.
-pub struct Batch<B: Backend, C> {
+pub struct Batch<B: Backend, C, K = Infallible> {
     id: BatchId,
-    steps: Vec<Step<C>>,
+    steps: Vec<Step<C, K>>,
     leases: Vec<Lease<B>>,
     kept: Kept,
 }
 
-impl<B: Backend, C> Batch<B, C> {
+impl<B: Backend, C, K> Batch<B, C, K> {
+    /// Run a check after earlier commands have completed and released their memory.
+    pub fn check(&mut self, check: K) {
+        self.steps.push(Step::Check(check));
+    }
+
     /// Append a device command after the batch's earlier commands and waits.
     pub fn launch(&mut self, command: C) {
         self.steps.push(Step::Run(command));
     }
 }
 
-impl<B: Backend<Completion = Completion, Signal = Signal>, C: Send + 'static> backend::Batch<B>
-    for Batch<B, C>
+impl<B: Backend<Completion = Completion, Signal = Signal>, C: Send + 'static, K: Send + 'static>
+    backend::Batch<B> for Batch<B, C, K>
 {
     fn id(&self) -> BatchId {
         self.id
@@ -71,12 +76,12 @@ impl<B: Backend<Completion = Completion, Signal = Signal>, C: Send + 'static> ba
 
 /// A queue whose worker resolves host completions in submission order.
 #[derive(Debug)]
-pub struct Queue<B: Backend, C> {
+pub struct Queue<B: Backend, C, K = Infallible> {
     id: QueueId,
-    commits: Commits<C, Infallible, Pins<B>>,
+    commits: Commits<C, K, Pins<B>>,
 }
 
-impl<B: Backend, C> Queue<B, C> {
+impl<B: Backend, C, K> Queue<B, C, K> {
     /// Start a stream worker and completer, sleeping on an empty queue.
     ///
     /// # Errors
@@ -85,6 +90,7 @@ impl<B: Backend, C> Queue<B, C> {
     pub fn spawn<S: device::Stream>(stream: Arc<S>, names: [&str; 2]) -> Result<Self>
     where
         C: device::Command<S>,
+        K: HostCheck + Send + 'static,
     {
         let commits = device::spawn(stream, names)?;
         Ok(Self {
@@ -94,14 +100,17 @@ impl<B: Backend, C> Queue<B, C> {
     }
 }
 
-impl<B: Backend<Batch = Batch<B, C>, Completion = Completion, Signal = Signal>, C: Send + 'static>
-    backend::Queue<B> for Queue<B, C>
+impl<
+    B: Backend<Batch = Batch<B, C, K>, Completion = Completion, Signal = Signal>,
+    C: Send + 'static,
+    K: Send + 'static,
+> backend::Queue<B> for Queue<B, C, K>
 {
     fn id(&self) -> QueueId {
         self.id
     }
 
-    fn batch(&self) -> Batch<B, C> {
+    fn batch(&self) -> Batch<B, C, K> {
         Batch {
             id: BatchId::unique(),
             steps: Vec::new(),
@@ -110,7 +119,7 @@ impl<B: Backend<Batch = Batch<B, C>, Completion = Completion, Signal = Signal>, 
         }
     }
 
-    fn commit(&self, batch: Batch<B, C>) -> Completion {
+    fn commit(&self, batch: Batch<B, C, K>) -> Completion {
         let Batch {
             id,
             steps,

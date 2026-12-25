@@ -24,6 +24,18 @@ use crate::{
 #[macro_export]
 macro_rules! residual_ops {
     ($pair:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::residual_checks!($pair $(, #[$attr])*);
+        $crate::tests_on! {
+            [$(#[$attr])*] $pair, [$crate::ops::residual]:
+            each_row_of_a_group_does_not_depend_on_the_others,
+        }
+    };
+}
+
+/// Check residual operations before a backend declares exactness.
+#[macro_export]
+macro_rules! residual_checks {
+    ($pair:expr $(, #[$attr:meta])* $(,)?) => {
         $crate::tests_on! {
             [$(#[$attr])*] $pair, [$crate::ops::residual]:
             a_row_does_not_depend_on_the_others,
@@ -32,7 +44,6 @@ macro_rules! residual_ops {
             streams_after_a_sublayer_equal_the_cpus,
             a_choice_keeps_the_defaults_bytes_elsewhere,
             a_row_of_each_arithmetic_does_not_depend_on_the_others,
-            each_row_of_a_group_does_not_depend_on_the_others,
             a_step_is_an_exit_then_an_enter,
             a_step_that_fails_records_nothing,
             calls_that_do_not_fit_are_refused,
@@ -675,6 +686,11 @@ pub fn each_row_of_a_group_does_not_depend_on_the_others<D, C>(pair: &Pair<D, C>
 where
     D: Residuals + ExactResidual<HyperConnections> + ExactResidual<Plain>,
 {
+    check_group_rows(pair);
+}
+
+/// Check grouped rows byte for byte without requiring an exactness marker.
+pub fn check_group_rows<D: Residuals, C>(pair: &Pair<D, C>) {
     for (arithmetic, dtype, at) in cases() {
         let (params, most) = arithmetic_params(dtype, at, arithmetic);
         let rows = if params.hidden < 100 { 35 } else { 4 };
