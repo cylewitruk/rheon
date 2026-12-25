@@ -1,6 +1,6 @@
 //! Each named layout's legs and first routes, written out.
 
-use rheon_topology::{
+use rheon_cluster::{
     Driver, Host, Kinds, Leg, Network, Priced, Resolved, Switch, Topology,
     testing::{self, Direct, FewestHops, Wire},
 };
@@ -187,7 +187,7 @@ impl Driver for Only {
 
 /// A layout in code: the host `name` says its `ports`, each `port>host` or `port>>switch`, those after `nhi:` on one controller, and which
 /// kinds `K` it can connect. Ports into a switch are for a network of the kind that doesn't forward, if `straight`.
-fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_topology::description::Host {
+fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_cluster::description::Host {
     let host = Host::local(name).memory_gib(48);
     host.device("gpu").driven_by(Only).host_memory();
     host.disk("internal").at("/");

@@ -207,6 +207,7 @@ use std::{
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
+use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
     Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
@@ -228,7 +229,6 @@ use rheon_parallel_expert::{
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
 use rheon_settings::Settings;
-use rheon_topology::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_transport::{Requests, Serves as _};
 use serde_json::{Value, json};
 

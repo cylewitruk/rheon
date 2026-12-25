@@ -1,12 +1,12 @@
 //! Which of two hosts asks the other, by prices worked out by hand.
 
-use rheon_settings::Layers;
-use rheon_topology::{
+use rheon_cluster::{
     Forms, Limits, Missing, NetworkInterface as _, NetworkKind, Path, Paths, Priced, Profile,
     Resolved, Result, Topology, Ways, Wires,
     description::{Host, Offer, Port, To},
     testing::{self, Direct, Wire},
 };
+use rheon_settings::Layers;
 
 /// Three hosts, each joined to each by a cable.
 const TRIANGLE: &str = r#"

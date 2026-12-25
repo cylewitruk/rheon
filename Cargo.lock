@@ -1764,6 +1764,7 @@ dependencies = [
  "rheon-backend-metal",
  "rheon-backend-vulkan",
  "rheon-chat",
+ "rheon-cluster",
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
@@ -1782,7 +1783,6 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
@@ -2072,6 +2072,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-cluster"
+version = "0.1.0"
+dependencies = [
+ "rheon-cluster",
+ "rheon-settings",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rheon-core"
 version = "0.1.0"
 dependencies = [
@@ -2088,6 +2099,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
  "rheon-devices",
  "rheon-experts",
@@ -2096,7 +2108,6 @@ dependencies = [
  "rheon-parallel-expert",
  "rheon-states",
  "rheon-testing",
- "rheon-topology",
  "rheon-transport",
  "rheon-weights-safetensors",
  "serde_json",
@@ -2108,10 +2119,10 @@ name = "rheon-devices"
 version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
  "rheon-settings",
  "rheon-testing",
- "rheon-topology",
  "thiserror",
 ]
 
@@ -2121,6 +2132,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-metal",
+ "rheon-cluster",
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
@@ -2129,7 +2141,6 @@ dependencies = [
  "rheon-settings",
  "rheon-states",
  "rheon-testing",
- "rheon-topology",
  "thiserror",
 ]
 
@@ -2348,17 +2359,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rheon-topology"
-version = "0.1.0"
-dependencies = [
- "rheon-settings",
- "rheon-topology",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "rheon-train"
 version = "0.1.0"
 dependencies = [
@@ -2390,9 +2390,9 @@ dependencies = [
  "libc",
  "rheon",
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
  "rheon-testing",
- "rheon-topology",
  "rheon-transport",
  "rheon-transport-jaccl",
  "serde_json",

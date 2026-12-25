@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
 };
 
+use rheon_cluster::{DeviceId, DeviceRef};
 use rheon_core::{
     Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
@@ -40,7 +41,6 @@ use rheon_mixers::{
     RmsHeadsWeights, Rotary, Rotation, TokenMixer, one_use,
 };
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
-use rheon_topology::{DeviceId, DeviceRef};
 
 use super::{
     AttentionSpec, Choices, ConcatJoinSpec, Declaration, Desc, DescribesShortcut, GatedDeltaSpec,

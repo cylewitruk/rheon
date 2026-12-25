@@ -7,13 +7,13 @@ use std::{
     result,
 };
 
+use rheon_cluster::DeviceId;
 use rheon_core::{
     Result,
     prepare::{Prepare, bytes},
 };
 use rheon_experts_ssd::Reading;
 use rheon_settings::{self as settings, Section, Sections, Settings};
-use rheon_topology::DeviceId;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny},

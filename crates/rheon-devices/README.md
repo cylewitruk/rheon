@@ -2,7 +2,7 @@
 
 The devices that an engine runs on, each opened once, whatever runs there.
 
-A device is described with [`rheon-topology`](../rheon-topology/README.md), whose drivers open nothing. Here a driver that `Opens` gives
+A device is described with [`rheon-cluster`](../rheon-cluster/README.md), whose drivers open nothing. Here a driver that `Opens` gives
 the device's backend, and `Devices` has those that are open: asked twice for one, it gives the same. What a backend keeps while it runs,
 such as a hold that keeps a GPU awake, stays there and is ended last.
 
@@ -16,7 +16,7 @@ use rheon_backend_cpu::Backend;
 use rheon_core::{Result, prepare::{Hold, Prepare}};
 use rheon_devices::{Devices, Opens};
 use rheon_settings::Settings;
-use rheon_topology::{Driver, Host};
+use rheon_cluster::{Driver, Host};
 
 #[derive(Clone)]
 struct Mine;

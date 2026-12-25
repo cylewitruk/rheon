@@ -14,7 +14,7 @@ rheon-devices.workspace = true
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
-rheon-topology.workspace = true
+rheon-cluster.workspace = true
 
 [dev-dependencies]
 rheon-backend-cpu.workspace = true

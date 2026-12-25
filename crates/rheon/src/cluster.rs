@@ -5,7 +5,7 @@
 //!
 //! ```
 //! use rheon::cluster::{Cuda, Host, Metal, Profile, Topology};
-//! # use rheon_topology::testing::{Direct, Wire};
+//! # use rheon_cluster::testing::{Direct, Wire};
 //!
 //! // This host: what it has, and what its ports lead to.
 //! let desk = Host::local("desk").memory_gib(40);
@@ -27,7 +27,7 @@
 //! # Ok::<_, rheon::cluster::Error>(())
 //! ```
 
-pub use rheon_topology::*;
+pub use rheon_cluster::*;
 use serde_json::{Map as Table, Value as Json};
 
 /// A host's cores.

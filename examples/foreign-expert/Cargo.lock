@@ -866,6 +866,7 @@ dependencies = [
  "rheon-backend-cuda",
  "rheon-backend-metal",
  "rheon-chat",
+ "rheon-cluster",
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
@@ -883,7 +884,6 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-topology",
  "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
@@ -1015,6 +1015,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-cluster"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "rheon-core"
 version = "0.1.0"
 dependencies = [
@@ -1029,12 +1038,12 @@ dependencies = [
 name = "rheon-decoder"
 version = "0.1.0"
 dependencies = [
+ "rheon-cluster",
  "rheon-core",
  "rheon-devices",
  "rheon-layers",
  "rheon-mixers",
  "rheon-states",
- "rheon-topology",
  "serde_json",
  "thiserror",
 ]
@@ -1043,8 +1052,8 @@ dependencies = [
 name = "rheon-devices"
 version = "0.1.0"
 dependencies = [
+ "rheon-cluster",
  "rheon-core",
- "rheon-topology",
  "thiserror",
 ]
 
@@ -1052,13 +1061,13 @@ dependencies = [
 name = "rheon-elsewhere"
 version = "0.1.0"
 dependencies = [
+ "rheon-cluster",
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
  "rheon-layers",
  "rheon-mixers",
  "rheon-states",
- "rheon-topology",
  "thiserror",
 ]
 
@@ -1216,15 +1225,6 @@ dependencies = [
  "thiserror",
  "tiktoken-rs",
  "tokenizers",
-]
-
-[[package]]
-name = "rheon-topology"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

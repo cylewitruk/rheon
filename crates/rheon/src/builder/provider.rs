@@ -14,6 +14,7 @@ use std::{
     },
 };
 
+use rheon_cluster::{DeviceId, Gib, description::Memory};
 use rheon_core::{
     Backend, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, FromFiles, ReadBack, Result,
     TensorSource,
@@ -24,7 +25,6 @@ use rheon_parallel_expert::{
     self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides,
 };
 use rheon_settings::{self as settings, Sections, Settings};
-use rheon_topology::{DeviceId, Gib, description::Memory};
 use rheon_transport::Requests;
 use serde_json::{Map, Value};
 
@@ -810,8 +810,8 @@ fn link_report(
 mod tests {
     use std::assert_matches;
 
+    use rheon_cluster::{Device, Host, InMemory, Local, testing::MadeUp};
     use rheon_testing::cause;
-    use rheon_topology::{Device, Host, InMemory, Local, testing::MadeUp};
 
     use super::*;
 

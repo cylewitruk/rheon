@@ -2,7 +2,7 @@
 
 use std::assert_matches;
 
-use rheon_topology::{
+use rheon_cluster::{
     Error, FoundNetwork, Gathered, Kinds as SomeKinds, MissingHost, Profile, Resolved, Result,
     Topology,
     description::Host,

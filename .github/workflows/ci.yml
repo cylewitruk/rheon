@@ -52,9 +52,9 @@ jobs:
 
           code=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            # The topology crate's readme is a doctest.
+            # The cluster crate's readme is a doctest.
             if git diff --quiet --no-renames HEAD^1 HEAD -- ':(exclude)*.md' \
-              && git diff --quiet HEAD^1 HEAD -- crates/rheon-topology/README.md; then
+              && git diff --quiet HEAD^1 HEAD -- crates/rheon-cluster/README.md; then
               code=false
             fi
           elif [ "$GITHUB_EVENT_NAME" = push ] && git fetch --quiet --depth=1 origin "$BEFORE"; then

@@ -300,8 +300,8 @@ none; a rank with none only forwards (`Set::relay`).
 
 ## Hosts and networks
 
-In `rheon-topology` each host says what is in it and what its own ports lead to, as values in code or in plain data
-([an example of both](../../crates/rheon-topology/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
+In `rheon-cluster` each host says what is in it and what its own ports lead to, as values in code or in plain data
+([an example of both](../../crates/rheon-cluster/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
 they are cabled as a whole. It says nothing of models or of who does what. An engine is built on one of its
 host's devices ([the builder](composition.md#builder)). Nothing joins hosts or builds an engine over several yet.
 

@@ -8,11 +8,11 @@ mod tokens;
 
 use std::{array, fmt, marker::PhantomData, sync::Arc};
 
+use rheon_cluster::{DeviceId, DeviceRef};
 use rheon_core::{Backend, Error, QuantFormat, ReadBack, Result};
 use rheon_decoder::ExactPiece;
 use rheon_devices::Opens;
 use rheon_layers::base::CopyRows;
-use rheon_topology::{DeviceId, DeviceRef};
 
 use crate::{Carry, Crossing, Sent, StateParams, There, ThroughHost};
 

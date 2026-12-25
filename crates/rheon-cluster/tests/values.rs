@@ -6,7 +6,7 @@ use std::{
     thread,
 };
 
-use rheon_topology::{
+use rheon_cluster::{
     Driver, Forms, Host, Kinds, Known, Local, Map, Network, NetworkInterface, NetworkKind, Paths,
     Profile, Result, SharedLane, Switch, Topology, Value, Wires,
     description::To,
@@ -219,7 +219,7 @@ fn a_port_says_what_it_leads_to() {
         .offers_for(&fast.clone().of::<Direct>(), Wire);
     desk.port("5").offers_for(&fast, Wire).offers_for(
         &Network::new().of::<Apart>(),
-        rheon_topology::testing::Socket,
+        rheon_cluster::testing::Socket,
     );
 
     let written = serde_json::to_value(desk.description().unwrap()).unwrap();

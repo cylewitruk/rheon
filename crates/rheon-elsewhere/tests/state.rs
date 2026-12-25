@@ -4,12 +4,12 @@
 use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::Backend;
+use rheon_cluster::{DeviceRef, Driver, Host};
 use rheon_core::{Commit, DType, Error, Result, SequenceState as _};
 use rheon_devices::Opens;
 use rheon_elsewhere::{ElsewhereError, StateElsewhere, StateParams};
 use rheon_states::{Recurrent, RecurrentParams, RowTensor, Rows, RowsParams, State, States};
 use rheon_testing::cause;
-use rheon_topology::{DeviceRef, Driver, Host};
 
 /// Opens the CPU.
 #[derive(Clone)]

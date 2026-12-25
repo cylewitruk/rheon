@@ -13,7 +13,7 @@ rheon-devices.workspace = true
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
-rheon-topology.workspace = true
+rheon-cluster.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

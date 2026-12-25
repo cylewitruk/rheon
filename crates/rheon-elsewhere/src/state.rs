@@ -6,10 +6,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use rheon_cluster::{DeviceId, DeviceRef};
 use rheon_core::{Backend, Error, Result};
 use rheon_devices::Opens;
 use rheon_states::{Access, Held, Place, State, StepBuffer};
-use rheon_topology::{DeviceId, DeviceRef};
 
 use crate::ElsewhereError;
 

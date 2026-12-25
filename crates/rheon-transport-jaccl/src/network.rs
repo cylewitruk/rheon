@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use rheon_topology::{
+use rheon_cluster::{
     Error, Forms, Limits, Map, NetworkInterface, NetworkKind, Paths, Result, Value, Wires,
 };
 

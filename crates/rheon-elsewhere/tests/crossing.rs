@@ -14,6 +14,7 @@ use std::{
 };
 
 use rheon_backend_cpu::{Backend, Batch, Buffer};
+use rheon_cluster::{Driver, Host};
 use rheon_core::{
     Backend as _, Batch as _, CacheRows, Completion as _, DeviceBuffer, Error, Queue as _, Result,
     Signal as _, prepare::Hold,
@@ -25,7 +26,6 @@ use rheon_testing::{
     cause,
     device::{byte_desc, read_bytes, upload_bytes},
 };
-use rheon_topology::{Driver, Host};
 
 type Writer = <Buffer as DeviceBuffer>::Writer;
 
