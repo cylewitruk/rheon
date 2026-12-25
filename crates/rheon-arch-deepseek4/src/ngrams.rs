@@ -240,8 +240,12 @@ where
         start_gather(&weights.tables, ids)
     }
 
-    fn finish(backend: &B, p: &NGramsParams, pending: Self::Pending) -> Result<B::Buffer> {
-        finish_gather::<B, R>(backend, (p.dtype, p.width), pending)
+    fn finish<U: Backend>(
+        backend: &U,
+        p: &NGramsParams,
+        pending: Self::Pending,
+    ) -> Result<U::Buffer> {
+        finish_gather::<U, R>(backend, (p.dtype, p.width), pending)
     }
 }
 

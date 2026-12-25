@@ -1,4 +1,4 @@
-//! Mixers that run on another device of the host, their states there: whichever layers they are of, a model says what it says on one
+//! Parts that run on another device of the host, their states there: whichever layers they are of, a model says what it says on one
 //! device, also after going back and after checks that keep a part; the devices are opened with settings of their own, once, whoever else
 //! uses them; and what can't be is refused by name.
 
@@ -129,6 +129,60 @@ macro_rules! said {
         (said, picked)
     }};
 }
+
+/// Has a step of the engine that `$ready` makes go wrong in each way, in the part that is `$due` to: it publishes nothing, and what is read
+/// next is `$want`. If the device is lost, the engine says so from then on.
+macro_rules! publishes_nothing {
+    ($ready:expr, $due:expr, $want:expr) => {
+        for fault in [Fault::Refuses, Fault::Panics, Fault::Fails] {
+            let mut ready = $ready;
+            let engine = ready.engine();
+            $due.set(fault);
+            let failed = panic::catch_unwind(AssertUnwindSafe(|| engine.read(&PROMPT).map(drop)));
+            match (fault, failed) {
+                (Fault::Panics, Err(panic)) => {
+                    assert_eq!(panic.downcast_ref(), Some(&TOLD));
+                }
+                (Fault::Refuses, Ok(Err(error))) => {
+                    assert_matches!(error.primary(), Error::Abandoned);
+                }
+                (Fault::Fails, Ok(Err(error))) => {
+                    assert_matches!(error.primary(), Error::Operation(_));
+                    assert_matches!(cause(&error), SettingsError::ZeroChunk);
+                }
+                (_, other) => panic!("{fault:?}: {other:?}"),
+            }
+            assert!($due.take().is_none(), "{fault:?}: it wasn't due where it failed");
+            assert_eq!(engine.held(), Held::Nothing, "{fault:?}");
+            assert_eq!(engine.tokens(), &[0_u32; 0], "{fault:?}");
+
+            // What the step had committed before it went wrong may still be running, and keeps the sequence busy.
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                match engine.read(&PROMPT) {
+                    Ok(_) => break,
+                    Err(Error::Busy) => thread::yield_now(),
+                    Err(error) => panic!("{fault:?}: {error}"),
+                }
+                assert!(Instant::now() < until, "{fault:?}: it never ended");
+            }
+            assert_eq!(picks(engine, &PROMPT, NEW), $want, "{fault:?}");
+            ready.finish(Ok(())).unwrap();
+        }
+
+        let mut ready = $ready;
+        $due.set(Fault::Loses);
+        let lost = ready.engine().read(&PROMPT).map(drop);
+        assert_matches!(&lost, Err(error) if matches!(error.primary(), Error::DeviceLost(_)));
+        assert_matches!(cause(lost.as_ref().unwrap_err()), SettingsError::ZeroChunk);
+        assert!($due.take().is_none(), "it wasn't due where it failed");
+        let after = ready.engine().read(&PROMPT).map(drop);
+        assert_matches!(after, Err(Error::Faulted(_)));
+        ready.finish(lost).unwrap_err();
+    };
+}
+
+mod parts;
 
 /// Layers of the mixer that `mixer` describes of each, by number, named as it says, and a gated feed.
 fn layers<M>(mixer: impl Fn(usize) -> (Desc<M>, &'static str)) -> Spec<Composed<M>>
@@ -463,6 +517,9 @@ enum Fault {
     Stalls,
 }
 
+/// What a part that [panics](Fault::Panics) says.
+const TOLD: &str = "as it was told to";
+
 /// The next fault, if one is due: shared by a test and the mixer that it describes.
 #[derive(Clone, Debug, Default)]
 struct Due(Arc<Mutex<Option<Fault>>>, Arc<Stalled>);
@@ -496,6 +553,28 @@ impl Due {
 
     fn stall(&self, signal: Signal) {
         *self.1.0.lock().unwrap() = Some(signal);
+    }
+
+    /// Has what `batch` records go wrong, if it is due.
+    fn go_wrong(&self, backend: Backend, batch: &mut Batch) -> Result<()> {
+        let Some(fault) = self.take() else {
+            return Ok(());
+        };
+        let (signal, waited) = backend.host_completion()?;
+        let fails = match fault {
+            Fault::Stalls => {
+                batch.wait(&waited);
+                self.stall(signal);
+                return Ok(());
+            }
+            Fault::Refuses => return Err(Error::Abandoned),
+            Fault::Panics => panic::panic_any(TOLD),
+            Fault::Fails => Error::backend(SettingsError::ZeroChunk),
+            Fault::Loses => Error::device_lost(SettingsError::ZeroChunk),
+        };
+        batch.wait(&waited);
+        signal.complete(Err(fails));
+        Ok(())
     }
 
     /// Has what stalls go on.
@@ -570,23 +649,7 @@ impl TokenMixer<Backend, Dense> for Faulty {
             backend, batch, params, layer, shape, x, states, passed, out,
         )?;
 
-        let fault = due.take();
-        let (signal, waited) = backend.host_completion()?;
-        let fails = match fault {
-            None => return Ok(()),
-            Some(Fault::Stalls) => {
-                batch.wait(&waited);
-                due.stall(signal);
-                return Ok(());
-            }
-            Some(Fault::Refuses) => return Err(Error::Abandoned),
-            Some(Fault::Panics) => panic!("as it was told to"),
-            Some(Fault::Fails) => Error::backend(SettingsError::ZeroChunk),
-            Some(Fault::Loses) => Error::device_lost(SettingsError::ZeroChunk),
-        };
-        batch.wait(&waited);
-        signal.complete(Err(fails));
-        Ok(())
+        due.go_wrong(*backend, batch)
     }
 }
 
@@ -749,31 +812,7 @@ fn a_step_that_fails_elsewhere_publishes_nothing() {
     let (_, want) = said!(on!(&gpu, spec(&[]), &file));
 
     let due = Due::default();
-    let ready = || on!(&gpu, faulty(&due, &cores), &file).unwrap();
-
-    for fault in [Fault::Refuses, Fault::Panics, Fault::Fails] {
-        let mut ready = ready();
-        let engine = ready.engine();
-        due.set(fault);
-        let failed = panic::catch_unwind(AssertUnwindSafe(|| engine.read(&PROMPT).map(drop)));
-        match (fault, failed) {
-            (Fault::Panics, Err(_)) => {}
-            (Fault::Refuses, Ok(Err(error))) => assert_matches!(error.primary(), Error::Abandoned),
-            (Fault::Fails, Ok(Err(error))) => assert_matches!(error.primary(), Error::Operation(_)),
-            (_, other) => panic!("{fault:?}: {other:?}"),
-        }
-        assert_eq!(engine.held(), Held::Nothing, "{fault:?}");
-        assert_eq!(picks(engine, &PROMPT, NEW), want, "{fault:?}");
-        ready.finish(Ok(())).unwrap();
-    }
-
-    let mut ready = ready();
-    due.set(Fault::Loses);
-    let lost = ready.engine().read(&PROMPT).map(drop);
-    assert_matches!(&lost, Err(error) if matches!(error.primary(), Error::DeviceLost(_)));
-    let after = ready.engine().read(&PROMPT).map(drop);
-    assert_matches!(after, Err(Error::Faulted(_)));
-    ready.finish(lost).unwrap_err();
+    publishes_nothing!(on!(&gpu, faulty(&due, &cores), &file).unwrap(), due, want);
 }
 
 /// The bits of the rows that the mixer `M` which `spec` describes makes on `on` of made-up rows, read in pieces of a sequence, its weights

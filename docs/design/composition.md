@@ -101,7 +101,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   a scaled feed's its inner feed's, its gate stored), an expert's, mapped to the matrices its record lays out, vectors beside them
   stored (`DescribesExpert::arithmetic`), and a join's (`JoinChoice`); every one stored by default. `Resolved::arithmetic` indexes
   them once, by part, key and join: the plan's, and what a serving rank is told (`ExpertArithmetic`). Ranks compare them.
-- **Pieces with descriptions:** two kinds of mixers, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
+- **Pieces with descriptions:** two kinds of mixers, feeds or token parts, `Either<A, C>`, by `Or` of theirs; attention of plain or gated keys
   (`GatedGrouped`, each head's gates beside its queries in one matrix), over all rows or those an index picks (`Indexed`: its
   queries' and key's rows of one matrix, turned by the attention's frequencies and their table), with or without RMS norms of heads
   (`RmsHeads`), turned whole, in part (`PartialRotary`) or not; gated delta attention (`GatedDelta`), its convolution stored channel
@@ -272,7 +272,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are or which device a mixer is on; of two kinds of mixers (`Either`), the one that a layer has; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
+  nor where a table's rows are or which device a part is on; of two kinds of a piece (`Either`), the one that a layer has; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
   that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
   `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,

@@ -16,6 +16,40 @@ pub enum Or<A, C> {
     Second(C),
 }
 
+impl<A, C> Or<A, C> {
+    /// It, borrowed.
+    pub const fn as_ref(&self) -> Or<&A, &C> {
+        match self {
+            Self::First(own) => Or::First(own),
+            Self::Second(own) => Or::Second(own),
+        }
+    }
+
+    /// It, borrowed to change.
+    pub const fn as_mut(&mut self) -> Or<&mut A, &mut C> {
+        match self {
+            Self::First(own) => Or::First(own),
+            Self::Second(own) => Or::Second(own),
+        }
+    }
+
+    /// What it is, if of the first kind.
+    pub fn first(self) -> Option<A> {
+        match self {
+            Self::First(own) => Some(own),
+            Self::Second(_) => None,
+        }
+    }
+
+    /// What it is, if of the second kind.
+    pub fn second(self) -> Option<C> {
+        match self {
+            Self::First(_) => None,
+            Self::Second(own) => Some(own),
+        }
+    }
+}
+
 /// A state's params, what is kept and its step are always of the same kind, as [`State::empty`] and [`State::stage`] make them so.
 const MIXED: &str = "a state is of one kind";
 

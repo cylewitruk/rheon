@@ -8,15 +8,16 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, RecordArithmetic, Result,
     TensorDesc,
 };
-use rheon_decoder::{Feed, FeedBack, Gated, GatedWeights};
+use rheon_decoder::{EitherError, Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed};
 use rheon_layers::{
     base::{
         AddAt, Contribution, LowRank, LowRankGradient, LowRankRecord, Product, TermBack, TermSlot,
     },
     ffn::{FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluWeights},
 };
+use rheon_mixers::{Either, Or};
 use rheon_testing::{
-    device, fixtures,
+    cause, device, fixtures,
     values::{bits, mixed as values, near, numerical, rounded},
 };
 
@@ -530,4 +531,116 @@ fn a_gradient_for_a_product_without_a_term_is_refused() {
     assert_matches!(refused, Err(Error::Contract(_)));
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(dx.to_f32s(), vec![7.0; FIXTURE.rows * FIXTURE.hidden]);
+}
+
+/// Terms' gradients in progress of a feed `F`, and its terms.
+type GradsOf<F> = <F as Feed<Backend, Dense>>::Terms<<LowRank as TermBack<Backend>>::Grads>;
+type TermsOf<'r, F> = <F as Feed<Backend, Dense>>::Terms<&'r LowRankRecord<Backend>>;
+
+/// The output of a layer of feed `F`, then the gradient of its rows `x` from `dy`, and its terms' into `grads`.
+fn ran<F: FeedBack<Backend, Dense>>(
+    (params, weights): (&F::Params, &F::Weights),
+    (terms, grads): (&TermsOf<'_, F>, &mut GradsOf<F>),
+    [x, dy]: [&[f32]; 2],
+) -> Result<[Vec<u32>; 2]> {
+    let b = &Backend::new();
+    let arithmetic = RecordArithmetic::default();
+    let [x, dy] = [x, dy].map(Buffer::from_f32s);
+    let room = || Buffer::from_f32s(&[7.0; FIXTURE.rows * FIXTURE.hidden]);
+    let (mut out, mut dx) = (room(), room());
+    device::run(b, |batch| {
+        let into = (&mut out, None);
+        F::encode::<LowRank>(b, batch, params, weights, terms, &arithmetic, &x, into)?;
+        let terms = (terms, grads, None);
+        let dx = Some(Contribution::written(&mut dx));
+        F::encode_back::<LowRank>(b, batch, params, weights, terms, &arithmetic, [&x, &dy], dx)
+    })?;
+    Ok([out, dx].map(|made| bits(&made.to_f32s())))
+}
+
+/// A layer of either of two kinds of feeds is what its kind is: its output, its gradients and its slots. One whose terms are the other
+/// kind's is refused.
+#[test]
+fn a_feed_of_two_kinds_has_its_kinds_backward_and_slots() {
+    type First = Either<Gated, NoFeed>;
+    type Second = Either<NoFeed, Gated>;
+    let (layer, dy, _) = reference("plain", DType::F32);
+    let rows = [&layer.x[..], &dy];
+    let grads = || {
+        let of = |n: usize| {
+            let grads = LowRank::grads(&Backend::new(), &layer.records[n]).unwrap();
+            Some((grads, AddAt::Rounded))
+        };
+        SwigluWeights {
+            gate: of(0),
+            up: of(1),
+            down: of(2),
+        }
+    };
+    let finished = |grads: Grads| {
+        [grads.gate, grads.up, grads.down].map(|slot| {
+            let (b, mut made) = (Backend::new(), None);
+            device::run(&b, |batch| {
+                made = Some(LowRank::finish(&b, batch, slot.unwrap().0)?);
+                Ok(())
+            })
+            .unwrap();
+            let made = made.unwrap();
+            [made.a, made.b].map(|made| bits(&made.to_f32s()))
+        })
+    };
+
+    let mut own = grads();
+    let plain = (&layer.params, &layer.weights);
+    let want = ran::<Gated>(plain, (&layer.terms(), &mut own), rows).unwrap();
+    let want_grads = finished(own);
+
+    // The same layer, as each kind's.
+    let Layer {
+        params, weights, ..
+    } = reference("plain", DType::F32).0;
+    let terms = layer.terms();
+    let weights: <First as Feed<Backend, Dense>>::Weights = Or::First(weights);
+    let mut own = Some(Or::First(grads()));
+    let first = (&Or::First(params), &weights);
+    let made = ran::<First>(first, (&Some(Or::First(terms)), &mut own), rows).unwrap();
+    assert_eq!(made, want);
+    assert_eq!(finished(own.unwrap().first().unwrap()), want_grads);
+
+    let mut slots = None;
+    let mut named = Vec::new();
+    let mut visit = |path: &[&str], slot: &mut TermSlot<u8>| {
+        named.push(path.join("."));
+        *slot = Some((0, AddAt::Rounded));
+        Ok(())
+    };
+    <First as FeedSlots<Backend, Dense>>::slots(first, &mut slots, &mut visit).unwrap();
+    assert_eq!(named, PARTS);
+    assert!(
+        slots
+            .unwrap()
+            .first()
+            .is_some_and(|terms| terms.down.is_some())
+    );
+
+    // Terms, or their gradients alone, of the other kind; and settings of the other kind, without terms.
+    let mixed = (&Some(Or::Second(())), &mut None);
+    let refused = ran::<First>(first, mixed, rows).unwrap_err();
+    assert_matches!(cause(&refused), EitherError::Kind);
+    let mixed = (&Some(Or::First(layer.terms())), &mut Some(Or::Second(())));
+    let refused = ran::<First>(first, mixed, rows).unwrap_err();
+    assert_matches!(cause(&refused), EitherError::Kind);
+    let (b, other) = (Backend::new(), Or::Second(params));
+    let mixed = <Either<Gated, Gated> as Feed<Backend, Dense>>::check_terms::<LowRank>;
+    let weights: <Either<Gated, Gated> as Feed<Backend, Dense>>::Weights =
+        Or::First(weights.first().unwrap());
+    let refused = mixed(&b, &other, &weights, &None).unwrap_err();
+    assert_matches!(cause(&refused), EitherError::Kind);
+
+    let weights = weights.first().unwrap();
+    let mut own = Some(Or::Second(grads()));
+    let second = (&Or::Second(params), &Or::Second(weights));
+    let made = ran::<Second>(second, (&Some(Or::Second(terms)), &mut own), rows).unwrap();
+    assert_eq!(made, want);
+    assert_eq!(finished(own.unwrap().second().unwrap()), want_grads);
 }

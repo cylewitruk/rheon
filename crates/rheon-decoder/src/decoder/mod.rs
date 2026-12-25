@@ -2142,7 +2142,7 @@ where
                 let Work::Tokens((_, params, _)) = self.work(*sublayer)? else {
                     return Err(other_kind(*sublayer));
                 };
-                let gathered = M::Tokens::finish(&self.backend, params, gather)?;
+                let gathered = M::Tokens::finish(&*self.backend, params, gather)?;
                 values.bind(*rows, Bound::Buffer(gathered))
             }
         }

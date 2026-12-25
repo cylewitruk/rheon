@@ -42,7 +42,7 @@ pub trait Feed<B: Backend, Q: QuantFormat>: 'static {
         terms: &Self::Terms<T::Record>,
     ) -> Result<()>;
 
-    /// Encodes a layer on the rows of `x` into `out`, whose products use the weights that `arithmetic` names and add their terms
+    /// Encodes a layer on the rows of `x` into `out`, which it fills, whose products use the weights that `arithmetic` names and add their terms
     /// from `terms`, which keep what their backward reads in `out`'s keep, where it wants it.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn encode<T: Term<B>>(

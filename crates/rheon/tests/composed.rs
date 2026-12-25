@@ -17,23 +17,24 @@ use rheon_testing::cause;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
 
 use rheon::{
-    Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, Sequence, TensorDesc,
-    TensorFile, TensorSource, TensorView,
+    Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, ProductKey, Sequence,
+    TensorDesc, TensorFile, TensorSource, TensorView,
     builder::sections::ComposedSettings,
     cpu::Backend,
     decoder::{
         Gated, NGrams, NoDraft, NoTokens, StreamJoin, Table,
         spec::{
-            self, AttentionSpec, Choices, Composed, Desc, Describe, ExpertsSpec, GatedSpec,
-            GroupedSpec, HeadSizes, InMemory, Layer, NGramsSpec, Name, OfScoresSpec, Passed,
-            PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec, StreamJoinSpec, TableSpec,
-            UsedState,
+            self, AttentionSpec, Choices, Composed, Desc, Describe, ExpertsSpec, FeedChoice,
+            GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer, NGramsSpec, Name, Named as _,
+            OfScoresSpec, Passed, PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec,
+            StreamJoinSpec, TableSpec, TokensChoice, UsedState,
         },
     },
     family::Tensors,
     ir::Effect,
     layers::{
         attn::{Frequencies, Scaling},
+        base::{AddAt, LowRank, LowRankRecord, TermRecords},
         embed::NGramHash,
         ffn::SwigluArithmetic,
         moe::{Best, Normalize, OfScores, Parted, Softmax, Swiglu},
@@ -163,8 +164,8 @@ fn routed() -> Spec<Routedlike> {
     routed_of(|| attention(true))
 }
 
-/// The same, of the mixer that `mixer` describes.
-fn routed_of<M: Describe>(mixer: impl Fn() -> Desc<M>) -> Spec<RoutedOf<M>> {
+/// Routes to two of [`EXPERTS`] a row.
+fn two_a_row() -> RoutesSpec<RouteSpec<OfScoresSpec>> {
     let route = RouteSpec {
         rounded: false,
         order: CombineOrder::ExpertId,
@@ -176,21 +177,24 @@ fn routed_of<M: Describe>(mixer: impl Fn() -> Desc<M>) -> Spec<RoutedOf<M>> {
         },
         pick: (),
     };
+    RoutesSpec {
+        experts: EXPERTS,
+        top: 2,
+        route,
+    }
+}
+
+/// The same, of the mixer that `mixer` describes.
+fn routed_of<M: Describe>(mixer: impl Fn() -> Desc<M>) -> Spec<RoutedOf<M>> {
     let experts = ExpertsSpec::new(GatedSpec::new(INNER, SwigluArithmetic::DEFAULT));
-    bare(&[])
-        .routes(RoutesSpec {
-            experts: EXPERTS,
-            top: 2,
-            route,
-        })
-        .layers(LAYERS, |layer| {
-            layer
-                .token_mixer(mixer(), "self_attn")
-                .after("input_layernorm");
-            layer
-                .experts(experts.clone(), "mlp")
-                .after("post_attention_layernorm");
-        })
+    bare(&[]).routes(two_a_row()).layers(LAYERS, |layer| {
+        layer
+            .token_mixer(mixer(), "self_attn")
+            .after("input_layernorm");
+        layer
+            .experts(experts.clone(), "mlp")
+            .after("post_attention_layernorm");
+    })
 }
 
 /// [`spec`]'s model, but its layers after the first make no keys and values, and read the first's.
@@ -1005,10 +1009,16 @@ fn tokened() -> Spec<Tokened> {
 /// Made-up `f32` weights of [`tokened`]'s model: [`weights`], and its n-grams', their tables in two shards.
 fn tokened_weights() -> TensorFile {
     let mut file = weights();
-    let ple = format!("model.layers.{}.ple", LAYERS - 1);
+    add_ngrams(&mut file, LAYERS - 1);
+    file
+}
+
+/// `file` with made-up weights of the [`ngrams`] before layer `layer`.
+fn add_ngrams(file: &mut TensorFile, layer: usize) {
+    let ple = format!("model.layers.{layer}.ple");
     for shard in 0..2 {
         let name = format!("{ple}.ple_embedding.ngram_embedding.shard_{shard}");
-        add(&mut file, &name, &[24, 2]);
+        add(file, &name, &[24, 2]);
     }
     for (part, shape) in [
         ("key_proj", &[HIDDEN, 8][..]),
@@ -1018,9 +1028,8 @@ fn tokened_weights() -> TensorFile {
         ("norm_conv", &[HIDDEN]),
         ("conv1d", &[HIDDEN, 1, 4]),
     ] {
-        add(&mut file, &format!("{ple}.{part}"), shape);
+        add(file, &format!("{ple}.{part}"), shape);
     }
-    file
 }
 
 #[test]
@@ -1051,6 +1060,107 @@ fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
         assert_eq!(logits!(ready.engine().model()), want, "{changes:?}");
         assert_eq!(ready.table_reads().gathers > 0, from_disk, "{changes:?}");
     }
+}
+
+/// A model of [`Attention`], and of the feed and the n-grams that `feed` and `tokens` describe of each layer, by number.
+fn parted<F: FeedChoice, T: TokensChoice>(
+    feed: impl Fn(usize) -> Desc<F>,
+    tokens: impl Fn(usize) -> Desc<T>,
+) -> Spec<Composed<Attention, F, Plain, Table, T>> {
+    let mut layers = 0..;
+    bare(&[]).layers(LAYERS, |layer| {
+        let at = layers.next().unwrap();
+        layer.tokens(tokens(at), "ple");
+        layer
+            .token_mixer(attention(true), "self_attn")
+            .after("input_layernorm");
+        layer
+            .feed(feed(at), "mlp")
+            .after("post_attention_layernorm");
+    })
+}
+
+/// Made-up weights of [`parted`]'s model.
+fn parted_weights() -> TensorFile {
+    let mut file = weights();
+    for layer in 0..LAYERS {
+        add_ngrams(&mut file, layer);
+    }
+    file
+}
+
+/// Feeds and token parts of two kinds are what each is alone, also with terms on their products, at the same addresses.
+#[test]
+fn feeds_and_ngrams_of_two_kinds_are_what_each_is_alone() {
+    let file = parted_weights();
+    let feed = || GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
+    let plain = || parted::<Gated, NGrams>(|_| feed(), |_| ngrams());
+    let either = || {
+        parted::<Either<Gated, Gated>, Either<NGrams, NGrams>>(
+            |layer| match layer {
+                0 => Or::First(feed()),
+                _ => Or::Second(feed()),
+            },
+            |layer| match layer {
+                0 => Or::Second(ngrams()),
+                _ => Or::First(ngrams()),
+            },
+        )
+    };
+
+    // Terms on a feed and on n-grams of each kind: a layer's parts are its n-grams, its mixer and its feed.
+    let backend = Backend::new();
+    let records = || -> TermRecords<LowRankRecord<Backend>> {
+        let record = |[rows, cols]: [usize; 2], seed| {
+            let made = |len, seed| {
+                let desc = TensorDesc::new(DType::F32, [len]);
+                let bytes = values::bytes(DType::F32, &values::around(len, seed, 0.5));
+                backend
+                    .upload(&TensorView::new(desc, &bytes).unwrap())
+                    .unwrap()
+            };
+            let (a, b) = (made(2 * cols, seed), made(2 * rows, seed + 1));
+            LowRankRecord {
+                a,
+                b,
+                rank: 2,
+                scale: 0.5,
+            }
+        };
+        [
+            ("parts.0.value", [HIDDEN, 8]),
+            ("parts.2.up", [INNER, HIDDEN]),
+            ("parts.3.key", [HIDDEN, 8]),
+            ("parts.5.down", [HIDDEN, INNER]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seed, (at, shape))| {
+            let key = ProductKey::parse(at).unwrap();
+            (key, (record(shape, 3 * seed), AddAt::Rounded))
+        })
+        .collect()
+    };
+    macro_rules! logits_of {
+        ($spec:expr) => {{
+            let build = || {
+                let resolved = $spec.resolve().unwrap();
+                spec::build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap()
+            };
+            let adapted = build().with_term_records::<LowRank>(records()).unwrap();
+            assert_eq!(adapted.term_records().unwrap().len(), 4);
+            [logits!(&build()), logits!(&adapted)]
+        }};
+    }
+    let want = logits_of!(plain());
+    assert_eq!(logits_of!(either()), want);
+    assert_ne!(want[0], want[1]);
+
+    // Its tables are named whichever kind it is.
+    let named = ngrams().tables(Some("ple"));
+    let kinds: [Desc<Either<NGrams, NGrams>>; 2] = [Or::First(ngrams()), Or::Second(ngrams())];
+    assert_eq!(named.len(), 1);
+    assert!(kinds.iter().all(|kind| kind.tables(Some("ple")) == named));
 }
 
 #[test]
