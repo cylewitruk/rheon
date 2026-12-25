@@ -277,6 +277,20 @@ pub trait Batch<B: Backend>: Send + 'static {
     fn id(&self) -> BatchId;
     /// Later commands in this batch start once `completion` has succeeded.
     fn wait(&mut self, completion: &B::Completion);
+    /// Hands over to `work`, such as for another device, once the commands before have finished and what they waited for has
+    /// succeeded, or one of them has failed: it is told which, and given a signal, whose completion this returns. Later commands go on
+    /// beside it, up to where the batch is told to [`wait`](Self::wait) for that. The batch resolves after the signal has, whatever
+    /// else fails, and fails if that did, also if nothing waits for it. Batches behind this one may run before then, also if it fails: what
+    /// `work` leads to has to write memory that they don't use.
+    ///
+    /// `work` runs on a thread of the queue, so it may only pass on what it is told. If the batch is dropped, or this is
+    /// [taken back](Self::atomically), it is dropped instead, and the completion fails.
+    fn hand_over(
+        &mut self,
+        work: impl FnOnce(Result<()>, B::Signal) + Send + 'static,
+    ) -> B::Completion
+    where
+        Self: Sized;
     /// Keeps `lease` pinned until this batch's completion resolves.
     fn retain(&mut self, lease: Lease<B>);
     /// Keeps `value` until this batch's completion resolves, also when it fails: for what another device's driver mustn't use
@@ -301,12 +315,15 @@ pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
     fn poll(&self) -> Option<Result<()>>;
     /// Blocks the calling thread until resolved. Control plane only.
     fn wait_host(&self) -> Result<()>;
+    /// Tells `tell` of the outcome, once: when resolved, on the thread that resolves it, or now if it already is. No lock of the
+    /// completion's is held meanwhile. `tell` may only pass it on; a panic in it goes no further.
+    fn then(&self, tell: impl FnOnce(Result<()>) + Send + 'static);
 }
 
 /// The single producer of a host completion. Dropping it unresolved fails the completion with
 /// [`Error::Abandoned`](crate::Error::Abandoned).
 pub trait Signal: Send + Sync + 'static {
-    /// Resolves the completion.
+    /// Resolves the completion. Batches that waited for no more than this, and what they keep, may end on this thread.
     fn complete(self, outcome: Result<()>);
 }
 

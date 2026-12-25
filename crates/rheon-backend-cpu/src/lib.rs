@@ -38,7 +38,7 @@ use rheon_core::{
 use rheon_queue::{
     access::{self, Access, Claim, Held, Use, User},
     grant::{Claimed, Wanted},
-    worker::{Commits, Job, Parts, Step, run_batch, strongest},
+    worker::{Commits, HandOver, Job, Parts, Step, run_batch, strongest},
 };
 
 pub use rheon_core::host::{Completion, Signal};
@@ -853,6 +853,12 @@ impl backend::Batch<Backend> for Batch {
 
     fn wait(&mut self, completion: &Completion) {
         self.steps.push(Step::Wait(completion.clone()));
+    }
+
+    fn hand_over(&mut self, work: impl FnOnce(Result<()>, Signal) + Send + 'static) -> Completion {
+        let (work, done) = HandOver::new(work);
+        self.steps.push(Step::HandOver(work));
+        done
     }
 
     fn retain(&mut self, lease: Lease<Backend>) {

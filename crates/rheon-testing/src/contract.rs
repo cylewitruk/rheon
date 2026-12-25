@@ -7,6 +7,7 @@ pub mod behind;
 pub mod blocks;
 pub mod completions;
 pub mod feeds;
+pub mod handed;
 pub mod memory;
 pub mod norms;
 pub mod picked;
@@ -104,6 +105,26 @@ macro_rules! completions_contract {
             an_empty_batch_resolves_after_the_work_before_it,
             copies_of_any_size_are_exact,
             copies_need_buffers_of_one_size_and_may_be_empty,
+        }
+    };
+}
+
+/// Declares the tests of [`contract::handed`]($crate::contract::handed) on the [`Device`]($crate::contract::Device) an
+/// expression gives, each with the attributes after it.
+#[macro_export]
+macro_rules! handed_contract {
+    ($device:expr $(, #[$attr:meta])* $(,)?) => {
+        $crate::tests_on! {
+            [$(#[$attr])*] $device, [$crate::contract::handed]:
+            a_batch_goes_on_beside_what_it_handed_over,
+            a_batch_outlasts_what_it_handed_over,
+            a_failure_is_told_to_all_that_is_not_handed_over_yet,
+            a_batch_hands_over_twice,
+            a_failed_hand_over_ends_other_waits,
+            a_failed_batch_outlasts_what_it_handed_over,
+            a_hand_over_given_up_fails_its_batch,
+            a_hand_over_taken_back_never_happens,
+            a_completion_tells_its_outcome_once,
         }
     };
 }

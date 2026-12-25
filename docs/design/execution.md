@@ -8,7 +8,7 @@ adapter can box any engine.
 | Trait | Crate | Role |
 | ---- | ---- | ---- |
 | `Backend` | `rheon-core` (`backend`) | Device: buffers, queues, batches, completions and host signals; allocation and row moves |
-| `Queue`, `Batch` | `rheon-core` (`backend`) | A batch records commands; `Queue::commit` never blocks and returns its `Completion`. `Batch::wait` orders it after a completion; `Batch::retain` keeps a lease until it completes |
+| `Queue`, `Batch` | `rheon-core` (`backend`) | A batch records commands; `Queue::commit` never blocks and returns its `Completion`. `Batch::wait` orders it after a completion; `Batch::hand_over` has work done elsewhere in between ([Backends](backends.md)); `Batch::retain` keeps a lease until it completes |
 | `DeviceBuffer`, `BufferWriter` | `rheon-core` (`backend`) | A buffer handle; write access only from `&mut`; `in_use` while a writer or an unfinished command holds it |
 | `Completion`, `Signal` | `rheon-core` (`backend`, `host`) | One-shot completion point and its single host producer |
 | `Architecture` | `rheon-core` (`arch`) | A model: its config, `SequenceState`, expert catalog; builds a `StepPlan` per `StepShape` and lowers the blocks it owns |

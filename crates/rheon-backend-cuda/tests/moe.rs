@@ -1,11 +1,15 @@
 //! Mixture-of-experts against the CPU backend: experts on records in leased buffers, of each SwiGLU arithmetic, the router,
 //! combination, logits and an expert's steps.
 
-use std::sync::Arc;
+use std::{
+    ptr,
+    sync::{Arc, mpsc},
+};
 
 use rheon_core::{
-    Backend, CombineOrder, Completion as _, DType, Dense, DenseLayout, Picks, Priority, Queue as _,
-    ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc,
+    Backend, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout, Error, Picks,
+    Priority, Queue as _, ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, Signal as _,
+    TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers::{
@@ -788,6 +792,30 @@ fn resident<B: Families + MoeRouted<Swiglu, Dense>>(
     let mut batch = queue.batch();
     run(&mut batch, &invalid, &mut got);
     run(&mut batch, &valid, &mut got);
+    assert!(queue.commit(batch).wait_host().is_err());
+
+    // What the batch hands over to is told of an invalid pick before it, not of one after it, which still fails the batch.
+    for picks in [[&invalid, &valid], [&valid, &invalid]] {
+        let (tell, told) = mpsc::channel();
+        let mut batch = queue.batch();
+        run(&mut batch, picks[0], &mut got);
+        batch.hand_over(move |before, signal| {
+            tell.send(before.is_ok()).unwrap();
+            signal.complete(Ok(()));
+        });
+        run(&mut batch, picks[1], &mut got);
+        assert!(queue.commit(batch).wait_host().is_err());
+        assert_eq!(told.recv().unwrap(), ptr::eq(picks[0], &raw const valid));
+    }
+
+    // A hand-over that is taken back leaves the picks before it to be checked.
+    let mut batch = queue.batch();
+    run(&mut batch, &invalid, &mut got);
+    let taken = batch.atomically(|batch| {
+        batch.hand_over(|_, _| ());
+        Err::<(), _>(Error::Unassigned(0))
+    });
+    assert!(taken.is_err());
     assert!(queue.commit(batch).wait_host().is_err());
 }
 

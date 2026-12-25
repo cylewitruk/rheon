@@ -2,12 +2,12 @@
 
 use std::{
     collections::BTreeMap,
-    mem,
+    fmt, mem,
     ops::Range,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{Error, Faults, Resource, Result, backend, records::RECORD_ALIGN};
+use crate::{Error, Faults, Resource, Result, backend, records::RECORD_ALIGN, unwind};
 
 /// Invalid slices of a shared host block.
 #[derive(Debug, thiserror::Error)]
@@ -37,13 +37,30 @@ struct State {
     resolved: Condvar,
 }
 
-/// The outcome, once there is one, and the gates to tell of it until then: each with whether it waits for success.
+/// The outcome, once there is one, and whom to tell of it until then: gates, each with whether it waits for success, and others.
 #[derive(Debug, Default)]
 struct Slot {
     outcome: Option<Outcome>,
     /// Engines that retired this work while it could still fail.
     reports: Vec<Faults>,
     gates: Vec<(Arc<Gate>, bool)>,
+    tells: Vec<Tell>,
+}
+
+/// Is told of an outcome, once.
+struct Tell(Box<dyn FnOnce(Outcome) + Send>);
+
+impl Tell {
+    /// Tells of `outcome`. A panic goes no further.
+    fn tell(self, outcome: Outcome) {
+        unwind::contain(|| (self.0)(outcome));
+    }
+}
+
+impl fmt::Debug for Tell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tell").finish_non_exhaustive()
+    }
 }
 
 /// Wakes a thread once each completion it waits for has succeeded, or one, or one it watches, has failed.
@@ -92,9 +109,14 @@ impl Completion {
             for (gate, waits) in &gates {
                 gate.tell(&outcome, *waits);
             }
+            let tells = mem::take(&mut slot.tells);
+            let told = outcome.clone();
             slot.outcome = Some(outcome);
             drop(slot);
             self.0.resolved.notify_all();
+            for tell in tells {
+                tell.tell(told.clone());
+            }
             for notify in wake {
                 notify();
             }
@@ -110,6 +132,19 @@ impl Completion {
             .wait_while(slot, |slot| slot.outcome.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         slot.outcome.clone().unwrap_or(Ok(()))
+    }
+
+    /// Tells `tell` of the outcome as its producer gave it: see [`then`](backend::Completion::then).
+    pub fn then_outcome(&self, tell: impl FnOnce(Outcome) + Send + 'static) {
+        let tell = Tell(Box::new(tell));
+        let mut slot = self.lock();
+        match slot.outcome.clone() {
+            Some(outcome) => {
+                drop(slot);
+                tell.tell(outcome);
+            }
+            None => slot.tells.push(tell),
+        }
     }
 
     /// Blocks the calling thread until each of `waits` has succeeded, and returns true; or until one of them, or of `watched`, has
@@ -171,6 +206,10 @@ impl backend::Completion for Completion {
 
     fn wait_host(&self) -> Result<()> {
         self.wait_outcome().map_err(Error::Upstream)
+    }
+
+    fn then(&self, tell: impl FnOnce(Result<()>) + Send + 'static) {
+        self.then_outcome(|outcome| tell(outcome.map_err(Error::Upstream)));
     }
 }
 
@@ -346,7 +385,7 @@ impl Reach {
 mod tests {
     use std::{
         assert_matches, slice,
-        sync::Arc,
+        sync::{Arc, mpsc},
         thread,
         time::{Duration, Instant},
     };
@@ -419,6 +458,30 @@ mod tests {
             assert!(!waiting.join().unwrap());
         }
         assert_eq!(gates(&never), 0);
+    }
+
+    /// Each is told as the producer resolved it, also one that asks as another is told, and one after another that panicked.
+    #[test]
+    fn everyone_is_told_the_outcome_itself() {
+        let (signal, done) = Signal::new();
+        let (tell, told) = mpsc::channel();
+        done.then_outcome(|_| panic!("test observer"));
+        done.then_outcome({
+            let (tell, done) = (tell.clone(), done.clone());
+            move |outcome| {
+                tell.send(outcome).unwrap();
+                done.then_outcome(move |outcome| tell.send(outcome).unwrap());
+            }
+        });
+
+        let error = Arc::new(Error::Unassigned(0));
+        signal.resolve(Err(Arc::clone(&error)));
+        done.then_outcome(move |outcome| tell.send(outcome).unwrap());
+        let all: Vec<_> = told.iter().collect();
+        assert_eq!(all.len(), 3);
+        for outcome in all {
+            assert!(Arc::ptr_eq(&outcome.unwrap_err(), &error));
+        }
     }
 
     /// Made-up ranges that come and go, against a list of them.

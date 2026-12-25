@@ -114,6 +114,10 @@ impl backend::Batch<Backend> for Never {
         match *self {}
     }
 
+    fn hand_over(&mut self, _: impl FnOnce(Result<()>, Never) + Send + 'static) -> Never {
+        match *self {}
+    }
+
     fn retain(&mut self, _: Lease<Backend>) {
         match *self {}
     }
@@ -137,6 +141,10 @@ impl backend::Completion for Never {
     }
 
     fn wait_host(&self) -> Result<()> {
+        match *self {}
+    }
+
+    fn then(&self, _: impl FnOnce(Result<()>) + Send + 'static) {
         match *self {}
     }
 }
