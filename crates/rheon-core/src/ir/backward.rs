@@ -4,7 +4,7 @@
 //! as a [`Fragment`]. [`backward`] derives the rest: which stages a gradient reaches from the seeds, which of them lie below a
 //! trainable parameter, the order of every sum, and the forward values to keep.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{Backend, Error, ParamUse, Result};
 
@@ -514,6 +514,53 @@ pub struct Seeds {
     pub states: Vec<u16>,
     /// States whose kept part an earlier chunk's parameters lie below, so that the stages that read it lie below them too.
     pub kept: Vec<u16>,
+}
+
+impl Seeds {
+    /// Where the backward of a chunk of a sequence starts, of `plan`, the chunk's: `values`; the states of `between` (as
+    /// [`between_chunks`] gives them) it writes, which a later chunk's backward gives, unless it is the `last`; and, `after` an
+    /// earlier chunk, those of them it uses, whose kept part an earlier chunk wrote.
+    pub fn chunk<B: Backend>(
+        plan: &StepPlan<B>,
+        values: Vec<ValueId>,
+        between: &[u16],
+        (after, last): (bool, bool),
+    ) -> Self {
+        let used = |writes: bool| {
+            let all = plan.stages().iter().flat_map(|stage| stage.states.iter());
+            let states: BTreeSet<u16> = all
+                .filter(|used| !writes || used.effect == Effect::Writes)
+                .map(|used| used.state)
+                .filter(|state| between.contains(state))
+                .collect();
+            states.into_iter().collect()
+        };
+        Self {
+            values,
+            states: if last { Vec::new() } else { used(true) },
+            kept: if after { used(false) } else { Vec::new() },
+        }
+    }
+}
+
+/// The states whose gradient passes from a chunk of a sequence to the chunk before, of the chunks' `plans`, in order: those a
+/// stage of any of them below a trainable parameter writes, also below the kept parts of these. Fails on a plan that isn't
+/// [valid](StepPlan::validate).
+pub fn between_chunks<B: Backend>(plans: &[&StepPlan<B>]) -> Result<Vec<u16>> {
+    for plan in plans {
+        plan.validate()?;
+    }
+    let mut between = Vec::new();
+    loop {
+        let reached = plans
+            .iter()
+            .flat_map(|plan| below_parameters(plan, &between).states);
+        let next: Vec<u16> = reached.collect::<BTreeSet<u16>>().into_iter().collect();
+        if next == between {
+            return Ok(between);
+        }
+        between = next;
+    }
 }
 
 /// What a fragment's stage reads.

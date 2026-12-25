@@ -34,10 +34,11 @@ pub enum ParamUse {
     Ends,
 }
 
-/// What a step's backward lends its stages: its trained records' gradients in progress `G`, by key, and the places of the gradient
-/// of what each sequence's step wrote of a state, `W` each, for the stages that add there or take them. A stage that fails may not
-/// give back what it took: a step that fails to encode drops its lender.
-pub trait Lent<G, W> {
+/// What a step's backward lends its stages: its trained records' gradients in progress `G`, by key; the places of the gradient of
+/// what each sequence's step wrote of a state, `W` each, for the stages that add there or take them; and each sequence's gradient of
+/// what a state keeps, `K`, for the stages that add to it. A stage that fails may not give back what it took: a step that fails to
+/// encode drops its lender.
+pub trait Lent<G, W, K> {
     /// Takes `key`'s, if it trains; a stage gives it back once it is encoded.
     fn take(&self, key: &ParamKey) -> Option<G>;
 
@@ -49,6 +50,13 @@ pub trait Lent<G, W> {
 
     /// Gives back state `state`'s places.
     fn give_places(&self, state: u16, places: Vec<Option<W>>);
+
+    /// Takes state `state`'s gradients of what is kept, one for each of the step's `sequences`, none where a sequence has none; a
+    /// stage gives them back.
+    fn kept(&self, state: u16, sequences: usize) -> Vec<Option<K>>;
+
+    /// Gives back state `state`'s gradients of what is kept.
+    fn give_kept(&self, state: u16, kept: Vec<Option<K>>);
 }
 
 /// A trainable parameter record of a model.

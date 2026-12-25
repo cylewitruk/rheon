@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use rheon_core::{Backend, Result};
 
-use crate::{Access, Held, Place, State, StateBack, StepBuffer};
+use crate::{Access, Freeze, Held, Place, State, StateBack, StepBuffer};
 
 /// One of two kinds. Which one a state is, is data.
 pub struct Either<A, C>(PhantomData<(A, C)>);
@@ -56,6 +56,42 @@ const MIXED: &str = "a state is of one kind";
 /// Its kind's.
 impl<B: Backend, A: StateBack<B>, C: StateBack<B>> StateBack<B> for Either<A, C> {
     type Written = Or<A::Written, C::Written>;
+    type KeptGrad = Or<A::KeptGrad, C::KeptGrad>;
+
+    fn kept_grad(backend: &B, params: &Self::Params, chunks: &[Place]) -> Result<Self::KeptGrad> {
+        match params {
+            Or::First(p) => A::kept_grad(backend, p, chunks).map(Or::First),
+            Or::Second(p) => C::kept_grad(backend, p, chunks).map(Or::Second),
+        }
+    }
+
+    fn take_kept(grad: &mut Self::KeptGrad, chunk: Place) -> Option<Self::Written> {
+        match grad {
+            Or::First(grad) => A::take_kept(grad, chunk).map(Or::First),
+            Or::Second(grad) => C::take_kept(grad, chunk).map(Or::Second),
+        }
+    }
+}
+
+/// Its kind's.
+impl<B: Backend, A: Freeze<B>, C: Freeze<B>> Freeze<B> for Either<A, C> {
+    fn freeze(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        step: &Self::Step,
+    ) -> Result<Self::Step> {
+        match (params, kept, step) {
+            (Or::First(p), Or::First(kept), Or::First(step)) => {
+                A::freeze(backend, batch, p, kept, step).map(Or::First)
+            }
+            (Or::Second(p), Or::Second(kept), Or::Second(step)) => {
+                C::freeze(backend, batch, p, kept, step).map(Or::Second)
+            }
+            _ => unreachable!("{MIXED}"),
+        }
+    }
 }
 
 impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {

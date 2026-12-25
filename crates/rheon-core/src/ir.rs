@@ -9,6 +9,7 @@ mod backward;
 pub use backward::{
     Back, BackError, Backward, BackwardError, Fragment, FragmentError, FragmentInput,
     FragmentOutput, FragmentStage, GradientUse, Grads, Operands, Seeds, Wiring, backward,
+    between_chunks,
 };
 
 use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};

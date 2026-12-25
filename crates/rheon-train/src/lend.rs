@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    mem,
     sync::{Mutex, PoisonError},
 };
 
@@ -24,23 +25,45 @@ pub enum LoanError {
     },
 }
 
-/// A step's trained records' gradients in progress, by key, and the places of the gradient of what each sequence's step wrote of a
-/// state, lent to the stages that add to them.
+/// A step's trained records' gradients in progress, by key; the places of the gradient of what each sequence's step wrote of a
+/// state; and each sequence's gradient of what a state keeps: lent to the stages that add to them.
 #[derive(Debug)]
-pub struct Folds<G, W> {
+pub struct Folds<G, W, K> {
     grads: Mutex<BTreeMap<ParamKey, G>>,
     taken: Mutex<BTreeSet<ParamKey>>,
     places: Mutex<HashMap<u16, Vec<Option<W>>>>,
+    kept: Mutex<HashMap<u16, Vec<Option<K>>>>,
 }
 
-impl<G, W> Folds<G, W> {
-    /// Of `grads`, and no places yet.
+impl<G, W, K> Folds<G, W, K> {
+    /// Of `grads`, and no places or gradients of what is kept yet.
     pub fn new(grads: BTreeMap<ParamKey, G>) -> Self {
         Self {
             grads: Mutex::new(grads),
             taken: Mutex::new(BTreeSet::new()),
             places: Mutex::new(HashMap::new()),
+            kept: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The same, each state's places beginning as `places` has them, and its gradients of what is kept as `kept`.
+    #[must_use]
+    pub fn with(
+        self,
+        places: HashMap<u16, Vec<Option<W>>>,
+        kept: HashMap<u16, Vec<Option<K>>>,
+    ) -> Self {
+        Self {
+            places: Mutex::new(places),
+            kept: Mutex::new(kept),
+            ..self
+        }
+    }
+
+    /// Takes each state's gradients of what is kept, as the stages gave them back.
+    pub fn take_kept(&self) -> HashMap<u16, Vec<Option<K>>> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        mem::take(&mut *kept)
     }
 
     /// The gradients in progress, in key order; refused if one is still lent, or no stage took it, which no stage trains.
@@ -57,7 +80,7 @@ impl<G, W> Folds<G, W> {
     }
 }
 
-impl<G, W> Lent<G, W> for Folds<G, W> {
+impl<G, W, K> Lent<G, W, K> for Folds<G, W, K> {
     fn take(&self, key: &ParamKey) -> Option<G> {
         let mut grads = self.grads.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = grads.remove(key);
@@ -83,5 +106,16 @@ impl<G, W> Lent<G, W> for Folds<G, W> {
     fn give_places(&self, state: u16, given: Vec<Option<W>>) {
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
         places.insert(state, given);
+    }
+
+    fn kept(&self, state: u16, sequences: usize) -> Vec<Option<K>> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.remove(&state)
+            .unwrap_or_else(|| (0..sequences).map(|_| None).collect())
+    }
+
+    fn give_kept(&self, state: u16, given: Vec<Option<K>>) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.insert(state, given);
     }
 }

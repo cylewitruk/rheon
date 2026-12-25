@@ -11,7 +11,8 @@ use std::{
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, low_rank_counts};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Error, QuantFormat, Queue as _, Result,
+    Backend as _, Completion as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, Queue as _,
+    Result,
     ir::{Effect, StepShape},
 };
 use rheon_layers::{
@@ -27,10 +28,10 @@ use rheon_mixers::{
     PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same, StatesBack, TokenMixer,
     TokenMixerBack,
 };
-use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State, StateBack};
+use rheon_states::{Access, Freeze as _, Held, Or, Place, Rows, RowsParams, State, StateBack};
 use rheon_testing::{
     device, fixtures,
-    values::{bits, near, numerical, rounded},
+    values::{self, bits, near, numerical, rounded},
 };
 
 /// Failure produced by this test fixture.
@@ -59,6 +60,13 @@ type Gated = Attention<GatedGrouped, All, Softmax, RmsHeads, PartialRotary>;
 type Windowed = Attention<Grouped, Window, Softmax, NoNorms, Rotary>;
 type Grads = <LowRank as TermBack<Backend>>::Grads;
 type Kept = <Rows as State<Backend>>::Kept;
+type KeptGrad = <Rows as StateBack<Backend>>::KeptGrad;
+/// Each sequence's place of the gradient of what its step wrote, if given.
+type Places<'a> = Option<&'a mut [Option<Vec<Buffer>>]>;
+/// Each sequence's gradient of the rows it keeps, if given.
+type KeptGrads<'a> = Option<&'a mut [Option<KeptGrad>]>;
+/// Each tensor's values.
+type Tensors = Vec<Vec<f32>>;
 
 const FILE: &str = "reference_attention_back";
 const HIDDEN: usize = 8;
@@ -490,6 +498,21 @@ fn back<M>(
 where
     M: TokenMixerBack<Backend, Dense, State = Rows>,
 {
+    back_kept(layer, steps, (effect, written, None), (x, dy), grads, dx)
+}
+
+/// As [`back`], adding the gradient of the rows each sequence keeps to `kept`, if given.
+fn back_kept<M>(
+    layer: &Layer<M>,
+    steps: &Steps,
+    (effect, written, kept): (Effect, Places<'_>, KeptGrads<'_>),
+    (x, dy): (&[f32], Option<&[f32]>),
+    grads: &mut M::Terms<Grads>,
+    dx: Ask<'_>,
+) -> Result<Vec<f32>>
+where
+    M: TokenMixerBack<Backend, Dense, State = Rows>,
+{
     let b = Backend::new();
     let rows = x.len() / HIDDEN;
     let mut out = Buffer::from_f32s(&match dx {
@@ -520,6 +543,7 @@ where
         effect,
         held: &mut held,
         written,
+        kept_grads: kept,
     };
     let (x, dy) = (
         device::upload(&b, layer.dtype, x),
@@ -916,6 +940,7 @@ where
         effect: Effect::Writes,
         held: &mut held,
         written: None,
+        kept_grads: None,
     };
     let terms = M::borrow(terms);
     let mut out = device::f32s(&b, x.len());
@@ -1374,4 +1399,347 @@ fn an_attention_whose_keeping_is_refused_writes_nothing_and_keeps_what_was_kept(
     assert_matches!(refused.map(|(out, _)| out), Err(Error::Contract(_)));
     assert_eq!(keep.borrow().get("keys.queries").unwrap().to_f32s(), [7.0]);
     assert!(keep.borrow().get("keys.keys").is_none());
+}
+
+/// `steps` with each step frozen, as a chunk's backward reads it once its forward has published.
+fn frozen(steps: Steps) -> Steps {
+    let b = Backend::new();
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let staged = (steps.kept.iter().zip(&steps.staged))
+        .map(|(kept, step)| Rows::freeze(&b, &mut batch, &steps.params, kept, step).unwrap())
+        .collect();
+    queue.commit(batch).wait_host().unwrap();
+    Steps { staged, ..steps }
+}
+
+/// What `adder`'s backward as `effect` gives the first chunk's rows of `writer`'s state, under `window`, of a sequence of chunks of
+/// `[first, next]` rows: as the second chunk's backward over the first's kept rows, its step frozen, none if it gives none; as one
+/// chunk's backward over all the rows, the first chunk's seeds zero, each tensor's first chunk's rows; and whether the second
+/// chunk's step moved the kept rows.
+fn first_chunks(
+    (writer, adder): (&Layer<Windowed>, &Layer<Windowed>),
+    effect: Effect,
+    window: Option<usize>,
+    [first, next]: [usize; 2],
+) -> (Option<Tensors>, Tensors, bool) {
+    let all = first + next;
+    let xw = values::mixed(DType::F32, all * HIDDEN, 1);
+    let xa = if effect == Effect::Writes {
+        xw.clone()
+    } else {
+        values::mixed(DType::F32, all * HIDDEN, 2)
+    };
+    let dy = values::mixed(DType::F32, next * HIDDEN, 3);
+    let (_, one) = forward(writer, window, &[(Vec::new(), all)], &xw).unwrap();
+    let mut places = [None];
+    let seeds = [vec![0.0; first * HIDDEN], dy.clone()].concat();
+    let mut grads = grads_of(adder, &[]);
+    let states = (Effect::ReadsStep, Some(&mut places[..]));
+    back(
+        adder,
+        &one,
+        states,
+        (&xa, Some(&seeds)),
+        &mut grads,
+        Ask::No,
+    )
+    .unwrap();
+    let one = (places[0].take().unwrap().iter())
+        .map(|tensor| {
+            let rows = tensor.to_f32s();
+            rows[..rows.len() / all * first].to_vec()
+        })
+        .collect();
+    let split = first * HIDDEN;
+    let prefix = [(xw[..split].to_vec(), next)];
+    let (_, two) = forward(writer, window, &prefix, &xw[split..]).unwrap();
+    // Where the step's readers see the kept rows: in other memory if the step moved them.
+    let held = Held {
+        params: &two.params,
+        kept: &two.kept[0],
+        step: Access::Read(&two.staged[0]),
+        at: two.at[0],
+    };
+    let seen = held.rows(0).unwrap()[0].buffer.id();
+    let before = two.kept[0].tensor(0).next().map(|rows| rows.buffer.id());
+    let moved = before.is_some_and(|before| before != seen);
+    let two = frozen(two);
+    let b = Backend::new();
+    let chunks = [
+        Place {
+            start: 0,
+            rows: first,
+        },
+        Place {
+            start: first,
+            rows: next,
+        },
+    ];
+    let mut kept = [Some(Rows::kept_grad(&b, &two.params, &chunks).unwrap())];
+    let mut grads = grads_of(adder, &[]);
+    let states = (effect, None, Some(&mut kept[..]));
+    back_kept(
+        adder,
+        &two,
+        states,
+        (&xa[split..], Some(&dy)),
+        &mut grads,
+        Ask::No,
+    )
+    .unwrap();
+    let given = Rows::take_kept(kept[0].as_mut().unwrap(), chunks[0]);
+    let given = given.map(|tensors| tensors.iter().map(Buffer::to_f32s).collect());
+    (given, one, moved)
+}
+
+#[test]
+fn a_writer_under_a_window_gives_its_kept_rows_one_chunks_gradient_and_rows_past_it_none() {
+    let writer = windowed("shared.writer", true);
+    // A window of three, shorter than the two chunks: the second chunk's first row reads back to the first chunk's second row.
+    let (given, one, _) = first_chunks((&writer, &writer), Effect::Writes, Some(3), [3, 3]);
+    let given = given.unwrap();
+    assert_eq!(given, one);
+    for tensor in &given {
+        let width = tensor.len() / 3;
+        assert!(
+            tensor[..width].iter().all(|&v| v == 0.0),
+            "row 0: {tensor:?}"
+        );
+        assert!(tensor[width..].iter().any(|&v| v != 0.0), "{tensor:?}");
+    }
+    // A window of one reads no kept row.
+    let mut writer = writer;
+    writer.params.reading = 1;
+    let (given, one, _) = first_chunks((&writer, &writer), Effect::Writes, Some(1), [3, 3]);
+    assert!(given.is_none());
+    assert!(one.iter().flatten().all(|&v| v == 0.0), "{one:?}");
+}
+
+#[test]
+fn a_reader_of_another_layers_rows_in_two_chunks_gives_as_in_one() {
+    let (writer, reader) = (
+        windowed("shared.writer", true),
+        windowed("shared.reader", false),
+    );
+    let (given, one, _) = first_chunks((&writer, &reader), Effect::ReadsStep, Some(3), [3, 3]);
+    assert_eq!(given.unwrap(), one);
+}
+
+#[test]
+fn a_cache_that_moves_between_chunks_gives_its_kept_rows_as_one_chunk() {
+    let writer = windowed("shared.writer", true);
+    // Rows past the room of the first chunk's memory.
+    let (given, one, moved) = first_chunks((&writer, &writer), Effect::Writes, None, [200, 100]);
+    assert!(moved);
+    let given = given.unwrap();
+    assert_eq!(given, one);
+    assert!(given.iter().flatten().any(|&v| v != 0.0));
+}
+
+#[test]
+fn a_frozen_reader_that_owes_only_kept_rows_gradient_gives_it_as_one_that_owes_all() {
+    let (writer, reader) = (
+        windowed("shared.writer", true),
+        windowed("shared.reader", false),
+    );
+    let x = values::mixed(DType::F32, 6 * HIDDEN, 1);
+    let prefix = [(x[..3 * HIDDEN].to_vec(), 3)];
+    let steps = frozen(
+        forward(&writer, Some(3), &prefix, &x[3 * HIDDEN..])
+            .unwrap()
+            .1,
+    );
+    let (xr, dy) = (
+        values::mixed(DType::F32, 3 * HIDDEN, 2),
+        values::mixed(DType::F32, 3 * HIDDEN, 3),
+    );
+    let chunks = [Place { start: 0, rows: 3 }, Place { start: 3, rows: 3 }];
+    // Owing nothing else, and owing its rows' gradient, its terms' and the place of the step's rows too.
+    let kept_of = |trains: &[&str], dx: Ask<'_>, written: bool| {
+        let mut kept = [Some(
+            Rows::kept_grad(&Backend::new(), &steps.params, &chunks).unwrap(),
+        )];
+        let mut places = [None];
+        let written = written.then_some(&mut places[..]);
+        let mut grads = grads_of(&reader, trains);
+        let states = (Effect::ReadsStep, written, Some(&mut kept[..]));
+        back_kept(&reader, &steps, states, (&xr, Some(&dy)), &mut grads, dx).unwrap();
+        let given = Rows::take_kept(kept[0].as_mut().unwrap(), chunks[0]).unwrap();
+        given.iter().map(|t| bits(&t.to_f32s())).collect::<Vec<_>>()
+    };
+    let alone = kept_of(&[], Ask::No, false);
+    assert!(alone.iter().flatten().any(|&v| f32::from_bits(v) != 0.0));
+    assert_eq!(alone, kept_of(&["queries", "output"], Ask::Written, true));
+}
+
+#[test]
+fn a_chunks_written_rows_begin_with_later_chunks_then_its_readers_and_its_writer_adds_last() {
+    let (writer, reader, steps, [xw, xr, dy]) = shared();
+    let at = steps.at[0];
+    let write_back = |places: Option<&mut [Option<Vec<Buffer>>]>| {
+        let mut grads = grads_of(&writer, &["keys", "values"]);
+        let operands = (&xw[..], Some(&dy[..]));
+        let states = (Effect::Writes, places);
+        let dx = back(&writer, &steps, states, operands, &mut grads, Ask::Written);
+        (dx.unwrap(), finished(&mut grads))
+    };
+    let (alone, alone_terms) = write_back(None);
+    // A reader's large contribution, and a later chunk's that cancels it, given first.
+    let big: Vec<f32> = dy.iter().map(|v| v * 1e6).collect();
+    let read = || {
+        let mut places = vec![None];
+        let mut grads = grads_of(&reader, &[]);
+        let states = (Effect::ReadsStep, Some(&mut places[..]));
+        back(
+            &reader,
+            &steps,
+            states,
+            (&xr, Some(&big)),
+            &mut grads,
+            Ask::No,
+        )
+        .unwrap();
+        places.pop().flatten().unwrap()
+    };
+    let negated: Vec<Buffer> = (read().iter())
+        .map(|t| Buffer::from_f32s(&t.to_f32s().iter().map(|v| -v).collect::<Vec<_>>()))
+        .collect();
+    let b = Backend::new();
+    let mut kept = Rows::kept_grad(
+        &b,
+        &steps.params,
+        &[
+            Place {
+                start: 0,
+                rows: at.start,
+            },
+            at,
+        ],
+    )
+    .unwrap();
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let grads: Vec<&Buffer> = negated.iter().collect();
+    let added = (kept.add(&b, &mut batch, (at.start, at.rows), (&grads, 0))).unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    kept.given(&added);
+    let mut places = vec![Some(Rows::take_kept(&mut kept, at).unwrap())];
+    let mut grads = grads_of(&reader, &[]);
+    let states = (Effect::ReadsStep, Some(&mut places[..]));
+    back(
+        &reader,
+        &steps,
+        states,
+        (&xr, Some(&big)),
+        &mut grads,
+        Ask::No,
+    )
+    .unwrap();
+    // Adding the reader's and the writer's own first, then the later chunk's, would lose the writer's: so the order shows.
+    let own = {
+        let mut places = [None];
+        let mut grads = grads_of(&writer, &[]);
+        let states = (Effect::ReadsStep, Some(&mut places[..]));
+        back(
+            &writer,
+            &steps,
+            states,
+            (&xw, Some(&dy)),
+            &mut grads,
+            Ask::No,
+        )
+        .unwrap();
+        let [own] = places;
+        own.unwrap()
+    };
+    let lost = (own.iter().zip(read())).any(|(own, read)| {
+        let (own, read) = (own.to_f32s(), read.to_f32s());
+        (own.iter().zip(&read)).any(|(&w, &r)| ((r + w) - r).to_bits() != w.to_bits())
+    });
+    assert!(lost);
+    let (got, got_terms) = write_back(Some(&mut places));
+    assert_eq!(bits(&got), bits(&alone));
+    for ((name, got), (_, want)) in got_terms.iter().zip(&alone_terms) {
+        assert_eq!(bits(got), bits(want), "{name}");
+    }
+}
+
+#[test]
+fn a_backward_refused_after_its_kept_rows_gradient_gives_none() {
+    let (writer, reader) = (
+        windowed("shared.writer", true),
+        windowed("shared.reader", false),
+    );
+    let x = values::mixed(DType::F32, 6 * HIDDEN, 1);
+    let prefix = [(x[..3 * HIDDEN].to_vec(), 3)];
+    let steps = frozen(
+        forward(&writer, Some(3), &prefix, &x[3 * HIDDEN..])
+            .unwrap()
+            .1,
+    );
+    let (xr, dy) = (
+        values::mixed(DType::F32, 3 * HIDDEN, 2),
+        values::mixed(DType::F32, 3 * HIDDEN, 3),
+    );
+    let chunks = [Place { start: 0, rows: 3 }, Place { start: 3, rows: 3 }];
+    let mut kept = [Some(
+        Rows::kept_grad(&Backend::new(), &steps.params, &chunks).unwrap(),
+    )];
+    // Its rows' gradient asked into a buffer of other rows: refused once the read's backward has added the kept rows'.
+    let mut grads = grads_of(&reader, &[]);
+    let states = (Effect::ReadsStep, None, Some(&mut kept[..]));
+    let refused = back_kept(
+        &reader,
+        &steps,
+        states,
+        (&xr, Some(&dy)),
+        &mut grads,
+        Ask::Rows(2),
+    );
+    assert_matches!(refused, Err(_));
+    assert!(Rows::take_kept(kept[0].as_mut().unwrap(), chunks[0]).is_none());
+}
+
+#[test]
+fn a_reader_narrower_than_its_cache_gives_a_chunk_it_held_and_did_not_read_none() {
+    let writer = windowed("shared.writer", true);
+    let mut reader = windowed("shared.reader", false);
+    reader.params.reading = 2;
+    // Kept rows of two chunks, 0 and 1 and then 2 and 3, all held; a step of rows 4 and 5, which read back to row 3.
+    let x = values::mixed(DType::F32, 6 * HIDDEN, 1);
+    let prefix = [(x[..4 * HIDDEN].to_vec(), 2)];
+    let steps = frozen(forward(&writer, None, &prefix, &x[4 * HIDDEN..]).unwrap().1);
+    let (xr, dy) = (
+        values::mixed(DType::F32, 2 * HIDDEN, 2),
+        values::mixed(DType::F32, 2 * HIDDEN, 3),
+    );
+    let chunks = [0, 2, 4].map(|start| Place { start, rows: 2 });
+    let mut kept = [Some(
+        Rows::kept_grad(&Backend::new(), &steps.params, &chunks).unwrap(),
+    )];
+    let mut grads = grads_of(&reader, &[]);
+    let states = (Effect::ReadsStep, None, Some(&mut kept[..]));
+    back_kept(
+        &reader,
+        &steps,
+        states,
+        (&xr, Some(&dy)),
+        &mut grads,
+        Ask::No,
+    )
+    .unwrap();
+    let kept = kept[0].as_mut().unwrap();
+    assert!(Rows::take_kept(kept, chunks[0]).is_none());
+    for tensor in Rows::take_kept(kept, chunks[1]).unwrap() {
+        let rows = tensor.to_f32s();
+        let width = rows.len() / 2;
+        assert!(
+            rows[..width]
+                .iter()
+                .all(|&v| v.to_bits() == (-0.0_f32).to_bits()),
+            "row 2"
+        );
+        assert!(rows[width..].iter().any(|&v| v != 0.0), "row 3");
+    }
 }

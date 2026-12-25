@@ -1,11 +1,11 @@
 use std::{fmt, mem, sync::Arc};
 
 use rheon_core::{
-    Backend, BufferId, Commit, Error, Result, SequenceState,
+    Backend, BufferId, Commit, Error, FreezeStep, Result, SequenceState,
     ir::{Effect, StateUse},
 };
 
-use crate::{Access, Held, Place, State, StepBuffer};
+use crate::{Access, Freeze, Held, Place, State, StepBuffer};
 
 /// State addressing and staging failures.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +30,9 @@ pub enum StateError {
         /// State identifier.
         state: u16,
     },
+    /// The step was staged from another model's states.
+    #[error("a step of another model's states")]
+    Model,
 }
 
 /// All states of one sequence.
@@ -286,5 +289,21 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
             .collect();
         self.position += accepted;
         Commit::Truncated
+    }
+}
+
+/// Each state's step frozen, as its stages' readers see it.
+impl<B: Backend, S: Freeze<B>> FreezeStep<B> for States<B, S> {
+    fn freeze(&self, step: &Pending<B, S>, batch: &mut B::Batch) -> Result<Pending<B, S>> {
+        if !Arc::ptr_eq(&self.params, &step.params) {
+            return Err(Error::contract(StateError::Model));
+        }
+        let all = self.params.iter().zip(&self.kept).zip(&step.steps);
+        let steps = all.map(|((p, kept), own)| S::freeze(&self.backend, batch, p, kept, own));
+        Ok(Pending {
+            at: step.at,
+            params: Arc::clone(&step.params),
+            steps: steps.collect::<Result<_>>()?,
+        })
     }
 }

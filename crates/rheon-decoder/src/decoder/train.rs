@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroUsize, ParseIntError},
+    ops::Range,
     sync::Arc,
 };
 
@@ -26,15 +27,15 @@ use rheon_layers::{
     residual::{Residual, ResidualBack, Streams as _},
 };
 use rheon_mixers::{StatesBack, TokenMixer, TokenMixerBack, TokenMixerSlots};
-use rheon_states::{StateBack, States};
+use rheon_states::{Freeze, Or, Pairing, Place, StateBack, States};
 
 use super::{
-    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, TermsOf, TokenMixerParams,
-    TokenMixerTerms, TokenMixerWeights, mixer_states,
+    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, MixerState, StateOf,
+    TermsOf, TokenMixerParams, TokenMixerTerms, TokenMixerWeights, mixer_states,
 };
 use crate::{
     Asked, Blocking, DecoderError, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart,
-    Feed, FeedBack, FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
+    Feed, FeedBack, FeedSlots, JoinSlots, Model, StateBeside as _, TokenPart, TokenSlots, Work,
 };
 
 /// Training operands, product addresses and replacement records.
@@ -264,8 +265,8 @@ impl<'r, R> Owners<'r, R> {
 }
 
 /// A visit that puts in each slot that has a term in `owners` the gradient in progress that `lent` lends for its record's key.
-fn lend<'a, R, G, W>(
-    lent: &'a impl Lent<G, W>,
+fn lend<'a, R, G, W, K>(
+    lent: &'a impl Lent<G, W, K>,
     owners: &'a Owners<'_, R>,
 ) -> impl SlotVisit<G> + 'a {
     move |path: &[&str], slot: &mut TermSlot<G>| {
@@ -279,8 +280,8 @@ fn lend<'a, R, G, W>(
 }
 
 /// A visit that gives each slot's gradient in progress back to `lent`, under its record's key in `owners`.
-fn give_back<'a, R, G, W>(
-    lent: &'a impl Lent<G, W>,
+fn give_back<'a, R, G, W, K>(
+    lent: &'a impl Lent<G, W, K>,
     owners: &'a Owners<'_, R>,
 ) -> impl SlotVisit<G> + 'a {
     move |path: &[&str], slot: &mut TermSlot<G>| {
@@ -371,6 +372,7 @@ where
     T: ExactTerm<B> + TermBack<B>,
     M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
     <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
+    StateOf<M, B>: Freeze<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
@@ -379,10 +381,45 @@ where
     type Grads = T::Grads;
     type Gradient = T::Gradient;
     type Record = T::Record;
-    type Written = <<M::TokenMixer as TokenMixer<B, M::Quant>>::State as StateBack<B>>::Written;
+    type Written = <MixerState<M, B> as StateBack<B>>::Written;
+    type KeptGrad = <MixerState<M, B> as StateBack<B>>::KeptGrad;
 
     fn state(&self) -> Result<Self::State> {
         Decoder::state(self)
+    }
+
+    /// A mixer's state's; none of a token part's or of the layer that guesses', which no backward reads.
+    fn kept_grads(
+        &self,
+        states: &[u16],
+        chunks: &[Range<usize>],
+    ) -> Result<Vec<Option<Self::KeptGrad>>> {
+        let places: Vec<Place> = (chunks.iter())
+            .map(|c| Place {
+                start: c.start,
+                rows: c.len(),
+            })
+            .collect();
+        let asked = |state: usize| u16::try_from(state).is_ok_and(|state| states.contains(&state));
+        (self.states.iter().enumerate())
+            .map(|(state, params)| match params {
+                Pairing::Plain(p) if asked(state) => match StateOf::<M, B>::whose(p) {
+                    Or::First(p) => {
+                        MixerState::<M, B>::kept_grad(&self.backend, p, &places).map(Some)
+                    }
+                    Or::Second(_) => Ok(None),
+                },
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
+    fn take_kept(grad: &mut Self::KeptGrad, chunk: Range<usize>) -> Option<Self::Written> {
+        let place = Place {
+            start: chunk.start,
+            rows: chunk.len(),
+        };
+        MixerState::<M, B>::take_kept(grad, place)
     }
 
     fn uses(&self, keys: &[ParamKey], rows: usize) -> Result<Training> {
@@ -489,7 +526,7 @@ where
     fn lower_back(
         &self,
         stage: &Stage,
-        lent: &impl Lent<T::Grads, Self::Written>,
+        lent: &impl Lent<T::Grads, Self::Written, Self::KeptGrad>,
         cx: &mut LowerCx<'_, B, Self::State>,
     ) -> Result<()> {
         if !cx
@@ -630,6 +667,7 @@ where
     T: ExactTerm<B> + TermBack<B>,
     M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
     <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
+    StateOf<M, B>: Freeze<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
@@ -653,7 +691,7 @@ where
         &self,
         sublayer: u16,
         (back, wiring): (&Back, &Wiring),
-        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written, <Self as Trains<B>>::KeptGrad>,
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let b = &*self.backend;
@@ -701,6 +739,9 @@ where
         // The places of what the step wrote, where this stage adds there or takes them.
         let given = (back.states.iter())
             .any(|g: &GradientUse| g.state == used.state && (g.reads || g.adds_step));
+        // Each sequence's gradient of what the state keeps, where this stage adds to it.
+        let adds_kept = (back.states.iter()).any(|g| g.state == used.state && g.adds_kept);
+        let mut kept_grads = adds_kept.then(|| lent.kept(used.state, sequences));
         let mut places = given.then(|| lent.places(used.state, sequences));
         // Whatever lending or encoding gives, every loan goes back.
         let mut grads = <M::TokenMixer as TokenMixer<B, M::Quant>>::Terms::<T::Grads>::default();
@@ -715,6 +756,7 @@ where
                 effect: used.effect,
                 held: &mut states,
                 written: places.as_deref_mut(),
+                kept_grads: kept_grads.as_deref_mut(),
             };
             M::TokenMixer::encode_back::<T>(
                 b,
@@ -729,6 +771,9 @@ where
         });
         if let Some(places) = places {
             lent.give_places(used.state, places);
+        }
+        if let Some(kept_grads) = kept_grads {
+            lent.give_kept(used.state, kept_grads);
         }
         let returned = M::TokenMixer::slots(
             layer,
@@ -749,7 +794,7 @@ where
         &self,
         (sublayer, arithmetic): (u16, &RecordArithmetic),
         (forward, wiring): (Option<usize>, &Wiring),
-        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written, <Self as Trains<B>>::KeptGrad>,
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let b = &*self.backend;
@@ -827,7 +872,7 @@ where
         &self,
         block: Option<NonZeroUsize>,
         wiring: &Wiring,
-        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written, <Self as Trains<B>>::KeptGrad>,
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let (b, ends) = (&*self.backend, &self.loaded.ends);

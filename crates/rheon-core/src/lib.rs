@@ -38,7 +38,7 @@ pub mod table;
 pub mod tensor;
 pub mod unwind;
 
-pub use arch::{Architecture, Commit, SequenceState};
+pub use arch::{Architecture, Commit, FreezeStep, SequenceState};
 pub use arithmetic::{ExpertArithmetic, Profile, RecordArithmetic, WeightArithmetic};
 pub use backend::{
     Backend, Batch, BatchId, Blocks, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer,
@@ -68,7 +68,8 @@ pub use records::{
     encode_record,
 };
 pub use sequence::{
-    Boundary, Cut, RestoreError, Sequence, Staged, Step, StepSequence, StepSequences, Submitted,
+    Boundary, Cut, Forwarded, FrozenStep, RestoreError, Sequence, Staged, Step, StepSequence,
+    StepSequences, Submitted,
 };
 pub use table::{GatherRows, TableRows};
 pub use tensor::{

@@ -1,7 +1,10 @@
 //! A declaration's terms that train: one record that both runs add to, in backward's order, each run's kept values its own, one
 //! update, saved and resumed; beside a term of one run's, which trains apart, and two equal declarations, which stay apart.
 
-use std::sync::{Mutex, PoisonError};
+use std::{
+    num::NonZeroUsize,
+    sync::{Mutex, PoisonError},
+};
 
 use rheon_core::{
     Backend as Device, CacheRows, Completion as _, DType, ParamUse, Queue as _, Result, TensorDesc,
@@ -125,6 +128,43 @@ fn each_pass_keeps_its_own_values_for_its_backward() {
     // Terms one by one give the same bytes.
     let one = looped_gradients(records(&[(SHARED, 1, QUERIES)]), &[SHARED]);
     assert_eq!(bits(&kept), bits(&joined(&one, SHARED)));
+}
+
+#[test]
+fn each_pass_of_each_chunk_keeps_its_own_values_and_gives_the_whole_sequences_gradient() {
+    let terms = || records(&[(SHARED, 1, QUERIES)]);
+    let chunked = |keeping: bool| {
+        let model = looped().with_term_records::<Stacked<LowRank>>(terms());
+        let model = model.unwrap();
+        let config = model.config().clone();
+        let trainer = trainer((model, config), &[SHARED])
+            .keeping(keeping)
+            .chunks(NonZeroUsize::new(3).unwrap());
+        let gradients = trainer.gradients(&update()).unwrap().unwrap();
+        (gradients, trainer.captured())
+    };
+
+    // One capture for each of two runs in every chunk.
+    let chunks: usize = (update().iter())
+        .map(|example| example.tokens.len().div_ceil(3))
+        .sum();
+    assert!(chunks > update().len());
+    let (kept, captured) = chunked(true);
+    assert_eq!(captured, [2 * chunks; 2]);
+
+    let (remade, none) = chunked(false);
+    assert_eq!(none, [0, 0]);
+    assert_eq!(bits(&joined(&kept, SHARED)), bits(&joined(&remade, SHARED)));
+
+    // Against each sequence in one chunk.
+    let whole = looped_gradients(terms(), &[SHARED]);
+    assert_eq!(kept.loss.to_bits(), whole.loss.to_bits());
+    near(
+        &joined(&kept, SHARED),
+        &joined(&whole, SHARED),
+        1e-6,
+        SHARED,
+    );
 }
 
 /// What [`Recording`]'s backward was given, in order: each call's use, rows and output gradient, copied.

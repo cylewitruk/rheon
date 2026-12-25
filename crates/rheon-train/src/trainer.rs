@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,16 +10,15 @@ use std::{
 };
 
 use rheon_core::{
-    Architecture, Backend, Completion as _, Error, ParamKey, Queue, ReadBack, Result, Sequence,
-    Step,
+    Architecture, Backend, Completion as _, Error, ParamKey, Queue, ReadBack, Result,
     capability::Trains,
-    ir::{self, Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, ValueId},
-    lower::{Arch, ArchBack, ArchStats, Captures},
+    ir::{Block, StepPlan, ValueId},
 };
-use rheon_layers::base::{AddGradient, CopyRows, load};
+use rheon_layers::base::{AddGradient, CopyRows};
 
-use crate::{Example, Folds, Objective, ObjectiveError, Optimizer, Sums, add_partial};
+use crate::{Example, Objective, ObjectiveError, Optimizer};
 
+mod chunks;
 mod saving;
 
 pub use saving::{CheckpointError, OWNER, STATE, StateError, TERMS};
@@ -35,6 +35,9 @@ pub enum TrainerError {
         /// Requested key.
         key: ParamKey,
     },
+    /// A chunk's backward has no forward left to read.
+    #[error("a chunk's backward without its forward")]
+    NoForward,
     /// The plan omitted its head statistics.
     #[error("a training plan without statistics")]
     NoStatistics,
@@ -65,6 +68,7 @@ pub struct Trainer<B: Backend, A: Architecture<B>, Q, O, P: Optimizer<B>> {
     count: u32,
     captured: [AtomicUsize; 2],
     kept: bool,
+    chunk: Option<NonZeroUsize>,
 }
 
 impl<B, A, Q, O, P> Trainer<B, A, Q, O, P>
@@ -93,7 +97,15 @@ where
             count: 0,
             captured: [AtomicUsize::new(0), AtomicUsize::new(0)],
             kept: true,
+            chunk: None,
         }
+    }
+
+    /// The same, each sequence in chunks of at most `rows` rows, each chunk a step of its own: by default a sequence is one chunk.
+    #[must_use]
+    pub const fn chunks(mut self, rows: NonZeroUsize) -> Self {
+        self.chunk = Some(rows);
+        self
     }
 
     /// The same, its forwards keeping what their terms' backwards read only if `kept`: by default they do.
@@ -168,86 +180,22 @@ where
         let mut sums: BTreeMap<ParamKey, Option<Vec<B::Buffer>>> = BTreeMap::new();
         let mut stats = Vec::with_capacity(update.len());
         for (example, seeds) in update.iter().zip(&seeds) {
-            stats.push(self.sequence(example, seeds, &mut sums)?);
+            example.check()?;
+            stats.push(chunks::sequence(self, (example, seeds), &mut sums)?);
         }
         let loss = self.objective.loss(update, &stats);
-        let sums = sums
+        let sums: BTreeMap<_, _> = sums
             .into_iter()
             .filter_map(|(key, sum)| Some((key, sum?)))
             .collect();
-        Ok(Some(Gradients { loss, sums }))
-    }
 
-    /// One sequence's step of its forward and backward, its partials added to `sums`; gives its statistics.
-    fn sequence(
-        &self,
-        example: &Example,
-        seeds: &[f32],
-        sums: &mut BTreeMap<ParamKey, Option<Vec<B::Buffer>>>,
-    ) -> Result<Vec<f32>> {
-        // A custom objective may supply seeds without validating the example.
-        example.check()?;
-        let (b, model) = (&*self.backend, &self.model);
-        let rows = example.tokens.len();
-        let training = model.uses(&self.keys, rows)?;
-        let shape = StepShape::Prefill { tokens: rows };
-        let mut ctx = PlanCtx::new(b).training(training);
-        let plan = A::plan(&self.config, shape, &mut ctx)?;
-        let (statistics, targets) = head_stats(&plan)?;
-        let seeding = Seeds {
-            values: vec![statistics],
-            ..Seeds::default()
-        };
-        let backward = ir::backward(&plan, &seeding)?;
-        let seed = (backward.seeds.iter())
-            .find(|(of, _)| *of == statistics)
-            .map(|&(_, input)| input)
-            .ok_or_else(|| Error::contract(TrainerError::NoSeed))?;
-        let mut grads = BTreeMap::new();
-        for key in &self.keys {
-            grads.insert(key.clone(), model.grads(key)?);
+        // A chunk's backward may reach only some of the records; the update's reach all.
+        if let Some(key) = self.keys.iter().find(|&key| !sums.contains_key(key)) {
+            return Err(Error::contract(TrainerError::MissingGradient {
+                key: key.clone(),
+            }));
         }
-        let folds = Folds::new(grads);
-        let mut sequence = Sequence::new(model.state()?);
-        let mut step = Step::new(&self.queue);
-        step.stage(&mut sequence, rows)?;
-        let mut values = Bindings::new(&plan);
-        values.bind(
-            plan.inputs()[0],
-            Bound::Buffer(load::u32s(b, &example.tokens)?),
-        )?;
-        values.bind(targets, Bound::Buffer(load::u32s(b, &example.targets)?))?;
-        values.keep(statistics);
-        for &(saved, _) in &backward.saved {
-            values.keep(saved);
-        }
-        let mut back_values = Bindings::new(&backward.plan);
-        back_values.bind(seed, Bound::Buffer(load::f32s(b, seeds)?))?;
-        let forward = (&plan, &(Arch(model), ArchStats(model)), &mut values);
-        let back_lowerers = (ArchBack(model, &folds), Sums(b));
-        let back = (&backward.plan, &back_lowerers, &mut back_values);
-        // Under `Kept`, every value the backward reads is the forward's own, and what the forward's terms keep for it.
-        let moved = |forward: &mut Bindings<B>, back: &mut Bindings<B>| {
-            for &(saved, input) in &backward.saved {
-                back.bind(input, forward.take(saved)?)?;
-            }
-            Ok(())
-        };
-        let kept: &[ParamKey] = if self.kept { &self.keys } else { &[] };
-        let mut captures = Captures::new(&backward.plan, kept);
-        step.encode_training(forward, back, (&[&sequence], &mut captures), moved)?;
-        let [puts, takes] = captures.counts();
-        self.captured[0].fetch_add(puts, Ordering::Relaxed);
-        self.captured[1].fetch_add(takes, Ordering::Relaxed);
-        // The step's batch finishes each partial and adds it to the update's sums, in data order.
-        let batch = step.batch_mut()?;
-        for (key, grads) in folds.into_grads()? {
-            let partial = model.finish(batch, grads)?;
-            let sum = sums.entry(key).or_default();
-            add_partial(b, batch, sum, &A::gradients(&partial))?;
-        }
-        step.submit(&self.queue)?.discard()?;
-        read_f32s(b, values.buffer(statistics)?)
+        Ok(Some(Gradients { loss, sums }))
     }
 
     /// The optimizer's step of every trained record from `sums`, published together once it has succeeded.

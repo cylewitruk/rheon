@@ -1,8 +1,9 @@
 use std::{fmt, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Backend, Error, Result, TensorDesc, lower::LowerCx};
+use rheon_core::{Backend, CacheRows, Error, Result, TensorDesc, lower::LowerCx};
+use rheon_layers::base::CopyRows;
 
-use crate::{Access, Held, Place, RowTensor, State, States, StepBuffer};
+use crate::{Access, Freeze, Held, Place, RowTensor, State, States, StepBuffer};
 
 /// Failures aligning the rows of a paired state with accepted tokens.
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +217,61 @@ fn staged<B: Backend, S: State<B>>(
             })
         }
         _ => unreachable!("{MIXED}"),
+    }
+}
+
+/// `S`'s, of a trunk's state or of the pairs; the row that waits, copied.
+impl<B: CopyRows, S: Freeze<B>> Freeze<B> for Paired<S> {
+    fn freeze(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        step: &Self::Step,
+    ) -> Result<Self::Step> {
+        match (params, kept, step) {
+            (Pairing::Plain(p), KeptPaired::Plain(kept), PairedStep::Plain(step)) => {
+                S::freeze(backend, batch, p, kept, step).map(PairedStep::Plain)
+            }
+            (
+                Pairing::Pairs(p),
+                KeptPaired::Pairs { inner: kept, .. },
+                PairedStep::Pairs {
+                    inner,
+                    span,
+                    decided,
+                },
+            ) => Ok(PairedStep::Pairs {
+                inner: S::freeze(backend, batch, p, kept, inner)?,
+                span: *span,
+                decided: *decided,
+            }),
+            (
+                Pairing::Waiting(tensor),
+                _,
+                PairedStep::Waiting {
+                    row,
+                    waited,
+                    decided,
+                },
+            ) => {
+                let desc = TensorDesc::new(tensor.dtype, [1, tensor.width]);
+                let mut copy = backend.alloc_unset(&desc)?;
+                let from = [CacheRows {
+                    buffer: row,
+                    start: 0,
+                    rows: 1,
+                }];
+                let width = tensor.width * tensor.dtype.size_bytes();
+                backend.copy_rows(batch, width, &from, &mut copy)?;
+                Ok(PairedStep::Waiting {
+                    row: copy,
+                    waited: *waited,
+                    decided: *decided,
+                })
+            }
+            _ => unreachable!("{MIXED}"),
+        }
     }
 }
 
