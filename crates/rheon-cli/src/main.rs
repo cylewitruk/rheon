@@ -1,5 +1,5 @@
 //! `rheon`: see the library's commands. macOS runs every command on Metal; other Unix, `run` of a dense family alone on the CPU, and
-//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers CUDA inference and Vulkan expert serving.
+//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers CUDA and Vulkan inference.
 //! `relay` reads no model, anywhere.
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -30,31 +30,34 @@ fn main() {
         listening: None,
     };
     let command = args::Command::parse();
-    let ran = match &command {
-        args::Command::Run(run)
-            if run.vulkan_device.is_some() && run.backend != Some(args::Chosen::Vulkan) =>
-        {
-            Err(CommandError::VulkanDevice.into())
-        }
-        args::Command::Relay(given) => relay::<FromEnv>(given, &mut io),
-        _ if command.backend() == Some(args::Chosen::Cuda) => {
-            #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-            {
-                main_on::<rheon::cuda::Backend, FromEnv>(&command, &mut io)
+    let ran = command
+        .check_backend()
+        .map_err(rheon_cli::Failure::from)
+        .and_then(|()| match &command {
+            args::Command::Relay(given) => relay::<FromEnv>(given, &mut io),
+            _ if command.backend() == Some(args::Chosen::Cuda) => {
+                #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+                {
+                    main_on::<rheon::cuda::Backend, FromEnv>(&command, &mut io)
+                }
+                #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
+                Err(CommandError::Cuda.into())
             }
-            #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
-            Err(CommandError::Cuda.into())
-        }
-        _ if command.backend() == Some(args::Chosen::Vulkan) => {
-            #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
-            {
-                serve_experts_on::<rheon::vulkan::Backend, FromEnv>(&command, &mut io)
+            _ if command.backend() == Some(args::Chosen::Vulkan) => {
+                #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+                {
+                    if matches!(&command, args::Command::Run(run) if run.role == args::Role::Helper)
+                    {
+                        serve_experts_on::<rheon::vulkan::Backend, FromEnv>(&command, &mut io)
+                    } else {
+                        main_on::<rheon::vulkan::Backend, FromEnv>(&command, &mut io)
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", feature = "backend-vulkan")))]
+                Err(CommandError::Vulkan.into())
             }
-            #[cfg(not(all(target_os = "linux", feature = "backend-vulkan")))]
-            Err(CommandError::Vulkan.into())
-        }
-        _ => on_platform(&command, &mut io),
-    };
+            _ => on_platform(&command, &mut io),
+        });
     if let Err(error) = ran {
         eprintln!("rheon: {error}");
         process::exit(1);

@@ -17,12 +17,16 @@ mod blocks;
 mod device;
 mod dispatch;
 mod i915;
+mod index;
 mod matrix;
 mod memory;
 mod moe;
+mod picked;
 mod queue;
 mod resident;
 mod route;
+mod ssm;
+mod streams;
 
 use std::sync::Arc;
 

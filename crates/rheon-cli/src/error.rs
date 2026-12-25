@@ -141,6 +141,9 @@ pub enum CommandError {
     /// A device index belongs to the selected Vulkan backend.
     #[error("--vulkan-device requires --backend vulkan")]
     VulkanDevice,
+    /// Vulkan can run alone or serve experts for a routing rank.
+    #[error("Vulkan supports standalone inference and `run --role helper` over a routed set")]
+    VulkanRole,
     /// A serving-only backend cannot run a decoder.
     #[error("expert serving requires `run --role helper`")]
     ExpertRole,

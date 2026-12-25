@@ -33,6 +33,9 @@ rheon-train.workspace = true
 rheon-weights-safetensors.workspace = true
 tempfile = "3.27"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rheon-backend-vulkan.workspace = true
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal.workspace = true

@@ -948,6 +948,26 @@ mod cpu {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod vulkan {
+    use rheon_backend_vulkan::Backend;
+    use rheon_core::Profile::Native;
+
+    use super::Device;
+
+    /// Vulkan in its Native profile.
+    fn vulkan() -> Device<Backend> {
+        Device {
+            open: || Backend::inference(0).unwrap(),
+            profiles: &[Native],
+            keep_freed: Backend::keep_freed,
+            kept_bytes: Backend::kept_bytes,
+        }
+    }
+
+    on_each_device!(vulkan(), #[ignore = "needs a Vulkan device"]);
+}
+
 mod cuda {
     use std::sync::Arc;
 

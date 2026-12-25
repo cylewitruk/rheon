@@ -9,7 +9,7 @@ use std::{
 use clap::{ArgAction, Args, Parser, ValueEnum};
 use rheon::settings::{Layers, Settings};
 
-use crate::Failure;
+use crate::{CommandError, Failure};
 
 /// Run and serve language models, or prepare their experts.
 #[derive(Debug, Parser)]
@@ -170,7 +170,7 @@ pub struct Run {
     /// Override the platform backend.
     #[arg(long, value_enum)]
     pub backend: Option<Chosen>,
-    /// Vulkan helper GPU index, counting integrated and discrete GPUs from zero.
+    /// Vulkan GPU index, counting integrated and discrete GPUs from zero.
     #[arg(long, value_name = "INDEX")]
     pub vulkan_device: Option<usize>,
 }
@@ -197,11 +197,36 @@ impl Run {
 pub enum Chosen {
     /// NVIDIA inference on Linux.
     Cuda,
-    /// Linux expert serving with `run --role helper` over a routed set.
+    /// Linux standalone inference or a routed expert helper.
     Vulkan,
 }
 
 impl Command {
+    /// An explicit hardware ordinal, including when the user chose zero.
+    pub const fn vulkan_device(&self) -> Option<usize> {
+        match self {
+            Self::Run(run) => run.vulkan_device,
+            Self::Serve(serve) => serve.vulkan_device,
+            Self::Migrate(_) | Self::Verify(_) | Self::Relay(_) => None,
+        }
+    }
+
+    /// Reject incompatible selections before detecting the model or opening a device.
+    pub fn check_backend(&self) -> Result<(), CommandError> {
+        if self.backend() == Some(Chosen::Vulkan) {
+            match self {
+                Self::Run(run) if run.role == Role::Lead => return Err(CommandError::VulkanRole),
+                Self::Serve(serve) if serve.role != Role::Alone => {
+                    return Err(CommandError::VulkanRole);
+                }
+                _ => {}
+            }
+        } else if self.vulkan_device().is_some() {
+            return Err(CommandError::VulkanDevice);
+        }
+        Ok(())
+    }
+
     /// The requested inference backend. Administrative commands use the default.
     pub const fn backend(&self) -> Option<Chosen> {
         match self {
@@ -220,14 +245,6 @@ fn serving_role(value: &str) -> Result<Role, String> {
     }
 }
 
-/// The HTTP server needs a backend that runs the decoder.
-fn serving_backend(value: &str) -> Result<Chosen, String> {
-    match Chosen::from_str(value, false)? {
-        Chosen::Vulkan => Err("Vulkan requires `run --role helper`".into()),
-        Chosen::Cuda => Ok(Chosen::Cuda),
-    }
-}
-
 /// Parse the server's send budget in milliseconds.
 fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
     value.parse().map(Duration::from_millis)
@@ -237,8 +254,11 @@ fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
 #[derive(Debug, Default, Args)]
 pub struct Serve {
     /// Override the platform backend.
-    #[arg(long, value_parser = serving_backend, value_name = "cuda")]
+    #[arg(long, value_enum)]
     pub backend: Option<Chosen>,
+    /// Vulkan GPU index, counting integrated and discrete GPUs from zero.
+    #[arg(long, value_name = "INDEX")]
+    pub vulkan_device: Option<usize>,
     /// The model.
     #[command(flatten)]
     pub model: Model,
@@ -431,12 +451,25 @@ mod tests {
             panic!()
         };
         assert_eq!(run.vulkan_device, Some(1));
-        for verb in ["serve", "migrate", "verify"] {
+        for verb in ["migrate", "verify"] {
             assert!(parse(&[verb, "--model", ".", "--vulkan-device", "0"]).is_err());
         }
         assert!(parse(&["relay", "--vulkan-device", "0"]).is_err());
 
-        assert!(parse(&["serve", "--model", ".", "--backend", "vulkan"]).is_err());
+        for verb in ["run", "serve"] {
+            let command = parse(&[
+                verb,
+                "--model",
+                ".",
+                "--backend",
+                "vulkan",
+                "--vulkan-device",
+                "1",
+            ])
+            .unwrap();
+            assert_eq!(command.vulkan_device(), Some(1));
+            command.check_backend().unwrap();
+        }
 
         for backend in ["cuda", "vulkan"] {
             assert!(parse(&["relay", "--backend", backend]).is_err());

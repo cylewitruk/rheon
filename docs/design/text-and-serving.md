@@ -304,6 +304,16 @@ none is lost. The options override the conversation's file, which overrides the 
   mapped buffers. The driver checks all expert pipelines at open. Use
   `--vulkan-device 1` for the second GPU. The default is zero. Check the adapter that
   opened in `rank.device` in the helper report.
+- **Standalone Vulkan.** On Linux, `run` and `serve` with `--backend vulkan` and role
+  `alone` use the ordinary model and format visitors. A helper still uses its expert-only
+  visitor. A lead requires a different backend. `--vulkan-device` selects a zero-based
+  hardware ordinal, defaulting to zero. Use the same ordinal for preflight and execution.
+  Opening belongs to the builder, after reading settings. The driver records the
+  selected adapter for the command report when it opens. Standalone inference requires
+  the forward pipelines. Expert serving retains its smaller feature set.
+  An inference open checks all expert pipelines first, then all forward pipelines.
+  The command reports the actual adapter in `device`. The server emits that event after
+  the engine starts, independently of the listening address.
 
 ## What is checked
 

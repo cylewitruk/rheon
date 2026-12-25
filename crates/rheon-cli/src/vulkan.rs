@@ -10,7 +10,7 @@ use rheon::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{Command, Platform, this_host};
+use crate::{Command, Platform, Role, this_host};
 
 /// A driver that tells the command which physical GPU it opened.
 #[derive(Clone)]
@@ -34,7 +34,13 @@ impl Opens for Selected {
 
     fn open(&self) -> Result<Backend> {
         let backend = self.gpu.open()?;
-        self.adapter.get_or_init(|| json!(backend.adapter()));
+        self.adapter.get_or_init(|| {
+            let mut adapter = json!(backend.adapter());
+            if self.gpu.preflight() {
+                adapter["sampled_tokens"] = json!("host");
+            }
+            adapter
+        });
         Ok(backend)
     }
 }
@@ -44,12 +50,10 @@ impl Platform for Backend {
     type Driver = Selected;
 
     fn device(command: &Command, adapter: &Arc<OnceLock<Value>>) -> Device<Selected, InMemory> {
-        let index = match command {
-            Command::Run(run) => run.vulkan_device,
-            _ => None,
-        };
+        let gpu = Vulkan::ordinal(command.vulkan_device().unwrap_or_default());
+        let helper = matches!(command, Command::Run(run) if run.role == Role::Helper);
         let driver = Selected {
-            gpu: Vulkan::ordinal(index.unwrap_or_default()),
+            gpu: if helper { gpu } else { gpu.inference() },
             adapter: Arc::clone(adapter),
         };
         this_host().device("gpu").driven_by(driver).host_memory()

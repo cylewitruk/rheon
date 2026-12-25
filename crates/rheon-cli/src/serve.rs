@@ -20,6 +20,7 @@ use rheon::{
 };
 use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 use crate::{
     Failure, Head, Io, Mapped, OutputError, ServeError,
@@ -115,6 +116,20 @@ pub fn made<R: Ready>(
     Ok((ready, tensors))
 }
 
+/// Stop accepting requests at the requested signal. A second interrupt ends immediately.
+async fn shutdown(stop: Option<oneshot::Receiver<()>>) {
+    if let Some(stop) = stop {
+        let _ = stop.await;
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+    eprintln!("{}", json!({"stopping": "Ctrl-C again to stop at once"}));
+    tokio::spawn(async {
+        let _ = tokio::signal::ctrl_c().await;
+        process::exit(130);
+    });
+}
+
 /// Serves `format` at the given address over the engine `make` builds on the engine thread, with the tensors it keeps, until `io.stop` (else Ctrl-C); then lets
 /// running requests end and waits for the engine to finish, or, on Ctrl-C, ends at once on a second. Fails if the engine couldn't be
 /// made, failed to finish or panicked.
@@ -162,17 +177,25 @@ where
     };
 
     let (finished, ended) = mpsc::channel();
+    // Listening can precede engine startup. Report the adapter only after a successful build.
+    let (started, ready_device) = oneshot::channel();
+    let adapter = Arc::clone(&head.adapter);
     let router = rheon_serve::router_with_inspection(
         config,
         format,
         move || match make() {
-            Ok((mut ready, tensors)) => Ok(Served {
-                ends: ready.engine().ends().to_vec(),
-                health: ready.engine().health().clone(),
-                ready: Some(ready),
-                finished,
-                _tensors: tensors,
-            }),
+            Ok((mut ready, tensors)) => {
+                if let Some(device) = adapter.get() {
+                    let _ = started.send(device.clone());
+                }
+                Ok(Served {
+                    ends: ready.engine().ends().to_vec(),
+                    health: ready.engine().health().clone(),
+                    ready: Some(ready),
+                    finished,
+                    _tensors: tensors,
+                })
+            }
             Err(error) => {
                 let error = Arc::new(error);
                 let _ = finished.send(Err(ServeError::Startup(Arc::clone(&error)).into()));
@@ -195,21 +218,16 @@ where
         if let Some(listening) = io.listening.take() {
             let _ = listening.send(local);
         }
-        let stop = io.stop.take();
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                if let Some(stop) = stop {
-                    let _ = stop.await;
-                    return;
-                }
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("{}", json!({"stopping": "Ctrl-C again to stop at once"}));
-                tokio::spawn(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                    process::exit(130);
-                });
-            })
-            .await?;
+        let http = axum::serve(listener, router).with_graceful_shutdown(shutdown(io.stop.take()));
+        let report = async {
+            if let Ok(device) = ready_device.await {
+                writeln!(io.stderr, "{}", head.report(json!({"device": device})))?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let (served, reported) = tokio::join!(async { http.await }, report);
+        served?;
+        reported?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
         let link = outcome.map_err(ServeError::Stopped)??;

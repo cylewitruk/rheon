@@ -452,9 +452,7 @@ pub fn main_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), 
 where
     Models: detect::Models<On<B, K>, Output = Runs>,
 {
-    if matches!(command, Command::Run(run) if run.vulkan_device.is_some()) {
-        return Err(CommandError::VulkanDevice.into());
-    }
+    command.check_backend()?;
 
     let model = command.model()?;
     let family = model.family.as_deref();
@@ -470,6 +468,7 @@ pub fn serve_experts_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Re
 where
     Models: detect::Models<Helper<B, K>, Output = Runs>,
 {
+    command.check_backend()?;
     if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
         return Err(CommandError::ExpertRole.into());
     }
@@ -539,9 +538,7 @@ where
     }
     let mut settings = model.overrides.apply(layers)?;
     // A stand-in can exercise the helper, but must never silently ignore an explicit GPU.
-    if matches!(command, Command::Run(run) if run.vulkan_device.is_some())
-        && B::Driver::NAME != Vulkan::NAME
-    {
+    if command.vulkan_device().is_some() && B::Driver::NAME != Vulkan::NAME {
         return Err(CommandError::VulkanDevice.into());
     }
     let adapter = Arc::new(OnceLock::new());

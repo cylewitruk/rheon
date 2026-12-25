@@ -663,6 +663,9 @@ fn finish<R: Ready>(
         let mut did = json!({"turns": out.turns, "link": link});
         // Moved in, as its answers may be many.
         did["rank"] = rank?;
+        if let Some(adapter) = head.adapter.get() {
+            did["device"] = adapter.clone();
+        }
         let report = head.report(did);
         file.write_all((serde_json::to_string_pretty(&report)? + "\n").as_bytes())?;
     }

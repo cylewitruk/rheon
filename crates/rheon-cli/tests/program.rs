@@ -20,6 +20,8 @@ use std::{
 
 use clap::Parser as _;
 use jaccl_rs::fake::Fabric;
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+use rheon::vulkan;
 use rheon::{
     DType, TensorDesc, TensorView,
     chat::Unsupported,
@@ -76,8 +78,9 @@ fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
     };
     let outcome = parse(args).and_then(|command| match &command {
         args::Command::Relay(given) => relay::<K>(given, &mut io),
-        // Exercise the serving-only entry point without a GPU.
-        _ if command.backend() == Some(args::Chosen::Vulkan) => {
+        args::Command::Run(run)
+            if run.backend == Some(args::Chosen::Vulkan) && run.role == args::Role::Helper =>
+        {
             serve_experts_on::<cpu::Backend, K>(&command, &mut io)
         }
         _ => main_on::<cpu::Backend, K>(&command, &mut io),
@@ -514,6 +517,35 @@ fn roles_a_family_or_backend_doesnt_take_are_refused() {
 
 #[test]
 fn serve_answers_a_chat_completion() {
+    chat_completion(&[], main_on::<cpu::Backend, FromEnv>);
+}
+
+/// Check that the engine thread reports the actual adapter after opening it.
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn vulkan_serves_chat() {
+    let events = chat_completion(
+        &["--backend", "vulkan", "--vulkan-device", "0"],
+        main_on::<vulkan::Backend, FromEnv>,
+    );
+    let events: Vec<Value> = events
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(events.iter().any(|event| event["listening"].is_string()));
+    let mut devices = events.iter().filter_map(|event| event.get("device"));
+    let gpu = devices.next().unwrap();
+    assert_eq!(gpu["index"], 0);
+    assert_eq!(gpu["sampled_tokens"], "host");
+    assert!(devices.next().is_none());
+}
+
+/// Send a real request while the selected backend starts on its engine thread.
+fn chat_completion(
+    selection: &'static [&'static str],
+    run: impl FnOnce(&args::Command, &mut Io<'_>) -> Result<(), Failure> + Send + 'static,
+) -> String {
     let made = glm5(&TEXT_FILES);
     let (stop, stopped) = oneshot::channel();
     let (listening, address) = mpsc::channel();
@@ -537,8 +569,10 @@ fn serve_answers_a_chat_completion() {
             "127.0.0.1:0",
         ];
         args.extend(GLM5);
+        args.extend_from_slice(selection);
         let command = parse(&args).unwrap();
-        main_on::<cpu::Backend, FromEnv>(&command, &mut io)
+        run(&command, &mut io).unwrap();
+        String::from_utf8(stderr).unwrap()
     });
     let address = address.recv().unwrap();
     let body = json!({"model": "made", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, "temperature": 0}).to_string();
@@ -556,7 +590,7 @@ fn serve_answers_a_chat_completion() {
     let answer: Value = serde_json::from_str(json).unwrap();
     assert_eq!(answer["choices"][0]["finish_reason"], "length");
     stop.send(()).unwrap();
-    server.join().unwrap().unwrap();
+    server.join().unwrap()
 }
 
 /// `made`'s experts, stacked as an MLX folder of experts stores them, in a folder of their own.
@@ -869,24 +903,29 @@ fn vulkan_checks_the_device_settings_before_connecting() {
     );
 }
 
-/// Reject decoder roles before opening the model folder.
+/// Lead and mismatched device choices fail before model detection.
 #[test]
-fn expert_role() {
-    let base = [
-        "run",
-        "--model",
-        ".",
-        "--backend",
-        "vulkan",
-        "--vulkan-device",
-        "1",
-    ];
-    for role in [&[][..], &["--role", "alone"], &["--role", "lead"]] {
-        let args = [&base[..], role].concat();
-        assert_matches!(
-            program_linked::<Here>(&args, "").outcome,
-            Err(Failure::Command(CommandError::ExpertRole))
-        );
+fn vulkan_roles() {
+    for verb in ["run", "serve"] {
+        for (args, reason) in [
+            (
+                &["--backend", "vulkan", "--role", "lead"][..],
+                CommandError::VulkanRole,
+            ),
+            (
+                &["--backend", "cuda", "--vulkan-device", "0"][..],
+                CommandError::VulkanDevice,
+            ),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_rheon"))
+                .args([verb, "--model", "missing-model"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains(&reason.to_string()), "{error}");
+        }
     }
 }
 
@@ -947,6 +986,54 @@ fn cuda_requires_an_enabled_linux_build() {
                 .contains("requires a Linux build")
         );
     }
+}
+
+/// Compare the CLI's greedy IDs with the CPU on the same dense checkpoint.
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn vulkan_runs_a_dense_family_alone() {
+    let dense = qwen4_folder_of("dense", |_| false);
+    let out = Made::new("outputs");
+    let input = out.0.join("prompt.tok");
+    tok::write(&input, &[1, 7, 3, 2]).unwrap();
+    let run = |name, selection: &[&str]| {
+        let tokens = out.0.join(name);
+        let record = tokens.with_extension("json");
+        let output = Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .args([
+                "run",
+                "--model",
+                at(&dense.0),
+                "--input-tokens",
+                at(&input),
+                "--greedy",
+                "--max-tokens",
+                "4",
+                "--output-tokens",
+                at(&tokens),
+                "--report",
+                at(&record),
+            ])
+            .args(selection)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (tok::read(&tokens).unwrap(), report(&record))
+    };
+
+    let (expected, cpu) = run("cpu.tok", &[]);
+    let (actual, gpu) = run("gpu.tok", &["--backend", "vulkan"]);
+    assert_eq!(actual, expected);
+    assert_eq!(expected.len(), 4);
+    assert!(cpu.get("device").is_none());
+    assert_eq!(gpu["device"]["index"], 0);
+    assert!(gpu["device"]["name"].is_string());
+    assert_eq!(gpu["device"]["sampled_tokens"], "host");
 }
 
 /// The program itself, off macOS: a dense family's ids alone, on the CPU.
