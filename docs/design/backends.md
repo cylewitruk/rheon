@@ -541,7 +541,7 @@ MLX rounds them instead is [a record](../benchmarks/backends/mlx-weight-switches
 ## Vulkan expert serving
 
 On Linux, `rheon-backend-vulkan` runs `MoeExperts<Swiglu, Affine>` for a serving rank. The routing rank
-combines the per-pick results. Local combination returns `Error::Unsupported`. The backend uses the
+combines the per-pick results. In local inference the backend also combines picks. The backend uses the
 shared affine task layout and the in-order stream queue. Its worker blocks on an empty queue.
 
 Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs Python 3,
@@ -609,3 +609,124 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
 - **Qualification.** Compare per-pick bytes with the CPU for changing routes, mixed layouts, tail tiles and
   recycled slots. Exercise failed loads, in-flight reuse and separate queues. Check that recording or fence
   failures cannot cause a later part to submit discarded work or reuse live resources.
+
+## Vulkan forward inference
+
+The Linux serving device can also run a decoder. Forward work uses the existing
+`rheon-layers` traits, weight layouts, cache rows and arithmetic profiles. The backend
+has no model-specific entry points. These paths await device qualification.
+
+### Recording and execution
+
+A command records either an expert call or a compute dispatch. Both share a queue, allocation
+grants, barriers and fence. A dispatch selects a pipeline and carries its push constants,
+workgroup counts and read or write access to each allocation. Retain indirect operands and
+scratch through completion. A failure while recording a composite operation rolls back
+the whole operation. Reject foreign devices, unsupported formats and invalid ranges before
+submission. Check offsets and extents before narrowing. Divide large workloads across
+dispatches within the device limits or use a strided grid. Split only between independent
+outputs. Each output has one writer. Keep reduction order fixed for the shape and
+require a fixed subgroup size when a reduction depends on it. The shared layout reserves
+up to 128 bytes for push constants. Larger argument tables live in retained buffers.
+
+Retain the expert device minimum initially (including eight-lane subgroups and
+shader FMA). Other subgroup sizes need separately qualified expert kernels. `Backend::inference(index)` checks every forward pipeline at startup.
+`Backend::on(index)` loads just the expert pipelines and prepares others on first use.
+Use one mapped coherent allocation per matrix part. A part exceeding the compatible heap or buffer limit fails at load.
+Begin with a separate buffer per cache step and copy rows as required by the state owner.
+Query optional storage features and enable those supported at device creation. Report
+missing capabilities at preparation when known, otherwise when recording the operation.
+Distinguish an unsupported capability, a mismatched operand and a foreign device
+(contract error). Optional forward requirements
+such as 16-bit buffer storage apply only to the kernels that use them. A device that can
+serve experts keeps that ability. The short-submission hint applies only to eligible
+expert work. Dispatches carry a kernel identifier, never a foreign pipeline handle.
+Check device identity for all buffers, including indirect reads and host checks.
+Use compute copies with the existing compute barriers. Forward pipelines use at
+most 128 invocations per workgroup and 16 KiB of shared memory. Create them only
+when their storage features are enabled. Use 16-bit stores for individual BF16
+outputs and byte stores for byte copies. Refuse a missing width before recording.
+No host read of a queued result may race the writer. For an index computed on
+device, check its bounds before dereferencing it and propagate invalid data as a failed
+completion. Preserve the state owner's commit and discard rules.
+
+Use the worker's existing host checks. Parameterize the shared batch and queue by
+their check type, defaulting to no checks. A check splits a batch and runs only after
+preceding parts finish successfully and release their grants. Check tokens on a private
+snapshot and gather from that same snapshot. For device-produced picks, guard the
+loads in the shader and have a check read a private error flag before consumers run.
+Invalid input fails the batch and skips later commands. Driver wait failures
+take the unknown-completion path. Test recovery with a subsequent valid batch.
+This costs a host wait for coefficients and checked indices. Measure any change
+to defer guarded checks until batch completion against that baseline.
+
+### Arithmetic and coverage
+
+Use Native for whole models. Index scoring also supports the staged Replay order
+used by the layer fixtures. Refuse unsupported Replay arithmetic explicitly. Make no new
+`Exact*` claims before device tests. Form rotation angles in f32 including long positions.
+Use the CPU rule for coefficients, f64 sine and cosine rounded to f32. Use the shared BF16 SiLU
+table where applicable. For f32 exponential and derived functions use explicit range
+reduction, check exceptional values separately and compare with the host on held-out
+inputs. Target relative error at most 2e-6 for normal exp results and absolute error
+at most 2e-6 for bounded sigmoid and tanh. Keep the existing layer and family bounds. Division and square root in norms,
+attention and routing use the device's native arithmetic. Treat CPU agreement as
+bounded on these operations and verify each byte-sensitive fixture on hardware
+before claiming invariance.
+
+- Dense products accept stored weight types independently of activation precision. Keep
+  accumulators wide through any bias and round at the declared output. Validate matrix shapes and record the three projections and activation
+  atomically with uninitialized scratch. Reuse the layer's plain residual exit
+  and atomic step. Row copies and embedding gathers preserve the requested bytes and ordering.
+- Rotate and read cache rows using their logical positions, causal bounds and windows.
+  Keep attention reduction order independent of the rows in the submission. The wide
+  read compensates the sum of weighted values. On overflow from finite inputs, halve
+  the accumulator and subsequent terms together. Bound the final mean by the largest
+  finite value if undoing the scale overflows. Infinite value inputs stay infinite
+  unless a product or sum yields NaN. Use the
+  selected profile's score, weight and output rounding. Respect the layer's tie and
+  nonfinite rules for token selection.
+- Quantized products distinguish stored, rounded and fused arithmetic. Follow the shared
+  fused affine reduction for the supported packed layouts. Group only compatible rows.
+  Keep complete resident routes on device, retain the recorded leases and combine in the
+  requested order. Keep the checks on expert record packing and arithmetic separate from general
+  matrix reads. Keep a single affine expert implementation. Use the existing fast path for
+  eligible fused records and general expert steps for other supported layouts.
+  Choose direct reads by operation and arithmetic. Decode other supported layouts
+  with the format's decoder. Replace the local combine refusal with a reduction
+  over completed picks. The serving path still returns individual picks.
+  The Vulkan facade already enables `quant-mlx`. Wire optional small-float formats
+  through the facade's `quant-fp` feature.
+- Recurrent state, latent reads, indexed selection, specialized embeddings and residuals
+  follow the corresponding layer contracts. Preserve the profile's block rounding, head
+  order and the states read by each sequence across cuts and forks. For long index
+  rows, sort separate runs, then merge pairs up to the requested count. Apply place
+  order only to the final list. Score ties use the original place throughout.
+
+### Qualification
+
+The [device and software checks](../../crates/rheon-backend-vulkan/README.md)
+exercise the same layer fixtures. `Projection::Scalar` is the dense control. Pairing
+rows reuses each weight and pairing output channels reuses each activation. Both
+preserve the input reduction order and handle a final odd element separately.
+
+Check dense products, gathers, copies, the shared norm and feed contracts and plain
+residuals first. Add rotation, attention and token checks with the first dense device
+fixture. Follow with layout, routing and combine comparisons, then the recurrent,
+indexed and multi-stream fixtures. Keep the last comparison between control and
+opt-in variants on the same inputs.
+
+Use Native in the existing family device fixtures, including families that default
+to Replay. Exercise the Rust backend directly. Standalone CLI selection is separate. Check CPU reference bounds, exact selections on
+identical scores and row bytes across cuts and mixed batches. Check odd widths, tails,
+empty inputs, arena reuse, invalid picks and failed batches. Numerical promises apply
+only to the paths exercised on hardware. Keep alternative schedules opt-in until measured
+on matched inputs with the same arithmetic.
+
+Build the production SPIR-V twice and compare validated modules. CPU stand-ins exercise
+fixtures. Software Vulkan checks dispatch and data movement in a separate build when
+the driver cannot run the production shaders. Record every difference in arithmetic and
+device selection. Only the isolated diagnostic source copy admits a software adapter.
+Keep its patched shader build and binaries in a separate target directory.
+Check the unmodified modules on the selected physical device before
+claiming a driver, precision or speed result.

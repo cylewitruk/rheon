@@ -585,14 +585,7 @@ fn rotated(
 ) -> Vec<f32> {
     let turns: Vec<(f32, f32)> = frequencies
         .iter()
-        .map(|f| {
-            #[expect(clippy::cast_precision_loss, reason = "a place is rounded to f32")]
-            let angle = f64::from(place as f32 * f);
-            // Closer than `f32`'s own.
-            #[expect(clippy::cast_possible_truncation, reason = "rounded")]
-            let turn = (sign * angle.sin() as f32, angle.cos() as f32);
-            turn
-        })
+        .map(|&f| RotateParams::turn(place, f, sign))
         .collect();
     let mut out = row.to_vec();
     for (head, turned) in row
