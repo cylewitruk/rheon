@@ -4,7 +4,7 @@ use rheon_core::{Backend, CacheRows, Error, Result};
 use rheon_layers::base::CopyRows;
 
 use crate::{
-    Access, Held, Place, RowError, State,
+    Access, Held, Place, RowError, State, StepBuffer,
     rows::{self, KeptRows, RowTensor, Rows, RowsParams, RowsStep, Written},
 };
 
@@ -139,7 +139,7 @@ impl<B: Backend> State<B> for Pooled {
         })
     }
 
-    fn buffers(step: &PooledStep<B>) -> Vec<&B::Buffer> {
+    fn buffers(step: &PooledStep<B>) -> Vec<StepBuffer> {
         let mut all = Rows::buffers(&step.raw);
         all.extend(step.pooled.iter().flat_map(Rows::buffers));
         all

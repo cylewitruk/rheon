@@ -11,6 +11,7 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 
+use rheon_devices::VisitDevices;
 use rheon_layers::moe::check_route_sizes;
 
 use super::{
@@ -482,6 +483,40 @@ impl<C: Choices> Resolved<C> {
             }
             // Nothing: their records are the catalog's.
             Declaration::Records(_) => (Vec::new(), None),
+        }
+    }
+
+    /// Has `visit` ask of each device that its pieces run on beside the model's own ([`Named::devices`]), its layer that guesses' after the
+    /// others'.
+    pub fn devices(&self, visit: &mut impl VisitDevices) -> Result<()>
+    where
+        Desc<C::TokenMixer>: Named,
+        Desc<C::Feed>: Named,
+        Desc<C::Tokens>: Named,
+        Desc<C::Shortcut>: Named,
+        Desc<C::Ends>: Named,
+        Desc<C::Join>: Named,
+        Desc<C::Experts>: Named,
+    {
+        for declaration in self.every_declaration() {
+            match declaration {
+                Declaration::TokenMixer(declared) => declared.piece.devices(visit)?,
+                Declaration::Feed(declared) => declared.piece.devices(visit)?,
+                Declaration::Tokens(declared) => declared.piece.devices(visit)?,
+                Declaration::Experts(declared) => {
+                    declared.piece.devices(visit)?;
+                    if let Some(beside) = &declared.beside {
+                        beside.feed.devices(visit)?;
+                    }
+                }
+                Declaration::Records(_) => {}
+            }
+        }
+        self.shortcut.devices(visit)?;
+        self.ends.devices(visit)?;
+        match &self.draft {
+            Some(draft) => draft.join.devices(visit),
+            None => Ok(()),
         }
     }
 

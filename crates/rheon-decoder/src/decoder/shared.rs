@@ -7,8 +7,8 @@ use rheon_layers::base::{SlotVisit, Term, TermSlot};
 use rheon_mixers::{TokenMixer, TokenMixerSlots};
 
 use super::{
-    FeedParams, FeedTerms, FeedWeights, Part, PartTerms, StateOf, TokenMixerParams,
-    TokenMixerTerms, TokenMixerWeights,
+    FeedParams, FeedTerms, FeedWeights, Part, PartTerms, TokenMixerParams, TokenMixerTerms,
+    TokenMixerWeights,
 };
 use crate::{Feed, FeedSlots, Model, TokenPart, Work, part_number};
 
@@ -348,7 +348,7 @@ impl Runs {
     where
         M::TokenMixer: TokenMixer<B, M::Quant>,
         M::Feed: Feed<B, M::Quant>,
-        M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+        M::Tokens: TokenPart<B, M::Quant>,
     {
         if declared.is_empty() {
             return Ok(Self::default());
@@ -501,7 +501,7 @@ where
     T: Term<B>,
     M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
 {
     let mut taken = BTreeMap::new();
     for (declaration, at) in runs.declarations() {
@@ -574,7 +574,7 @@ where
     T: Term<B>,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
 {
     match (&part.work, terms) {
         (Work::TokenMixer((_, params, weights)), Work::TokenMixer(terms)) => {
@@ -598,7 +598,7 @@ where
     M: Model,
     M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     B: Backend,
 {
     let mut slots = Vec::new();

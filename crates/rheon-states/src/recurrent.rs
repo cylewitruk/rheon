@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use rheon_core::{Backend, Result, TensorDesc};
 
-use crate::{Place, State};
+use crate::{Place, State, StepBuffer};
 
 /// Tensors of a fixed size that a step writes whole, such as a convolution's window and a recurrence's state. A step writes them after
 /// its last row; a [checked](State::stage_checked) one after each of its rows, in as many slots, so that any first part of it can be kept.
@@ -99,8 +99,8 @@ impl<B: Backend> State<B> for Recurrent {
         params.step(backend, at.rows, true)
     }
 
-    fn buffers(step: &RecurrentStep<B>) -> Vec<&B::Buffer> {
-        step.tensors.iter().collect()
+    fn buffers(step: &RecurrentStep<B>) -> Vec<StepBuffer> {
+        step.tensors.iter().map(StepBuffer::of).collect()
     }
 
     fn can_keep(_: &RecurrentParams, step: &RecurrentStep<B>, at: Place, accepted: usize) -> bool {

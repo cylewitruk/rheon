@@ -869,6 +869,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
+ "rheon-elsewhere",
  "rheon-experts",
  "rheon-experts-ssd",
  "rheon-layers",
@@ -1029,9 +1030,11 @@ name = "rheon-decoder"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-mixers",
  "rheon-states",
+ "rheon-topology",
  "serde_json",
  "thiserror",
 ]
@@ -1041,6 +1044,20 @@ name = "rheon-devices"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-topology",
+ "thiserror",
+]
+
+[[package]]
+name = "rheon-elsewhere"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-decoder",
+ "rheon-devices",
+ "rheon-layers",
+ "rheon-mixers",
+ "rheon-states",
  "rheon-topology",
  "thiserror",
 ]

@@ -176,7 +176,7 @@ pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
 
     /// Size in bytes.
     fn byte_len(&self) -> usize;
-    /// Tells this memory from all other, also from what was freed.
+    /// Tells this memory from all other, of any backend, also from what was freed.
     fn id(&self) -> BufferId;
     /// Write access to this buffer.
     fn writer(&mut self) -> Self::Writer;
@@ -185,12 +185,12 @@ pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
     fn in_use(&self) -> bool;
 }
 
-/// Tells device memory from all other of its backend, also from what was freed.
+/// Tells device memory from all other of this process, whichever backend's, also from what was freed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BufferId(u64);
 
 impl BufferId {
-    /// The id that a backend gives to one allocation, and to no other.
+    /// The id that a backend gives to one allocation, and nobody to another: a number of [`unique_id`](crate::host::unique_id).
     pub const fn new(id: u64) -> Self {
         Self(id)
     }

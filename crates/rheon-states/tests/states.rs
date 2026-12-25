@@ -20,7 +20,7 @@ use rheon_layers::{
 };
 use rheon_states::{
     Access, Decided, Either, Held, KeptPaired, Or, PairError, Paired, PairedStep, Pairing, Place,
-    RowTensor, Rows, RowsParams, State, States,
+    RowTensor, Rows, RowsParams, State, States, StepBuffer,
 };
 
 const T: DType = DType::F32;
@@ -75,8 +75,8 @@ impl State<Backend> for Memory {
         })
     }
 
-    fn buffers(step: &Sums) -> Vec<&Buffer> {
-        step.sums.iter().collect()
+    fn buffers(step: &Sums) -> Vec<StepBuffer> {
+        step.sums.iter().map(StepBuffer::of).collect()
     }
 
     fn can_keep((): &(), _: &Sums, at: Place, accepted: usize) -> bool {

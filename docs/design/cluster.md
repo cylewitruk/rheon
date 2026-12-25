@@ -112,6 +112,57 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 - **Each store records in a file of its own,** or the build is refused.
 - **Bytes** are those of whichever device ran an expert. On one kind of backend they are one device's; Metal's and the CPU's differ.
 
+### A part of the model on another device
+
+A model runs on one device, and a part of it may run on another beside it: for now what reads the past. `attention.on(&cores)` describes
+one, a value in the model's spec like any other:
+
+```rust
+type Mine = Composed<Elsewhere<Cpu, Attention>>;
+layer.token_mixer(attention.clone().on(&cores), "self_attn");
+
+// Or in some layers only.
+type Mixed = Composed<Either<Attention, Elsewhere<Cpu, Attention>>>;
+layer.token_mixer(Or::Second(attention.clone().on(&cores)), "self_attn");
+```
+
+**A `Crossing<B, C>`** (`rheon-elsewhere`) is the way from one device to another and back, and knows nothing of mixers. A call is told which
+rows of which buffers go; what is recorded there on them; into which buffers it comes back; and what goes on here meanwhile. It records
+all of that in the model's batch, or nothing.
+
+| When | What happens |
+| ---- | ---- |
+| Recording | What goes is copied into buffers of the call's own. The work there is recorded in a batch of the crossing's queue on that device, and kept back. The model's batch [hands over](backends.md#what-every-backend-provides), records what goes on meanwhile, waits, and copies what came back to where it belongs |
+| The model's batch gets there | The crossing's thread carries the rows over and commits the batch there |
+| That batch has ended | The thread carries back what it made, and the model's batch goes on |
+| Something before it failed | The batch there is dropped, never committed |
+| Something there fails | The model's batch fails with the cause. A device that is lost there faults the engine as the model's own would |
+
+- **It can't lock up.** Only what is ready moves, so steps may be recorded in one order and submitted in another, or never. The thread waits
+  for nothing: the end of a batch there is one more job. And the queue there is the crossing's own, also on the model's device, so it is behind
+  nobody's wait. A call within another goes by a crossing of its own, which loading sees to; by the same one it would wait for itself, and is refused. Who
+  nests crossings by hand has to nest them in one order, as two that are each within the other's calls may wait for each other.
+- **What comes back late harms nothing.** Batches behind one that failed may run while a call is still out. It writes only buffers of its
+  own, which are copied after the wait: a batch that has failed never gets there.
+- **Bytes go through the host's memory** (`ThroughHost`): read from one device, then written to the other. Another way is a `Carry`.
+  From an Apple M4 Max's GPU to its cores and back, a row of 8 KiB takes about 0.2 ms and 512 of them about 1 ms
+  ([record](../benchmarks/backends/crossings.md)).
+
+**`Elsewhere<D, M>`** is a `TokenMixer` that has mixer `M` run whole on the device that `D` drives, its weights and states there. The part's
+rows go there, and the values of the step that it reads; its rows come back, and the values that it writes. The step isn't cut, and
+its plan is the one it had. A mixer that sends something else, such as its queries, keys and values alone, is written over the same crossing
+(`examples/composed/tests/elsewhere.rs`).
+
+- **Its state stays there** (`StateElsewhere`): checkpoints share it, going back and checks of guesses do what the mixer's own state does, and it is
+  published with the model's others, all or none. A checkpoint holds no device, so one that somebody still has keeps no engine from ending.
+- **Layers that share a state** are on one device. A model where one isn't is refused, naming both layers and where each runs.
+- **The builder opens each device that a piece names** (`Named::devices`), beside the model's and before experts are read, once, whoever else uses
+  it: the same device may run experts for a pool. Its settings are at `devices.{its name}`, over the host's.
+- **Ranks compare the mixer,** not where it runs.
+- **It takes no terms and has no backward,** so a model of it doesn't train.
+- **It ends before the devices do.** `Devices` ends what works on them first (`Works`), once nobody else has it and nothing is out.
+- **Memory there isn't counted** against the host's `memory_gib`, as experts' stores are.
+
 ## Transport
 
 `rheon-transport` is the portable contract: `Requests` (submit a tagged request with its reply size and an optional

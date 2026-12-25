@@ -15,8 +15,8 @@ use rheon_core::{
     lower::{Arch, Lower},
 };
 use rheon_decoder::{
-    Decoder, DraftJoin, Ends, Feed, Gated, Loaded, Model as Layout, Routed as Part, StateOf,
-    TokenPart, Work, spec::Described,
+    Decoder, DraftJoin, Ends, Feed, Gated, Loaded, Model as Layout, Routed as Part, TokenPart,
+    Work, spec::Described,
 };
 use rheon_experts::{OnDemand, Recording, SourceReader};
 use rheon_layers::{
@@ -393,7 +393,7 @@ where
     B: Backend,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     Gated: Feed<B, M::Quant, Params = SwigluParams>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {

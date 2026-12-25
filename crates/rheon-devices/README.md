@@ -47,4 +47,5 @@ devices.finish()?;
 
 ## State
 
-Used by the builder for the model's device, and for other devices of the host that run experts. For other parts of a model they aren't yet.
+Used by the builder for the model's device, and for others of the host that run experts or a token mixer. What works on them for others, such
+as a thread that carries rows between two, is given to `Devices` (`Works`), which ends it before any device.

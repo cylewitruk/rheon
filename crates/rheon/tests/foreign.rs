@@ -22,7 +22,7 @@ use rheon::{
     experts_ssd::contiguous::{Manifest, Progress},
     experts_store::Home,
     family::{
-        self, DiskTables, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded,
+        self, ExpertParts, ExpertSource, Family, Form, FromFolder, LoadRouted, Loaded, Loading,
         Migrate, Opened, Reads, Release, Routed, Size, Sizes, Tensors, Told, tagged_as,
     },
     migrate::MigrateSettings,
@@ -192,9 +192,9 @@ where
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        <MadeUpRouted as LoadRouted<B, Q>>::load(backend, prepared, parts, tables)
+        <MadeUpRouted as LoadRouted<B, Q>>::load(backend, prepared, parts, with)
     }
 }
 

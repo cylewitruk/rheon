@@ -9,9 +9,11 @@ repository.workspace = true
 [dependencies]
 thiserror.workspace = true
 rheon-core.workspace = true
+rheon-devices.workspace = true
 rheon-layers.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
+rheon-topology.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

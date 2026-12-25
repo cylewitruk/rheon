@@ -1,6 +1,7 @@
 //! rheon: a modular, statically dispatched LLM inference engine.
 //!
 //! [`rheon_core`] is re-exported at the root, and the engine's pieces as modules: [`layers`], [`decoder`], [`mixers`], [`states`],
+//! [`elsewhere`],
 //! [`experts_store`], [`experts_ssd`], [`predict`], [`parallel_expert`], [`settings`], [`safetensors`], [`sched_single`],
 //! [`sample`], [`transport`], [`tokens`] and [`chat`]. [`ranks`] puts a rank together from them, alone or over links, and [`timed`]
 //! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a model, and `migrate` copies a model's
@@ -44,6 +45,7 @@ pub use rheon_backend_cuda as cuda;
 pub use rheon_backend_metal as metal;
 pub use rheon_chat as chat;
 pub use rheon_decoder as decoder;
+pub use rheon_elsewhere as elsewhere;
 pub use rheon_experts as experts_store;
 pub use rheon_experts_ssd as experts_ssd;
 pub use rheon_layers as layers;

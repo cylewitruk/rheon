@@ -482,7 +482,7 @@ pub fn histories<B: Runs>(
     });
     tokens
         .map(|state| match sequence.state().kept(usize::from(state)) {
-            Some(KeptPaired::Plain(Or::First(kept))) => {
+            Some(KeptPaired::Plain(Or::Second(kept))) => {
                 b.read_back(&kept.tensors[0]).unwrap()[kept.slot * size..][..size].to_vec()
             }
             _ => panic!("no history {state}"),
@@ -498,7 +498,8 @@ pub fn caches<B: Runs>(
 ) -> BTreeMap<u16, StateBytes> {
     (states.iter())
         .map(|(&number, state)| {
-            let Some(KeptPaired::Plain(kept)) = sequence.state().kept(usize::from(number)) else {
+            let kept = sequence.state().kept(usize::from(number));
+            let Some(KeptPaired::Plain(Or::First(kept))) = kept else {
                 panic!("no state {number}");
             };
             (number, state_bytes::<B, SparseState>(b, state, kept))

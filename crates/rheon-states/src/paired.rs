@@ -2,7 +2,7 @@ use std::{fmt, marker::PhantomData, sync::Arc};
 
 use rheon_core::{Backend, Error, Result, TensorDesc, lower::LowerCx};
 
-use crate::{Access, Held, Place, RowTensor, State, States};
+use crate::{Access, Held, Place, RowTensor, State, States, StepBuffer};
 
 /// Failures aligning the rows of a paired state with accepted tokens.
 #[derive(Debug, thiserror::Error)]
@@ -253,10 +253,10 @@ impl<B: Backend, S: State<B>> State<B> for Paired<S> {
         staged::<B, S>(backend, params, kept, at, S::stage_checked)
     }
 
-    fn buffers(step: &Self::Step) -> Vec<&B::Buffer> {
+    fn buffers(step: &Self::Step) -> Vec<StepBuffer> {
         match step {
             PairedStep::Plain(step) | PairedStep::Pairs { inner: step, .. } => S::buffers(step),
-            PairedStep::Waiting { row, .. } => vec![row],
+            PairedStep::Waiting { row, .. } => vec![StepBuffer::of(row)],
         }
     }
 

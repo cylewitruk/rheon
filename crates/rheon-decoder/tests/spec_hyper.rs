@@ -852,7 +852,14 @@ fn a_join_side_by_side_loads_its_epsilon_and_its_residuals_apart() {
         .resolve()
         .unwrap();
     let (backend, file) = (Backend::new(), guessing_weights());
-    let loaded = spec::load(&resolved, &backend, &Dense, &file, &spec::InMemory).unwrap();
+    let loaded = spec::load(
+        &resolved,
+        &Arc::new(backend).into(),
+        &Dense,
+        &file,
+        &spec::InMemory,
+    )
+    .unwrap();
     let draft = loaded.draft.unwrap();
 
     assert_eq!(

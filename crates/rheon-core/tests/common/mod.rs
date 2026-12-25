@@ -1,11 +1,9 @@
 //! A backend that holds and runs nothing, for what uses one only as a type: plans, passes and their checks.
 #![allow(dead_code, reason = "each test uses a part of it")]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use rheon_core::{
     BatchId, BufferId, BufferWriter, DeviceBuffer, Error, Faults, Lease, QueueId, Result,
-    TensorDesc, TensorView, backend,
+    TensorDesc, TensorView, backend, host::unique_id,
 };
 
 /// What the stand-in answers to anything that would hold or run something.
@@ -24,8 +22,7 @@ pub struct Buffer(BufferId);
 impl Buffer {
     /// A handle whose id no other has.
     pub fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(BufferId::new(NEXT.fetch_add(1, Ordering::Relaxed)))
+        Self(BufferId::new(unique_id()))
     }
 }
 

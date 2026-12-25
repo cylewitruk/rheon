@@ -170,7 +170,7 @@ fn run_with<R: TableRows>(
     let (params, weights) = case.part_with(tables);
     let state = params.state()?;
     let shape = Shape(case.dtype, STREAMS, HIDDEN);
-    <Part<R> as TokenPart<Backend, Dense, Recurrent>>::check(
+    <Part<R> as TokenPart<Backend, Dense>>::check(
         &params,
         &weights,
         &shape,
@@ -202,19 +202,18 @@ fn run_with<R: TableRows>(
             None
         } else {
             let mut batch = queue.batch();
-            let ids = <Part<R> as TokenPart<Backend, Dense, Recurrent>>::ids(
+            let ids = <Part<R> as TokenPart<Backend, Dense>>::ids(
                 &b, &mut batch, &params, &weights, &tokens, &mut held,
             )?;
             queue.commit(batch).wait_host()?;
             let ids = b.read_back(&ids)?;
-            let pending =
-                <Part<R> as TokenPart<Backend, Dense, Recurrent>>::start(&params, &weights, &ids)?;
-            Some(<Part<R> as TokenPart<Backend, Dense, Recurrent>>::finish(
+            let pending = <Part<R> as TokenPart<Backend, Dense>>::start(&params, &weights, &ids)?;
+            Some(<Part<R> as TokenPart<Backend, Dense>>::finish(
                 &b, &params, pending,
             )?)
         };
         let mut batch = queue.batch();
-        <Part<R> as TokenPart<Backend, Dense, Recurrent>>::encode::<NoTerm>(
+        <Part<R> as TokenPart<Backend, Dense>>::encode::<NoTerm>(
             &b,
             &mut batch,
             &params,
@@ -436,7 +435,7 @@ fn a_part_of_other_streams_or_weights_is_refused() {
     let (params, weights) = case.part();
     let state = params.state().unwrap();
     let check = |shape: &Shape, weights: &NGramsWeights<Matrix, Backend>| {
-        <NGrams as TokenPart<Backend, Dense, Recurrent>>::check(
+        <NGrams as TokenPart<Backend, Dense>>::check(
             &params,
             weights,
             shape,
@@ -456,7 +455,7 @@ fn a_part_of_other_streams_or_weights_is_refused() {
     let rows = |dtype, width| {
         let (_, weights) =
             case.part_with(Tables::FromHost(HostRows::new(dtype, width, vec![0; 64])));
-        <NGrams<HostRows> as TokenPart<Backend, Dense, Recurrent>>::check(
+        <NGrams<HostRows> as TokenPart<Backend, Dense>>::check(
             &params,
             &weights,
             &Shape(DType::F32, STREAMS, HIDDEN),

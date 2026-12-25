@@ -54,7 +54,7 @@ where
     S: TermsOf<M, B>,
     Either<Delta, Latent>: TokenMixer<B, M::Quant, State = LayerState>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, LayerState>,
+    M::Tokens: TokenPart<B, M::Quant, Beside<LayerState> = LayerState>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
     Self: Drive<B, State = State<B>, Config = M::Config>,

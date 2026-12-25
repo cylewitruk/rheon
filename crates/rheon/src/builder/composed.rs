@@ -67,11 +67,12 @@ use rheon_decoder::{
     Decoder, DraftJoin, Ends, Feed, NoExperts, TokenPart,
     spec::{
         self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
-        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadShortcut,
-        LoadTokenMixer, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved, RouteChoice,
-        RouteOn, RoutedExperts, RoutedKind, RowType, Spec, SpecState, TokenPartOf, Value,
+        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadOn,
+        LoadShortcut, LoadTokenMixer, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved,
+        RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec, TokenPartOf, Value,
     },
 };
+use rheon_devices::VisitDevices;
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
@@ -88,8 +89,8 @@ use super::{
     MakeServing, ModelError, NoText, On, Opens, RankFiles, ReadyAlone, ReadyOn, ReadyRouted,
     RoutedBackend, RoutedModel, RunsModel, Served, ServingOver, Slot, Source,
     family::{
-        self, DiskTables, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Opened, Reads,
-        Tensors, has_tables,
+        self, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Loading, Opened, Reads, Tensors,
+        has_tables,
     },
     guesser::{MakeGuesser, Routers},
     opened,
@@ -199,28 +200,33 @@ where
         mut settings: Settings,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let settings = ComposedSettings::<B>::read(&mut settings, device.id(), has_tables::<C>())?;
+        let own = ComposedSettings::<B>::read(&mut settings, device.id(), has_tables::<C>())?;
         no_folder_of_experts(tensors.experts)?;
-        let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
+        let tables = sections::opener(own.tables.as_ref(), tensors.dir.folder())?;
 
         let resolved = spec.resolve()?;
         let names = (resolved.names(), resolved.tables());
         let format = tensors.format(&|tensor: &str| reads::<F::Quant>(&names, None, tensor))?;
 
-        let (backend, devices) = opened(&device, &settings.backend)?;
+        let (backend, mut devices) = opened(&device, &own.backend)?;
+        let mut with = Loading {
+            tables: &tables,
+            devices: &mut devices,
+            settings: &mut settings,
+        };
         let source = tensors.source;
         let loaded = <Spec<C> as DenseSpec<B, F::Quant>>::load(
             resolved,
             Arc::clone(&backend),
             &format,
             source,
-            &tables,
+            &mut with,
         )?;
 
         // No folder's end tokens: the spec's alone.
         let engine =
-            parts::engine_settings(&settings.engine, Ending::Own, &[]).map_err(ModelError::from)?;
-        let on_device = settings.engine.choose_on_device;
+            parts::engine_settings(&own.engine, Ending::Own, &[]).map_err(ModelError::from)?;
+        let on_device = own.engine.choose_on_device;
         ReadyOn::new(
             (backend, devices),
             (loaded, &tables),
@@ -243,13 +249,13 @@ pub trait DenseSpec<B: Backend, Q: FromFiles> {
     type Model: Drive<B>;
 
     /// The model `resolved` describes, on `backend`, its rows' type known of `source`, whose matrices it reads in `format`; its tables'
-    /// rows read from disk where `tables` opens them, else into memory.
+    /// rows read from disk where `with` opens them, else into memory, and the devices that its pieces name opened by it.
     fn load(
         resolved: Resolved<Self::Choices>,
         backend: Arc<B>,
         format: &Q,
         source: &impl TensorSource,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
@@ -265,10 +271,10 @@ where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
-    TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, DiskRows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
@@ -281,10 +287,12 @@ where
         backend: Arc<B>,
         format: &Q,
         source: &impl TensorSource,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, ComposedModel<B, C, Q>>> {
         let resolved = Arc::new(resolved.typed(format, source)?);
-        let model = spec::build_shared(resolved, backend, format, source, (), tables)?;
+        resolved.devices(with)?;
+        let on = LoadOn::from(backend).beside(with.devices);
+        let model = spec::build_shared(resolved, on, format, source, (), with.tables)?;
         Loaded::of_decoder(model)
     }
 }
@@ -328,20 +336,20 @@ where
         } = experts;
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
-        let settings = ComposedRoutedSettings::<B, Own<(S::Settings, G::Settings)>>::read(
+        let read = ComposedRoutedSettings::<B, Own<(S::Settings, G::Settings)>>::read(
             &mut settings,
             device.id(),
             has_tables::<C>(),
         )?;
         no_folder_of_experts(tensors.experts)?;
-        let tables = sections::opener(settings.tables.as_ref(), tensors.dir.folder())?;
-        let made = opened(&device, &settings.backend)?;
+        let tables = sections::opener(read.tables.as_ref(), tensors.dir.folder())?;
+        let made = opened(&device, &read.backend)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
-            let own = RankFiles::of_spec(spec, &tensors, settings.build.validation)?;
+            let own = RankFiles::of_spec(spec, &tensors, read.build.validation)?;
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
-            let parts = (device.id(), &settings.parts, &providing);
-            let parts = (parts, (&settings.engine, &tables));
+            let parts = (device.id(), &read.parts, &providing);
+            let parts = (parts, (&read.engine, &tables, &mut settings));
             let chosen = (store, guesser);
             routing::<B, Spec<C>, F::Quant, T, _, P, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -695,25 +703,33 @@ where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
-    TokenPartOf<C, DiskRows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, DiskRows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, DiskRows>, DiskRows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>, DiskRows>;
 
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &SpecSource<'a, C, T, Q>,
+        visit: &mut impl VisitDevices,
+    ) -> Result<()> {
+        prepared.resolved.devices(visit)
+    }
+
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &SpecSource<'a, C, T, Q>,
         experts: ExpertParts<Set<K, Q, E>, S>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (resolved, opened) = (Arc::clone(&prepared.resolved), &prepared.opened);
         let (format, source) = (&opened.format, &opened.tensors);
-        let model = spec::build_shared(resolved, backend, format, source, experts, tables)?;
+        let on = LoadOn::from(backend).beside(with.devices);
+        let model = spec::build_shared(resolved, on, format, source, experts, with.tables)?;
         Loaded::of_decoder(model)
     }
 }

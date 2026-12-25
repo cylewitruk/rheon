@@ -9,7 +9,7 @@ use rheon_layers::{
 use rheon_mixers::TokenMixer;
 
 use crate::{
-    Decoder, DraftJoin, DraftShortcut, Ends, Feed, Model, Routed, StateOf, TokenPart,
+    Decoder, DraftJoin, DraftShortcut, Ends, Feed, Model, Routed, TokenPart,
     spec::{Choices, Described, TokenPartOf},
 };
 
@@ -121,7 +121,7 @@ where
     T: ExactTerm<B>,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {

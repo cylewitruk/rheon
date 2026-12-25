@@ -18,11 +18,11 @@ use rheon_core::{
 };
 use rheon_decoder::spec::Difference;
 use rheon_decoder::spec::LayerLoadError;
-use rheon_decoder::spec::ResolveError;
+use rheon_decoder::spec::{LoadOn, ResolveError};
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NGrams, NGramsParams,
-    NGramsWeights, NoDraft, Part, Scaled, ScaledParams, ScaledWeights, Table, TableParams,
-    TableWeights, Tables, Work,
+    Decoder, Gated, GatedWeights, Layout, Loaded, Model, NGrams, NGramsParams, NGramsWeights,
+    NoDraft, Part, Scaled, ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Tables,
+    Work,
     spec::{
         self, AttentionSpec, ComparedChoices as _, Composed, GateUp, GatedDeltaNames,
         GatedDeltaSpec, GatedGroupedSpec, GatedSpec, GroupedSpec, HeadSizes, InMemory, Layer,
@@ -44,7 +44,7 @@ use rheon_mixers::{
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
     RmsHeadsWeights,
 };
-use rheon_states::{self, KeptPaired, Recurrent, Rows, States};
+use rheon_states::{self, KeptPaired, Paired, Recurrent, Rows, State, States};
 use rheon_testing::cause;
 use rheon_testing::host::HostRows;
 
@@ -55,6 +55,11 @@ const HIDDEN: usize = 8;
 const VOCAB: usize = 11;
 const INNER: usize = 16;
 const EPS: f32 = 1e-6;
+
+/// Where these load: on a backend alone.
+fn on() -> LoadOn<'static, Backend> {
+    Arc::new(Backend::new()).into()
+}
 
 /// Attention over all rows, gated, its heads normed and turned in part.
 type Full = Attention<GatedGrouped, All, Softmax, RmsHeads, PartialRotary>;
@@ -559,7 +564,7 @@ fn by_hand(file: &TensorFile, ngrams: Option<bool>) -> HandModel {
         if let Some(from_host) = ngrams.filter(|_| NGRAMS[layer]) {
             let ple = format!("{name}.ple");
             let (params, weights) = ngrams_by_hand(&loader, (&ple, layer), from_host);
-            states.push(Or::First(params.state().unwrap()));
+            states.push(Or::Second(params.state().unwrap()));
             parts.push(Part::tokens(written(), params, weights));
         }
         let used = written();
@@ -594,7 +599,7 @@ fn by_hand(file: &TensorFile, ngrams: Option<bool>) -> HandModel {
             let state = Grouped::state(&ATTEND, None).unwrap();
             (Or::Second(state), Or::Second(params), Or::Second(weights))
         };
-        states.push(state);
+        states.push(Or::First(state));
         parts.push(Part::token_mixer(
             used.into(),
             params,
@@ -635,8 +640,35 @@ fn by_hand(file: &TensorFile, ngrams: Option<bool>) -> HandModel {
     Decoder::new(Arc::new(backend), ngrams, model).unwrap()
 }
 
-/// What a sequence of either model keeps.
-type KeptStates = States<Backend, KeptOf<Hand, Backend>>;
+/// A state whose kept part is told.
+trait Told: State<Backend> {
+    fn told(kept: &Self::Kept) -> KeptState;
+}
+
+impl Told for Recurrent {
+    fn told(kept: &Self::Kept) -> KeptState {
+        let tensors = kept.tensors.iter().map(Buffer::to_bytes).collect();
+        KeptState::Recurrent(kept.slot, tensors)
+    }
+}
+
+impl Told for Rows {
+    fn told(kept: &Self::Kept) -> KeptState {
+        let tensors = [0, 1].into_iter().flat_map(|tensor| kept.tensor(tensor));
+        let cached = tensors.map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes()));
+        KeptState::Rows(cached.collect())
+    }
+}
+
+/// Its kind's: a mixer's state is told the same with token parts in the model and without.
+impl<A: Told, C: Told> Told for Either<A, C> {
+    fn told(kept: &Self::Kept) -> KeptState {
+        match kept {
+            Or::First(kept) => A::told(kept),
+            Or::Second(kept) => C::told(kept),
+        }
+    }
+}
 
 /// What a sequence keeps in a state.
 #[derive(Debug, PartialEq)]
@@ -651,20 +683,11 @@ enum KeptState {
 type Kept = Vec<KeptState>;
 
 /// What a sequence keeps in each of `count` states.
-fn kept(sequence: &Sequence<KeptStates, Backend>, count: usize) -> Kept {
+fn kept<S: Told>(sequence: &Sequence<States<Backend, Paired<S>>, Backend>, count: usize) -> Kept {
     assert!(sequence.state().kept(count).is_none());
     (0..count)
         .map(|state| match sequence.state().kept(state) {
-            Some(KeptPaired::Plain(Or::First(recurrent))) => {
-                let tensors = recurrent.tensors.iter().map(Buffer::to_bytes).collect();
-                KeptState::Recurrent(recurrent.slot, tensors)
-            }
-            Some(KeptPaired::Plain(Or::Second(rows))) => {
-                let tensors = [0, 1].into_iter().flat_map(|tensor| rows.tensor(tensor));
-                let cached =
-                    tensors.map(|cached| (cached.start, cached.rows, cached.buffer.to_bytes()));
-                KeptState::Rows(cached.collect())
-            }
+            Some(KeptPaired::Plain(kept)) => S::told(kept),
             _ => unreachable!("a trunk's state"),
         })
         .collect()
@@ -672,13 +695,13 @@ fn kept(sequence: &Sequence<KeptStates, Backend>, count: usize) -> Kept {
 
 /// The bits of a model's scores and what its sequence, `empty` at first, keeps in each state, at each step of a sequence: a prompt in
 /// two pieces, then decodes. `plan` plans a step of a shape.
-fn steps<D>(
+fn steps<D, S: Told>(
     model: &D,
-    empty: KeptStates,
+    empty: States<Backend, Paired<S>>,
     plan: impl Fn(StepShape) -> StepPlan<Backend>,
 ) -> Vec<(Vec<u32>, Kept)>
 where
-    D: Drive<Backend, State = KeptStates>,
+    D: Drive<Backend, State = States<Backend, Paired<S>>>,
 {
     let count = empty.params().len();
     let mut sequence = Sequence::new(empty);
@@ -832,7 +855,7 @@ fn gated_delta_that_doesnt_write_one_state_of_its_own_is_refused_before_loading(
                 .unwrap();
         }
         let resolved = spec.resolve().unwrap();
-        load(&resolved, &Backend::new(), &Dense, &Untouched, &InMemory)
+        load(&resolved, &on(), &Dense, &Untouched, &InMemory)
             .map(drop)
             .unwrap_err()
     };
@@ -1122,10 +1145,7 @@ fn tables_fewer_rows_than_their_hash_reads_are_refused_before_loading() {
         rows: ROWS - 1,
         ..ngrams()
     };
-    let refused =
-        LoadTokens::<_, _, rheon_states::Either<Recurrent, Rows>, NGrams, Infallible>::load(
-            &short, &mut cx, "ple", &InMemory,
-        );
+    let refused = LoadTokens::<_, _, NGrams, Infallible>::load(&short, &mut cx, "ple", &InMemory);
     assert_matches!(
         cause::<EmbeddingError>(&refused.map(drop).unwrap_err()),
         EmbeddingError::Tables { .. }

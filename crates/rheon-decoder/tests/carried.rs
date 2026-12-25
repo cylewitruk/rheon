@@ -278,7 +278,11 @@ where
     });
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));
     Loaded {
-        states: vec![rows(), rows(), Or::First(p.state().unwrap())],
+        states: vec![
+            Or::First(rows()),
+            Or::First(rows()),
+            Or::Second(p.state().unwrap()),
+        ],
         parts: parts.collect(),
         shortcut: hyper(config[1]),
         last: Buffer::from_f32s(
@@ -320,7 +324,7 @@ fn guessing(config: Config) -> Option<LoadedDraft<Carried, Backend>> {
     };
     let norm = |seed| Buffer::from_f32s(&values(STREAMS * HIDDEN, seed));
     Some(LoadedDraft {
-        states: vec![rows()],
+        states: vec![Or::First(rows())],
         parts: vec![Part::token_mixer(
             uses,
             Or::Second(0),
@@ -773,7 +777,7 @@ fn merged_loaded(config: Config) -> Loaded<Merged, Backend> {
             }
         });
         LoadedDraft {
-            states: vec![rows()],
+            states: vec![Or::First(rows())],
             parts: parts.collect(),
             shortcut: plain(),
             join: (

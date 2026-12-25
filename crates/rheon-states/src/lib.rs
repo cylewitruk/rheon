@@ -25,7 +25,7 @@ pub use states::{Pending, StateError, States, StatesCheckpoint};
 
 use std::fmt;
 
-use rheon_core::{Backend, Result};
+use rheon_core::{Backend, BufferId, DeviceBuffer, Result};
 
 /// A sequence's part of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,25 @@ pub struct Place {
     pub start: usize,
     /// Rows of the step.
     pub rows: usize,
+}
+
+/// A buffer that a step writes, as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepBuffer {
+    /// Which it is.
+    pub id: BufferId,
+    /// Whether somebody may still write it.
+    pub in_use: bool,
+}
+
+impl StepBuffer {
+    /// `buffer`.
+    pub fn of(buffer: &impl DeviceBuffer) -> Self {
+        Self {
+            id: buffer.id(),
+            in_use: buffer.in_use(),
+        }
+    }
 }
 
 /// What is kept of one sequence. It is shared by checkpoints and forks, and never written.
@@ -66,10 +85,10 @@ pub trait State<B: Backend>: 'static {
         Self::stage(backend, params, kept, at)
     }
 
-    /// The buffers of `step` that are kept, or may be. They also tell one sequence's step from another's, so whatever is kept belongs
-    /// in buffers. Until nothing can write them any more, and unless they are still those that
+    /// The buffers of `step` that are kept, or may be, on whichever device. They also tell one sequence's step from another's, so whatever
+    /// is kept belongs in buffers. Until nothing can write them any more, and unless they are still those that
     /// were staged, the step isn't published.
-    fn buffers(step: &Self::Step) -> Vec<&B::Buffer>;
+    fn buffers(step: &Self::Step) -> Vec<StepBuffer>;
 
     /// Whether a step at `at` may keep its first `accepted` rows, as what it decided while it ran says; a step that keeps another
     /// count fails before any state is kept. By default, any.

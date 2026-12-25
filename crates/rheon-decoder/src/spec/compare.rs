@@ -43,6 +43,11 @@ pub trait Compared: Describe {
     /// Its settings and those of its pieces, recursively ([`tree`]), with every arithmetic choice, numbers with fractions written
     /// [`exact`]ly; never the names of its tensors. Nothing for a piece without settings.
     fn compared(desc: &Self::Description) -> Value;
+
+    /// It, whole: its name, and apart from it its settings. One that only says how or where another runs is written as that other.
+    fn tree(desc: &Self::Description) -> Value {
+        json!({ "piece": Self::PIECE, "settings": Self::compared(desc) })
+    }
 }
 
 /// What a piece without a description is named by where it is compared: a route's scores.
@@ -55,9 +60,9 @@ pub trait ComparedKind: 'static {
     const PIECE: &'static str;
 }
 
-/// Piece `P` described by `desc`, as ranks compare it: its name, and apart from it its settings.
+/// Piece `P` described by `desc`, as ranks compare it ([`Compared::tree`]).
 pub fn tree<P: Compared>(desc: &Desc<P>) -> Value {
-    json!({ "piece": P::PIECE, "settings": P::compared(desc) })
+    P::tree(desc)
 }
 
 /// `value`, a number with a fraction, written so that it reads back as itself and isn't rounded on its way to another rank: the
@@ -333,14 +338,21 @@ impl Compared for ByTable {
     }
 }
 
-/// The arm it is, and that arm's piece.
+/// The piece that it is, whichever arm that is of.
 impl<A: Compared, C: Compared> Compared for Either<A, C> {
     const PIECE: &'static str = "either";
 
     fn compared(desc: &Or<Desc<A>, Desc<C>>) -> Value {
         match desc {
-            Or::First(first) => json!({ "first": tree::<A>(first) }),
-            Or::Second(second) => json!({ "second": tree::<C>(second) }),
+            Or::First(first) => A::compared(first),
+            Or::Second(second) => C::compared(second),
+        }
+    }
+
+    fn tree(desc: &Or<Desc<A>, Desc<C>>) -> Value {
+        match desc {
+            Or::First(first) => tree::<A>(first),
+            Or::Second(second) => tree::<C>(second),
         }
     }
 }

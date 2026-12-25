@@ -161,7 +161,7 @@ impl<B: Prepare, M: Model, P: Parts> RoutedSettings<B, M, P> {
 
 /// What backend `B` reads of the settings, for a model with routed experts if `experts`: the host's, with those that `device` has of its own,
 /// at `devices.{its name}`, over them.
-fn of_device<B: Prepare>(
+pub fn of_device<B: Prepare>(
     settings: &mut Settings,
     device: &DeviceId,
     experts: bool,

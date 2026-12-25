@@ -2,12 +2,21 @@
 //!
 //! Each slot has a trait that a piece's description implements for the running piece it makes.
 
-use std::{cell::Cell, convert::Infallible, ops::Range, sync::Arc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    convert::Infallible,
+    ops::Range,
+    ptr,
+    rc::Rc,
+    sync::Arc,
+};
 
 use rheon_core::{
     Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
+use rheon_devices::{Devices, DevicesError, Opens, VisitDevices, Works};
 use rheon_layers::{
     attn::{
         Attend, AttendParams, AttendPicked, ExpandBlocks, Frequencies, PickBest, PoolKeys,
@@ -31,6 +40,7 @@ use rheon_mixers::{
     RmsHeadsWeights, Rotary, Rotation, TokenMixer, one_use,
 };
 use rheon_states::{PooledParams, Recurrent, RecurrentParams, Rows, State};
+use rheon_topology::{DeviceId, DeviceRef};
 
 use super::{
     AttentionSpec, Choices, ConcatJoinSpec, Declaration, Desc, DescribesShortcut, GatedDeltaSpec,
@@ -40,9 +50,9 @@ use super::{
 };
 use crate::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, Ends, Feed, Gated, GatedWeights,
-    Layout, Never, NoDraft, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights, StreamJoin,
-    StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart, Work,
-    ends::check_logits,
+    Layout, Never, NoDraft, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights, StateBeside as _,
+    StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart,
+    Work, ends::check_logits,
 };
 
 /// State layout and operands of a layer loaded from a spec.
@@ -63,6 +73,20 @@ pub enum LayerLoadError {
         writes: usize,
         /// Required value.
         expected: usize,
+    },
+    /// A layer reads a state that a layer on another device keeps.
+    #[error(
+        "layer {reader} runs on {here} and reads a state of layer {writer}, which keeps it on {there}"
+    )]
+    Device {
+        /// The layer that reads.
+        reader: String,
+        /// Where it runs.
+        here: String,
+        /// The layer that writes.
+        writer: String,
+        /// Where that runs.
+        there: String,
     },
     /// The state has no settings.
     #[error("no settings of state {state}")]
@@ -131,8 +155,50 @@ pub enum LayerLoadError {
     EmptyTable,
 }
 
+/// Where a spec loads: on the backend that its model runs on, and, for pieces that name other devices of the host, on those open beside it.
+///
+/// ```
+/// use std::sync::Arc;
+///
+/// use rheon_backend_cpu::Backend;
+/// use rheon_decoder::spec::LoadOn;
+/// use rheon_devices::Devices;
+///
+/// let backend = Arc::new(Backend::new());
+/// let alone = LoadOn::from(Arc::clone(&backend));
+///
+/// let devices = Devices::new();
+/// let beside = LoadOn::from(backend).beside(&devices);
+/// ```
+pub struct LoadOn<'a, B> {
+    /// The backend.
+    pub backend: Arc<B>,
+    devices: Option<&'a Devices>,
+}
+
+/// On it alone.
+impl<B> From<Arc<B>> for LoadOn<'_, B> {
+    fn from(backend: Arc<B>) -> Self {
+        Self {
+            backend,
+            devices: None,
+        }
+    }
+}
+
+impl<B> LoadOn<'_, B> {
+    /// And on those that `devices` has open.
+    #[must_use]
+    pub fn beside(self, devices: &Devices) -> LoadOn<'_, B> {
+        LoadOn {
+            backend: self.backend,
+            devices: Some(devices),
+        }
+    }
+}
+
 /// What loading has at hand: what reads tensors onto the backend, the model's row type and width, and what several parts read, made
-/// once: rotation tables, and arrays of ids.
+/// once: rotation tables, and arrays of ids; and the other devices of the host that pieces [name](Named::devices).
 pub struct LoadCx<'a, B: Backend, Q, T> {
     /// What reads tensors.
     pub loader: Loader<'a, B, Q, T>,
@@ -140,44 +206,171 @@ pub struct LoadCx<'a, B: Backend, Q, T> {
     pub dtype: DType,
     /// The rows' width.
     pub hidden: usize,
+    /// The loader's backend, and the devices that are open beside it, if any are given.
+    host: Option<(&'a Arc<B>, &'a Devices)>,
+    made: Rc<RefCell<Made<B>>>,
+    /// The same of each backend of the load, by where that is in memory, whichever parts it is for.
+    everywhere: Rc<Shared<*const ()>>,
+    ways: Rc<Ways>,
+}
+
+/// What several parts on one device read.
+struct Made<B: Backend> {
     tables: Vec<(Frequencies, Arc<B::Buffer>)>,
     ids: Vec<Uploaded<[u32], B>>,
+}
+
+impl<B: Backend> Default for Made<B> {
+    fn default() -> Self {
+        Self {
+            tables: Vec::new(),
+            ids: Vec::new(),
+        }
+    }
 }
 
 /// An array on the host, and its upload.
 type Uploaded<T, B> = (Arc<T>, Arc<<B as Backend>::Buffer>);
 
+/// Something for each of several backends or devices, `K`, its type its backend's.
+type Shared<K> = RefCell<Vec<(K, Box<dyn Any>)>>;
+
+/// What leads from the parts loaded in one place to other devices, and the same of the parts that are loaded there from it. A part
+/// within a part elsewhere has ways of its own: its work is recorded within that part's, which may not wait for itself.
+#[derive(Default)]
+struct Ways {
+    to: Shared<DeviceId>,
+    beyond: Shared<DeviceId>,
+}
+
+/// What `all` has of type `V` for `key`.
+fn held<K: PartialEq, V: Clone + 'static>(all: &Shared<K>, key: &K) -> Option<V> {
+    let all = all.borrow();
+    let mut own = all.iter().filter(|(of, _)| of == key);
+    own.find_map(|(_, value)| value.downcast_ref::<V>().cloned())
+}
+
+/// Has `all` have `value` for `key`.
+fn hold<K, V: 'static>(all: &Shared<K>, key: K, value: V) {
+    all.borrow_mut().push((key, Box::new(value)));
+}
+
+/// The same, made if there is none yet.
+fn shared<K: PartialEq + Clone, V: Clone + Default + 'static>(all: &Shared<K>, key: &K) -> V {
+    held(all, key).unwrap_or_else(|| {
+        let made = V::default();
+        hold(all, key.clone(), made.clone());
+        made
+    })
+}
+
+/// Where `backend` is, which tells it from the others of a load.
+const fn place<B>(backend: &B) -> *const () {
+    ptr::from_ref(backend).cast()
+}
+
 impl<'a, B: Backend, Q, T> LoadCx<'a, B, Q, T> {
     /// What reads tensors by `loader` for rows of `dtype`, `hidden` wide, nothing shared made yet.
-    pub const fn new(loader: Loader<'a, B, Q, T>, dtype: DType, hidden: usize) -> Self {
+    pub fn new(loader: Loader<'a, B, Q, T>, dtype: DType, hidden: usize) -> Self {
+        let everywhere = Rc::default();
         Self {
             loader,
             dtype,
             hidden,
-            tables: Vec::new(),
-            ids: Vec::new(),
+            host: None,
+            made: shared(&everywhere, &place(loader.backend)),
+            everywhere,
+            ways: Rc::default(),
         }
+    }
+
+    /// The same, for pieces that name other devices of the host: those that are open beside the loader's backend, which `on` has too.
+    #[must_use]
+    pub fn beside(mut self, on: &'a LoadOn<'_, B>) -> Self {
+        self.host = on.devices.map(|devices| (&on.backend, devices));
+        self
     }
 
     /// The array `ids` uploaded, `u32`: on the first ask in a load, shared after by every ask with the same `Arc`.
     pub fn ids(&mut self, ids: &Arc<[u32]>) -> Result<Arc<B::Buffer>> {
-        if let Some((_, uploaded)) = self.ids.iter().find(|(own, _)| Arc::ptr_eq(own, ids)) {
+        let mut made = self.made.borrow_mut();
+        if let Some((_, uploaded)) = made.ids.iter().find(|(own, _)| Arc::ptr_eq(own, ids)) {
             return Ok(Arc::clone(uploaded));
         }
         let uploaded = Arc::new(u32s(self.loader.backend, ids)?);
-        self.ids.push((Arc::clone(ids), Arc::clone(&uploaded)));
+        made.ids.push((Arc::clone(ids), Arc::clone(&uploaded)));
         Ok(uploaded)
+    }
+
+    /// The loader's backend, and the devices open beside it. Fails without any, for `device`.
+    fn host(&self, device: &DeviceId) -> Result<(&'a Arc<B>, &'a Devices)> {
+        let closed = || Error::request(DevicesError::Closed(device.name()));
+        self.host.ok_or_else(closed)
+    }
+
+    /// The backend of `device`. Fails unless it is open.
+    pub fn backend<D: Opens>(&self, device: &DeviceRef<D>) -> Result<Arc<D::Backend>> {
+        self.host(device.id())?.1.get(device)
+    }
+
+    /// Has `load` load a part on `device`, from the same tensors. What several parts there read is made once there.
+    pub fn on<D: Opens, R>(
+        &self,
+        device: &DeviceRef<D>,
+        load: impl FnOnce(&mut LoadCx<'_, D::Backend, Q, T>) -> Result<R>,
+    ) -> Result<R> {
+        let id = device.id();
+        let (_, devices) = self.host(id)?;
+        let backend = devices.get(device)?;
+
+        let loader = Loader {
+            backend: &*backend,
+            format: self.loader.format,
+            source: self.loader.source,
+        };
+        load(&mut LoadCx {
+            loader,
+            dtype: self.dtype,
+            hidden: self.hidden,
+            host: Some((&backend, devices)),
+            made: shared(&self.everywhere, &place(&*backend)),
+            everywhere: Rc::clone(&self.everywhere),
+            ways: shared(&self.ways.beyond, id),
+        })
+    }
+
+    /// What leads from this backend to `device` for the parts loaded here: what `make` makes of both backends on the first ask, shared
+    /// after. It ends before the devices do.
+    pub fn way<D: Opens, W: Works>(
+        &self,
+        device: &DeviceRef<D>,
+        make: impl FnOnce(&Arc<B>, Arc<D::Backend>) -> Result<W>,
+    ) -> Result<Arc<W>> {
+        let id = device.id();
+        let (here, devices) = self.host(id)?;
+        if let Some(way) = held(&self.ways.to, id) {
+            return Ok(way);
+        }
+        let way = Arc::new(make(here, devices.get(device)?)?);
+        devices.ends(id, Arc::clone(&way));
+        // `make` may have asked for the same, which is there then.
+        if let Some(way) = held(&self.ways.to, id) {
+            return Ok(way);
+        }
+        hold(&self.ways.to, id.clone(), Arc::clone(&way));
+        Ok(way)
     }
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> LoadCx<'_, B, Q, T> {
     /// The rotation table of `frequencies`: made on the first ask in a load, shared after.
     pub fn table(&mut self, frequencies: &Frequencies) -> Result<Arc<B::Buffer>> {
-        if let Some((_, table)) = self.tables.iter().find(|(own, _)| own == frequencies) {
+        let mut made = self.made.borrow_mut();
+        if let Some((_, table)) = made.tables.iter().find(|(own, _)| own == frequencies) {
             return Ok(Arc::clone(table));
         }
         let table = Arc::new(self.loader.f32s(&frequencies.table())?);
-        self.tables.push((*frequencies, Arc::clone(&table)));
+        made.tables.push((*frequencies, Arc::clone(&table)));
         Ok(table)
     }
 }
@@ -185,13 +378,21 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> LoadCx<'_, B, Q, T> {
 /// The settings of a state that mixer `M` keeps.
 pub type StateParamsOf<M, B, Q> = <<M as TokenMixer<B, Q>>::State as State<B>>::Params;
 
-/// The states of a model of choices `C` on `B` with weights in format `Q`: its mixer's.
-pub type SpecState<C, B, Q> = <<C as Choices>::TokenMixer as TokenMixer<B, Q>>::State;
+/// What the mixers of a model of choices `C` keep on `B` with weights in format `Q`.
+type MixerState<C, B, Q> = <<C as Choices>::TokenMixer as TokenMixer<B, Q>>::State;
+
+/// The states of a model of choices `C` on `B` with weights in format `Q`, its token parts' tables of rows `H`: its mixer's, or either
+/// that or its token parts'.
+pub type SpecState<C, B, Q, H> =
+    <TokenPartOf<C, H> as TokenPart<B, Q>>::Beside<MixerState<C, B, Q>>;
+
+/// Their settings.
+type SpecStateParams<C, B, Q, H> = <SpecState<C, B, Q, H> as State<B>>::Params;
 
 /// The settings and weights of the token part that choices `C` run on `B` with weights in `Q`, of rows `H` that the host gathers.
 type TokensLoaded<C, B, Q, H> = (
-    <TokenPartOf<C, H> as TokenPart<B, Q, SpecState<C, B, Q>>>::Params,
-    <TokenPartOf<C, H> as TokenPart<B, Q, SpecState<C, B, Q>>>::Weights,
+    <TokenPartOf<C, H> as TokenPart<B, Q>>::Params,
+    <TokenPartOf<C, H> as TokenPart<B, Q>>::Weights,
 );
 
 /// How a mixer's description loads mixer `M`.
@@ -431,7 +632,7 @@ pub enum LoadedDeclaration<
 > where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, H>: TokenPart<B, Q>,
 {
     /// A mixer's.
     TokenMixer(
@@ -465,12 +666,12 @@ where
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
     C::Join: DraftJoin<B, Q>,
-    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, H>: TokenPart<B, Q>,
 {
     /// The rows' type.
     pub dtype: DType,
     /// Each state's settings, by number.
-    pub states: Vec<StateParamsOf<C::TokenMixer, B, Q>>,
+    pub states: Vec<SpecStateParams<C, B, Q, H>>,
     /// Each declaration's, by number.
     pub declarations: Vec<LoadedDeclaration<C, B, Q, H>>,
     /// How parts join the streams.
@@ -500,10 +701,10 @@ where
     C::Feed: Feed<B, Q>,
     C::Shortcut: ResidualKind,
     C::Join: DraftJoin<B, Q>,
-    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, H>: TokenPart<B, Q>,
 {
     /// Each of its states' settings, in order: the waiting row's isn't among them.
-    pub states: Vec<StateParamsOf<C::TokenMixer, B, Q>>,
+    pub states: Vec<SpecStateParams<C, B, Q, H>>,
     /// Each of its declarations', by number.
     pub declarations: Vec<DraftDeclaration<C, B, Q, H>>,
     /// How its parts join its streams.
@@ -514,11 +715,12 @@ where
     pub last: <DraftKind<C, B, Q> as ResidualKind>::Last<B>,
 }
 
-/// Loads `resolved` from `source`, whose matrices `format` stores, onto `backend`: each declaration once, however many parts run it, its
-/// layer that guesses' too; a token part's tables' rows those `open` opens, else read into memory.
+/// Loads `resolved` from `source`, whose matrices `format` stores, `on` a backend: each declaration once, however many parts run it, its
+/// layer that guesses' too; a token part's tables' rows those `open` opens, else read into memory. The devices that its pieces
+/// [name](Named::devices) have to be open beside it.
 pub fn load<C, B, Q, T, O>(
     resolved: &Resolved<C>,
-    backend: &B,
+    on: &LoadOn<'_, B>,
     format: &Q,
     source: &T,
     open: &O,
@@ -534,10 +736,10 @@ where
     C::Shortcut: ResidualKind,
     C::Ends: Ends<B, Q>,
     C::Join: DraftJoin<B, Q>,
-    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
@@ -546,11 +748,11 @@ where
     let dtype = resolved.row_type(format, source)?;
     resolved.ends().check(dtype)?;
     let reads = Loader {
-        backend,
+        backend: &*on.backend,
         format,
         source,
     };
-    let mut cx = LoadCx::new(reads, dtype, hidden);
+    let mut cx = LoadCx::new(reads, dtype, hidden).beside(on);
     let shortcut = resolved.shortcut();
 
     // Each state's settings, as the part that writes it says, and each declaration once.
@@ -604,11 +806,12 @@ where
 
 /// The settings of the states numbered `numbered`, in order, as the parts of `layout` that write them say, each running its declaration
 /// of `declarations` as `declared` says.
+#[expect(clippy::type_complexity, reason = "the settings of a model's states")]
 fn states_of<C, B, Q, T, O>(
     cx: &LoadCx<'_, B, Q, T>,
     (layout, declared, declarations): (&Layout, &[u32], &[Declaration<C>]),
     numbered: Range<usize>,
-) -> Result<Vec<StateParamsOf<C::TokenMixer, B, Q>>>
+) -> Result<Vec<SpecStateParams<C, B, Q, O::Rows>>>
 where
     C: Choices,
     B: Backend,
@@ -616,13 +819,13 @@ where
     T: TensorSource,
     O: OpenTables,
     C::TokenMixer: TokenMixer<B, Q>,
-    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
 {
-    let mut states: Vec<Option<StateParamsOf<C::TokenMixer, B, Q>>> = Vec::new();
+    let mut states: Vec<Option<SpecStateParams<C, B, Q, O::Rows>>> = Vec::new();
     states.resize_with(numbered.len(), || None);
-    let mut put = |state: u16, params| {
+    let mut put = |state: u16, own| {
         let at = usize::from(state).checked_sub(numbered.start);
         let slot = at.and_then(|at| states.get_mut(at)).ok_or_else(|| {
             Error::contract(LayerLoadError::State {
@@ -630,14 +833,14 @@ where
                 numbered: numbered.clone(),
             })
         })?;
-        *slot = Some(params);
+        *slot = Some(SpecState::<C, B, Q, O::Rows>::of(own));
         Ok::<_, Error>(())
     };
     for (work, &at) in layout.iter().zip(declared) {
         let (uses, declared) = match (work, &declarations[at as usize]) {
             (Work::TokenMixer(uses), Declaration::TokenMixer(declared)) => (uses, declared),
             (Work::Tokens(used), Declaration::Tokens(declared)) => {
-                put(used.state, declared.piece.state(cx)?)?;
+                put(used.state, Or::Second(declared.piece.state(cx)?))?;
                 continue;
             }
             _ => continue,
@@ -655,14 +858,71 @@ where
             }));
         }
         for (used, params) in written.zip(made) {
-            put(used.state, params)?;
+            put(used.state, Or::First(params))?;
         }
     }
+    one_device((layout, declared, declarations))?;
     (states.into_iter().zip(numbered))
         .map(|(params, state)| {
             params.ok_or_else(|| Error::contract(LayerLoadError::MissingState { state }))
         })
         .collect()
+}
+
+/// Fails unless each layer that reads a state runs where the layer that writes it does.
+fn one_device<C>(
+    (layout, declared, declarations): (&Layout, &[u32], &[Declaration<C>]),
+) -> Result<()>
+where
+    C: Choices,
+    Desc<C::TokenMixer>: Named,
+{
+    let mixers = layout.iter().zip(declared).filter_map(|(work, &at)| {
+        let (Work::TokenMixer(uses), Declaration::TokenMixer(own)) =
+            (work, &declarations[at as usize])
+        else {
+            return None;
+        };
+        Some((uses, own))
+    });
+    let runs = mixers.map(|(uses, own)| {
+        let mut on = Vec::new();
+        own.piece.devices(&mut on)?;
+        Ok((uses, &own.name, on))
+    });
+    let runs = runs.collect::<Result<Vec<_>>>()?;
+
+    let named = |on: &[DeviceId]| {
+        let names: Vec<_> = on.iter().map(DeviceId::name).collect();
+        if names.is_empty() {
+            "the model's device".to_owned()
+        } else {
+            names.join(", in ")
+        }
+    };
+    for (uses, reader, here) in &runs {
+        for used in uses
+            .states
+            .iter()
+            .filter(|used| used.effect != Effect::Writes)
+        {
+            let kept = StateUse {
+                effect: Effect::Writes,
+                ..*used
+            };
+            let writer = runs.iter().find(|(uses, ..)| uses.states.contains(&kept));
+            let Some((_, writer, there)) = writer.filter(|(.., there)| there != here) else {
+                continue;
+            };
+            return Err(Error::request(LayerLoadError::Device {
+                reader: reader.full(None),
+                here: named(here),
+                writer: writer.full(None),
+                there: named(there),
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// `declaration`'s weights, its names under `prefix`, its tables' rows those `open` opens, its part entering streams joined as `K` by
@@ -683,10 +943,10 @@ where
     K: ResidualKind,
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
 {
     let mut entered = |cx: &mut LoadCx<'_, B, Q, T>, name: &Option<Name>| {
         let name = (name.as_ref()).ok_or_else(|| Error::request(LayerLoadError::Entry))?;
@@ -1120,6 +1380,14 @@ impl<K: Named, A: Named, C: Named, N: Named, R: Named> Named for AttentionSpec<K
         names.extend(self.rotation.names(under));
         names
     }
+
+    fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
+        self.keys.devices(visit)?;
+        self.reading.devices(visit)?;
+        self.combine.devices(visit)?;
+        self.norms.devices(visit)?;
+        self.rotation.devices(visit)
+    }
 }
 
 /// [`GroupedSpec`]'s products, named in full.
@@ -1345,6 +1613,10 @@ impl<D: Named> Named for ScaledSpec<D> {
         names.push(joined(under, &self.gate));
         names
     }
+
+    fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
+        self.feed.devices(visit)
+    }
 }
 
 /// The kind's own.
@@ -1394,6 +1666,13 @@ impl<A: Named, C: Named> Named for Or<A, C> {
         match self {
             Self::First(own) => own.names(under),
             Self::Second(own) => own.names(under),
+        }
+    }
+
+    fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
+        match self {
+            Self::First(own) => own.devices(visit),
+            Self::Second(own) => own.devices(visit),
         }
     }
 }

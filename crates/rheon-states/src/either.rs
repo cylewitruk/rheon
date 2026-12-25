@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use rheon_core::{Backend, Result};
 
-use crate::{Access, Held, Place, State, StateBack};
+use crate::{Access, Held, Place, State, StateBack, StepBuffer};
 
 /// One of two kinds. Which one a state is, is data.
 pub struct Either<A, C>(PhantomData<(A, C)>);
@@ -66,7 +66,7 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
         }
     }
 
-    fn buffers(step: &Self::Step) -> Vec<&B::Buffer> {
+    fn buffers(step: &Self::Step) -> Vec<StepBuffer> {
         match step {
             Or::First(step) => A::buffers(step),
             Or::Second(step) => C::buffers(step),

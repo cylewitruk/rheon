@@ -153,9 +153,9 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
     };
     let state = |&tokens: &bool| {
         if tokens {
-            Or::First(p.state().unwrap())
+            Or::Second(p.state().unwrap())
         } else {
-            Or::Second(Grouped::state(&ATTEND, None).unwrap())
+            Or::First(Or::Second(Grouped::state(&ATTEND, None).unwrap()))
         }
     };
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, 7));

@@ -6,8 +6,7 @@ use std::{assert_matches, fs, sync::Arc};
 use crate::common::{compare::logits_within, fixtures, format, whole};
 use rheon::decoder::spec::Difference;
 use rheon_arch_deepseek4::{
-    Config, ConfigError, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SparseState, SpecError,
-    token_map,
+    Config, ConfigError, HOME, NGrams, NGramsSpec, Sparse, SparseSpec, SpecError, token_map,
 };
 use rheon_backend_cpu::Backend;
 use rheon_core::{
@@ -286,7 +285,7 @@ fn what_layers_share_is_uploaded_once_and_a_run_of_other_uses_is_refused() {
     let parts = [1, 4].map(|l| {
         let ngrams = NGramsSpec::of(&c, (&map, count), l).unwrap().unwrap();
         let name = format!("layers.{l}.engram");
-        let load = LoadTokens::<_, BlockFloat, SparseState, HostNGrams, HostRows>::load;
+        let load = LoadTokens::<_, BlockFloat, HostNGrams, HostRows>::load;
         let (_, weights) = load(&ngrams, &mut cx, &name, &open).unwrap();
         weights
     });
@@ -457,7 +456,7 @@ fn widths_that_dont_fit_are_refused_before_anything_is_read() {
         },
     ];
     for ngrams in wide {
-        let load = LoadTokens::<_, BlockFloat, SparseState, HostNGrams, HostRows>::load;
+        let load = LoadTokens::<_, BlockFloat, HostNGrams, HostRows>::load;
         let refused = load(&ngrams, &mut cx, "layers.1.engram", &unopened);
         assert_matches!(refused.err(), Some(Error::Mismatch(_)), "{ngrams:?}");
     }
@@ -521,7 +520,7 @@ fn read_as_stored(source: &impl TensorSource) -> (Vec<u8>, Vec<u8>) {
         .load(&mut cx, "layers.1.attn")
         .unwrap();
     let open = whole::planes(source, |rows| rows);
-    let load = LoadTokens::<_, BlockFloat, SparseState, HostNGrams, HostRows>::load;
+    let load = LoadTokens::<_, BlockFloat, HostNGrams, HostRows>::load;
     let (_, tokens) = load(&ngrams, &mut cx, "layers.1.engram", &open).unwrap();
     (attention.sink.to_bytes(), tokens.gate.to_bytes())
 }

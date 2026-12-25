@@ -191,9 +191,9 @@ fn loaded(config: Config) -> Loaded<Relay, Backend> {
             Part::tokens(*used, p.clone(), weights)
         }
     });
-    let mut states: Vec<_> = (0..4).map(|_| rows()).collect();
+    let mut states: Vec<_> = (0..4).map(|_| Or::First(rows())).collect();
     if matches!(config[0], TABLES | GATHERED) {
-        states.push(Or::First(p.state().unwrap()));
+        states.push(Or::Second(p.state().unwrap()));
     }
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, EMBEDDING));
     Loaded {
@@ -232,7 +232,7 @@ fn guessing(config: Config) -> Option<LoadedDraft<Relay, Backend>> {
         unreachable!("a probe");
     };
     Some(LoadedDraft {
-        states: vec![rows()],
+        states: vec![Or::First(rows())],
         parts: vec![Part::token_mixer(
             uses,
             Or::Second(0),
