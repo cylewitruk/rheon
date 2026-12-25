@@ -485,6 +485,7 @@ impl Ends<Backend, Dense> for Lean {
     type Params = TableParams;
     type Weights = TableWeights<Matrix>;
     type Terms<R: Send + Sync> = TermSlot<R>;
+    type Picking = Whole;
 
     fn borrow<R: Send + Sync>(terms: &TermSlot<R>) -> TermSlot<&R> {
         <Blocked as Ends<Backend, Dense>>::borrow(terms)

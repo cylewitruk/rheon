@@ -13,9 +13,9 @@ use rheon_core::{
 };
 use rheon_decoder::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, Copied, Decoder, DraftJoin, DraftLayout, Ends,
-    Fed, JoinSlots, KeptOf, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsWeights, NoTokens,
-    Part, ProductsOf, StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams,
-    TableWeights, Tables, Work,
+    Fed, JoinKind, JoinSlots, KeptOf, Layout, Loaded, LoadedDraft, Model, NGrams, NGramsWeights,
+    NoTokens, Part, ProductsOf, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
+    TableParams, TableWeights, Tables, Work,
 };
 use rheon_layers::base::{NoTerm, SlotVisit, Term};
 use rheon_layers::residual::{
@@ -116,9 +116,12 @@ thread_local! {
 /// Qwen4's join, recording the weights it is given in [`JOINED`].
 struct Seen;
 
-impl DraftJoin<Backend, Dense> for Seen {
+impl JoinKind for Seen {
     type Shortcut<Trunk: ResidualKind> = Trunk;
     const FED: Fed = Fed::Streams;
+}
+
+impl DraftJoin<Backend, Dense> for Seen {
     type Params = StreamJoinParams;
     type Weights = <StreamJoin as DraftJoin<Backend, Dense>>::Weights;
     type Terms<R: Send + Sync> = <StreamJoin as DraftJoin<Backend, Dense>>::Terms<R>;

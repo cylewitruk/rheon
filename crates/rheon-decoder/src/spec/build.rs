@@ -14,9 +14,10 @@ use rheon_layers::{
 use rheon_mixers::TokenMixer;
 
 use super::{
-    Choices, Declaration, Desc, DescribesShortcut, DraftKind, ExpertsChoice as _, ExpertsOn,
-    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadOn, LoadShortcut, LoadTokenMixer,
-    LoadTokens, LoadedDeclaration, OpenTables, Resolved, TokenPartOf, load,
+    Choices, Declaration, Desc, DescribesEnds as _, DescribesShortcut, DraftKind,
+    ExpertsChoice as _, ExpertsOn, InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin,
+    LoadJoinShortcut, LoadOn, LoadShortcut, LoadTokenMixer, LoadTokens, LoadedDeclaration,
+    OpenTables, Resolved, TokenPartOf, load,
 };
 use crate::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
@@ -229,7 +230,7 @@ where
     C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, (), Input = (), Part = NoExperts>,
     C::Join: DraftJoin<B, Q>,
-    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C>>,
     Q: QuantFormat,
     T: TensorSource,
     C::TokenMixer: TokenMixer<B, Q>,
@@ -241,7 +242,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     build_with(resolved, backend, format, source, ())
 }
@@ -264,7 +265,7 @@ where
     C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, S>,
     C::Join: DraftJoin<B, Q>,
-    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C>>,
     Q: QuantFormat,
     T: TensorSource,
     C::TokenMixer: TokenMixer<B, Q>,
@@ -276,7 +277,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     let resolved = Arc::new(resolved.typed(format, source)?);
     // Built alone, it runs every expert itself.
@@ -300,7 +301,7 @@ where
     C: Choices<Shortcut: ResidualKind>,
     C::Experts: ExpertsOn<B, Q, S>,
     C::Join: DraftJoin<B, Q>,
-    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>>,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C>>,
     Q: QuantFormat,
     T: TensorSource,
     O: OpenTables,
@@ -313,7 +314,7 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     // The experts are what the spec describes before the decoder's weights are uploaded.
     C::Experts::check(&resolved, &experts, resolved.ends().vocab())?;

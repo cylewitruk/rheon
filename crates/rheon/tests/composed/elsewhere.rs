@@ -24,7 +24,10 @@ use rheon::{
     elsewhere::{Beside as _, Elsewhere, Sent},
     ir::{Bindings, Bound, Passing, PlanCtx, StateUse, StepPlan, StepShape},
     layers::{
-        base::{Binary, CopyRows as _, Elementwise as _, NoTerm, Term, load::u32s},
+        base::{
+            Binary, CopyRows as _, Elementwise as _, NoTerm, Term,
+            load::{Loader, u32s},
+        },
         ssm::{GatedDeltaArithmetic, OutputGate},
     },
     lower::Arch,
@@ -38,7 +41,6 @@ use rheon_testing::{cause, steps};
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 use rheon::{
     Completion as _, Queue as _, ReadBack,
-    layers::base::load::Loader,
     prepare::{Hold as _, Prepare},
     states::{self, Access, Place},
 };

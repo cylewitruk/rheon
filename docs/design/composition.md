@@ -84,9 +84,9 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadTokenMixer<B, Q, M>` (its states' settings, its own
-  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens` (the settings of a token part's own state,
-  and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk, and its residual's
-  weights, as `DraftJoin::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds` (or `LoadEmbeds` and `LoadScores`, a half each), `LoadTokens` (the settings of a token part's own state,
+  and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk) and `LoadJoinShortcut` (its residual's
+  weights, as `JoinKind::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
   reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
   loader, the rows' type and width, and what several parts read, each made once for each backend of a loading context (a model's experts have one of their own): rotation tables by their frequencies
@@ -232,7 +232,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   part that runs names before the decoder's weights are uploaded, as a guesser's gates do. A route that picks by a table of tokens on
   the host (`Parted<S, Table, W>`) is described with its table (`RouteSpec::pick`, a `TokenTable`), whose entries are its owner's,
   made as it chooses; loading shares it among the parts, refusing before the decoder's weights are uploaded one not of whole tokens' picks, of
-  fewer tokens than the ends' vocabulary (`LoadEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
+  fewer tokens than the ends' vocabulary (`DescribesEnds::vocab`) or that names an expert past the last, and a bias. A guesser has no token: it has no gates of such a route and guesses nothing of it, and no table is made for it.
   Ranks compare a table by its length. The fused route (`Fused`: a sigmoid of `f32` logits, the best by score and the bias its router
   names, finished on the device) is a spec route too, as `Parted` can't feed `Listed` or `Early` and `Packed` takes no
   bias to pick by: loading uploads its bias, of zeros where its router names none. It is described as `Parted`'s and `Packed`'s
@@ -242,7 +242,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   description says so without a rows' type (`DescribesExpert::weighs`, as `Expert::weighs` of its settings), and `Running`'s one
   constructor keeps those keys, so a running config made alone plans as a built one does. What is known of them before anything is
   loaded knows no backend: the rows' type, said or that of the first of the ends' tables a source holds (`Resolved::typed`,
-  `RowType`), and each part's records' names and settings (`Resolved::experts`; the names alone, `Resolved::records`, before the rows'
+  `DescribesEnds`), and each part's records' names and settings (`Resolved::experts`; the names alone, `Resolved::records`, before the rows'
   type is known), of which a catalog is made, and each part's router and bias on the host (`Resolved::routers`, `HostRouter`), which a
   guesser's gates rank by as the route does. `build_with` makes the decoder of their catalog and store (`ExpertsOn`), refused before
   anything is uploaded unless the catalog holds each part's experts, as many and of the settings described, each part's router read
@@ -272,7 +272,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are or which device a part is on; of two kinds of a piece (`Either`), the one that a layer has; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
+  nor where a table's rows are or which device a part is on; of two kinds of a piece (`Either`), the one that a layer has; ends of two halves alike (`Apart`), the ends that they are; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
   that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
   `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,

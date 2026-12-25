@@ -3,17 +3,20 @@
 use std::{fmt, sync::Arc};
 
 use rheon_core::{
-    QuantFormat, ReadBack, RecordArithmetic, Result, TableRows, TensorSource, ir::StateUse,
+    Backend, DType, QuantFormat, ReadBack, RecordArithmetic, Result, TableRows, TensorSource,
+    ir::StateUse,
 };
 use rheon_decoder::{
-    Feed, TokenPart,
+    DraftJoin, Embeds, Ends, Feed, Halves, JoinKind, Scores, TokenPart,
     spec::{
-        Compared, Desc, Describe, FeedChoice, LoadCx, LoadFeed, LoadTokenMixer, LoadTokens, Named,
-        OpenTables, StateParamsOf, TokensChoice, Value, tree,
+        Compared, Desc, Describe, DescribesEnds, FeedChoice, JoinChoice, LoadCx, LoadEmbeds,
+        LoadEnds, LoadFeed, LoadJoin, LoadJoinShortcut, LoadScores, LoadShortcut, LoadTokenMixer,
+        LoadTokens, Named, NamedJoin, NamedShortcut, OpenTables, StateParamsOf, TokensChoice,
+        Value, WhichEnds, tree,
     },
 };
 use rheon_devices::{Opens, VisitDevices};
-use rheon_layers::base::CopyRows;
+use rheon_layers::{base::CopyRows, residual::ResidualKind};
 use rheon_mixers::TokenMixer;
 use rheon_states::State;
 use rheon_topology::{Device, DeviceRef, InMemory};
@@ -105,6 +108,61 @@ impl<D: Opens, P: Named> Named for OnDevice<D, P> {
     fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
         visit.device(&self.device)?;
         self.piece.devices(visit)
+    }
+}
+
+/// Its join's.
+impl<D: Opens, J: JoinChoice, H: 'static> JoinChoice for Elsewhere<D, J, H> {
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
+        J::arithmetic(&desc.piece)
+    }
+}
+
+/// Its join's: the residual of the layer that guesses is on the model's device.
+impl<D: Opens, P: NamedJoin> NamedJoin for OnDevice<D, P> {
+    fn entry_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String> {
+        self.piece.entry_names(trunk, under)
+    }
+
+    fn last_names<S: NamedShortcut>(&self, trunk: &S, under: Option<&str>) -> Vec<String> {
+        self.piece.last_names(trunk, under)
+    }
+}
+
+/// Its ends', or its half's.
+impl<D: Opens, P: DescribesEnds> DescribesEnds for OnDevice<D, P> {
+    fn vocab(&self) -> usize {
+        self.piece.vocab()
+    }
+
+    fn check(&self, which: WhichEnds, dtype: DType) -> Result<()> {
+        self.piece.check(which, dtype)
+    }
+
+    fn names_of(&self, which: WhichEnds, under: Option<&str>) -> Vec<String> {
+        self.piece.names_of(which, under)
+    }
+
+    fn stored_rows<Q: QuantFormat>(
+        &self,
+        which: WhichEnds,
+        format: &Q,
+        source: &impl TensorSource,
+        prefix: Option<&str>,
+        hidden: usize,
+    ) -> Result<Option<DType>> {
+        self.piece
+            .stored_rows(which, format, source, prefix, hidden)
+    }
+}
+
+impl<D: Opens, P: DescribesEnds> OnDevice<D, P> {
+    /// It, making the rows of tokens alone, and the head that `head` describes beside it, for [`Apart`](rheon_decoder::Apart).
+    pub const fn with_head<S>(self, head: S) -> Halves<Self, S> {
+        Halves {
+            embedding: self,
+            head,
+        }
     }
 }
 
@@ -221,5 +279,120 @@ where
         open: &impl OpenTables<Rows = R>,
     ) -> Result<(ElsewhereParams<B, D::Backend, H, U::Params>, U::Weights)> {
         self.loaded(cx, |part, there| part.load(there, name, open))
+    }
+}
+
+/// Its ends', loaded on its device.
+impl<B, Q, D, E, H, P> LoadEnds<B, Q, Elsewhere<D, E, H>> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    E: Ends<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    P: LoadEnds<D::Backend, Q, E>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, E::Params>, E::Weights)> {
+        self.loaded(cx, |ends, there| ends.load(there, prefix))
+    }
+}
+
+/// Its embedding, alone.
+impl<B, Q, D, E, H, P> LoadEmbeds<B, Q, Elsewhere<D, E, H>> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    E: Embeds<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    P: LoadEmbeds<D::Backend, Q, E>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, E::Params>, E::Weights)> {
+        self.loaded(cx, |embedding, there| embedding.load(there, prefix))
+    }
+}
+
+/// Its head, alone.
+impl<B, Q, D, S, H, P> LoadScores<B, Q, Elsewhere<D, S, H>> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    S: Scores<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    P: LoadScores<D::Backend, Q, S>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, S::Params>, S::Weights)> {
+        self.loaded(cx, |head, there| head.load(there, prefix))
+    }
+}
+
+/// Its join's, loaded on its device.
+impl<B, Q, D, J, H, P> LoadJoin<B, Q, Elsewhere<D, J, H>> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    J: DraftJoin<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    P: LoadJoin<D::Backend, Q, J>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, J::Params>, J::Weights)> {
+        self.loaded(cx, |join, there| join.load(there, name))
+    }
+}
+
+/// Its join's, on the model's device.
+impl<B, Q, D, J, H, K, P> LoadJoinShortcut<B, Q, Elsewhere<D, J, H>, K> for OnDevice<D, P>
+where
+    B: Backend,
+    Q: QuantFormat,
+    D: Opens,
+    J: JoinKind,
+    H: 'static,
+    K: ResidualKind,
+    P: LoadJoinShortcut<B, Q, J, K>,
+{
+    fn params<S: LoadShortcut<B, Q, K>>(
+        &self,
+        trunk: &S,
+        dtype: DType,
+        hidden: usize,
+    ) -> <J::Shortcut<K> as ResidualKind>::Params {
+        self.piece.params(trunk, dtype, hidden)
+    }
+
+    fn entry<S: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &S,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<<J::Shortcut<K> as ResidualKind>::Weights<B>> {
+        self.piece.entry(trunk, cx, name)
+    }
+
+    fn last<S: LoadShortcut<B, Q, K>, T: TensorSource>(
+        &self,
+        trunk: &S,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<<J::Shortcut<K> as ResidualKind>::Last<B>> {
+        self.piece.last(trunk, cx, name)
     }
 }

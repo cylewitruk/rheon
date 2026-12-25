@@ -1,17 +1,20 @@
 //! A piece that runs on another device.
 
+mod ends;
 mod feed;
+mod join;
 mod mixer;
 mod tokens;
 
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{array, fmt, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Backend, Error, QuantFormat, Result};
+use rheon_core::{Backend, Error, QuantFormat, ReadBack, Result};
 use rheon_decoder::ExactPiece;
 use rheon_devices::Opens;
+use rheon_layers::base::CopyRows;
 use rheon_topology::{DeviceId, DeviceRef};
 
-use crate::{Crossing, StateParams, ThroughHost};
+use crate::{Carry, Crossing, Sent, StateParams, There, ThroughHost};
 
 /// A part that can't run where it is said to.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -39,6 +42,10 @@ pub enum ElsewhereError {
 /// | [`Feed`](rheon_decoder::Feed) | Rows | Rows |
 /// | [`TokenPart`](rheon_decoder::TokenPart) | Streams, tokens, and rows that the host gathered | Streams |
 /// | Its [`ids`](rheon_decoder::TokenPart::ids) | Tokens | Ids |
+/// | [`Embeds`](rheon_decoder::Embeds) | Tokens | Rows |
+/// | [`Scores`](rheon_decoder::Scores) | The rows to score | Scores |
+/// | [`Ends`](rheon_decoder::Ends) | As both of those | |
+/// | [`DraftJoin`](rheon_decoder::DraftJoin) | What it is fed of the trunk's rows, and the next tokens' embeddings | The layer that guesses' streams |
 ///
 /// Two layers that share a state are on one device. In some layers only, it is an arm of [`Either`](rheon_mixers::Either).
 ///
@@ -71,6 +78,21 @@ pub enum ElsewhereError {
 /// fn feed<D: Opens<Backend = Backend>>() {
 ///     trains::<Gated>();
 ///     trains::<Elsewhere<D, Gated>>();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::{EndsStats, Table};
+/// use rheon_devices::Opens;
+/// use rheon_elsewhere::Elsewhere;
+///
+/// fn trains<E: EndsStats<Backend, Dense>>() {}
+///
+/// fn ends<D: Opens<Backend = Backend>>() {
+///     trains::<Table>();
+///     trains::<Elsewhere<D, Table>>();
 /// }
 /// ```
 ///
@@ -171,6 +193,35 @@ impl<B: Backend, C: Backend, H, P> ElsewhereParams<B, C, H, P> {
             here: self.device.name(),
             there: state.device().name(),
         }))
+    }
+}
+
+impl<B, C, H, P> ElsewhereParams<B, C, H, P>
+where
+    B: ReadBack + CopyRows,
+    C: ReadBack,
+    H: Carry<B, C> + Carry<C, B>,
+{
+    /// Records in `batch` that all of each of `sends` crosses, that what `record` records there runs on them, and that what it writes
+    /// comes back into `out`.
+    fn run<const N: usize>(
+        &self,
+        batch: &mut B::Batch,
+        sends: [&B::Buffer; N],
+        out: &mut B::Buffer,
+        record: impl FnOnce(&C, &mut C::Batch, [&C::Buffer; N], &mut C::Buffer) -> Result<()>,
+    ) -> Result<()> {
+        let there = |there: There<'_, C>| {
+            let [out] = there.out else {
+                unreachable!("one buffer comes back");
+            };
+            let sent = array::from_fn(|at| &there.sent[at]);
+            record(there.backend, there.batch, sent, out)?;
+            Ok(Vec::new())
+        };
+        let sends = sends.map(Sent::whole);
+        (self.crossing).cross(batch, &sends, &mut [out], there, |_| Ok(()))?;
+        Ok(())
     }
 }
 

@@ -109,17 +109,22 @@ pub enum Fed {
     Merged,
 }
 
+/// What a layer that guesses is fed, and how its parts join its streams, as its join has them: apart from any backend, as a join may run
+/// on another than those parts do.
+pub trait JoinKind: 'static {
+    /// How the layer that guesses' parts join its streams, over a trunk whose parts join theirs as `Trunk` does.
+    type Shortcut<Trunk: ResidualKind>: ResidualKind;
+    /// What it's fed of each row of the trunk.
+    const FED: Fed;
+}
+
 /// How a layer that guesses joins what it's fed of a row of the trunk and the embedding of the token after it into its own streams,
 /// with weights in format `Q`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't join a guess on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `DraftJoin<{B}, {Q}>`"
 )]
-pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
-    /// How the layer that guesses' parts join its streams, over a trunk whose parts join theirs as `Trunk` does.
-    type Shortcut<Trunk: ResidualKind>: ResidualKind;
-    /// What it's fed of each row of the trunk.
-    const FED: Fed;
+pub trait DraftJoin<B: Backend, Q: QuantFormat>: JoinKind {
     /// Sizes and settings.
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a model keeps.
@@ -159,7 +164,7 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
     ) -> Result<()>;
 
     /// Encodes the join, of weights and terms `join`, of each row of `rows`, what it's fed of the trunk's, and of `embedded`, the
-    /// embedding of the token after it, into `out`, the layer that guesses' streams of as many rows. Its products use the weights that
+    /// embedding of the token after it, into `out`, which it fills, the layer that guesses' streams of as many rows. Its products use the weights that
     /// `arithmetic` names, a choice for each in their record's order.
     #[expect(clippy::too_many_arguments, reason = "the operands of a join")]
     fn encode<T: Term<B>>(
@@ -178,9 +183,12 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
 #[derive(Clone, Copy, Debug)]
 pub struct NoDraft;
 
-impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
+impl JoinKind for NoDraft {
     type Shortcut<Trunk: ResidualKind> = Trunk;
     const FED: Fed = Fed::Streams;
+}
+
+impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
     type Params = ();
     type Weights = ();
     type Terms<R: Send + Sync> = ();
@@ -259,13 +267,16 @@ pub struct StreamJoinWeights<M, B: Backend> {
     pub stream: M,
 }
 
+impl JoinKind for StreamJoin {
+    type Shortcut<Trunk: ResidualKind> = Trunk;
+    const FED: Fed = Fed::Streams;
+}
+
 impl<B, Q> DraftJoin<B, Q> for StreamJoin
 where
     B: Linear<Q> + RmsNormOnce + CopyRows + Elementwise,
     Q: QuantFormat,
 {
-    type Shortcut<Trunk: ResidualKind> = Trunk;
-    const FED: Fed = Fed::Streams;
     type Params = StreamJoinParams;
     type Weights = StreamJoinWeights<B::Matrix, B>;
     type Terms<R: Send + Sync> = StreamJoinTerms<TermSlot<R>>;
@@ -406,13 +417,16 @@ pub struct ConcatJoinWeights<M, B: Backend> {
     pub join: M,
 }
 
+impl JoinKind for ConcatJoin {
+    type Shortcut<Trunk: ResidualKind> = Plain;
+    const FED: Fed = Fed::Merged;
+}
+
 impl<B, Q> DraftJoin<B, Q> for ConcatJoin
 where
     B: Linear<Q> + RmsNorm + CopyRows,
     Q: QuantFormat,
 {
-    type Shortcut<Trunk: ResidualKind> = Plain;
-    const FED: Fed = Fed::Merged;
     type Params = ConcatJoinParams;
     type Weights = ConcatJoinWeights<B::Matrix, B>;
     type Terms<R: Send + Sync> = TermSlot<R>;

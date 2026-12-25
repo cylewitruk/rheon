@@ -49,10 +49,10 @@ use super::{
     RmsHeadsSpec, ScaledSpec, StreamJoinSpec, TableSpec, TokenPartOf, joined,
 };
 use crate::{
-    ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, Ends, Feed, Gated, GatedWeights,
-    Layout, Never, NoDraft, NoFeed, Picking, Scaled, ScaledParams, ScaledWeights, StateBeside as _,
-    StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams, TableWeights, TokenPart,
-    Work, ends::check_logits,
+    Apart, ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, Embeds, Ends, Feed, Gated,
+    GatedWeights, Halves, JoinKind, Layout, Never, NoDraft, NoFeed, Scaled, ScaledParams,
+    ScaledWeights, Scores, StateBeside as _, StreamJoin, StreamJoinParams, StreamJoinWeights,
+    Table, TableParams, TableWeights, TokenPart, Work, ends::check_logits,
 };
 
 /// State layout and operands of a layer loaded from a spec.
@@ -153,6 +153,14 @@ pub enum LayerLoadError {
     /// The vocabulary is empty.
     #[error("ends of no tokens")]
     EmptyTable,
+    /// The two halves of the ends are of different vocabularies.
+    #[error("an embedding of {embedding} tokens and a head of {head}")]
+    Vocab {
+        /// Tokens that have a row.
+        embedding: usize,
+        /// Tokens that are scored.
+        head: usize,
+    },
 }
 
 /// Where a spec loads: on the backend that its model runs on, and, for pieces that name other devices of the host, on those open beside it.
@@ -449,21 +457,34 @@ pub trait LoadShortcut<B: Backend, Q: QuantFormat, K: ResidualKind>: DescribesSh
     -> Result<K::Last<B>>;
 }
 
-/// How the residual of the layer that guesses joins its streams, of choices `C` on `B` with weights in `Q`: as its join says
-/// ([`DraftJoin::Shortcut`]), over the trunk's.
-pub type DraftKind<C, B, Q> =
-    <<C as Choices>::Join as DraftJoin<B, Q>>::Shortcut<<C as Choices>::Shortcut>;
+/// How the residual of the layer that guesses joins its streams, of choices `C`: as its join says
+/// ([`JoinKind::Shortcut`]), over the trunk's.
+pub type DraftKind<C> = <<C as Choices>::Join as JoinKind>::Shortcut<<C as Choices>::Shortcut>;
 
 /// The residual of the layer that guesses that join `J` gives a trunk joined as `K` is.
-type JoinedKind<B, Q, J, K> = <J as DraftJoin<B, Q>>::Shortcut<K>;
+type JoinedKind<J, K> = <J as JoinKind>::Shortcut<K>;
 
-/// How a join's description loads join `J` of a layer that guesses over a trunk joined as `K`, and the residual of that layer as `J`
-/// has it ([`DraftJoin::Shortcut`]): by the trunk's description, handed in, or by its own.
+/// How a join's description loads join `J` of a layer that guesses.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't load the join `{J}` over residuals of kind `{K}` on `{B}` with weights in format `{Q}`",
-    label = "this doesn't implement `LoadJoin<{B}, {Q}, {J}, {K}>`"
+    message = "`{Self}` can't load the join `{J}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadJoin<{B}, {Q}, {J}>`"
 )]
-pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>, K: ResidualKind>:
+pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>>: Named {
+    /// Its settings and weights, its tensors named under `name`, the layer that guesses'.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(J::Params, J::Weights)>;
+}
+
+/// How a join's description loads the residual of a layer that guesses over a trunk joined as `K`, as join `J` has it
+/// ([`JoinKind::Shortcut`]), on the backend that the layer's parts join on: by the trunk's description, handed in, or by its own.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load the residual that join `{J}` has over residuals of kind `{K}` on `{B}`",
+    label = "this doesn't implement `LoadJoinShortcut<{B}, {Q}, {J}, {K}>`"
+)]
+pub trait LoadJoinShortcut<B: Backend, Q: QuantFormat, J: JoinKind, K: ResidualKind>:
     NamedJoin
 {
     /// The settings of its residual, of a trunk that `trunk` describes, for rows of `dtype` and `hidden`.
@@ -472,14 +493,7 @@ pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>, K: ResidualKi
         trunk: &D,
         dtype: DType,
         hidden: usize,
-    ) -> <JoinedKind<B, Q, J, K> as ResidualKind>::Params;
-
-    /// Its settings and weights, its tensors named under `name`, the layer that guesses'.
-    fn load<T: TensorSource>(
-        &self,
-        cx: &mut LoadCx<'_, B, Q, T>,
-        name: &str,
-    ) -> Result<(J::Params, J::Weights)>;
+    ) -> <JoinedKind<J, K> as ResidualKind>::Params;
 
     /// The weights by which a part of the layer that guesses enters its streams, named `name`, of a trunk that `trunk` describes.
     fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
@@ -487,7 +501,7 @@ pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>, K: ResidualKi
         trunk: &D,
         cx: &mut LoadCx<'_, B, Q, T>,
         name: &str,
-    ) -> Result<<JoinedKind<B, Q, J, K> as ResidualKind>::Weights<B>>;
+    ) -> Result<<JoinedKind<J, K> as ResidualKind>::Weights<B>>;
 
     /// The weights of its last merge, named `name`, of a trunk that `trunk` describes.
     fn last<D: LoadShortcut<B, Q, K>, T: TensorSource>(
@@ -495,15 +509,37 @@ pub trait LoadJoin<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>, K: ResidualKi
         trunk: &D,
         cx: &mut LoadCx<'_, B, Q, T>,
         name: &str,
-    ) -> Result<<JoinedKind<B, Q, J, K> as ResidualKind>::Last<B>>;
+    ) -> Result<<JoinedKind<J, K> as ResidualKind>::Last<B>>;
 }
 
-/// An ends' description, which says the type of rows where the spec doesn't, as its tables are stored, apart from any backend.
-pub trait RowType {
-    /// The type that `format` reads the first of its tables that `source` holds in, `hidden` wide, under `prefix`; none if it holds
+/// What a description of ends is asked about: one that describes both may be used for either alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhichEnds {
+    /// The two, as one piece.
+    Both,
+    /// What makes the rows of tokens.
+    Embedding,
+    /// What scores rows.
+    Head,
+}
+
+/// What an ends' description, or one of a half of them, says apart from any backend: its vocabulary, the rows that it fits, and their type
+/// where the spec doesn't say it, as its tables are stored. Asked of one half, it says nothing of what that half doesn't read.
+pub trait DescribesEnds: Named {
+    /// Tokens in its vocabulary.
+    fn vocab(&self) -> usize;
+
+    /// Fails unless the settings of `which` fit rows of `dtype`: asked before anything is loaded.
+    fn check(&self, which: WhichEnds, dtype: DType) -> Result<()>;
+
+    /// The names that `which` may read, under `under`, as [`Named::names`] says them of both.
+    fn names_of(&self, which: WhichEnds, under: Option<&str>) -> Vec<String>;
+
+    /// The type that `format` reads the first table of `which` that `source` holds in, `hidden` wide, under `prefix`; none if it holds
     /// none of them.
     fn stored_rows<Q: QuantFormat>(
         &self,
+        which: WhichEnds,
         format: &Q,
         source: &impl TensorSource,
         prefix: Option<&str>,
@@ -516,19 +552,41 @@ pub trait RowType {
     message = "`{Self}` can't load `{E}` on `{B}` with weights in format `{Q}`",
     label = "this doesn't implement `LoadEnds<{B}, {Q}, {E}>`"
 )]
-pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: Named + RowType {
-    /// Fails unless its settings fit rows of `dtype`: asked before anything is loaded.
-    fn check(&self, dtype: DType) -> Result<()>;
-
-    /// Tokens in its vocabulary.
-    fn vocab(&self) -> usize;
-
+pub trait LoadEnds<B: Backend, Q: QuantFormat, E: Ends<B, Q>>: DescribesEnds {
     /// Its settings and weights, its names under `prefix`.
     fn load<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
         prefix: Option<&str>,
     ) -> Result<(E::Params, E::Weights)>;
+}
+
+/// How a description loads `E`, what makes the rows of tokens.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load the embedding `{E}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadEmbeds<{B}, {Q}, {E}>`"
+)]
+pub trait LoadEmbeds<B: Backend, Q: QuantFormat, E: Embeds<B, Q>>: DescribesEnds {
+    /// Its settings and weights alone, its names under `prefix`.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(E::Params, E::Weights)>;
+}
+
+/// How a description loads `H`, what scores rows.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't load the head `{H}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadScores<{B}, {Q}, {H}>`"
+)]
+pub trait LoadScores<B: Backend, Q: QuantFormat, H: Scores<B, Q>>: DescribesEnds {
+    /// Its settings and weights alone, its names under `prefix`.
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(H::Params, H::Weights)>;
 }
 
 /// A rotation's description, which makes rotation `R` for heads of keys `key` wide.
@@ -685,7 +743,7 @@ where
 }
 
 /// A declaration of a layer that guesses, loaded, its part entering its streams as its join says.
-type DraftDeclaration<C, B, Q, H> = LoadedDeclaration<C, B, Q, H, DraftKind<C, B, Q>>;
+type DraftDeclaration<C, B, Q, H> = LoadedDeclaration<C, B, Q, H, DraftKind<C>>;
 
 /// The settings and weights of join `J`.
 type JoinOf<J, B, Q> = (
@@ -708,11 +766,11 @@ where
     /// Each of its declarations', by number.
     pub declarations: Vec<DraftDeclaration<C, B, Q, H>>,
     /// How its parts join its streams.
-    pub shortcut: <DraftKind<C, B, Q> as ResidualKind>::Params,
+    pub shortcut: <DraftKind<C> as ResidualKind>::Params,
     /// Its join.
     pub join: JoinOf<C::Join, B, Q>,
     /// Its last merge's weights.
-    pub last: <DraftKind<C, B, Q> as ResidualKind>::Last<B>,
+    pub last: <DraftKind<C> as ResidualKind>::Last<B>,
 }
 
 /// Loads `resolved` from `source`, whose matrices `format` stores, `on` a backend: each declaration once, however many parts run it, its
@@ -742,11 +800,11 @@ where
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     let (hidden, prefix) = (resolved.hidden(), resolved.within());
     let dtype = resolved.row_type(format, source)?;
-    resolved.ends().check(dtype)?;
+    resolved.ends().check(WhichEnds::Both, dtype)?;
     let reads = Loader {
         backend: &*on.backend,
         format,
@@ -1904,22 +1962,12 @@ impl NamedJoin for StreamJoinSpec {
 }
 
 /// Its norms' weights are `{name}.weight`, the streams' a row each, stored as the description says; its products are `[hidden,
-/// hidden]`. Its residual is the trunk's, loaded by the trunk's description.
-impl<B, Q, K> LoadJoin<B, Q, StreamJoin, K> for StreamJoinSpec
+/// hidden]`.
+impl<B, Q> LoadJoin<B, Q, StreamJoin> for StreamJoinSpec
 where
     B: Linear<Q> + RmsNormOnce + CopyRows + Elementwise,
     Q: QuantFormat,
-    K: ResidualKind,
 {
-    fn params<D: LoadShortcut<B, Q, K>>(
-        &self,
-        trunk: &D,
-        dtype: DType,
-        hidden: usize,
-    ) -> K::Params {
-        trunk.params(dtype, hidden)
-    }
-
     fn load<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
@@ -1943,6 +1991,20 @@ where
             eps: self.eps,
         };
         Ok((params, weights))
+    }
+}
+
+/// The trunk's, loaded by the trunk's description.
+impl<B: Backend, Q: QuantFormat, K: ResidualKind> LoadJoinShortcut<B, Q, StreamJoin, K>
+    for StreamJoinSpec
+{
+    fn params<D: LoadShortcut<B, Q, K>>(
+        &self,
+        trunk: &D,
+        dtype: DType,
+        hidden: usize,
+    ) -> K::Params {
+        trunk.params(dtype, hidden)
     }
 
     fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
@@ -1989,18 +2051,12 @@ impl NamedJoin for ConcatJoinSpec {
     }
 }
 
-/// Its norms' weights are `{name}.weight`, stored as they are applied, a row each; its product is `[hidden, 2 · hidden]`. Its residual
-/// is its own, loaded by its description, whatever the trunk's.
-impl<B, Q, K> LoadJoin<B, Q, ConcatJoin, K> for ConcatJoinSpec
+/// Its norms' weights are `{name}.weight`, stored as they are applied, a row each; its product is `[hidden, 2 · hidden]`.
+impl<B, Q> LoadJoin<B, Q, ConcatJoin> for ConcatJoinSpec
 where
     B: Linear<Q> + RmsNorm + CopyRows,
     Q: QuantFormat,
-    K: ResidualKind,
 {
-    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, dtype: DType, hidden: usize) -> PlainParams {
-        self.residual.params(dtype, hidden)
-    }
-
     fn load<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
@@ -2020,6 +2076,15 @@ where
             eps: self.eps,
         };
         Ok((params, weights))
+    }
+}
+
+/// Its own, loaded by its description, whatever the trunk's.
+impl<B: Linear<Q>, Q: QuantFormat, K: ResidualKind> LoadJoinShortcut<B, Q, ConcatJoin, K>
+    for ConcatJoinSpec
+{
+    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, dtype: DType, hidden: usize) -> PlainParams {
+        self.residual.params(dtype, hidden)
     }
 
     fn entry<D: LoadShortcut<B, Q, K>, T: TensorSource>(
@@ -2053,12 +2118,15 @@ impl NamedJoin for Never {
 }
 
 /// None to load: a model without a layer that guesses declares none.
-impl<B: Backend, Q: QuantFormat, K: ResidualKind> LoadJoin<B, Q, NoDraft, K> for Never {
-    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, _: DType, _: usize) -> K::Params {
+impl<B: Backend, Q: QuantFormat> LoadJoin<B, Q, NoDraft> for Never {
+    fn load<T: TensorSource>(&self, _: &mut LoadCx<'_, B, Q, T>, _: &str) -> Result<((), ())> {
         match *self {}
     }
+}
 
-    fn load<T: TensorSource>(&self, _: &mut LoadCx<'_, B, Q, T>, _: &str) -> Result<((), ())> {
+/// None, as [`LoadJoin`].
+impl<B: Backend, Q: QuantFormat, K: ResidualKind> LoadJoinShortcut<B, Q, NoDraft, K> for Never {
+    fn params<D: LoadShortcut<B, Q, K>>(&self, _: &D, _: DType, _: usize) -> K::Params {
         match *self {}
     }
 
@@ -2253,28 +2321,94 @@ impl Name {
 /// Its embedding's and its head's, the same name or two.
 impl Named for TableSpec {
     fn names(&self, under: Option<&str>) -> Vec<String> {
-        let mut names = vec![self.embedding.full(under), self.head.full(under)];
-        names.dedup();
-        names
+        self.names_of(WhichEnds::Both, under)
     }
 }
 
-/// The embedding's type, or the head's where a source holds no embedding.
-impl RowType for TableSpec {
+/// The rows' type is the embedding's, or the head's where a source holds no embedding. A half of tied ones may be under either name, its
+/// own first.
+impl DescribesEnds for TableSpec {
+    fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn check(&self, which: WhichEnds, dtype: DType) -> Result<()> {
+        if self.vocab == 0 {
+            return Err(Error::request(LayerLoadError::EmptyTable));
+        }
+        match which {
+            WhichEnds::Embedding => Ok(()),
+            WhichEnds::Both | WhichEnds::Head => check_logits(&self.params(dtype), false),
+        }
+    }
+
+    fn names_of(&self, which: WhichEnds, under: Option<&str>) -> Vec<String> {
+        let (embedding, head) = (self.embedding.full(under), self.head.full(under));
+        let mut names = match which {
+            WhichEnds::Both => vec![embedding, head],
+            WhichEnds::Embedding if self.tied => vec![embedding, head],
+            WhichEnds::Embedding => vec![embedding],
+            WhichEnds::Head if self.tied => vec![head, embedding],
+            WhichEnds::Head => vec![head],
+        };
+        names.dedup();
+        names
+    }
+
     fn stored_rows<Q: QuantFormat>(
         &self,
+        which: WhichEnds,
         format: &Q,
         source: &impl TensorSource,
         prefix: Option<&str>,
         hidden: usize,
     ) -> Result<Option<DType>> {
-        let (embedding, head) = (self.embedding.full(prefix), self.head.full(prefix));
-        let first = [&embedding, &head]
-            .into_iter()
-            .find(|name| Q::held(source, name).is_some());
+        let names = self.names_of(which, prefix);
+        let first = names.iter().find(|name| Q::held(source, name).is_some());
         first
             .map(|name| row_type(format, source, name, hidden))
             .transpose()
+    }
+}
+
+impl TableSpec {
+    /// It, making the rows of tokens alone, and the head that `head` describes beside it, for [`Apart`].
+    pub const fn with_head<H>(self, head: H) -> Halves<Self, H> {
+        Halves {
+            embedding: self,
+            head,
+        }
+    }
+
+    /// Its table's settings, for rows of `dtype`.
+    const fn params(&self, dtype: DType) -> TableParams {
+        TableParams {
+            dtype,
+            vocab: self.vocab,
+            logits: self.logits,
+        }
+    }
+
+    /// The matrix that half `which` of it is: the first of its names that is there, or its own.
+    fn half<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        which: WhichEnds,
+        prefix: Option<&str>,
+    ) -> Result<Arc<B::Matrix>> {
+        let names = self.names_of(which, prefix);
+        let held = |name: &&String| Q::held(cx.loader.source, name).is_some();
+        let name = names.iter().find(held).unwrap_or(&names[0]);
+        self.matrix(cx, name)
+    }
+
+    /// Its matrix `name`.
+    fn matrix<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<Arc<B::Matrix>> {
+        cx.loader.matrix(name, self.vocab, cx.hidden).map(Arc::new)
     }
 }
 
@@ -2285,60 +2419,166 @@ impl<B, Q, P, S> LoadEnds<B, Q, Table<P, S>> for TableSpec
 where
     B: Embedding<Q>,
     Q: QuantFormat,
-    P: Picking<B>,
+    P: 'static,
     S: 'static,
 {
-    fn check(&self, dtype: DType) -> Result<()> {
-        if self.vocab == 0 {
-            return Err(Error::request(LayerLoadError::EmptyTable));
-        }
-        let params = TableParams {
-            dtype,
-            vocab: self.vocab,
-            logits: self.logits,
-        };
-        check_logits(&params, false)
-    }
-
-    fn vocab(&self) -> usize {
-        self.vocab
-    }
-
     fn load<T: TensorSource>(
         &self,
         cx: &mut LoadCx<'_, B, Q, T>,
         prefix: Option<&str>,
     ) -> Result<(TableParams, TableWeights<B::Matrix>)> {
-        let (vocab, hidden) = (self.vocab, cx.hidden);
-        let params = TableParams {
-            dtype: cx.dtype,
-            vocab,
-            logits: self.logits,
-        };
         let (embedding, head) = (self.embedding.full(prefix), self.head.full(prefix));
         let loader = &cx.loader;
-        let matrix = |name: &str| loader.matrix(name, vocab, hidden).map(Arc::new);
         let there = |name: &str| Q::held(loader.source, name).is_some();
         let only = match [&embedding, &head].map(|name| there(name)) {
             _ if !self.tied => None,
             [false, true] => Some(&head),
-            [true, true] if embedding != head && !equal(loader, hidden, &embedding, &head)? => None,
+            [true, true] if embedding != head && !equal(loader, cx.hidden, &embedding, &head)? => {
+                None
+            }
             _ => Some(&embedding),
         };
+
         let weights = match only {
             Some(name) => {
-                let embedding = matrix(name)?;
+                let embedding = self.matrix(cx, name)?;
                 TableWeights {
                     head: Arc::clone(&embedding),
                     embedding,
                 }
             }
             None => TableWeights {
-                embedding: matrix(&embedding)?,
-                head: matrix(&head)?,
+                embedding: self.matrix(cx, &embedding)?,
+                head: self.matrix(cx, &head)?,
             },
         };
-        Ok((params, weights))
+        Ok((self.params(cx.dtype), weights))
+    }
+}
+
+/// Its embedding, or the head where the two are tied and only that is there.
+impl<B, Q, P, S> LoadEmbeds<B, Q, Table<P, S>> for TableSpec
+where
+    B: Embedding<Q>,
+    Q: QuantFormat,
+    P: 'static,
+    S: 'static,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(TableParams, Arc<B::Matrix>)> {
+        let matrix = self.half(cx, WhichEnds::Embedding, prefix)?;
+        Ok((self.params(cx.dtype), matrix))
+    }
+}
+
+/// Its head, or the embedding where the two are tied and only that is there.
+impl<B, Q, P, S> LoadScores<B, Q, Table<P, S>> for TableSpec
+where
+    B: Linear<Q>,
+    Q: QuantFormat,
+    P: 'static,
+    S: 'static,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(TableParams, Arc<B::Matrix>)> {
+        let matrix = self.half(cx, WhichEnds::Head, prefix)?;
+        Ok((self.params(cx.dtype), matrix))
+    }
+}
+
+/// What each half reads, once.
+impl<E: DescribesEnds, H: DescribesEnds> Named for Halves<E, H> {
+    fn names(&self, under: Option<&str>) -> Vec<String> {
+        self.names_of(WhichEnds::Both, under)
+    }
+
+    fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
+        self.embedding.devices(visit)?;
+        self.head.devices(visit)
+    }
+}
+
+/// Of one vocabulary. The rows' type is the first's, or the second's where a source holds no table of the first.
+impl<E: DescribesEnds, H: DescribesEnds> DescribesEnds for Halves<E, H> {
+    fn vocab(&self) -> usize {
+        self.head.vocab()
+    }
+
+    fn check(&self, which: WhichEnds, dtype: DType) -> Result<()> {
+        let (embedding, head) = (self.embedding.vocab(), self.head.vocab());
+        if which == WhichEnds::Both && embedding != head {
+            return Err(Error::request(LayerLoadError::Vocab { embedding, head }));
+        }
+        if which != WhichEnds::Head {
+            self.embedding.check(WhichEnds::Embedding, dtype)?;
+        }
+        if which != WhichEnds::Embedding {
+            self.head.check(WhichEnds::Head, dtype)?;
+        }
+        Ok(())
+    }
+
+    fn names_of(&self, which: WhichEnds, under: Option<&str>) -> Vec<String> {
+        let mut names = Vec::new();
+        if which != WhichEnds::Head {
+            names = self.embedding.names_of(WhichEnds::Embedding, under);
+        }
+        if which != WhichEnds::Embedding {
+            let own = self.head.names_of(WhichEnds::Head, under);
+            let own = own.into_iter().filter(|name| !names.contains(name));
+            let own: Vec<_> = own.collect();
+            names.extend(own);
+        }
+        names
+    }
+
+    fn stored_rows<Q: QuantFormat>(
+        &self,
+        which: WhichEnds,
+        format: &Q,
+        source: &impl TensorSource,
+        prefix: Option<&str>,
+        hidden: usize,
+    ) -> Result<Option<DType>> {
+        if which != WhichEnds::Head {
+            let own = WhichEnds::Embedding;
+            let first = (self.embedding).stored_rows(own, format, source, prefix, hidden)?;
+            if first.is_some() || which == own {
+                return Ok(first);
+            }
+        }
+        (self.head).stored_rows(WhichEnds::Head, format, source, prefix, hidden)
+    }
+}
+
+/// Each half's own.
+impl<B, Q, E, H, DE, DH> LoadEnds<B, Q, Apart<E, H>> for Halves<DE, DH>
+where
+    B: Backend,
+    Q: QuantFormat,
+    E: Embeds<B, Q>,
+    H: Scores<B, Q>,
+    DE: LoadEmbeds<B, Q, E>,
+    DH: LoadScores<B, Q, H>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        prefix: Option<&str>,
+    ) -> Result<(Halves<E::Params, H::Params>, Halves<E::Weights, H::Weights>)> {
+        let (embeds, embedding) = self.embedding.load(cx, prefix)?;
+        let (scores, head) = self.head.load(cx, prefix)?;
+        let params = Halves {
+            embedding: embeds,
+            head: scores,
+        };
+        Ok((params, Halves { embedding, head }))
     }
 }
 

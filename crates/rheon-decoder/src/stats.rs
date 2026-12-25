@@ -286,7 +286,7 @@ impl Layout {
     label = "this doesn't implement `EndsStats<{B}, {Q}, {T}>`"
 )]
 pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat, T: Term<B> = NoTerm>:
-    Ends<B, Q>
+    Ends<B, Q, Picking: Picking<B>>
 {
     /// Whether blocks of rows give the whole chunk's statistics: a row's scores don't depend on the call's width.
     fn blocks() -> bool;

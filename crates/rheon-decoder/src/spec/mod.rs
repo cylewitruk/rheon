@@ -31,8 +31,8 @@ use rheon_mixers::{
 };
 
 use crate::{
-    ConcatJoin, Copied, ExactPiece, Gated, Never, NoDraft, NoExperts, NoFeed, NoTokens, Scaled,
-    StreamJoin, Table, Whole,
+    Apart, ConcatJoin, Copied, ExactPiece, Gated, Halves, Never, NoDraft, NoExperts, NoFeed,
+    NoTokens, Scaled, StreamJoin, Table, Whole,
 };
 
 mod build;
@@ -53,9 +53,10 @@ pub use experts::{
     RoutedExperts, RoutedKind, RouterSpec, RoutesSpec, TokenTable, WeighChoice,
 };
 pub use load::{
-    DraftKind, LayerLoadError, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys,
-    LoadOn, LoadReading, LoadRotation, LoadShortcut, LoadTokenMixer, LoadedDeclaration,
-    LoadedDraftSpec, LoadedSpec, RowType, SpecState, StateParamsOf, load,
+    DescribesEnds, DraftKind, LayerLoadError, LoadCx, LoadEmbeds, LoadEnds, LoadFeed,
+    LoadHeadNorms, LoadJoin, LoadJoinShortcut, LoadKeys, LoadOn, LoadReading, LoadRotation,
+    LoadScores, LoadShortcut, LoadTokenMixer, LoadedDeclaration, LoadedDraftSpec, LoadedSpec,
+    SpecState, StateParamsOf, WhichEnds, load,
 };
 pub use resolve::{ResolveError, Resolved, ResolvedDraft};
 pub use tokens::{
@@ -976,7 +977,7 @@ impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
 /// use rheon_decoder::{
 ///     ConcatJoin, Ends, Feed, Gated, NoTokens, Table,
 ///     spec::{
-///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadTokenMixer,
+///         AttentionSpec, Composed, ConcatJoinSpec, GatedSpec, GroupedSpec, HyperSpec, LoadEnds, LoadFeed, LoadJoin, LoadJoinShortcut, LoadTokenMixer,
 ///         LoadShortcut, Resolved, TableSpec, build,
 ///     },
 /// };
@@ -999,7 +1000,7 @@ impl<B: ExactLinear<Q>, Q: QuantFormat> ExactPiece<B, Q> for StreamJoin {}
 ///     GatedSpec: LoadFeed<B, Dense, Gated>,
 ///     HyperSpec: LoadShortcut<B, Dense, HyperConnections>,
 ///     TableSpec: LoadEnds<B, Dense, Table>,
-///     ConcatJoinSpec: LoadJoin<B, Dense, ConcatJoin, HyperConnections>,
+///     ConcatJoinSpec: LoadJoin<B, Dense, ConcatJoin> + LoadJoinShortcut<B, Dense, ConcatJoin, HyperConnections>,
 /// {
 ///     build(resolved, backend, &Dense, source).map(drop)
 /// }
@@ -1108,13 +1109,27 @@ impl<P: 'static, S: 'static> Describe for Table<P, S> {
     type Description = TableSpec;
 }
 
-/// A token's row is looked up alone, its head's products give each row alone, and its picking claims it.
+/// A token's row is looked up alone, and its head's products give each row alone. How it picks rows claims it apart.
 impl<B, Q, P, S> ExactPiece<B, Q> for Table<P, S>
 where
     B: ExactLinear<Q>,
     Q: QuantFormat,
-    P: ExactPiece<B, Q>,
+    P: 'static,
     S: 'static,
+{
+}
+
+impl<E: Describe, H: Describe> Describe for Apart<E, H> {
+    type Description = Halves<Desc<E>, Desc<H>>;
+}
+
+/// Both of its halves claim it.
+impl<B, Q, E, H> ExactPiece<B, Q> for Apart<E, H>
+where
+    B: Backend,
+    Q: QuantFormat,
+    E: ExactPiece<B, Q>,
+    H: ExactPiece<B, Q>,
 {
 }
 

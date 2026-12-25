@@ -23,11 +23,12 @@ pub use decoder::{
 };
 pub use draft::{
     ConcatJoin, ConcatJoinParams, ConcatJoinWeights, DraftJoin, DraftLayout, Fed, JoinError,
-    JoinSlots, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
+    JoinKind, JoinSlots, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms, StreamJoinWeights,
 };
 pub use either::EitherError;
 pub use ends::{
-    Copied, Ends, EndsSlots, HeadError, Picking, Table, TableParams, TableWeights, Whole,
+    Apart, Copied, Embeds, Ends, EndsSlots, Halves, HeadError, Picking, Scores, Table, TableParams,
+    TableWeights, Whole,
 };
 pub use exact::{ExactModel, ExactPiece};
 pub use experts::{ExpertError, ExpertPart, NoExperts, Routed};

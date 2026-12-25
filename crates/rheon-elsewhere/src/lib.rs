@@ -1,6 +1,6 @@
 //! Parts of a model on another device of its host.
 //!
-//! [`Elsewhere`] is a mixer, a feed or a token part that has another run on a device beside the model's, where its weights and its state
+//! [`Elsewhere`] is a mixer, a feed, a token part, ends, a half of them or a join that has another run on a device beside the model's, where its weights and its state
 //! are: `attention.on(&cores)` describes one ([`OnDevice`]). A piece that sends something else is written over a [`Crossing`], which has
 //! work done there and brings back what it made.
 

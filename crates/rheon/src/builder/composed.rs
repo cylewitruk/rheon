@@ -64,12 +64,12 @@ use rheon_core::{
     TensorSource, prepare::Prepare,
 };
 use rheon_decoder::{
-    Decoder, DraftJoin, Ends, Feed, NoExperts, TokenPart,
+    Decoder, DraftJoin, Ends, Feed, NoExperts, Picking, TokenPart,
     spec::{
-        self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described,
-        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadOn,
-        LoadShortcut, LoadTokenMixer, LoadTokens, Map, Named, NamedJoin, NamedShortcut, Resolved,
-        RouteChoice, RouteOn, RoutedExperts, RoutedKind, RowType, Spec, TokenPartOf, Value,
+        self, Built, Choices, ComparedChoices, DenseKind, Desc, Describe, Described, DescribesEnds,
+        DescribesExpert, DraftKind, ExpertsChoice, LoadEnds, LoadFeed, LoadJoin, LoadJoinShortcut,
+        LoadOn, LoadShortcut, LoadTokenMixer, LoadTokens, Map, Named, NamedJoin, NamedShortcut,
+        Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, Spec, TokenPartOf, Value,
     },
 };
 use rheon_devices::VisitDevices;
@@ -265,19 +265,19 @@ pub type DenseSpecModel<B, C, Q> = <Spec<C> as DenseSpec<B, Q>>::Model;
 /// The decoder its spec describes, sharing it by `Arc`, its layer that guesses too, if it has one.
 impl<B, Q, C> DenseSpec<B, Q> for Spec<C>
 where
-    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C, B, Q>> + ReadBack,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C>> + ReadBack,
     Q: FromFiles,
     C: Choices<Experts = NoExperts, Shortcut: ResidualKind, Join: DraftJoin<B, Q>>,
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    C::Ends: Ends<B, Q>,
+    C::Ends: Ends<B, Q, Picking: Picking<B>>,
     TokenPartOf<C, DiskRows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     type Choices = C;
     type Model = ComposedModel<B, C, Q>;
@@ -485,7 +485,7 @@ fn reads<Q: QuantFormat>(
 /// forwards to ([`Specced`](family::Specced)).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` isn't a spec of routed experts stored as `{Q}` that the builder loads",
-    note = "a spec's choices route to experts of a kind described as its records hold them (`RoutedExperts<K, R, W, E>`, `DescribesExpert<K>`), its ends typing its rows (`RowType`)"
+    note = "a spec's choices route to experts of a kind described as its records hold them (`RoutedExperts<K, R, W, E>`, `DescribesExpert<K>`), its ends typing its rows (`DescribesEnds`)"
 )]
 pub trait FromSpec<Q: FromFiles>: ExpertSource<Q> + Sized {
     /// The choices of the spec.
@@ -596,7 +596,7 @@ where
     Desc<C::Feed>: Named,
     Desc<C::Tokens>: Named,
     Desc<C::Shortcut>: NamedShortcut,
-    Desc<C::Ends>: Named + RowType,
+    Desc<C::Ends>: DescribesEnds,
     Desc<C::Join>: NamedJoin,
 {
     type Choices = C;
@@ -687,12 +687,7 @@ where
 /// The decoder its spec describes, over any store of its experts, its tables' rows read from disk if the builder's settings say so.
 impl<B, Q, C, K, R, W, E> LoadRouted<B, Q> for Spec<C>
 where
-    B: Linear<Q>
-        + Residual<C::Shortcut>
-        + Residual<DraftKind<C, B, Q>>
-        + MoeCombine
-        + Add
-        + ReadBack,
+    B: Linear<Q> + Residual<C::Shortcut> + Residual<DraftKind<C>> + MoeCombine + Add + ReadBack,
     Q: FromFiles,
     C: Choices<Shortcut: ResidualKind, Join: DraftJoin<B, Q>, Experts = RoutedExperts<K, R, W, E>>,
     K: Expert + Describe,
@@ -702,14 +697,14 @@ where
     E: RunsExperts<B, Set<K, Q, E>>,
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    C::Ends: Ends<B, Q>,
+    C::Ends: Ends<B, Q, Picking: Picking<B>>,
     TokenPartOf<C, DiskRows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
     Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, DiskRows>, DiskRows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
-    Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
+    Desc<C::Join>: LoadJoin<B, Q, C::Join> + LoadJoinShortcut<B, Q, C::Join, C::Shortcut>,
 {
     type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>, DiskRows>;
 

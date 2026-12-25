@@ -15,9 +15,9 @@ use rheon_devices::VisitDevices;
 use rheon_layers::moe::check_route_sizes;
 
 use super::{
-    Choices, Declaration, Desc, Drafted, ExpertsChoice as _, FeedChoice as _, JoinChoice as _,
-    Name, Named, NamedJoin, NamedShortcut, PartKind, PartRef, Passed, RoutesOf, RowType, Run, Spec,
-    StateRef, UsedState,
+    Choices, Declaration, Desc, DescribesEnds, Drafted, ExpertsChoice as _, FeedChoice as _,
+    JoinChoice as _, Name, Named, NamedJoin, NamedShortcut, PartKind, PartRef, Passed, RoutesOf,
+    Run, Spec, StateRef, UsedState, WhichEnds,
 };
 use crate::{DraftLayout, Layout, ProductsOf, Uses, Work, part_number};
 
@@ -352,13 +352,15 @@ impl<C: Choices> Resolved<C> {
     /// with fractions.
     pub fn row_type<Q: QuantFormat>(&self, format: &Q, source: &impl TensorSource) -> Result<DType>
     where
-        Desc<C::Ends>: RowType,
+        Desc<C::Ends>: DescribesEnds,
     {
         let (hidden, prefix) = (self.hidden, self.within());
         let dtype = match self.rows {
             Some(dtype) => dtype,
-            None => (self.ends.stored_rows(format, source, prefix, hidden)?)
-                .ok_or_else(|| Error::request(ResolveError::RowType))?,
+            None => (self
+                .ends
+                .stored_rows(WhichEnds::Both, format, source, prefix, hidden)?)
+            .ok_or_else(|| Error::request(ResolveError::RowType))?,
         };
         if hidden == 0 || !dtype.is_float() {
             return Err(Error::mismatch(ResolveError::Rows { hidden, dtype }));
@@ -369,7 +371,7 @@ impl<C: Choices> Resolved<C> {
     /// The same, its rows' type known ([`row_type`](Self::row_type)): what is known of the model before anything is loaded.
     pub fn typed<Q: QuantFormat>(mut self, format: &Q, source: &impl TensorSource) -> Result<Self>
     where
-        Desc<C::Ends>: RowType,
+        Desc<C::Ends>: DescribesEnds,
     {
         self.rows = Some(self.row_type(format, source)?);
         Ok(self)

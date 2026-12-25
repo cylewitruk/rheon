@@ -19,7 +19,7 @@ DeepSeek-V4.1 and GLM-5 are decoders. The facade re-exports it as `rheon::decode
 | `Feed` | `NoFeed` (a model of mixers alone), `Gated` (SwiGLU), `Scaled<F>` (a feed scaled per row by a sigmoid gate) |
 | `Tokens` | `NoTokens`, `NGrams` (n-gram embeddings, from tables in memory or rows the host gathers) |
 | `Shortcut` | A residual kind of `rheon-layers`: `Plain`, `HyperConnections`, `GatedStreams` |
-| `Ends` | `Table`: a matrix with a row for each token at either end, which may be one |
+| `Ends` | `Table`: a matrix with a row for each token at either end, which may be one. `Apart`: an embedding (`Embeds`) and a head (`Scores`) apart |
 | `Join` | `NoDraft`, `StreamJoin` (Qwen4's), `ConcatJoin` (GLM-5's, its own residual plain): how a layer that guesses joins what it's fed of the trunk's rows and the next tokens, and how its parts join its streams |
 | Experts, beside the model | `NoExperts`, `Routed` |
 

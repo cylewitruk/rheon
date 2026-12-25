@@ -77,6 +77,24 @@ pub trait ExactPiece<B: Backend, Q: QuantFormat>: 'static {}
 /// exact::<Described<Composed<Either<Attention, Mine>>, Dense>>();
 /// ```
 ///
+/// How ends pick the rows that they score claims it apart from them, on the backend that the model runs on:
+///
+/// ```compile_fail,E0277
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::Dense;
+/// use rheon_decoder::{Copied, ExactModel, Gated, Table, spec::{Composed, Described}};
+/// use rheon_layers::residual::Plain;
+/// use rheon_mixers::Attention;
+///
+/// struct Mine;
+///
+/// type Of<P> = Described<Composed<Attention, Gated, Plain, Table<P>>, Dense>;
+///
+/// fn exact<M: ExactModel<Backend>>() {}
+/// exact::<Of<Copied>>();
+/// exact::<Of<Mine>>();
+/// ```
+///
 /// A model made by hand claims it itself, as its own arithmetic ([`Model::arithmetic`]) may round by a step's shape.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't claim that its choices give each row alone on `{B}`",
@@ -94,7 +112,7 @@ where
     C::TokenMixer: ExactPiece<B, Q>,
     C::Feed: ExactPiece<B, Q>,
     TokenPartOf<C, H>: ExactPiece<B, Q>,
-    C::Ends: ExactPiece<B, Q>,
+    C::Ends: ExactPiece<B, Q> + Ends<B, Q, Picking: ExactPiece<B, Q>>,
     C::Join: ExactPiece<B, Q>,
 {
 }
@@ -116,7 +134,7 @@ impl<M, B, E, T, O> ExactOn<B> for Decoder<M, B, E, T, O>
 where
     M: ExactModel<B>,
     Self: Architecture<B>,
-    B: ExactResidual<M::Shortcut> + ExactResidual<DraftShortcut<M, B>>,
+    B: ExactResidual<M::Shortcut> + ExactResidual<DraftShortcut<M>>,
     E: ExactPiece<B, M::Quant>,
     T: ExactTerm<B>,
     M::TokenMixer: TokenMixer<B, M::Quant>,

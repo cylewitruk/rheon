@@ -23,7 +23,7 @@ use rheon_decoder::spec::PartKind;
 use rheon_decoder::spec::{LoadOn, ResolveError};
 use rheon_decoder::{
     Decoder, DraftJoin, DraftLayout, Ends, ExactPiece, Feed, Gated, Layout, Model as _, NoFeed,
-    NoTokens, StreamJoin, Table, Uses, Work,
+    NoTokens, Picking, StreamJoin, Table, Uses, Work,
     spec::{
         self, AttentionSpec, Choices, ComparedChoices as _, Composed, Describe, GatedSpec,
         GroupedSpec, HeadSizes, InMemory, Layer, LoadCx, LoadTokenMixer, LoadedDeclaration, Name,
@@ -1006,7 +1006,7 @@ where
     C: Choices<Shortcut = Plain, Tokens = NoTokens>,
     C::TokenMixer: TokenMixer<Backend, Dense>,
     C::Feed: Feed<Backend, Dense>,
-    C::Ends: Ends<Backend, Dense>,
+    C::Ends: Ends<Backend, Dense, Picking: Picking<Backend>>,
     C::Join: DraftJoin<Backend, Dense, Shortcut<Plain> = Plain>,
 {
     let resolved = Arc::new(resolved.resolve().unwrap());

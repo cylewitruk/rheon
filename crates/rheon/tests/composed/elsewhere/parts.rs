@@ -58,6 +58,8 @@ macro_rules! gathering {
     };
 }
 
+mod ends;
+
 #[test]
 fn feeds_on_another_device_give_one_devices_bytes() {
     let [gpu, cores] = desk();
@@ -507,6 +509,19 @@ fn a_step_whose_part_fails_elsewhere_publishes_nothing() {
     publishes_nothing!(gathering!(&gpu, tokens(), folder).unwrap(), run, want);
 }
 
+/// What reads `file` onto `on`'s backend.
+fn reads<'a, B: rheon::Backend>(
+    on: &'a LoadOn<'_, B>,
+    file: &'a TensorFile,
+) -> LoadCx<'a, B, Dense, TensorFile> {
+    let loader = Loader {
+        backend: &*on.backend,
+        format: &Dense,
+        source: file,
+    };
+    LoadCx::new(loader, DType::F32, HIDDEN).beside(on)
+}
+
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 mod gpu {
     use std::convert::Infallible;
@@ -514,19 +529,6 @@ mod gpu {
     use rheon::{cluster::Metal, metal};
 
     use super::*;
-
-    /// What reads `file` onto `on`'s backend.
-    fn reads<'a, B: rheon::Backend>(
-        on: &'a LoadOn<'_, B>,
-        file: &'a TensorFile,
-    ) -> LoadCx<'a, B, Dense, TensorFile> {
-        let loader = Loader {
-            backend: &*on.backend,
-            format: &Dense,
-            source: file,
-        };
-        LoadCx::new(loader, DType::F32, HIDDEN).beside(on)
-    }
 
     /// The bits of the rows that the first layer's feed `F`, which `spec` describes, makes on `on` of made-up rows.
     fn fed<B, F>(on: &LoadOn<'_, B>, spec: &Desc<F>, file: &TensorFile) -> Vec<u32>
