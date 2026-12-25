@@ -2,7 +2,8 @@
 
 Hosts that say what they are and what their ports lead to, the cluster that makes, and the ways between them. In code a host is a
 value; in plain data it is a document, which a file can say too. Use it to say what hardware there is, real or made up, and to find how a
-request gets from one host to another. It doesn't say what the hosts are for, and nothing here opens a device or a connection.
+request gets from one host to another. It doesn't say what the hosts are for, and opens no device. Hosts that run find each other with its
+`join` module; nothing else here opens a connection.
 
 ## Where it fits
 
@@ -22,8 +23,12 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 - **`NetworkKind`** is what a transport's crate gives for each kind of network it connects.
   [`rheon-transport-jaccl`](../rheon-transport-jaccl) has `JacclRouted` and `JacclPair`, and `Rdma` for ports.
 - What is refused is a typed **`Error`**, which names the host, port or network. A transport's own reason stays in its source chain.
-- It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. Nothing joins hosts or builds an engine over them yet
-  ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the subject.
+- **`join`** brings hosts together over plain TCP ([an example](src/join.rs)): a leader `Listen`s, and each other host `Join`s it with its
+  description. Each gets a `Start`, by which the leader and another host tell each other plain data, hear when one is lost, and get a
+  `TcpStream` between any two of them (`Meets`), such as for setting up another network.
+- It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. Nothing builds an engine over several hosts
+  yet ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the
+  subject.
 
 ## How it is used
 
@@ -105,6 +110,9 @@ with costs missing and with none; what is refused, by name, and what doesn't com
 and in code, with their legs and first routes written out; and, in `rheon-transport-jaccl`, `JacclRouted`'s paths against those that
 `jaccl-rs` takes on its in-process fabric. No cost in it has been measured, and nothing runs from it yet.
 
+Joining is built, and tested on threads over loopback: orders of joining, hosts that never come, come twice, go or fall silent, one that
+stops reading, and an end at any point. Not tried between real hosts, and nothing of rheon's uses it yet.
+
 ## To know
 
 - **A cable is two ends that agree.** Each names the other's host; one end is enough if it names the port,
@@ -127,4 +135,12 @@ and in code, with their legs and first routes written out; and, in `rheon-transp
 - **A profile fits its hosts or is refused:** a name that isn't there, a link's costs twice or through ports it doesn't use.
 - **Without costs there are ways all the same.** If directions need one that is missing, legs and routes go by the number of legs, and
   `Ways::priced` names it. A lane without a rate limits nothing.
+- **Joining is for trusted networks.** It has no encryption and asks nobody who they are. It listens only where it is told: the leader at its
+  address, and another host at the one that it joined from, at a port that the system gives it.
+- **Hosts meet at the addresses that the leader sees them at.** One that shares a computer with the leader joins it by an address that the
+  rest can reach too.
+- **A start that has failed isn't tried again.** Until a start begins, a host waits for the next leader if one goes or gives up; from then on
+  its loss is the caller's to handle.
+- **A host's door stays open** until `Meets::close`, or the end of the start: a thread that looks for whoever comes, every 5 ms. Close it once
+  everybody has met.
 - **Features:** `testing` has the layouts, the made-up hosts, and kinds, interfaces and a driver that nothing real is behind.

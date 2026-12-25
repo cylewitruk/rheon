@@ -303,7 +303,7 @@ none; a rank with none only forwards (`Set::relay`).
 In `rheon-cluster` each host says what is in it and what its own ports lead to, as values in code or in plain data
 ([an example of both](../../crates/rheon-cluster/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
 they are cabled as a whole. It says nothing of models or of who does what. An engine is built on one of its
-host's devices ([the builder](composition.md#builder)). Nothing joins hosts or builds an engine over several yet.
+host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#joining-a-leader); nothing builds an engine over several yet.
 
 | Term | Meaning |
 | ---- | ---- |
@@ -358,6 +358,28 @@ host's devices ([the builder](composition.md#builder)). Nothing joins hosts or b
 - **What this doesn't show:** forwarding for one host's ways can't go round, but that several uses of one host, device or link go on
   beside each other is for whoever combines them to show.
 - **Disks** say where they are mounted, so that what is read from a folder is known to be read from one of them.
+
+## Joining a leader
+
+`rheon_cluster::join` brings hosts together over plain TCP, before there is any network between them. It is for telling, not for data, and
+knows nothing of what is told.
+
+- **Each host says what it is.** A leader listens, and every other host joins with its description, what else it says of itself, and the port
+  where others meet it. Whom the leader waits for is `Topology::gathered`'s: those that its ports lead to, that it names, and that these lead
+  to. One that comes early waits. One that never comes is named, with the port that leads there. Once all are there the set is closed: one
+  that nobody needs, a second of a name, or one that comes too late is told so.
+- **A start has a number,** 64 random bits. It tells what belongs to this start from what belongs to another, never which came first.
+- **Two hosts meet by name.** Both ask for a stream by the network, each other and a name, and get the ends of one connection, once each knows
+  that the other expects it. The one that comes first among the start's hosts is met where it listens, so the leader has one address, and two
+  others need it only to learn where the other is. Somebody from another start, or whom nobody asks for, is refused.
+- **Both ends of a joining connection say that they are there,** every second, on a thread of its own each, whatever else a host does: it may
+  load a model for minutes. One that has said nothing for ten seconds is lost.
+- **A start is lost to all at once.** The first failure that a host sees or hears of stays, ends whatever waits there, and is told on: the
+  leader tells every other host. So all hear which host failed and why, as far as they can be reached: two that are cut off from each other
+  may have seen different failures first, and one that is held up for half a second as it is told hears only that its connection has
+  ended. One that had ended in order before isn't told.
+- **It ends in order** once each side of every connection has said that it is done. Until then an end that comes otherwise is a failure.
+- **Until a start begins, a leader that goes or gives up is waited for again.** From then on it is up to whoever joined.
 
 ## Not built
 
