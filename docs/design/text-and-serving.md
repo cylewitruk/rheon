@@ -295,6 +295,12 @@ none is lost. The options override the conversation's file, which overrides the 
   routed set (`JACCL_RS_ROUTED`) on the CPU. Linux builds with `backend-cuda` also accept `--backend cuda` for
   `run` or `serve`. CUDA uses the same routed sets as the CPU. For a direct pair, `CopiedRdma`
   copies both ways through host memory. The program is Unix-only.
+- **Expert serving.** Linux builds with `backend-vulkan` accept `run --role helper --backend vulkan` over a
+  routed set. The program detects the model and its format as for any rank. The serving rank needs only
+  [affine expert operations](backends.md#vulkan-expert-serving). The lead combines replies and chooses tokens.
+  The builder opens the selected device once, using the same logical device for settings
+  and execution. The Vulkan driver counts only integrated and discrete GPUs in enumeration
+  order, before checking their capabilities. It uses coherent mapped memory.
 
 ## What is checked
 

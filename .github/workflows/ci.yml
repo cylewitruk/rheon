@@ -341,6 +341,7 @@ jobs:
           tool: cargo-nextest
       - run: cargo clippy -p rheon-cli -p rheon-transport-jaccl --all-targets --all-features -- -D warnings
       - run: cargo nextest run -p rheon-cli --no-fail-fast
+      - run: cargo nextest run --locked -p rheon-cli --features backend-vulkan -E 'test(vulkan)'
       # Links over routed sets and a router's CPU kept apart, which only Linux runs.
       - run: cargo nextest run -p rheon-transport-jaccl --all-features --no-fail-fast
 

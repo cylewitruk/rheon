@@ -72,6 +72,32 @@ impl Driver for Cuda {
     }
 }
 
+/// A Vulkan hardware GPU, counted before checking its capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vulkan {
+    ordinal: usize,
+}
+
+impl Vulkan {
+    /// The device `ordinal`, as Vulkan counts those of a host.
+    pub const fn ordinal(ordinal: usize) -> Self {
+        Self { ordinal }
+    }
+
+    /// Which device it is, as Vulkan counts those of a host.
+    pub const fn number(&self) -> usize {
+        self.ordinal
+    }
+}
+
+impl Driver for Vulkan {
+    const NAME: &'static str = "vulkan";
+
+    fn options(&self) -> Table<String, Json> {
+        Table::from_iter([("ordinal".to_owned(), self.ordinal.into())])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +115,10 @@ mod tests {
             .device("built-in")
             .driven_by(Cuda::ordinal(0))
             .host_memory();
+        tower
+            .device("compute")
+            .driven_by(Vulkan::ordinal(2))
+            .host_memory();
         tower.device("other").driven_by(Metal).host_memory();
 
         let written = serde_json::to_value(tower.description().unwrap()).unwrap();
@@ -98,6 +128,7 @@ mod tests {
                 "cores": { "backend": "cpu", "memory": "host" },
                 "card": { "backend": "cuda", "own_memory_gib": 6.0, "ordinal": 1 },
                 "built-in": { "backend": "cuda", "memory": "host", "ordinal": 0 },
+                "compute": { "backend": "vulkan", "memory": "host", "ordinal": 2 },
                 "other": { "backend": "metal", "memory": "host" },
             })
         );

@@ -135,6 +135,18 @@ pub enum CommandError {
     /// Backend unavailable.
     #[error("CUDA requires a Linux build with --features backend-cuda")]
     Cuda,
+    /// Vulkan was requested on an unsupported build.
+    #[error("Vulkan requires a Linux build with --features backend-vulkan")]
+    Vulkan,
+    /// A serving-only backend cannot run a decoder.
+    #[error("expert serving requires `run --role helper`")]
+    ExpertRole,
+    /// The helper only accepts affine expert weights.
+    #[error("this helper requires affine experts")]
+    ExpertFormat,
+    /// A serving-only rank needs a routed link to the lead.
+    #[error("this helper requires a routed set (JACCL_RS_ROUTED)")]
+    ExpertLink,
     /// This model or role needs another backend.
     #[error(
         "off macOS, rheon runs a dense family alone (`run`, on the CPU), or a rank over a routed set (JACCL_RS_ROUTED)"

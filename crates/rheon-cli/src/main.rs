@@ -1,5 +1,5 @@
 //! `rheon`: see the library's commands. macOS runs every command on Metal; other Unix, `run` of a dense family alone on the CPU, and
-//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers explicit CUDA inference.
+//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers CUDA inference and Vulkan expert serving.
 //! `relay` reads no model, anywhere.
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -13,6 +13,8 @@ use clap::Parser as _;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 use rheon_cli::Loads;
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+use rheon_cli::serve_experts_on;
 #[cfg(unix)]
 use rheon_cli::{CommandError, FromEnv, Io, args, main_on, relay};
 
@@ -37,6 +39,14 @@ fn main() {
             }
             #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
             Err(CommandError::Cuda.into())
+        }
+        _ if command.backend() == Some(args::Chosen::Vulkan) => {
+            #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+            {
+                serve_experts_on::<rheon::vulkan::Backend, FromEnv>(&command, &mut io)
+            }
+            #[cfg(not(all(target_os = "linux", feature = "backend-vulkan")))]
+            Err(CommandError::Vulkan.into())
         }
         _ => on_platform(&command, &mut io),
     };

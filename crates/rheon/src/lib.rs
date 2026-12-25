@@ -16,6 +16,7 @@
 //! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, prepared by the builder |
 //! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, prepared by the builder |
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
+//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, serving affine experts |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |
@@ -43,6 +44,8 @@ pub use rheon_backend_cpu as cpu;
 pub use rheon_backend_cuda as cuda;
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub use rheon_backend_metal as metal;
+#[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
+pub use rheon_backend_vulkan as vulkan;
 pub use rheon_chat as chat;
 pub use rheon_decoder as decoder;
 pub use rheon_elsewhere as elsewhere;

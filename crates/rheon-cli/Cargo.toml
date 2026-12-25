@@ -9,6 +9,7 @@ publish = false
 
 [features]
 backend-cuda = ["rheon/backend-cuda"]
+backend-vulkan = ["rheon/backend-vulkan"]
 
 [[bin]]
 name = "rheon"

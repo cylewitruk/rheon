@@ -20,12 +20,15 @@ use std::{
 use rheon::cluster::Cuda;
 #[cfg(target_os = "macos")]
 use rheon::cluster::Metal;
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+use rheon::cluster::Vulkan;
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
-        DenseEngine, LinkedExperts, MakeRequesting, MakeServing, Opens, RoutedBackend,
-        RoutedEngine, RoutedModel, Slot, Unlinked,
+        DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, MakeServing, Opens,
+        RoutedBackend, RoutedEngine, RoutedModel, Slot, Unlinked,
         detect::{self, Visit},
+        guesser::Routers,
         placement::ByUse,
         provider::LinkedTo,
         sections::{DenseSettings, LinkSettings, RoutedSettings},
@@ -258,6 +261,23 @@ impl Platform for rheon::cuda::Backend {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+impl Platform for rheon::vulkan::Backend {
+    type Link = Unlinked;
+    type Driver = Vulkan;
+
+    fn device() -> Device<Vulkan, InMemory> {
+        this_host()
+            .device("gpu")
+            .driven_by(Vulkan::ordinal(0))
+            .host_memory()
+    }
+
+    fn link() -> Option<Unlinked> {
+        None
+    }
+}
+
 impl Platform for cpu::Backend {
     type Link = Unlinked;
     type Driver = Cpu;
@@ -414,7 +434,7 @@ where
     type Output = Runs;
 
     fn visit(self) -> Runs {
-        command_on::<B, M, K>
+        |command, io| command_on::<B, M, K, _>(command, io, In::<B, M, K>(PhantomData))
     }
 }
 
@@ -447,11 +467,75 @@ where
     runs(command, io)
 }
 
-/// `command`, for the model `M` on backend `B`, its ranks linked as `K` finds.
-fn command_on<B, M, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
+/// Selects a routed model and its format for a backend that only serves experts.
+pub struct Helper<B, K, M = ()>(Of<(B, K, M)>);
+
+/// Serve affine experts over a routed set without requiring a decoder on this backend.
+pub fn serve_experts_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), Failure>
+where
+    Models: detect::Models<Helper<B, K>, Output = Runs>,
+{
+    if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
+        return Err(CommandError::ExpertRole.into());
+    }
+
+    let model = command.model()?;
+    let runs = detect::detect::<Models, _>(
+        &model.dir,
+        model.family.as_deref(),
+        Helper::<B, K>(PhantomData),
+    )?;
+    runs(command, io)
+}
+
+impl<B, K, M> VisitForm<Dense> for Helper<B, K, M> {
+    type Output = RunsIn;
+
+    fn visit(self) -> RunsIn {
+        |_, _, _, _, _| Err(CommandError::ExpertFormat.into())
+    }
+}
+
+impl<B, K: Linking, M> VisitForm<Affine> for Helper<B, K, M>
+where
+    M: family::Told<Affine> + Routers<Affine>,
+    M::Kind: HasExperts,
+    B: Platform + ExpertBackend<M::Experts>,
+    <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
+{
+    type Output = RunsIn;
+
+    fn visit(self) -> RunsIn {
+        |command, tensors, settings, head, io| {
+            let Command::Run(run) = command else {
+                return Err(CommandError::ExpertRole.into());
+            };
+
+            let (routed, connects) = K::routed()?.ok_or(CommandError::ExpertLink)?;
+            let link = serving_peer(routed, connects)?;
+            let report = run::helper_report(run, &head.files)?;
+
+            let served = Engine::for_model::<M>()
+                .with_tensors(opened(&run.model, &tensors).stored_as::<Affine>())
+                .on(&B::device())
+                .with_settings(settings)
+                .serving_over(link)
+                .serve_experts()?;
+
+            run::helped(&served, report, head, io)
+        }
+    }
+}
+
+/// Detect the tensor format after reading settings and binding the router's CPU, before starting a backend.
+fn command_on<B, M, K: Linking, V>(
+    command: &Command,
+    io: &mut Io<'_>,
+    visit: V,
+) -> Result<(), Failure>
 where
     M: Configured<B>,
-    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn>,
+    M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn>,
 {
     let model = command.model()?;
     let mut layers = Layers::new();
@@ -484,7 +568,6 @@ where
     };
     let tensors = mapped_of(model)?;
     let form = model.stored_as.as_deref();
-    let visit = In::<B, M, K>(PhantomData);
     let opened = opened(model, &tensors);
     let (config, _) = opened.config::<M>()?;
     let options = match command {
@@ -607,6 +690,17 @@ fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
 /// backend's ranks connect by a link, leading or helping over it.
 macro_rules! routed {
     ($model:ty) => {
+        impl<B: Platform, K: Linking> Visit<$model> for Helper<B, K>
+        where
+            Helper<B, K, $model>: VisitForm<Affine, Output = RunsIn>,
+        {
+            type Output = Runs;
+
+            fn visit(self) -> Runs {
+                |command, io| command_on::<B, $model, K, _>(command, io, Helper::<B, K, $model>(PhantomData))
+            }
+        }
+
         impl<B: Platform> Configured<B> for $model {
             fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
                 let build = RoutedSettings::<B, Self>::read(settings, B::device().reference().id())?;
@@ -760,6 +854,14 @@ macro_rules! routed {
 /// only, with no experts to migrate.
 macro_rules! dense {
     ($model:ty, $text:ident) => {
+        impl<B, K> Visit<$model> for Helper<B, K> {
+            type Output = Runs;
+
+            fn visit(self) -> Runs {
+                |_, _| Err(dense_alone(<$model>::NAME, Role::Helper))
+            }
+        }
+
         impl<B: Platform> Configured<B> for $model {
             fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
                 let build = DenseSettings::<B, Self>::read(settings, B::device().reference().id())?;

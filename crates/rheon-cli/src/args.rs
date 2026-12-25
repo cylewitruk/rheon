@@ -194,6 +194,8 @@ impl Run {
 pub enum Chosen {
     /// NVIDIA inference on Linux.
     Cuda,
+    /// Linux expert serving with `run --role helper` over a routed set.
+    Vulkan,
 }
 
 impl Command {
@@ -215,6 +217,14 @@ fn serving_role(value: &str) -> Result<Role, String> {
     }
 }
 
+/// The HTTP server needs a backend that runs the decoder.
+fn serving_backend(value: &str) -> Result<Chosen, String> {
+    match Chosen::from_str(value, false)? {
+        Chosen::Vulkan => Err("Vulkan requires `run --role helper`".into()),
+        Chosen::Cuda => Ok(Chosen::Cuda),
+    }
+}
+
 /// Parse the server's send budget in milliseconds.
 fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
     value.parse().map(Duration::from_millis)
@@ -224,7 +234,7 @@ fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
 #[derive(Debug, Default, Args)]
 pub struct Serve {
     /// Override the platform backend.
-    #[arg(long, value_enum)]
+    #[arg(long, value_parser = serving_backend, value_name = "cuda")]
     pub backend: Option<Chosen>,
     /// The model.
     #[command(flatten)]
@@ -388,9 +398,25 @@ mod tests {
             }
         }
 
-        assert!(parse(&["relay", "--backend", "cuda"]).is_err());
-        for verb in ["migrate", "verify"] {
-            assert!(parse(&[verb, "--model", ".", "--backend", "cuda", "--to", "new"]).is_err());
+        let helper = parse(&[
+            "run",
+            "--model",
+            ".",
+            "--role",
+            "helper",
+            "--backend",
+            "vulkan",
+        ]);
+        assert_eq!(helper.unwrap().backend(), Some(Chosen::Vulkan));
+        assert!(parse(&["serve", "--model", ".", "--backend", "vulkan"]).is_err());
+
+        for backend in ["cuda", "vulkan"] {
+            assert!(parse(&["relay", "--backend", backend]).is_err());
+            for verb in ["migrate", "verify"] {
+                assert!(
+                    parse(&[verb, "--model", ".", "--backend", backend, "--to", "new"]).is_err()
+                );
+            }
         }
     }
 }
