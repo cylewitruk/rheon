@@ -1,12 +1,35 @@
-//! Made-up expert records shared by backend tests.
+//! Routed SwiGLU experts of 4-bit affine records, stored or paletted, against the CPU backend's bytes: every rounding, clamp and pick
+//! weight, several picks of one expert, in one call.
+
+use std::{
+    env,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use crate::{
-    AffineLayout, AffineParams, AffineTensors,
+    Affine, AffineLayout, AffineParams, AffineTensors,
     palette::{self, Palette},
 };
-use rheon_core::{DType, RecordLayout, TensorDesc, TensorView};
-use rheon_layers::{ffn::SwigluParams, moe::swiglu_shapes};
-use rheon_testing::values::{bytes, pattern};
+use rheon_core::{
+    Backend, CombineOrder, Completion as _, DType, Picks, Priority, Queue as _, ReadBack,
+    RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc, TensorView, WeightArithmetic,
+};
+use rheon_experts::{MemoryReader, OnDemand};
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{MoeExperts, Swiglu, request, swiglu_shapes},
+};
+use rheon_testing::{
+    device::upload,
+    values::{bytes, pattern},
+};
+
+/// What the test asks of a backend.
+pub trait Experts: Backend + ReadBack + MoeExperts<Swiglu, Affine> {}
+
+impl<B: Backend + ReadBack + MoeExperts<Swiglu, Affine>> Experts for B {}
 
 /// A `[rows, cols]` 4-bit matrix in groups of `group`, of made-up values: its weight, `bf16` scales and biases of a few pairs, and
 /// their palette.
@@ -113,4 +136,217 @@ pub fn record(
     let held = RecordLayout::new(matrices).unwrap();
     let bytes = held.pack(parts.iter().map(Vec::as_slice)).unwrap();
     (held, bytes)
+}
+
+/// A set of experts of `params`' shapes in groups of `group`, quantized or paletted: a store of them, and their records' layout.
+///
+/// # Panics
+///
+/// If the records are invalid or the test store cannot be created.
+pub fn store<B: Experts>(
+    backend: &Arc<B>,
+    params: &SwigluParams,
+    count: u16,
+    format: (usize, bool, usize),
+) -> (OnDemand<B, MemoryReader>, RecordLayout<AffineLayout>) {
+    let mut records = Vec::new();
+    let mut layout = None;
+    for expert in 0..count {
+        let (held, bytes) = record(params, expert, [format; 3]);
+        records.push((expert, bytes));
+        layout = Some(held);
+    }
+    let layout = layout.unwrap();
+    let mut reader = MemoryReader::new();
+    reader.add(0, &layout, records).unwrap();
+    (
+        OnDemand::new(Arc::clone(backend), u32::from(count), reader).unwrap(),
+        layout,
+    )
+}
+
+/// The experts' outputs for a route of three rows, of which expert 1 and 3 serve two picks each, as one call.
+fn experts<B: Experts>(
+    backend: &Arc<B>,
+    params: &SwigluParams,
+    record: (usize, bool, usize),
+) -> Vec<u8> {
+    let (store, records) = store(backend, params, 4, record);
+    let row = |ids: &[u16], weights: &[f32]| RouteRow {
+        ids: ids.to_vec(),
+        weights: weights.to_vec(),
+    };
+    let route = Routing {
+        rows: vec![
+            row(&[1, 2], &[0.75, 0.25]),
+            row(&[3], &[1.0]),
+            row(&[0, 3, 1], &[0.5, 0.3125, 0.1875]),
+        ],
+        order: CombineOrder::ExpertId,
+    };
+    let picks = Picks::all(&route);
+    let x = upload(&**backend, params.dtype, &pattern(3 * params.hidden, 17));
+    let mut out = backend.alloc(&params.rows(6)).unwrap();
+    let experts = request(&store, 0, &picks, Priority::Demand).unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let fused = RecordArithmetic::from([WeightArithmetic::Fused; 3]);
+    MoeExperts::<Swiglu, Affine>::moe_experts(
+        &**backend, &mut batch, params, &records, &fused, &x, experts, &mut out,
+    )
+    .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    backend.read_back(&out).unwrap()
+}
+
+/// `backend`'s experts give the CPU's bytes in every arithmetic the kernels take.
+///
+/// # Panics
+///
+/// If a call fails or the per-pick bytes differ.
+pub fn experts_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
+    for clamp in [None, Some(0.5)] {
+        for rounding in [SwigluRounding::Twice, SwigluRounding::Once] {
+            for weight in [PickWeight::Output, PickWeight::Activation] {
+                let params = SwigluParams {
+                    dtype: DType::BF16,
+                    hidden: 512,
+                    intermediate: 256,
+                    clamp,
+                    stacked: false,
+                    arithmetic: SwigluArithmetic { rounding, weight },
+                };
+                // Stored records in groups of 32, 64 and 128; paletted in groups of 32 and 64, of palettes of 5 bits (read in
+                // general), 8 and 9 (as real experts'), and 12 (too many entries to keep in local memory).
+                for record in [
+                    (32, false, 300),
+                    (64, true, 300),
+                    (128, false, 300),
+                    (64, false, 300),
+                    (64, true, 20),
+                    (64, true, 200),
+                    (32, true, 3000),
+                ] {
+                    let (want, got) = (
+                        experts(cpu, &params, record),
+                        experts(backend, &params, record),
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{clamp:?}, {rounding:?}, {weight:?}, groups of {}, paletted {}, of {} pairs",
+                        record.0, record.1, record.2
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Check long reductions and many groups on a paletted record.
+///
+/// # Panics
+///
+/// If a call fails or the per-pick bytes differ.
+pub fn real_shapes_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
+    let params = SwigluParams {
+        dtype: DType::BF16,
+        hidden: 4096,
+        intermediate: 2048,
+        clamp: None,
+        stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
+    };
+    let (want, got) = (
+        experts(cpu, &params, (64, true, 300)),
+        experts(backend, &params, (64, true, 300)),
+    );
+    assert_eq!(got, want);
+}
+
+/// Time three changing experts per call, sequentially and back to back.
+/// `GAP_US` adds idle time between sequential requests, outside the measured interval.
+///
+/// # Panics
+///
+/// If a call fails or the row counts or gap are invalid.
+pub fn time_calls<B: Experts>(backend: &Arc<B>) {
+    let params = SwigluParams {
+        dtype: DType::BF16,
+        hidden: 4096,
+        intermediate: 2048,
+        clamp: None,
+        stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
+    };
+    let paletted = env::var_os("STORED").is_none();
+    let gap = env::var("GAP_US").map_or(0, |value| value.parse::<u64>().unwrap());
+    let (store, records) = store(backend, &params, 12, (64, paletted, 300));
+    let queue = backend.new_queue().unwrap();
+    let fused = RecordArithmetic::from([WeightArithmetic::Fused; 3]);
+    // Rows an expert: `ROWS=1,2,8` for others.
+    let counts = env::var("ROWS").unwrap_or_else(|_| "1,2".into());
+    for rows in counts
+        .split(',')
+        .map(|count| count.parse::<usize>().unwrap())
+    {
+        let x = upload(&**backend, params.dtype, &pattern(rows * params.hidden, 17));
+        // Call `call`'s three experts, each picked by every row, recorded into a batch: its output, unset, and the batch.
+        let record = |call: u16| {
+            let row = RouteRow {
+                ids: (0..3).map(|k| (3 * call + k) % 12).collect(),
+                weights: vec![1.0; 3],
+            };
+            let route = Routing {
+                rows: vec![row; rows],
+                order: CombineOrder::ExpertId,
+            };
+            let mut out = backend.alloc_unset(&params.rows(3 * rows)).unwrap();
+            let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
+            for expert in &experts {
+                expert.lease.loaded().wait_host().unwrap();
+            }
+            let mut batch = queue.batch();
+            MoeExperts::<Swiglu, Affine>::moe_experts(
+                &**backend, &mut batch, &params, &records, &fused, &x, experts, &mut out,
+            )
+            .unwrap();
+            (out, batch)
+        };
+        // Every record loaded first: twelve experts, three a call.
+        for call in 0..4 {
+            queue.commit(record(call).1).wait_host().unwrap();
+        }
+
+        // One call at a time, from recording to its output read back: what a request waits.
+        let mut times = Vec::new();
+        for call in 0..60 {
+            if gap > 0 {
+                thread::sleep(Duration::from_micros(gap));
+            }
+            let begun = Instant::now();
+            let (out, batch) = record(call);
+            let done = queue.commit(batch);
+            done.wait_host().unwrap();
+            // As a serving rank reads its replies: in place.
+            backend.read_with(&out, |_| ()).unwrap();
+            times.push(begun.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "three experts, {rows} row(s) each, one at a time with read-back, {gap} µs gap: p50 {:.3} ms, p90 {:.3} ms",
+            times[30], times[54]
+        );
+
+        // The same calls back to back, the GPU kept busy, each one's completion checked: what a call costs it.
+        let begun = Instant::now();
+        // Each launch holds its output, so the outputs needn't be kept here.
+        let done: Vec<_> = (0..60).map(|call| queue.commit(record(call).1)).collect();
+        for completion in done {
+            completion.wait_host().unwrap();
+        }
+        println!(
+            "  back to back: {:.3} ms a call",
+            begun.elapsed().as_secs_f64() * 1e3 / 60.0
+        );
+    }
 }

@@ -6,30 +6,27 @@
 //! From its first command on the stream until the device is known to have finished it, a part holds its memory. If that can't be
 //! known, because waiting for the device failed, the device is marked broken and the part's memory is never freed or used again.
 
-use std::{
-    mem,
-    sync::{Arc, mpsc},
-    thread,
-};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 use rheon_core::{
     BatchId, Error, Lease, QueueId, Result,
     backend::{self, DeviceBuffer as _},
-    host::Outcome,
 };
 pub use rheon_queue::kept::Kept;
 use rheon_queue::{
-    access::{self, Use, User},
-    order::Owner,
-    worker::{self, Commits, HandOver, Job, Parts, run_batch, strongest},
+    access::Use,
+    device,
+    worker::{self, Commits, HandOver},
 };
 
 use crate::{
     Backend, Batch, Buffer, Completion, Signal,
     base::Check,
-    device::{Device, DriverOperation, Event, Stream, failed},
+    device::{Device, DriverOperation, Stream, failed},
     kernels::Launch,
-    memory::{Allocation, Grant, Wanted},
+    memory::Allocation,
 };
 
 /// The CUDA queue rejected a command.
@@ -39,9 +36,6 @@ pub enum QueueError {
     #[cfg(test)]
     #[error("injected queue failure")]
     Injected,
-    /// A worker exited before the new queue accepted work.
-    #[error("CUDA worker exited during queue setup")]
-    Startup,
     /// Source and destination sizes differ.
     #[error("copy of {actual} bytes to {expected}")]
     Copy {
@@ -50,9 +44,6 @@ pub enum QueueError {
         /// Required value.
         expected: usize,
     },
-    /// A command or operand belongs to another device.
-    #[error("a command is for another CUDA device")]
-    Device,
 }
 
 /// The batch's leases, pinned until it resolves.
@@ -86,22 +77,43 @@ pub enum Command {
 
 impl Command {
     /// The allocations that the command uses.
-    fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
-        match self {
-            Self::Copy { from, to, .. } => vec![(from, Use::Read), (to, Use::Write)],
-            Self::Launch(launch) => launch.uses().collect(),
+    fn allocations(&self) -> impl Iterator<Item = (&Arc<Allocation>, Use)> {
+        let (copy, launch) = match self {
+            Self::Copy { from, to, .. } => (Some([(from, Use::Read), (to, Use::Write)]), None),
+            Self::Launch(launch) => (None, Some(launch)),
             #[cfg(test)]
-            Self::Hold(_) | Self::Fail | Self::Panic => Vec::new(),
-        }
+            Self::Hold(_) | Self::Fail | Self::Panic => (None, None),
+        };
+        copy.into_iter()
+            .flatten()
+            .chain(launch.into_iter().flat_map(Launch::uses))
     }
 
     /// Whether it is for `device`: a launch's kernel was compiled there.
-    fn is_for(&self, device: &Arc<Device>) -> bool {
+    fn compiled_for(&self, device: &Arc<Device>) -> bool {
         if let Self::Launch(launch) = self {
             Arc::ptr_eq(&launch.device, device)
         } else {
             true
         }
+    }
+}
+
+impl device::Command<Stream> for Command {
+    type Memory = Allocation;
+
+    fn uses(&self) -> impl Iterator<Item = (u64, &Arc<Allocation>, Use)> {
+        self.allocations()
+            .map(|(allocation, mode)| (allocation.id(), allocation, mode))
+    }
+
+    /// The command, and the memory it uses, are of `stream`'s device.
+    fn is_for(&self, stream: &Stream) -> bool {
+        let device = stream.device();
+        self.compiled_for(device)
+            && self
+                .allocations()
+                .all(|(allocation, _)| Arc::ptr_eq(allocation.device(), device))
     }
 
     /// Puts the command on `stream`.
@@ -208,7 +220,7 @@ impl backend::Batch<Backend> for Batch {
         self.leases.push(lease);
     }
 
-    /// Kept until the stream has finished all of the batch, or it has failed.
+    /// Released with the leases unless a failed wait leaves the batch pinned indefinitely.
     fn keep(&mut self, value: impl Send + 'static) {
         self.kept.0.push(Box::new(value));
     }
@@ -234,61 +246,15 @@ pub struct Queue {
     commits: Commits<Command, Check, Pins>,
     /// Makes recording the next part's event fail, once.
     #[cfg(test)]
-    fail_event: Arc<std::sync::atomic::AtomicBool>,
+    fail_event: Arc<AtomicBool>,
 }
 
 /// Opens a stream on `device` and starts its worker and completer, once both have the device's context.
 pub fn spawn(device: &Arc<Device>) -> Result<Queue> {
-    let stream = Stream::new(device)?;
-    let user = User::Queue(access::unique_id());
-    let (commits, jobs) = Commits::new();
-    let (finished, finishing) = mpsc::channel::<Submitted>();
-    let (started, starting) = mpsc::channel::<Result<()>>();
+    let stream = Arc::new(Stream::new(device)?);
     #[cfg(test)]
-    let fail_event = Arc::<std::sync::atomic::AtomicBool>::default();
-    let completer = Arc::clone(device);
-    let told = started.clone();
-    thread::Builder::new()
-        .name("rheon-cuda-done".into())
-        .spawn(move || {
-            let bound = completer.bind();
-            let ok = bound.is_ok();
-            told.send(bound).ok();
-            if ok {
-                for submitted in finishing {
-                    finish(submitted);
-                }
-            }
-        })?;
-    let worker = Arc::clone(device);
-    #[cfg(test)]
-    let fail = Arc::clone(&fail_event);
-    thread::Builder::new()
-        .name("rheon-cuda-queue".into())
-        .spawn(move || {
-            let bound = worker.bind();
-            let ok = bound.is_ok();
-            started.send(bound).ok();
-            if !ok {
-                return;
-            }
-            for Job { steps, owner, .. } in jobs {
-                let mut parts = Encoding {
-                    stream: &stream,
-                    user,
-                    owner: &owner,
-                    finished: &finished,
-                    #[cfg(test)]
-                    fail_event: &fail,
-                };
-                run_batch(steps, &mut parts, &owner);
-            }
-        })?;
-    for _ in 0..2 {
-        starting
-            .recv()
-            .map_err(|_| Error::backend(QueueError::Startup))??;
-    }
+    let fail_event = Arc::clone(&stream.fail_event);
+    let commits = device::spawn(stream, ["rheon-cuda-queue", "rheon-cuda-done"])?;
     Ok(Queue {
         id: QueueId::unique(),
         commits,
@@ -323,205 +289,6 @@ impl backend::Queue<Backend> for Queue {
         } = batch;
         self.commits.commit(id, steps, (leases, kept))
     }
-}
-
-/// What a part holds until the device has finished it: its memory, and its commands.
-struct Held {
-    grants: Vec<Grant>,
-    part: Vec<Command>,
-}
-
-impl Held {
-    /// Lets go, once the device has finished: `finished` says whether that is known. If not, the device is broken, and the memory
-    /// is never freed or used again; its uses end, so the host isn't kept waiting, and sees the device fail instead.
-    fn release(self, device: &Device, finished: Result<()>) -> Outcome {
-        let Self { grants, part } = self;
-        if let Err(error) = finished {
-            let cause = device.fail(error);
-            for grant in &grants {
-                mem::forget(Arc::clone(grant.held()));
-            }
-            // What the commands own, such as a host function's data, may still be in use.
-            mem::forget(part);
-            return Err(cause);
-        }
-        drop(grants);
-        Ok(())
-    }
-}
-
-/// A part's hold, from its first command on the stream until the completer takes it. Dropped before then, by a failure or an unwind,
-/// it waits for the stream first.
-struct Retiring<'a> {
-    stream: &'a Stream,
-    /// The submission may fail before the completer takes ownership.
-    owner: &'a Owner<Pins>,
-    held: Option<Held>,
-}
-
-impl Retiring<'_> {
-    /// The part's commands.
-    fn part(&self) -> &[Command] {
-        self.held.as_ref().map_or(&[], |held| &held.part)
-    }
-
-    /// Hands the hold over, to be released once the part's event has passed.
-    fn take(mut self) -> Held {
-        self.held.take().expect("taken once")
-    }
-}
-
-impl Drop for Retiring<'_> {
-    fn drop(&mut self) {
-        if let Some(held) = self.held.take() {
-            let finished = self.stream.synchronize();
-            if let Err(fault) = held.release(self.stream.device(), finished) {
-                // Cleanup ranks after the submit error, which the worker reports on return.
-                self.owner.fail_at(usize::MAX, fault);
-            }
-        }
-    }
-}
-
-/// A part on the stream, and what it holds until the device has finished it. Dropped unfinished, as when the completer stopped
-/// with it still in its channel, it waits for its event before it lets go.
-struct Submitted {
-    event: Event,
-    /// Taken when it is finished.
-    held: Option<Held>,
-    signal: Option<Signal>,
-    owner: Owner<Pins>,
-    at: usize,
-}
-
-/// Waits until the device has finished it, ends its uses of memory, fails its batch if it failed, resolves it, and drops its share
-/// in the batch, in that order: by the completer, or wherever it is dropped.
-impl Drop for Submitted {
-    fn drop(&mut self) {
-        let Some(held) = self.held.take() else {
-            return;
-        };
-        let ran = self.event.synchronize();
-        let outcome = held.release(self.event.device(), ran);
-        if let Err(error) = &outcome {
-            self.owner.fail_at(self.at, Arc::clone(error));
-        }
-        if let Some(signal) = self.signal.take() {
-            signal.resolve(outcome);
-        }
-    }
-}
-
-/// The worker's parts of one batch.
-struct Encoding<'a> {
-    stream: &'a Stream,
-    user: User,
-    owner: &'a Owner<Pins>,
-    finished: &'a mpsc::Sender<Submitted>,
-    #[cfg(test)]
-    fail_event: &'a std::sync::atomic::AtomicBool,
-}
-
-impl Encoding<'_> {
-    fn record(&self) -> Result<Event> {
-        #[cfg(test)]
-        if self
-            .fail_event
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(Error::backend(QueueError::Injected));
-        }
-        Event::record(self.stream)
-    }
-}
-
-/// A part, and the uses of memory it waits for.
-struct Prepared {
-    part: Vec<Command>,
-    wanted: Wanted,
-}
-
-impl Parts<Command> for Encoding<'_> {
-    type Prepared = Prepared;
-
-    fn prepare(&mut self, part: Vec<Command>) -> Result<Prepared> {
-        let device = self.stream.device();
-        let uses = part.iter().flat_map(Command::uses);
-        let uses = strongest(uses.map(|(allocation, mode)| (allocation.id(), allocation, mode)));
-        let uses: Vec<_> = uses
-            .map(|(allocation, mode)| (Arc::clone(allocation), mode))
-            .collect();
-        let elsewhere = uses
-            .iter()
-            .any(|(allocation, _)| !Arc::ptr_eq(allocation.device(), device));
-        if elsewhere || !part.iter().all(|command| command.is_for(device)) {
-            return Err(Error::contract(QueueError::Device));
-        }
-        Ok(Prepared {
-            wanted: Wanted::new(self.user, uses),
-            part,
-        })
-    }
-
-    fn failure(&self) -> Option<Completion> {
-        Some(self.stream.device().failure())
-    }
-
-    fn commit(&mut self, prepared: Prepared, at: usize) -> Result<Completion> {
-        let Prepared { part, wanted } = prepared;
-        // Dropping kept values may have bound another context on this thread.
-        self.stream.device().bind()?;
-        let grants = wanted.grant();
-        let retiring = Retiring {
-            stream: self.stream,
-            owner: self.owner,
-            held: Some(Held { grants, part }),
-        };
-        // Leave to submit is taken once the memory is granted, so a device that broke while waiting gets nothing more, and ends with
-        // the event: nothing after may break the device while holding it.
-        let (enqueued, event) = {
-            let _submitting = self.stream.device().submitting()?;
-            let enqueued = retiring
-                .part()
-                .iter()
-                .try_for_each(|command| command.encode(self.stream));
-            (enqueued, self.record())
-        };
-        // Publishing loss takes the submission gate exclusively. An earlier launch
-        // failure remains the diagnostic even if recording the event lost the context.
-        let device = self.stream.device();
-        let enqueued = enqueued.map_err(|error| device.observe(error));
-        let event = match event {
-            Ok(event) => event,
-            Err(error) => {
-                let error = device.observe(error);
-                return Err(match enqueued {
-                    Ok(()) => error,
-                    Err(first) => first.followed_by(error),
-                });
-            }
-        };
-        let (signal, done) = Signal::new();
-        let submitted = Submitted {
-            event,
-            held: Some(retiring.take()),
-            signal: Some(signal),
-            owner: self.owner.clone(),
-            at,
-        };
-        // The completer outlives the worker, so this fails only if it panicked: then the part is finished here.
-        if let Err(mpsc::SendError(submitted)) = self.finished.send(submitted) {
-            finish(submitted);
-        }
-        // Commands that weren't put on the stream fail the batch now; what was put there is released when it has run.
-        enqueued?;
-        Ok(done)
-    }
-}
-
-/// Finishes `submitted`: see its drop.
-fn finish(submitted: Submitted) {
-    drop(submitted);
 }
 
 #[cfg(test)]

@@ -1,0 +1,149 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "values.glsl"
+
+// Read the committed window followed by the current sequence's projected rows.
+// A delta convolution can have three separate projections, ordered Q, K, V.
+float history(uint64_t at, uint64_t c, uint64_t reach, uint64_t width) {
+    if (at<reach) return activation(2,(pc.arg[4]*reach+at)*width+c);
+    uint64_t r=pc.arg[1]+at-reach;
+    if (pc.arg[9]==0) return activation(1,r*width+c);
+    uint64_t channels=width/3;
+    uint part=uint(c/channels);
+    return activation(part==0?1:part+4,r*channels+c%channels);
+}
+
+void convolve(uint64_t c) {
+    uint64_t width=pc.arg[3], taps=pc.arg[6], dilation=pc.arg[7], reach=(taps-1)*dilation;
+    uint64_t rows=pc.arg[2];
+    for (uint64_t r=0;r<rows;++r) {
+        precise float sum=-0.0;
+        for (uint64_t j=0;j<taps;++j) {
+            uint64_t wi=pc.arg[8]==2?c*taps+j:j*width+c;
+            precise float term=history(r+j*dilation,c,reach,width)*loadValue(pc.ptr[3],wi,0);
+            sum=j==0 && pc.arg[8]!=2 ? term : sum+term;
+        }
+        if (pc.arg[8]!=0) sum=roundedValue(sum);
+        outputValue((pc.arg[1]+r)*width+c,unaryValue(1,sum,0,0,0,0));
+    }
+    for (uint64_t slot=0;slot<(pc.arg[5]!=0?rows:1);++slot) {
+        uint64_t first=pc.arg[5]!=0?slot+1:rows;
+        for (uint64_t j=0;j<reach;++j) {
+            storeValue(pc.ptr[4],(slot*reach+j)*width+c,history(first+j,c,reach,width),pc.arg[0]);
+        }
+    }
+}
+
+// One row and head, with both Q and K in a private f32 table.
+void normalizeKeys(uint64_t i) {
+    uint64_t dim=pc.arg[3], keys=pc.arg[1]*dim;
+    uint64_t width=keys*2+uint64_t(pc.arg[2])*pc.arg[4];
+    uint64_t row=i/(2*pc.arg[1]), part=i%(2*pc.arg[1]), first=row*width+part*dim;
+    precise float sum=-0.0;
+    for (uint j=0;j<dim;++j) {
+        float v=activation(1,first+j);
+        sum+=v*v;
+    }
+    precise float inverse=1.0/sqrt(sum+1e-6);
+    precise float scale=part<pc.arg[1]?1.0/sqrt(float(dim)):1.0;
+    for (uint j=0;j<dim;++j) {
+        precise float x=activation(1,first+j)*inverse*scale;
+        storeValue(pc.ptr[0],i*dim+j,x,0);
+    }
+}
+
+// log(1+exp(x)) = max(x,0) + 2*atanh(e/(2+e)), e = exp(-abs(x)).
+// The series argument is at most 1/3, and no subtraction loses a tiny e.
+float softplus(float x) {
+    if (isnan(x)) return x;
+    float e=portableExp(-abs(x));
+    precise float z=e/(2.0+e), square=z*z;
+    precise float p=1.0/15.0;
+    for (int k=13;k>0;k-=2) p=1.0/float(k)+square*p;
+    precise float value=max(x,0.0)+(2.0*z)*p;
+    return value;
+}
+
+// One decay per head in gated delta, per key in ordinary delta.
+void decayAt(uint64_t i) {
+    bool gated=pc.arg[5]!=0;
+    uint64_t width=gated?pc.arg[2]:uint64_t(pc.arg[1])*pc.arg[3];
+    uint64_t col=i%width, head=gated?col:col/pc.arg[3];
+    precise float x=activation(1,i)+loadValue(pc.ptr[3],col,0);
+    float factor=loadValue(pc.ptr[2],head,0);
+    precise float exponent;
+    if (gated) {
+        exponent=-portableExp(factor)*softplus(x);
+    } else {
+        precise float scaled=factor*x;
+        exponent=uintBitsToFloat(pc.arg[6])*unaryValue(2,scaled,0,0,0,0);
+    }
+    storeValue(pc.ptr[0],i,portableExp(exponent),0);
+}
+
+// A single writer follows a state row through the sequence. The first read is
+// the selected committed slot. Further reads use only the preceding update.
+void recur(uint64_t i) {
+    uint64_t heads=pc.arg[1], values=pc.arg[2], dim=pc.arg[3], vd=pc.arg[4];
+    uint64_t h=i/vd, g=h/(values/heads), keys=heads*dim, width=values*vd;
+    bool gated=pc.arg[5]!=0, every=pc.arg[10]!=0;
+    // An empty step still emits its final slot, unchanged.
+    if (pc.arg[8]==0 && !every) {
+        uint64_t from=(pc.arg[9]*width+i)*dim;
+        for (uint j=0;j<dim;++j)
+            Word(pc.ptr[6]+(i*dim+j)*4).value=Word(pc.ptr[5]+(from+j)*4).value;
+    }
+    for (uint64_t r=0;r<pc.arg[8];++r) {
+        uint64_t row=pc.arg[7]+r, at=row*2*keys+g*dim;
+        uint64_t slot=r==0?pc.arg[9]:(every?r-1:0);
+        uint64_t old=(slot*width+i)*dim, dest=((every?r:0)*width+i)*dim;
+        uint64_t from=pc.ptr[r==0?5:6];
+        precise float stored=0.0;
+        for (uint j=0;j<dim;++j) {
+            uint64_t di=gated?row*values+h:row*keys+g*dim+j;
+            precise float state=loadValue(from,old+j,0)*loadValue(pc.ptr[3],di,0);
+            storeValue(pc.ptr[6],dest+j,state,0);
+            stored+=state*loadValue(pc.ptr[2],at+keys+j,0);
+        }
+        float v=activation(1,row*(2*keys+width)+2*keys+i);
+        float beta=roundedValue(unaryValue(2,activation(4,row*values+h),0,0,0,0));
+        precise float error=(v-stored)*beta, y=0.0;
+        for (uint j=0;j<dim;++j) {
+            precise float state=loadValue(pc.ptr[6],dest+j,0)+loadValue(pc.ptr[2],at+keys+j,0)*error;
+            storeValue(pc.ptr[6],dest+j,state,0);
+            y+=state*loadValue(pc.ptr[2],at+j,0);
+        }
+        outputValue(row*width+i,y);
+    }
+}
+
+void finishHead(uint64_t i) {
+    uint64_t dim=pc.arg[4], first=i*dim;
+    precise float sum=-0.0;
+    for (uint j=0;j<dim;++j) {
+        float v=activation(1,first+j);
+        sum+=v*v;
+    }
+    precise float inv=1.0/sqrt(sum/float(dim)+uintBitsToFloat(pc.arg[7]));
+    for (uint j=0;j<dim;++j) {
+        precise float v=activation(1,first+j)*inv;
+        if (pc.arg[5]!=0) v=roundedValue(v);
+        v*=loadValue(pc.ptr[2],j,0);
+        if (pc.arg[5]!=0) v=roundedValue(v);
+        float z=activation(3,first+j);
+        v*=unaryValue(pc.arg[8]!=0?2:1,z,0,0,0,0);
+        outputValue(first+j,v);
+    }
+}
+
+void main(){
+    EACH(i) {
+        switch (pc.op) {
+        case 0: convolve(i); break;
+        case 1: normalizeKeys(i); break;
+        case 2: decayAt(i); break;
+        case 3: recur(i); break;
+        case 4: finishHead(i); break;
+        }
+    }
+}

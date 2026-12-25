@@ -149,7 +149,19 @@ order and grants, and its `Access` for their memory:
   may still run. Failures are reported in batch order. A queue's `Commits` send its batches to the worker, each with its share in how
   it resolves; the worker tells each part its place in the batch, which a failure of the part reports.
 - **Order.** Batches resolve in commit order, each with its own first error; an earlier batch's error isn't inherited, and an empty
-  batch never resolves before the work committed before it. A batch's leases stay held until just before it resolves.
+  batch never resolves before the work committed before it. A batch normally releases its leases just before it resolves.
+- **In-order streams.** A backend supplies commands, a stream and completion events to `rheon_queue::device`. CUDA uses
+  this path. The worker sleeps on an empty queue. Before submitting any of a part it checks each kernel and every
+  allocation against the stream's device, merging borrowed buffer uses by id. Both threads bind before the queue
+  accepts work. Each drops its startup sender immediately after reporting, so a panic cannot strand the other.
+  The worker records an event even after a command fails, since earlier commands may be running. The completer waits
+  for that event. If recording fails or encoding unwinds, the worker waits for the stream before releasing the part.
+  The worker publishes driver loss after releasing submission permission. Device loss while recording or
+  draining preserves the original operation error and reports device loss to every queue sharing the device.
+  Both waits contain panics, including during an unwind. If either fails or panics, the queue closes the device to
+  further submissions before ending access claims and waking waiters. The batch still resolves in order, but the
+  queue retains its pins, the affected commands and their allocations indefinitely. Even dropping an event or
+  stream must leave any driver resources still in use alive.
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
   the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
   per allocation for its strongest use, those of a memory at once and memories in order of their ids, so queues can't deadlock. The device's completion ends them, without the
@@ -157,7 +169,7 @@ order and grants, and its `Access` for their memory:
   256 experts, each read by a table), beginning and ending a layer's 256 took 1.6 ms when every one was, and takes 28 µs (an Apple M4
   Max (64 GB), the ignored test `uses_beside_a_large_stores_reads`).
 - **Freed memory.** Kept by size up to a limit (`keep_freed`; none by default), oldest first, and handed out by `alloc_unset`.
-- **Kept values.** What another device's driver must not reuse while the GPU may read it stays until the batch resolves.
+- **Kept values.** Values another driver must not reuse stay pinned until the batch resolves, or indefinitely if a stream wait fails.
 - **Panics** are contained (`contain`): nothing unwinds into a driver, and a panic stays with its batch.
 
 **Waits are on the host.** A part is committed only once what it waits for has succeeded, which is the gate by submission that
@@ -525,3 +537,196 @@ A model on the decoder gives its choices for a step's shape (`rheon_decoder::Mod
 of routed experts', and the join's of the layer that guesses, as stored by default. The decoder plans with them, and its `accepts`
 checks them after expert parallelism's rewrites. GLM-5's replays store every product's weights, whatever the step; from how many rows
 MLX rounds them instead is [a record](../benchmarks/backends/mlx-weight-switches.md).
+
+## Vulkan expert serving
+
+On Linux, `rheon-backend-vulkan` runs `MoeExperts<Swiglu, Affine>` for a serving rank. The routing rank
+combines the per-pick results. In local inference the backend also combines picks. The backend uses the
+shared affine task layout and the in-order stream queue. Its worker blocks on an empty queue.
+
+Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs Python 3,
+`glslangValidator` and SPIRV-Tools with `SPV_KHR_fma` support.
+
+- **Selection.** Count integrated and discrete GPUs from zero in Vulkan enumeration order.
+  Select before testing features. A missing index or an unsupported device fails that request.
+  Keep the selected GPU's index, UUID, name, type, vendor and device IDs, driver name and
+  API and driver versions with the open device. Ordinals can change between runs. Report versions as raw Vulkan integers.
+- **Device.** Load Vulkan at runtime. Check buffer device addresses, a compute queue, coherent host-visible
+  memory and the shader's integer widths, storage, subgroup operations and size requirements. Require
+  FP32 denormal and signed-zero/Inf/NaN preservation, nearest-even rounding and
+  [fused multiply-add](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_shader_fma.html)
+  (`shaderFmaFloat32`). Use `OpFmaKHR` for fused operations and prevent contraction elsewhere.
+  Validate SPIR-V at build time. Create pipelines once per device.
+- **Records.** Suballocate aligned slots from mapped buffers within the device’s allocation and size limits.
+  Prefer host-cached coherent memory for replies. Check device health after acquiring host access.
+  Give the backend its own `Reads::key`. A task supplies the device address of its leased slot,
+  each matrix's part offsets, group size and palette width, the input row, the pick weight
+  and the output position. A single call can mix stored and paletted scales and biases. Validate each
+  matrix against its layout and lease, including the extent and alignment of every shader load. Validate
+  index arithmetic and scratch ranges before recording. Tile large requests to fit scratch, buffer and
+  dispatch limits, keeping output positions global. Dimensions, picks and layouts come from the request and catalog.
+- **Execution.** Prepare the row terms, project gate and up, apply the activation and prepare its terms,
+  then project down. One submission can run all four stages, with dependencies between stages and a final
+  dependency for host reads. The result is a vector per pick in the requested order. The first path reads
+  4-bit affine weights with BF16 scales, biases and rows. It follows the format's `Fused` order and the
+  requested clamp, BF16 SiLU lookup and pick weighting. Changing tiles must preserve these bytes.
+- **Grouped products.** Set `vulkan.min_picks_per_tile` to the measured minimum average
+  number of picks per eight-pick tile on its device. Omit it for the original path. Within each window,
+  split each expert's picks into consecutive tiles, keeping even a partial tile within one record and one
+  lease. Choose grouping when the window's pick count divided by its tile count reaches the setting and
+  the narrower output stripes and scalar weight indices fit the device and shader limits. Otherwise use
+  the original path. Select all four stages together because the two paths lay out row terms differently.
+  For each eight-lane subgroup, store the first four terms of each lane together, then the last four.
+  Each vector load then reads contiguous values across the subgroup. The 32 sums follow the 256 terms.
+  A grouped projection shares the weights across picks. Four eight-lane subgroups form the same 32-lane
+  reduction tree, with a workgroup barrier before the last two levels. Padded lanes never write results.
+- **Submission.** Use the [shared queue](#gpu-queues-rheon-queue) for waits, grants and completion order.
+  Register every indirect record read by range. Wait on loads and retain all leases in the batch.
+  Share one compute queue across workers. Serialize host access and start each submission with a
+  memory barrier covering prior compute writes and subsequent compute reads and writes. Repeat the
+  barrier between commands and before reusing scratch across tiles. Use grants for conflicts across workers.
+  `Command::encode` records into the pending part. `Stream::record` submits it with a fence. The worker
+  calls `record` even after an encoding error, so mark a failed part for discard. Never carry pending
+  commands over after an error or unwind.
+- **Lifetime.** Keep task tables, scratch and command buffers private to outstanding work. The fence event
+  takes ownership of a submission and its exclusive command pool only on success. Before calling the
+  driver, the stream retains the submission as potentially live. If submit fails or unwinds, the stream
+  still owns it. Synchronization discards unsubmitted recordings and drains the queue before recycling
+  any potentially live submission. Quarantine all its resources and the parent device if the drain fails.
+  An event with unknown completion also quarantines its resources. The shared queue fails
+  device health after leaving the submission guard and retains the commands and memory. Check health
+  under the host access grant before using mapped bytes. The GPU must never rely on a batch lease alone.
+- **Short submissions.** A caller may request `vulkan.i915_wait=true` after measuring its device.
+  Off by default. Device creation precedes settings, so enable the external memory extensions on capable
+  devices even when the hint is off. Only an opted-in backend opens a render node and exports its own
+  dedicated activation table, which never enters the buffer cache. A zero-timeout wait on i915 can
+  encourage earlier frequency scaling between bursts. Apply it only when every input span in the submission
+  has at most two rows. The [render device](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceDrmPropertiesEXT.html)
+  must match the Vulkan GPU and support DMA-BUF export of the table. Use a private DRM file for the imported
+  handle. Missing support falls back to ordinary Vulkan. Device loss during export, allocation or
+  submission closes every queue sharing the device. The wait is advisory, may cost power and provides
+  no synchronization guarantee. Only the Vulkan fence establishes completion. No shader or arithmetic changes.
+- **Qualification.** Compare per-pick bytes with the CPU for changing routes, mixed layouts, tail tiles and
+  recycled slots. Exercise failed loads, in-flight reuse and separate queues. Check that recording or fence
+  failures cannot cause a later part to submit discarded work or reuse live resources.
+
+## Vulkan forward inference
+
+The Linux serving device can also run a decoder. Forward work uses the existing
+`rheon-layers` traits, weight layouts, cache rows and arithmetic profiles. The backend
+has no model-specific entry points. These paths await device qualification.
+
+### Recording and execution
+
+A command records either an expert call or a compute dispatch. Both share a queue, allocation
+grants, barriers and fence. A dispatch selects a pipeline and carries its push constants,
+workgroup counts and read or write access to each allocation. Retain indirect operands and
+scratch through completion. A failure while recording a composite operation rolls back
+the whole operation. Reject foreign devices, unsupported formats and invalid ranges before
+submission. Check offsets and extents before narrowing. Divide large workloads across
+dispatches within the device limits or use a strided grid. Split only between independent
+outputs. Each output has one writer. Keep reduction order fixed for the shape and
+require a fixed subgroup size when a reduction depends on it. The shared layout reserves
+up to 128 bytes for push constants. Larger argument tables live in retained buffers.
+
+Retain the expert device minimum initially (including eight-lane subgroups and
+shader FMA). Other subgroup sizes need separately qualified expert kernels. `Backend::inference(index)` checks every forward pipeline at startup.
+`Backend::on(index)` loads just the expert pipelines and prepares others on first use.
+Use one mapped coherent allocation per matrix part. A part exceeding the compatible heap or buffer limit fails at load.
+Begin with a separate buffer per cache step and copy rows as required by the state owner.
+Query optional storage features and enable those supported at device creation. Report
+missing capabilities at preparation when known, otherwise when recording the operation.
+Distinguish an unsupported capability, a mismatched operand and a foreign device
+(contract error). Optional forward requirements
+such as 16-bit buffer storage apply only to the kernels that use them. A device that can
+serve experts keeps that ability. The short-submission hint applies only to eligible
+expert work. Dispatches carry a kernel identifier, never a foreign pipeline handle.
+Check device identity for all buffers, including indirect reads and host checks.
+Use compute copies with the existing compute barriers. Forward pipelines use at
+most 128 invocations per workgroup and 16 KiB of shared memory. Create them only
+when their storage features are enabled. Use 16-bit stores for individual BF16
+outputs and byte stores for byte copies. Refuse a missing width before recording.
+No host read of a queued result may race the writer. For an index computed on
+device, check its bounds before dereferencing it and propagate invalid data as a failed
+completion. Preserve the state owner's commit and discard rules.
+
+Use the worker's existing host checks. Parameterize the shared batch and queue by
+their check type, defaulting to no checks. A check splits a batch and runs only after
+preceding parts finish successfully and release their grants. Check tokens on a private
+snapshot and gather from that same snapshot. For device-produced picks, guard the
+loads in the shader and have a check read a private error flag before consumers run.
+Invalid input fails the batch and skips later commands. Driver wait failures
+take the unknown-completion path. Test recovery with a subsequent valid batch.
+This costs a host wait for coefficients and checked indices. Measure any change
+to defer guarded checks until batch completion against that baseline.
+
+### Arithmetic and coverage
+
+Use Native for whole models. Index scoring also supports the staged Replay order
+used by the layer fixtures. Refuse unsupported Replay arithmetic explicitly. Make no new
+`Exact*` claims before device tests. Form rotation angles in f32 including long positions.
+Use the CPU rule for coefficients, f64 sine and cosine rounded to f32. Use the shared BF16 SiLU
+table where applicable. For f32 exponential and derived functions use explicit range
+reduction, check exceptional values separately and compare with the host on held-out
+inputs. Target relative error at most 2e-6 for normal exp results and absolute error
+at most 2e-6 for bounded sigmoid and tanh. Keep the existing layer and family bounds. Division and square root in norms,
+attention and routing use the device's native arithmetic. Treat CPU agreement as
+bounded on these operations and verify each byte-sensitive fixture on hardware
+before claiming invariance.
+
+- Dense products accept stored weight types independently of activation precision. Keep
+  accumulators wide through any bias and round at the declared output. Validate matrix shapes and record the three projections and activation
+  atomically with uninitialized scratch. Reuse the layer's plain residual exit
+  and atomic step. Row copies and embedding gathers preserve the requested bytes and ordering.
+- Rotate and read cache rows using their logical positions, causal bounds and windows.
+  Keep attention reduction order independent of the rows in the submission. The wide
+  read compensates the sum of weighted values. On overflow from finite inputs, halve
+  the accumulator and subsequent terms together. Bound the final mean by the largest
+  finite value if undoing the scale overflows. Infinite value inputs stay infinite
+  unless a product or sum yields NaN. Use the
+  selected profile's score, weight and output rounding. Respect the layer's tie and
+  nonfinite rules for token selection.
+- Quantized products distinguish stored, rounded and fused arithmetic. Follow the shared
+  fused affine reduction for the supported packed layouts. Group only compatible rows.
+  Keep complete resident routes on device, retain the recorded leases and combine in the
+  requested order. Keep the checks on expert record packing and arithmetic separate from general
+  matrix reads. Keep a single affine expert implementation. Use the existing fast path for
+  eligible fused records and general expert steps for other supported layouts.
+  Choose direct reads by operation and arithmetic. Decode other supported layouts
+  with the format's decoder. Replace the local combine refusal with a reduction
+  over completed picks. The serving path still returns individual picks.
+  The Vulkan facade already enables `quant-mlx`. Wire optional small-float formats
+  through the facade's `quant-fp` feature.
+- Recurrent state, latent reads, indexed selection, specialized embeddings and residuals
+  follow the corresponding layer contracts. Preserve the profile's block rounding, head
+  order and the states read by each sequence across cuts and forks. For long index
+  rows, sort separate runs, then merge pairs up to the requested count. Apply place
+  order only to the final list. Score ties use the original place throughout.
+
+### Qualification
+
+The [device and software checks](../../crates/rheon-backend-vulkan/README.md)
+exercise the same layer fixtures. `Projection::Scalar` is the dense control. Pairing
+rows reuses each weight and pairing output channels reuses each activation. Both
+preserve the input reduction order and handle a final odd element separately.
+
+Check dense products, gathers, copies, the shared norm and feed contracts and plain
+residuals first. Add rotation, attention and token checks with the first dense device
+fixture. Follow with layout, routing and combine comparisons, then the recurrent,
+indexed and multi-stream fixtures. Keep the last comparison between control and
+opt-in variants on the same inputs.
+
+Use Native in the existing family device fixtures, including families that default
+to Replay. Exercise the Rust backend directly. Standalone CLI selection is separate. Check CPU reference bounds, exact selections on
+identical scores and row bytes across cuts and mixed batches. Check odd widths, tails,
+empty inputs, arena reuse, invalid picks and failed batches. Numerical promises apply
+only to the paths exercised on hardware. Keep alternative schedules opt-in until measured
+on matched inputs with the same arithmetic.
+
+Build the production SPIR-V twice and compare validated modules. CPU stand-ins exercise
+fixtures. Software Vulkan checks dispatch and data movement in a separate build when
+the driver cannot run the production shaders. Record every difference in arithmetic and
+device selection. Only the isolated diagnostic source copy admits a software adapter.
+Keep its patched shader build and binaries in a separate target directory.
+Check the unmodified modules on the selected physical device before
+claiming a driver, precision or speed result.

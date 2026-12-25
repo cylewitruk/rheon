@@ -6,7 +6,7 @@ use rheon_core::{DType, Dense, ReadBack, Result};
 use rheon_layers::{
     base::{AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord},
     ffn::{
-        ExactFeedForward, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluTerms,
+        ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluTerms,
         SwigluWeights,
     },
 };
@@ -84,7 +84,7 @@ impl Layer {
     }
 
     /// Its weights, as matrices of `params`' type.
-    fn matrices<B: ExactFeedForward<Dense>>(
+    fn matrices<B: FeedForward<Dense>>(
         &self,
         backend: &B,
         params: &SwigluParams,
@@ -208,6 +208,11 @@ fn cases(sizes: &[[usize; 2]]) -> Vec<(SwigluParams, [usize; 2], String)> {
 pub fn a_rows_feed_is_the_same_alone_and_among_others<B: ExactFeedForward<Dense> + ReadBack>(
     backend: &B,
 ) {
+    check_feeds(backend);
+}
+
+/// Run the same whole and cut comparisons while qualifying a backend for exact feeds.
+pub fn check_feeds<B: FeedForward<Dense> + ReadBack>(backend: &B) {
     for (params, size, case) in cases(&SIZES) {
         let layer = Layer::new(size);
         let bytes_of = |layer: &Layer, case: &str| {

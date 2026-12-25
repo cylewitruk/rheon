@@ -50,3 +50,20 @@ mod cuda {
         }
     }
 }
+
+#[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
+mod vulkan {
+    use rheon_backend_vulkan::Backend;
+    use rheon_core::Result;
+    use rheon_devices::Opens;
+
+    use crate::cluster::Vulkan;
+
+    impl Opens for Vulkan {
+        type Backend = Backend;
+
+        fn open(&self) -> Result<Backend> {
+            Backend::on(self.number())
+        }
+    }
+}
