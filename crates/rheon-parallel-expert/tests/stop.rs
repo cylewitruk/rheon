@@ -60,6 +60,19 @@ impl Requests for Link {
             Self::Working(link) => link.stop(until),
         }
     }
+
+    fn abort(&self, why: &str) {
+        if let Self::Working(link) = self {
+            link.abort(why);
+        }
+    }
+
+    fn lost(&self) -> Option<Error> {
+        match self {
+            Self::Broken => Some(Error::backend(FixtureError::Broken)),
+            Self::Working(link) => link.lost(),
+        }
+    }
 }
 
 #[test]
@@ -116,10 +129,12 @@ fn a_provider_still_used_is_given_up_in_time() {
     give_up::<Backend, _>(provider, "on purpose", Duration::from_millis(50));
     assert!(begun.elapsed() < Duration::from_secs(5));
 
-    // It was told to stop all the same.
-    assert_matches!(
-        server.next(Some(Instant::now() + Duration::from_secs(5))),
-        Ok(None)
+    // The other end was told all the same.
+    let next = server.next(Some(Instant::now() + Duration::from_secs(5)));
+    let why = next.map(drop).unwrap_err();
+    assert!(
+        why.is_lost() && why.to_string().contains("on purpose"),
+        "{why}"
     );
     drop(used);
 }

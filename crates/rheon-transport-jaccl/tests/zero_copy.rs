@@ -13,7 +13,7 @@ use jaccl_rs::fake::FakeLink;
 use rheon_backend_cpu::Backend;
 use rheon_core::{Completion as _, Error, Landed, Pins as _, TransportError};
 use rheon_transport::{
-    Lands as _, Lengths, Request as _, Requests as _, Serves as _, ServesInPlace as _,
+    Lands as _, Lengths, Request as _, Requests as _, Serves, ServesInPlace as _,
 };
 use rheon_transport_jaccl::{
     Landing, Link, ReplyHold, Slots, Zero, in_process_pair, in_process_zero_copy,
@@ -303,6 +303,65 @@ fn a_landing_nobody_claims_stops_the_link_and_its_waits() {
     };
     assert!(asks.submit_landing(2, LENGTHS, pack, until()).is_err());
     assert!(asks.submit(2, &[0; 8], 8, until()).is_err());
+}
+
+/// An abort at either end ends the wait for a reply that is to land, and what reads where it would have.
+#[test]
+fn an_abort_ends_a_reply_that_is_to_land() {
+    for asking_aborts in [true, false] {
+        let pins = [(); 2].map(|()| Arc::new(Backend::new()));
+        let (asks, serves) = in_process_zero_copy(SLOTS, pins).unwrap();
+        let (landing, placed) = land(&asks, 1).unwrap();
+        let asks = Arc::new(asks);
+        let waiting = {
+            let (asks, (done, waited)) = (Arc::clone(&asks), mpsc::channel());
+            thread::spawn(move || {
+                let landed = || panic!("nothing came");
+                done.send(asks.wait_landed(landing, None, landed, |error| error))
+            });
+            waited
+        };
+
+        let request = serves.next(until()).unwrap().unwrap();
+        if asking_aborts {
+            asks.abort("out of paper");
+        } else {
+            Serves::abort(&serves, "out of paper");
+        }
+        let waited = waiting.recv_timeout(Duration::from_secs(10));
+        let error = waited.expect("a wait that ends").unwrap_err();
+        assert!(error.is_lost(), "{error}");
+        assert!(fails_soon(&placed).is_lost());
+        assert!(asks.lost().is_some());
+        drop((request, serves));
+    }
+}
+
+/// Why what reads `placed`'s reply fails, which it has to do soon.
+fn fails_soon(placed: &Placed) -> Error {
+    let (done, read) = mpsc::channel();
+    let landed = placed.done().clone();
+    thread::spawn(move || done.send(landed.wait_host()));
+    let read = read.recv_timeout(Duration::from_secs(10));
+    read.expect("a reader that ends").unwrap_err()
+}
+
+/// Whoever waits for a reply that is to land, and what reads it, hear why it doesn't: here, that the peer closed first.
+#[test]
+fn a_reply_that_never_lands_says_why() {
+    let pins = [(); 2].map(|()| Arc::new(Backend::new()));
+    let (asks, serves) = in_process_zero_copy(SLOTS, pins).unwrap();
+    let (landing, placed) = land(&asks, 1).unwrap();
+    let closing = thread::spawn(move || serves.close(until()));
+
+    let landed = || panic!("nothing came");
+    let waited = asks.wait_landed(landing, until(), landed, |error| error);
+    for error in [waited.unwrap_err(), fails_soon(&placed)] {
+        assert!(error.is_lost(), "{error}");
+        assert!(error.to_string().contains("closed"), "{error}");
+    }
+    drop(asks);
+    drop(closing.join().unwrap());
 }
 
 #[test]

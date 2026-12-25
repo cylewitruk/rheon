@@ -6,7 +6,7 @@ use std::{
     collections::BTreeSet,
     env,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -422,6 +422,7 @@ impl<P: JacclLink + 'static> Set<P> {
                 large: peer,
                 small: None,
                 traffic: Arc::default(),
+                failed: OnceLock::new(),
             },
             Copies,
         ))
@@ -723,12 +724,13 @@ pub fn in_process_ranks<T: Send + 'static, E: From<Error> + Send + 'static>(
 mod tests {
     use std::{
         assert_matches,
+        cell::RefCell,
         sync::{Barrier, mpsc},
         thread,
     };
 
     use jaccl_rs::fake::{Fabric, FakeLink, Stage};
-    use rheon_transport::{Request as _, Requests, Serves as _};
+    use rheon_transport::{Request as _, Requests, Serves as _, testing};
 
     use super::*;
 
@@ -761,6 +763,22 @@ mod tests {
         let (ended, outcome) = mpsc::channel();
         thread::spawn(move || ended.send(set.relay()));
         outcome
+    }
+
+    /// Between the first and the last of three ranks, through one that only forwards.
+    #[test]
+    fn a_link_over_a_set_ends_as_every_link_does() {
+        // Each set's handles, which abort it as they go.
+        let kept = RefCell::new(Vec::new());
+        let link = || {
+            let ends = |rank: usize| if rank == 1 { vec![] } else { vec![2 - rank] };
+            let sets = sets(&Arc::default(), 3, &[(0, 1), (1, 2)], ends);
+            let [asks, serves] = [(0, 2), (2, 0)].map(|(rank, peer)| sets[rank].link(peer));
+            kept.borrow_mut().push(sets);
+            (asks.unwrap(), serves.unwrap())
+        };
+        testing::aborting_ends_both_ends(link);
+        testing::stopping_is_no_loss(link);
     }
 
     /// What `relay` ended with, failing the test if it doesn't end in time.

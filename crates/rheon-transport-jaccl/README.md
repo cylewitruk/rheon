@@ -92,7 +92,8 @@ when a registered range can be reused, queue queries after a stall, reply slot s
 - **Slots are frames of 4 KiB.** The builder's defaults (`link.large_frames`, `link.small_frames`) give 33 a slot on the large
   channel, and 5 for a request and 9 for a reply on the small one. 32 receive slots land replies, with 30 credits; a reply of two
   slots, and what finds no credit, is copied.
-- **If one channel stops, the other is aborted,** so a waiting ticket fails rather than waits. A landing nobody claims stops the
+- **If one channel stops, the other is aborted,** so a waiting ticket fails rather than waits; aborting the link stops both, and the other
+  end hears it, mostly with the reason. The first failure of either is the link's. A landing nobody claims stops the
   link, as does a stop that can't be told to the peer by its deadline, so the peer doesn't wait for it.
 - **Features:** `fake` runs both ends in one process, for tests without RDMA.
 - **Unsafe:** `#![deny(unsafe_code)]` but in `zero`, which gives memory to `jaccl-rs` and cuts parts of it as buffers, and, on Linux,

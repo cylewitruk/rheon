@@ -1,12 +1,10 @@
-//! Both ends of a link in one process, by channels, copying bytes. Dropping the serving end fails the requests that wait.
-//! And every end of a group in one process, by shared memory, copying bytes in and out.
+//! Both ends of a link in one process, by shared memory, copying bytes. Dropping the serving end fails the requests that wait.
+//! And every end of a group in one process, copying bytes in and out.
 
 use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    },
+    collections::{HashMap, VecDeque},
+    fmt, mem,
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Instant,
 };
 
@@ -14,53 +12,183 @@ use rheon_core::{Error, Result, TransportError, error::Cause};
 
 use crate::{Group, Request, Requests, Serves};
 
-/// What a requester sends.
-enum Message {
-    Request(Incoming),
-    Stop,
+/// What both ends of a link share.
+#[derive(Default)]
+struct Between {
+    messages: Mutex<Messages>,
+    /// Something changed for the end that serves.
+    asked: Condvar,
+    /// Something changed for whoever waits for a reply.
+    answered: Condvar,
 }
 
-/// A request in one process, and where its reply goes.
-#[derive(Debug)]
+/// What is on its way between two ends, and how they are.
+#[derive(Default)]
+struct Messages {
+    /// Requests sent and not taken, by number.
+    requests: VecDeque<(u64, u64, Vec<u8>)>,
+    /// What came of each request whose ticket is still there, once it has.
+    answers: HashMap<u64, Option<Answer>>,
+    /// The number of the next request.
+    next: u64,
+    /// No more requests come: the end that asks stopped, or has gone.
+    stopped: bool,
+    /// The end that serves has gone.
+    gone: bool,
+    /// It went before it was told to, or with requests that were never answered.
+    left: bool,
+    /// Why the link was aborted, first.
+    aborted: Option<String>,
+}
+
+/// What came of a request: its reply, or why it has none.
+type Answer = std::result::Result<Vec<u8>, Unanswered>;
+
+/// Why a request has no reply.
+enum Unanswered {
+    /// The end that serves said why.
+    Failed(String),
+    /// It was dropped there.
+    Dropped,
+}
+
+impl Between {
+    fn lock(&self) -> MutexGuard<'_, Messages> {
+        self.messages.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ends the link for `why`, unless something did before.
+    fn abort(&self, why: &str) {
+        let mut messages = self.lock();
+        if messages.aborted.is_none() && !messages.left {
+            messages.aborted = Some(why.to_owned());
+        }
+        drop(messages);
+        self.asked.notify_all();
+        self.answered.notify_all();
+    }
+
+    /// Has `answer` wait for whoever has the ticket of request `number`. One that nobody waits for any more is dropped: the requester gave
+    /// up on that request, not on the link. Fails if the link is lost.
+    fn answer(&self, number: u64, answer: Answer) -> Result<()> {
+        let mut messages = self.lock();
+        messages.check()?;
+        if let Some(waited) = messages.answers.get_mut(&number) {
+            *waited = Some(answer);
+        }
+        drop(messages);
+        self.answered.notify_all();
+        Ok(())
+    }
+}
+
+impl Messages {
+    /// Why the link is lost, if it is: whichever came first, as neither is recorded after the other.
+    fn lost(&self) -> Option<Error> {
+        let aborted = self.aborted.clone().map(ExchangeError::Aborted);
+        let left = self.left.then_some(ExchangeError::Gone);
+        aborted.or(left).map(Error::link_lost)
+    }
+
+    /// Fails if the link is lost.
+    fn check(&self) -> Result<()> {
+        self.lost().map_or(Ok(()), Err)
+    }
+
+    /// Records that the end that serves went with something left to do.
+    fn leave(&mut self) {
+        self.left |= self.aborted.is_none();
+    }
+}
+
+/// Waits on `changed` for something of `messages` to change, until `until` if given. Fails if that has passed.
+fn wait_for<'a>(
+    changed: &Condvar,
+    messages: MutexGuard<'a, Messages>,
+    until: Option<Instant>,
+) -> Result<MutexGuard<'a, Messages>> {
+    let Some(until) = until else {
+        let woken = changed.wait(messages);
+        return Ok(woken.unwrap_or_else(PoisonError::into_inner));
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(TransportError::Deadline(Cause::new(ExchangeError::Late)).into());
+    }
+    let woken = changed.wait_timeout(messages, left);
+    Ok(woken.unwrap_or_else(PoisonError::into_inner).0)
+}
+
+/// A request in one process, and where its reply goes. Dropped unanswered, it fails at the requester.
 pub struct Incoming {
     tag: u64,
     bytes: Vec<u8>,
-    reply: Sender<std::result::Result<Vec<u8>, String>>,
+    number: u64,
+    /// Until it is answered.
+    link: Option<Arc<Between>>,
+}
+
+impl Incoming {
+    fn answer(mut self, answer: Answer) -> Result<()> {
+        let link = self.link.take();
+        link.map_or(Ok(()), |link| link.answer(self.number, answer))
+    }
+}
+
+impl fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut request = f.debug_struct("Incoming");
+        request
+            .field("tag", &self.tag)
+            .field("number", &self.number);
+        request.finish_non_exhaustive()
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take() {
+            let mut messages = link.lock();
+            if messages.gone {
+                messages.leave();
+            }
+            drop(messages);
+            // Of a link that is lost, whoever waits is told that.
+            if link.answer(self.number, Err(Unanswered::Dropped)).is_err() {
+                link.answered.notify_all();
+            }
+        }
+    }
 }
 
 /// The requester's end.
-pub struct Requester {
-    /// Distinguishes a dropped request from a dropped server.
-    serving: Weak<()>,
-    /// Until it is stopped.
-    to: Mutex<Option<Sender<Message>>>,
-}
+pub struct Requester(Arc<Between>);
 
 /// The serving end.
-pub struct Server {
-    /// Drop before the receiver disconnects queued tickets.
-    _alive: Arc<()>,
-    from: Mutex<Receiver<Message>>,
-}
+pub struct Server(Arc<Between>);
 
 /// A request that was sent: where its reply comes.
-#[derive(Debug)]
-pub struct Ticket(Receiver<std::result::Result<Vec<u8>, String>>);
+pub struct Ticket {
+    number: u64,
+    link: Arc<Between>,
+}
+
+impl fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Ticket").field(&self.number).finish()
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.link.lock().answers.remove(&self.number);
+    }
+}
 
 /// A link: its requester's end, and its serving end.
 pub fn link() -> (Requester, Server) {
-    let (to, from) = mpsc::channel();
-    let alive = Arc::new(());
-    (
-        Requester {
-            serving: Arc::downgrade(&alive),
-            to: Mutex::new(Some(to)),
-        },
-        Server {
-            _alive: alive,
-            from: Mutex::new(from),
-        },
-    )
+    let link = Arc::<Between>::default();
+    (Requester(Arc::clone(&link)), Server(link))
 }
 
 /// Failures at a single in-process endpoint.
@@ -69,9 +197,15 @@ pub enum ExchangeError {
     /// Nobody can receive further requests.
     #[error("the peer has stopped")]
     Gone,
+    /// Either end aborted the link.
+    #[error("{0}")]
+    Aborted(String),
     /// A request lost its responder while the link stayed open.
     #[error("the peer dropped the request")]
     Unanswered,
+    /// The deadline passed first.
+    #[error("nothing came in time")]
+    Late,
     /// The provided buffer is too small.
     #[error("a reply of {got} bytes into {room}")]
     ReplySize {
@@ -92,54 +226,74 @@ impl Requests for Requester {
         _reply: usize,
         _until: Option<Instant>,
     ) -> Result<Ticket> {
-        let (reply, ticket) = mpsc::channel();
-        let message = Message::Request(Incoming {
-            tag,
-            bytes: request.to_vec(),
-            reply,
-        });
-        let to = self.to.lock().unwrap_or_else(PoisonError::into_inner);
-        let to = to.as_ref().ok_or(TransportError::Stopped)?;
-        to.send(message)
-            .map_err(|_| Error::link_lost(ExchangeError::Gone))?;
-        Ok(Ticket(ticket))
+        let bytes = request.to_vec();
+        let mut messages = self.0.lock();
+        if messages.stopped {
+            return Err(TransportError::Stopped.into());
+        }
+        messages.check()?;
+        if messages.gone {
+            return Err(Error::link_lost(ExchangeError::Gone));
+        }
+
+        let number = messages.next;
+        messages.next += 1;
+        messages.answers.insert(number, None);
+        messages.requests.push_back((number, tag, bytes));
+        drop(messages);
+        self.0.asked.notify_all();
+        Ok(Ticket {
+            number,
+            link: Arc::clone(&self.0),
+        })
     }
 
     fn wait(&self, ticket: Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
-        let disconnected = || {
-            if self.serving.strong_count() == 0 {
-                Error::link_lost(ExchangeError::Gone)
-            } else {
-                Error::backend(ExchangeError::Unanswered)
+        // The ticket's own link, whichever end is asked.
+        let link = &*ticket.link;
+        let mut messages = link.lock();
+        let answer = loop {
+            // One that is there is given, also on a link that has ended since.
+            let waited = messages.answers.get_mut(&ticket.number);
+            if let Some(answer) = waited.and_then(Option::take) {
+                break answer;
             }
+            messages.check()?;
+            messages = wait_for(&link.answered, messages, until)?;
         };
-        let reply = match until {
-            Some(until) => ticket
-                .0
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .map_err(|e| match e {
-                    RecvTimeoutError::Timeout => TransportError::Deadline(Cause::new(e)).into(),
-                    RecvTimeoutError::Disconnected => disconnected(),
-                })?,
-            None => ticket.0.recv().map_err(|_| disconnected())?,
-        };
-        let reply = reply.map_err(TransportError::Rejected)?;
+        drop(messages);
+
+        let reply = answer.map_err(|why| match why {
+            Unanswered::Failed(why) => TransportError::Rejected(why).into(),
+            Unanswered::Dropped => Error::backend(ExchangeError::Unanswered),
+        })?;
         let (got, room) = (reply.len(), into.len());
         let to = (into.get_mut(..got))
             .ok_or_else(|| Error::contract(ExchangeError::ReplySize { got, room }))?;
         to.copy_from_slice(&reply);
-        Ok(reply.len())
+        Ok(got)
     }
 
     fn stop(&self, _: Option<Instant>) -> Result<()> {
-        let to = self
-            .to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        // A peer that is gone has stopped already.
-        drop(to.map(|to| to.send(Message::Stop)));
+        self.0.lock().stopped = true;
+        self.0.asked.notify_all();
         Ok(())
+    }
+
+    fn abort(&self, why: &str) {
+        self.0.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.0.lock().lost()
+    }
+}
+
+/// One that goes has stopped.
+impl Drop for Requester {
+    fn drop(&mut self) {
+        self.0.lock().stopped = true;
+        self.0.asked.notify_all();
     }
 }
 
@@ -157,37 +311,53 @@ impl Serves for Server {
     type Request = Incoming;
 
     fn next(&self, until: Option<Instant>) -> Result<Option<Incoming>> {
-        let from = self.from.lock().unwrap_or_else(PoisonError::into_inner);
-        let message = match until {
-            Some(until) => {
-                match from.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(message) => message,
-                    Err(error @ RecvTimeoutError::Timeout) => {
-                        return Err(TransportError::Deadline(Cause::new(error)).into());
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return Ok(None),
-                }
+        let mut messages = self.0.lock();
+        loop {
+            messages.check()?;
+            if let Some((number, tag, bytes)) = messages.requests.pop_front() {
+                return Ok(Some(Incoming {
+                    tag,
+                    bytes,
+                    number,
+                    link: Some(Arc::clone(&self.0)),
+                }));
             }
-            None => match from.recv() {
-                Ok(message) => message,
-                Err(_) => return Ok(None),
-            },
-        };
-        Ok(match message {
-            Message::Request(request) => Some(request),
-            Message::Stop => None,
-        })
+            if messages.stopped {
+                return Ok(None);
+            }
+            messages = wait_for(&self.0.asked, messages, until)?;
+        }
     }
 
-    // A reply that nobody waits for any more is dropped: the requester gave up on that one, not on the link.
     fn reply(&self, request: Incoming, reply: &[u8]) -> Result<()> {
-        drop(request.reply.send(Ok(reply.to_vec())));
-        Ok(())
+        request.answer(Ok(reply.to_vec()))
     }
 
     fn fail(&self, request: Incoming, why: &str) -> Result<()> {
-        drop(request.reply.send(Err(why.into())));
-        Ok(())
+        request.answer(Err(Unanswered::Failed(why.into())))
+    }
+
+    fn abort(&self, why: &str) {
+        self.0.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.0.lock().lost()
+    }
+}
+
+/// The link is lost if it wasn't told to stop, or had requests that it hadn't taken. Otherwise one in hand is answered by whoever has it.
+impl Drop for Server {
+    fn drop(&mut self) {
+        let mut messages = self.0.lock();
+        messages.gone = true;
+        if !messages.stopped || !messages.requests.is_empty() {
+            messages.leave();
+        }
+        let untaken = mem::take(&mut messages.requests);
+        drop(messages);
+        drop(untaken);
+        self.0.answered.notify_all();
     }
 }
 
@@ -494,12 +664,12 @@ impl Drop for Member {
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, thread, time::Duration};
+    use std::{assert_matches, sync::mpsc, thread, time::Duration};
 
     use rheon_core::DType;
 
     use super::*;
-    use crate::SumType;
+    use crate::{SumType, testing};
     use rheon_testing::cause;
 
     #[test]
@@ -526,6 +696,87 @@ mod tests {
         assert_matches!(
             requester.submit(3, &[], 0, None),
             Err(Error::Transport(TransportError::Stopped))
+        );
+    }
+
+    #[test]
+    fn a_link_ends_as_every_link_does() {
+        testing::aborting_ends_both_ends(link);
+        testing::stopping_is_no_loss(link);
+    }
+
+    /// An end that serves and goes is no loss once it was told to stop and has answered what it took.
+    #[test]
+    fn a_server_that_goes_is_lost_unless_it_was_done() {
+        for answers in [true, false] {
+            let (requester, server) = link();
+            let ticket = requester.submit(1, &[], 1, None).unwrap();
+            let request = server.next(None).unwrap().unwrap();
+            requester.stop(None).unwrap();
+            drop(server);
+            if answers {
+                request.answer(Ok(vec![1])).unwrap();
+            } else {
+                drop(request);
+            }
+            let waited = requester.wait(ticket, &mut [0], None);
+            assert_eq!(waited.is_ok(), answers);
+            assert_eq!(requester.lost().is_none(), answers);
+        }
+    }
+
+    /// A server that goes while a request of its is in hand, and an abort, in either order: nobody waits for that request, nor for one that
+    /// wasn't taken, and the first of the two is why.
+    #[test]
+    fn a_request_in_hand_isnt_waited_for_once_the_link_is_lost() {
+        for aborts_first in [true, false] {
+            let (requester, server) = link();
+            let tickets = [1, 2].map(|tag| requester.submit(tag, &[], 1, None).unwrap());
+            let in_hand = server.next(None).unwrap().unwrap();
+            if aborts_first {
+                requester.abort("out of paper");
+                drop(server);
+            } else {
+                drop(server);
+                requester.abort("out of paper");
+            }
+
+            let (done, waits) = mpsc::channel();
+            thread::spawn(move || {
+                let lost = requester.lost();
+                let waited = tickets.map(|ticket| requester.wait(ticket, &mut [0], None).err());
+                done.send([lost].into_iter().chain(waited).collect::<Vec<_>>())
+            });
+            let errors = waits
+                .recv_timeout(Duration::from_secs(10))
+                .expect("it ends");
+            for error in errors {
+                let error = error.expect("a lost link");
+                assert!(error.is_lost());
+                let aborted = matches!(cause(&error), ExchangeError::Aborted(_));
+                assert_eq!(aborted, aborts_first, "{error}");
+            }
+            drop(in_hand);
+        }
+    }
+
+    /// A reply that was there before the link was aborted is given all the same.
+    #[test]
+    fn a_reply_outlives_an_abort_that_comes_after_it() {
+        let (requester, server) = link();
+        let [first, second] = [1, 2].map(|tag| requester.submit(tag, &[], 1, None).unwrap());
+        server
+            .reply(server.next(None).unwrap().unwrap(), &[7])
+            .unwrap();
+        server.abort("out of paper");
+        let mut into = [0];
+        assert_eq!(requester.wait(first, &mut into, None).unwrap(), 1);
+        assert_eq!(into, [7]);
+        assert!(
+            requester
+                .wait(second, &mut into, None)
+                .unwrap_err()
+                .is_lost()
         );
     }
 

@@ -188,6 +188,10 @@ impl<L: Requests> Requests for Recorded<L> {
     fn abort(&self, why: &str) {
         self.link.abort(why);
     }
+
+    fn lost(&self) -> Option<Error> {
+        self.link.lost()
+    }
 }
 
 impl<B: Backend, L: Requesting<B>> Requesting<B> for Recorded<L> {
@@ -258,6 +262,10 @@ impl<L: Serves> Serves for Recorded<L> {
 
     fn abort(&self, why: &str) {
         self.link.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.link.lost()
     }
 }
 

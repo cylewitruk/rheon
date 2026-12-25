@@ -9,7 +9,6 @@ use rheon::Error;
 use rheon::{
     builder::{LinkedExperts, ModelError},
     decoder::spec::Difference,
-    ranks::RankError,
     testing::{cores, rejection},
 };
 use rheon_testing::cause;
@@ -39,7 +38,7 @@ use rheon::{
     testing::{
         Seen, Watched,
         given::{Configs, holds_given_config, sourced, stepped},
-        picks,
+        let_go, picks,
     },
     transport::inproc,
 };
@@ -372,7 +371,7 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+    let_go(served);
     got.unwrap_err();
 }
 

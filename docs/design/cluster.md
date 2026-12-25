@@ -219,13 +219,22 @@ values alone, is written over the same crossing (`examples/composed/tests/elsewh
 ## Transport
 
 `rheon-transport` is the portable contract: `Requests` (submit a tagged request with its reply size and an optional
-deadline, then wait for the reply into a caller buffer, `stop` by a deadline, `abort`) and `Serves` (next request, `reply`, `fail`).
+deadline, then wait for the reply into a caller buffer, `stop` by a deadline) and `Serves` (next request, `reply`, `fail`). Both can `abort`, and say
+whether the link is `lost`.
 Every reply is waited for with a deadline. A link that was stopped still serves what was sent before, and takes no further request.
-`abort` ends a link at once: one that shares its fate with others (a routed set's) fails them all, on every rank, so that a rank that
-fails can let every other go without waiting for their deadlines.
+**`abort` ends a link at once, at both ends,** so that a rank that fails lets every other go without waiting for their deadlines:
+
+- Whatever waits on the link, for a reply, a request or room, fails soon as on a lost link, and nothing more is sent or taken. One that
+  shares its fate with others (a routed set's) ends them all, on every rank.
+- Each end keeps the first reason that it hears of. The other end is told it where the transport can, which over a network it can't promise.
+- A reply that was there already may still be waited for. So a rank that answers why it can't go on, then aborts, may be heard either way: as
+  a refusal, or as a lost link.
+- `lost` gives the reason without waiting. A link that has stopped in order isn't lost.
+
+`rheon-transport`'s `testing` holds every link to this, whatever it is doing as it ends.
 
 [`TransportError`](../../crates/rheon-core/src/error.rs) distinguishes a peer's rejection from a deadline, a stopped
-link and permanent loss. Rejection text is opaque. A private in-process reply channel isolates a late reply. An idle
+link and permanent loss. Rejection text is opaque. In one process a late reply goes with its ticket. An idle
 JACCL server can also time out without losing its channel. A JACCL reply timeout poisons its channel and ends the
 links sharing its fate. A group deadline ends the group for every rank. Both return `DeadlineLost`.
 Rank context carries the operation and original local error through upstream waits.
@@ -238,7 +247,7 @@ transport's. A part given after its deadline ends the group, as does a wait that
 
 | Where | Link |
 | ---- | ---- |
-| `rheon-transport`'s `inproc` module | Both ends in one process over channels, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
+| `rheon-transport`'s `inproc` module | Both ends in one process, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
 | `rheon-transport-jaccl` | Two ranks on two hosts over `jaccl-rs` channels on Thunderbolt RDMA; rheon owns no verbs code. Either end takes messages of up to 256 MiB. One channel for everything and, if asked for, one with small slots for decoded rows' requests and replies. The channel for everything copies bytes once each way; the small one, connected without copies (`Link::connect_zero_copy`), sends requests from registered memory, lands replies in pinned memory where the device reads them, and reads requests where they landed; the serving rank's replies are still copied into their send slots, as is an exchange that doesn't fit a small slot. If one channel stops, the other is aborted, so a ticket fails rather than waits. Its `fake` feature runs on `jaccl-rs`'s in-process transport, for tests without RDMA. The builder makes direct links with `CopiedRdma` or `ThunderboltRdma`. Over [a routed set](#over-a-routed-set), ranks of a sparse graph of any size, on Apple silicon and Linux |
 
 ### Without copies
@@ -277,9 +286,9 @@ none; a rank with none only forwards (`Set::relay`).
   every rank. A physical message lost on a forwarded hop fails at its wait's deadline: `jaccl-rs` doesn't detect it there.
 - **Closing.** The set closes, collectively, once its handle and every link taken from it are closed, by one deadline.
 - **In the builder,** a rank's ends of its routed links share its set; a rank ends by one shutdown deadline (60 s) for stopping its
-  links, waiting for their holders and closing them, and a rank that fails aborts its links first: the routing rank when it gives up,
-  when its handshake fails or when its run failed (the program tells `finish` so), and a serving rank whose loop failed. Over a routed
-  set that ends every rank at once. A rank that
+  links, waiting for their holders and closing them, and a rank that fails aborts its links first, over any link: the routing rank when it
+  gives up, when its handshake fails or when its run failed (the program tells `finish` so), and a serving rank whose loop failed. A rank
+  that serves then ends with the routing rank's reason. Over a routed set that ends every rank at once. A rank that
   only forwards ends when every rank has closed, or with the first fault.
 - **Measured at start,** if every rank asks: each pair of logical peers, in one order on every rank, the lower rank asking first,
   round trips of a small message and the rate of a large one over the path the set chose. They price paths, not edges, and are data
