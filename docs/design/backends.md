@@ -537,3 +537,71 @@ A model on the decoder gives its choices for a step's shape (`rheon_decoder::Mod
 of routed experts', and the join's of the layer that guesses, as stored by default. The decoder plans with them, and its `accepts`
 checks them after expert parallelism's rewrites. GLM-5's replays store every product's weights, whatever the step; from how many rows
 MLX rounds them instead is [a record](../benchmarks/backends/mlx-weight-switches.md).
+
+## Vulkan expert serving
+
+On Linux, `rheon-backend-vulkan` runs `MoeExperts<Swiglu, Affine>` for a serving rank. The routing rank
+combines the per-pick results. Local combination returns `Error::Unsupported`. The backend uses the
+shared affine task layout and the in-order stream queue. Its worker blocks on an empty queue.
+
+Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs Python 3,
+`glslangValidator` and SPIRV-Tools with `SPV_KHR_fma` support.
+
+- **Device.** Load Vulkan at runtime. Check buffer device addresses, a compute queue, coherent host-visible
+  memory and the shader's integer widths, storage, subgroup operations and size requirements. Require
+  FP32 denormal and signed-zero/Inf/NaN preservation, nearest-even rounding and
+  [fused multiply-add](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_shader_fma.html)
+  (`shaderFmaFloat32`). Use `OpFmaKHR` for fused operations and prevent contraction elsewhere.
+  Validate SPIR-V at build time. Create pipelines once per device.
+- **Records.** Suballocate aligned slots from mapped buffers within the device’s allocation and size limits.
+  Prefer host-cached coherent memory for replies. Check device health after acquiring host access.
+  Give the backend its own `Reads::key`. A task supplies the device address of its leased slot,
+  each matrix's part offsets, group size and palette width, the input row, the pick weight
+  and the output position. A single call can mix stored and paletted scales and biases. Validate each
+  matrix against its layout and lease, including the extent and alignment of every shader load. Validate
+  index arithmetic and scratch ranges before recording. Tile large requests to fit scratch, buffer and
+  dispatch limits, keeping output positions global. Dimensions, picks and layouts come from the request and catalog.
+- **Execution.** Prepare the row terms, project gate and up, apply the activation and prepare its terms,
+  then project down. One submission can run all four stages, with dependencies between stages and a final
+  dependency for host reads. The result is a vector per pick in the requested order. The first path reads
+  4-bit affine weights with BF16 scales, biases and rows. It follows the format's `Fused` order and the
+  requested clamp, BF16 SiLU lookup and pick weighting. Changing tiles must preserve these bytes.
+- **Grouped products.** Set `vulkan.min_picks_per_tile` to the measured minimum average
+  number of picks per eight-pick tile on its device. Omit it for the original path. Within each window,
+  split each expert's picks into consecutive tiles, keeping even a partial tile within one record and one
+  lease. Choose grouping when the window's pick count divided by its tile count reaches the setting and
+  the narrower output stripes and scalar weight indices fit the device and shader limits. Otherwise use
+  the original path. Select all four stages together because the two paths lay out row terms differently.
+  For each eight-lane subgroup, store the first four terms of each lane together, then the last four.
+  Each vector load then reads contiguous values across the subgroup. The 32 sums follow the 256 terms.
+  A grouped projection shares the weights across picks. Four eight-lane subgroups form the same 32-lane
+  reduction tree, with a workgroup barrier before the last two levels. Padded lanes never write results.
+- **Submission.** Use the [shared queue](#gpu-queues-rheon-queue) for waits, grants and completion order.
+  Register every indirect record read by range. Wait on loads and retain all leases in the batch.
+  Share one compute queue across workers. Serialize host access and start each submission with a
+  memory barrier covering prior compute writes and subsequent compute reads and writes. Repeat the
+  barrier between commands and before reusing scratch across tiles. Use grants for conflicts across workers.
+  `Command::encode` records into the pending part. `Stream::record` submits it with a fence. The worker
+  calls `record` even after an encoding error, so mark a failed part for discard. Never carry pending
+  commands over after an error or unwind.
+- **Lifetime.** Keep task tables, scratch and command buffers private to outstanding work. The fence event
+  takes ownership of a submission and its exclusive command pool only on success. Before calling the
+  driver, the stream retains the submission as potentially live. If submit fails or unwinds, the stream
+  still owns it. Synchronization discards unsubmitted recordings and drains the queue before recycling
+  any potentially live submission. Quarantine all its resources and the parent device if the drain fails.
+  An event with unknown completion also quarantines its resources. The shared queue fails
+  device health after leaving the submission guard and retains the commands and memory. Check health
+  under the host access grant before using mapped bytes. The GPU must never rely on a batch lease alone.
+- **Short submissions.** A caller may request `vulkan.i915_wait=true` after measuring its device.
+  Off by default. Device creation precedes settings, so enable the external memory extensions on capable
+  devices even when the hint is off. Only an opted-in backend opens a render node and exports its own
+  dedicated activation table, which never enters the buffer cache. A zero-timeout wait on i915 can
+  encourage earlier frequency scaling between bursts. Apply it only when every input span in the submission
+  has at most two rows. The [render device](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceDrmPropertiesEXT.html)
+  must match the Vulkan GPU and support DMA-BUF export of the table. Use a private DRM file for the imported
+  handle. Missing support falls back to ordinary Vulkan. Device loss during export, allocation or
+  submission closes every queue sharing the device. The wait is advisory, may cost power and provides
+  no synchronization guarantee. Only the Vulkan fence establishes completion. No shader or arithmetic changes.
+- **Qualification.** Compare per-pick bytes with the CPU for changing routes, mixed layouts, tail tiles and
+  recycled slots. Exercise failed loads, in-flight reuse and separate queues. Check that recording or fence
+  failures cannot cause a later part to submit discarded work or reuse live resources.

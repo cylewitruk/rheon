@@ -1,0 +1,306 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+// All addresses refer to mapped buffers held until the submission completes.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Output {
+    uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Quads {
+    uvec4 data[];
+};
+layout(push_constant, std430) uniform Call {
+    Words tasks;
+    Words inputRows;
+    Words silu;
+    uint64_t pre;
+    uint64_t gateUp;
+    uint64_t activated;
+    Output result;
+    uint hidden;
+    uint intermediate;
+    uint clamped;
+    float limit;
+    uint twice;
+    uint picks;
+} call;
+
+// Same words per pick as the shared-memory affine kernels. Offsets in bytes.
+const uint taskWords = 23;
+const uint row = 20;
+const uint weight = 21;
+const uint destination = 22;
+
+// Round to nearest even, preserving infinities and quieting NaNs.
+uint bf16(float x) {
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return (bits >> 16) | 0x40u;
+    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+}
+
+float rounded(float x) {
+    return uintBitsToFloat(bf16(x) << 16);
+}
+
+#if defined(PREP) || defined(ACT)
+// Each workgroup prepares the nine terms for a block of 256 inputs.
+layout(local_size_x = 32) in;
+
+#ifdef ACT
+float activate(float g, float u, float w) {
+    float gate = rounded(g);
+    float up = rounded(u);
+    if (call.clamped != 0u) {
+        gate = isnan(gate) || gate < call.limit ? gate : call.limit;
+        up = isnan(up) || up > -call.limit ? up : -call.limit;
+        up = isnan(up) || up < call.limit ? up : call.limit;
+    }
+    float s = uintBitsToFloat(call.silu.data[floatBitsToUint(gate) >> 16]);
+    precise float product = (call.twice != 0u ? rounded(s) : s) * up;
+    precise float value = w * product;
+    return rounded(value);
+}
+#endif
+
+void main() {
+    uint id = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationIndex;
+    uint start = gl_GlobalInvocationID.x * 8u;
+    precise float x[8];
+#ifdef PREP
+    uint width = call.hidden;
+    uint source = (id * width + start) / 2u;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint pair = call.inputRows.data[source + j];
+        x[j*2u] = uintBitsToFloat(pair << 16);
+        x[j*2u+1u] = uintBitsToFloat(pair & 0xffff0000u);
+    }
+    Output terms = Output(call.pre);
+#else
+    uint width = call.intermediate;
+    uint source = id * 2u * width + start;
+    float w = uintBitsToFloat(call.tasks.data[taskWords * id + weight]);
+    Words sums = Words(call.gateUp);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        x[j] = activate(uintBitsToFloat(sums.data[source + j]),
+                        uintBitsToFloat(sums.data[source + width + j]), w);
+    }
+    Output terms = Output(call.activated);
+#endif
+    uint base = (id * (width / 256u) + gl_WorkGroupID.x) * 288u;
+#if GROUPED
+    // Each group of eight logical lanes reads two contiguous runs of eight vec4s.
+    uint quad = (lane / 8u) * 16u + lane % 8u;
+#endif
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        precise float v = x[j] * uintBitsToFloat(0x3f800000u - ((j % 4u) << 25u));
+#if GROUPED
+        terms.data[base + (quad + (j / 4u) * 8u) * 4u + j % 4u] = floatBitsToUint(v);
+#else
+        terms.data[base + j * 32u + lane] = floatBitsToUint(v);
+#endif
+    }
+    precise float total = ((x[0]+x[1]) + (x[2]+x[3])) + ((x[4]+x[5]) + (x[6]+x[7]));
+    terms.data[base + 256u + lane] = floatBitsToUint(total);
+}
+#else
+layout(local_size_x = 64) in;
+shared uint localPairs[512];
+
+#if GROUPED
+// Each set of four SIMD8 subgroups reduces 32 logical lanes for four output columns.
+const uint height = 8u;
+shared float partials[8][4][height];
+#define Term float
+#define Packed uint
+#else
+// The original path carries four adjacent logical lanes in a vector.
+#define Term vec4
+#define Packed uvec4
+#endif
+
+// Eight affine weights per word. Keep the same FMA sequence for both lane layouts.
+Term accumulate(Term acc, Term t[9], Packed w, uint pair) {
+    Term scale = Term(uintBitsToFloat(pair << 16));
+    Term bias = Term(uintBitsToFloat(pair & 0xffff0000u));
+    precise Term dot4 = t[0] * Term(w & 15u);
+    dot4 = fma(t[1], Term(w & 240u), dot4);
+    dot4 = fma(t[2], Term(w & 3840u), dot4);
+    dot4 = fma(t[3], Term(w & 61440u), dot4);
+    w >>= 16u;
+    dot4 = fma(t[4], Term(w & 15u), dot4);
+    dot4 = fma(t[5], Term(w & 240u), dot4);
+    dot4 = fma(t[6], Term(w & 3840u), dot4);
+    dot4 = fma(t[7], Term(w & 61440u), dot4);
+    precise Term result = fma(scale, dot4, fma(t[8], bias, acc));
+    return result;
+}
+
+uint pairAt(Words first, Words second, uint group, uint paletted, uint bits) {
+    if (paletted == 0u) {
+        uint shift = (group & 1u) * 16u;
+        uint scale = first.data[group >> 1u] >> shift;
+        uint bias = second.data[group >> 1u] >> shift;
+        return (scale & 0xffffu) | (bias << 16);
+    }
+    // A group index spans at most two words. A one-entry palette needs no index.
+    if (bits == 0u) return localPairs[0];
+    // Divide the group number first so the bit position never needs a wide multiply.
+    uint low = (group & 31u) * bits;
+    uint at = (group >> 5u) * bits + (low >> 5u);
+    uint shift = low & 31u;
+    uint index = second.data[at] >> shift;
+    if (shift + bits > 32u) index |= second.data[at + 1u] << (32u - shift);
+    index &= (1u << bits) - 1u;
+    return bits <= 9u ? localPairs[index] : first.data[index];
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+#if GROUPED
+    uint span = call.picks * taskWords + gl_WorkGroupID.y * 2u;
+    uint pick = call.tasks.data[span];
+    uint live = call.tasks.data[span + 1u];
+    uint first = gl_WorkGroupID.x * 8u + (gl_SubgroupID / 4u) * 4u;
+#else
+    uint pick = gl_WorkGroupID.y;
+    uint first = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u;
+#endif
+    uint task = pick * taskWords;
+#ifdef DOWN
+    uint m = 2u;
+    uint cols = call.intermediate;
+    uint64_t source = call.activated;
+#else
+    uint m = gl_WorkGroupID.z;
+    uint cols = call.hidden;
+    uint64_t source = call.pre;
+#endif
+    Quads terms = Quads(source);
+    uint64_t record = packUint2x32(uvec2(call.tasks.data[task], call.tasks.data[task + 1u]));
+    uint matrix = task + 2u + 6u * m;
+    uint64_t weights = record + call.tasks.data[matrix];
+    uint paletted = call.tasks.data[matrix + 1u];
+    Words a = Words(record + call.tasks.data[matrix + 2u]);
+    Words b = Words(record + call.tasks.data[matrix + 3u]);
+    uint bits = call.tasks.data[matrix + 4u];
+    uint groupSize = call.tasks.data[matrix + 5u];
+    if (paletted != 0u && bits <= 9u) {
+        for (uint j = gl_LocalInvocationIndex; j < (1u << bits); j += 64u)
+            localPairs[j] = a.data[j];
+    }
+    barrier();
+
+    uint blocks = cols / 256u;
+#if GROUPED
+    Words packedWeights = Words(weights);
+    Words totals = Words(source);
+    uint residue = (gl_SubgroupID % 4u) * 8u + lane;
+    uint quad = (residue / 8u) * 16u + lane;
+    uint inputRow[height];
+    precise float acc[height][4];
+    [[unroll]] for (uint r = 0u; r < height; ++r) {
+        // Repeat the last live input to keep shuffles and the barrier uniform.
+        uint at = pick + min(r, live - 1u);
+#ifdef DOWN
+        inputRow[r] = at;
+#else
+        inputRow[r] = call.tasks.data[at * taskWords + row];
+#endif
+        [[unroll]] for (uint o = 0u; o < 4u; ++o) acc[r][o] = 0.0;
+    }
+
+    uint groupShift = uint(findLSB(groupSize)) - 3u;
+    for (uint step = 0u; step < blocks; step++) {
+        // Each half-subgroup reads the four pairs for its 32 input values.
+        uint k = residue & ~3u;
+        uint g = ((first + (lane % 4u)) * blocks + step) * 32u + k;
+        uint own = pairAt(a, b, g >> groupShift, paletted, bits);
+        uint ws[4], pairs[4];
+        [[unroll]] for (uint o = 0u; o < 4u; ++o) {
+            uint at = ((first + o) * blocks + step) * 32u + residue;
+            ws[o] = packedWeights.data[at];
+            pairs[o] = subgroupShuffle(own, (lane & 4u) + o);
+        }
+        [[unroll]] for (uint r = 0u; r < height; ++r) {
+            uint at = (inputRow[r] * blocks + step) * 72u;
+            vec4 lo = uintBitsToFloat(terms.data[at + quad]);
+            vec4 hi = uintBitsToFloat(terms.data[at + quad + 8u]);
+            float total = uintBitsToFloat(totals.data[at * 4u + 256u + residue]);
+            float t[9] = float[9](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w, total);
+            [[unroll]] for (uint o = 0u; o < 4u; ++o)
+                acc[r][o] = accumulate(acc[r][o], t, ws[o], pairs[o]);
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < height; ++r) {
+        [[unroll]] for (uint o = 0u; o < 4u; ++o) {
+            precise float sum = acc[r][o];
+            [[unroll]] for (uint stride = 1u; stride < 8u; stride *= 2u)
+                sum += subgroupShuffleXor(sum, stride);
+            if (lane == 0u) partials[gl_SubgroupID][o][r] = sum;
+        }
+    }
+    barrier();
+
+    // Finish the same tree as the vector path, one live pick per lane.
+    uint base = gl_SubgroupID & ~3u;
+    if (gl_SubgroupID != base || lane >= live) return;
+    precise float sums[4];
+    [[unroll]] for (uint o = 0u; o < 4u; ++o)
+        sums[o] = (partials[base][o][lane] + partials[base + 1u][o][lane])
+                + (partials[base + 2u][o][lane] + partials[base + 3u][o][lane]);
+    pick += lane;
+    task = pick * taskWords;
+#else
+    Quads packedWeights = Quads(weights);
+#ifdef DOWN
+    uint inputRow = pick;
+#else
+    uint inputRow = call.tasks.data[task + row];
+#endif
+    precise vec4 acc[4];
+    [[unroll]] for (uint o = 0u; o < 4u; o++) acc[o] = vec4(0.0);
+    uint groupShift = uint(findLSB(groupSize)) - 5u;
+    for (uint step = 0u; step < blocks; step++) {
+        vec4 t[9];
+        [[unroll]] for (uint j = 0u; j < 9u; j++)
+            t[j] = uintBitsToFloat(terms.data[((inputRow * blocks + step) * 9u + j) * 8u + lane]);
+
+        [[unroll]] for (uint o = 0u; o < 4u; o++) {
+            uint at = ((first + o) * blocks + step) * 8u + lane;
+            uvec4 w = packedWeights.data[at];
+            uint pair = pairAt(a, b, at >> groupShift, paletted, bits);
+            acc[o] = accumulate(acc[o], t, w, pair);
+        }
+    }
+
+    precise float sums[4];
+    [[unroll]] for (uint o = 0u; o < 4u; o++) {
+        vec4 v = acc[o];
+        precise float sum = (v.x + v.y) + (v.z + v.w);
+        [[unroll]] for (uint stride = 1u; stride < 8u; stride *= 2u)
+            sum += subgroupShuffleXor(sum, stride);
+        sums[o] = sum;
+    }
+    if (lane != 0u) return;
+#endif
+
+#ifdef DOWN
+    uint dest = (call.tasks.data[task + destination] * call.hidden + first) / 2u;
+    call.result.data[dest] = bf16(sums[0]) | (bf16(sums[1]) << 16);
+    call.result.data[dest + 1u] = bf16(sums[2]) | (bf16(sums[3]) << 16);
+#else
+    uint dest = (pick * 2u + m) * call.intermediate + first;
+    Output outputSums = Output(call.gateUp);
+    [[unroll]] for (uint o = 0u; o < 4u; o++)
+        outputSums.data[dest + o] = floatBitsToUint(sums[o]);
+#endif
+}
+#endif

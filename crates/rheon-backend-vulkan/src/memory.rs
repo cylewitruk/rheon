@@ -1,0 +1,552 @@
+//! Coherent mapped buffers. A grant covers only the range a command reads or writes.
+
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    os::fd::{FromRawFd as _, OwnedFd},
+    ptr::{self, NonNull},
+    slice,
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
+};
+
+use ash::vk;
+use rheon_core::{
+    Error, Result,
+    backend::BufferError,
+    records::{COPY_BLOCK, RECORD_ALIGN},
+};
+use rheon_queue::{
+    access::{self, Access, Claim, Use, User},
+    freed::Freed,
+    grant::Claimed,
+};
+
+use crate::{
+    device::{Device, VulkanError, failed},
+    i915::{DMA_BUF, Hint, Node},
+};
+
+/// Exact usage shared by buffer creation and the external-memory capability query.
+pub const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+);
+
+/// Only a recoverable failure of optional setup may fall back to the ordinary table.
+fn export_error(error: vk::Result) -> Error {
+    if error == vk::Result::ERROR_DEVICE_LOST {
+        failed(error)
+    } else {
+        Error::capability(error)
+    }
+}
+
+/// Free byte ranges, keyed by their starts. Neighbours are coalesced on return.
+#[derive(Debug, Default)]
+struct Space(BTreeMap<usize, usize>);
+
+impl Space {
+    /// Reserve one contiguous interval.
+    fn take(&mut self, size: usize) -> Option<Range<usize>> {
+        let (&start, &end) = self.0.iter().find(|&(s, e)| e - s >= size)?;
+        self.0.remove(&start);
+        if start + size < end {
+            self.0.insert(start + size, end);
+        }
+        Some(start..start + size)
+    }
+
+    /// Return a reservation to the free list.
+    fn release(&mut self, mut range: Range<usize>) {
+        if let Some((&start, &end)) = self.0.range(..range.start).next_back()
+            && end == range.start
+        {
+            self.0.remove(&start);
+            range.start = start;
+        }
+        if let Some(end) = self.0.remove(&range.end) {
+            range.end = end;
+        }
+        self.0.insert(range.start, range.end);
+    }
+}
+
+/// One Vulkan allocation, including partially constructed states for cleanup.
+#[derive(Debug)]
+struct Raw {
+    device: Arc<Device>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    host: Option<NonNull<u8>>,
+    address: u64,
+    bytes: usize,
+    cost: usize,
+    count: Arc<AtomicU32>,
+}
+
+// SAFETY: the mapping is valid across threads. Access is confined to disjoint reservations under grants.
+unsafe impl Send for Raw {}
+// SAFETY: sharing the handle grants no access to the mapped contents.
+unsafe impl Sync for Raw {}
+
+impl Raw {
+    /// Prefer cached memory for readback among coherent types supported by this buffer.
+    fn memory_type(device: &Device, req: vk::MemoryRequirements) -> Result<u32> {
+        let visible =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let types = &device.memory.memory_types[..device.memory.memory_type_count as usize];
+        types
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                req.memory_type_bits & (1 << i) != 0
+                    && t.property_flags.contains(visible)
+                    && !t
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD)
+                    && req.size <= device.memory.memory_heaps[t.heap_index as usize].size
+            })
+            .max_by_key(|(_, t)| {
+                t.property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            })
+            .and_then(|(i, _)| u32::try_from(i).ok())
+            .ok_or_else(|| Error::capability(VulkanError::MemoryType))
+    }
+
+    /// Allocate and map one host-visible buffer.
+    fn new(device: &Arc<Device>, bytes: usize, pool: &Pool, export: bool) -> Result<Self> {
+        let map_error = |error: vk::Result| {
+            if export {
+                export_error(error)
+            } else {
+                failed(error)
+            }
+        };
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(DMA_BUF);
+        let mut desc = vk::BufferCreateInfo::default()
+            .size(bytes as u64)
+            .usage(USAGE)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        if export {
+            desc = desc.push_next(&mut external);
+        }
+        let mut raw = Self {
+            device: Arc::clone(device),
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            host: None,
+            address: 0,
+            bytes,
+            cost: 0,
+            count: Arc::clone(&pool.count),
+        };
+        let driver = &device.raw;
+        // SAFETY: the size is positive and within the device buffer limit.
+        raw.buffer = unsafe { driver.create_buffer(&desc, None) }.map_err(map_error)?;
+        // SAFETY: this buffer belongs to the device.
+        let req = unsafe { driver.get_buffer_memory_requirements(raw.buffer) };
+        let index = Self::memory_type(device, req)?;
+        raw.cost = usize::try_from(req.size)
+            .map_err(|_| Error::capability(VulkanError::AllocationSize))?;
+        if pool.count.load(Ordering::Relaxed) >= device.limits.allocations {
+            pool.freed.clear();
+        }
+        if raw.cost > device.limits.buffer
+            || pool.count.load(Ordering::Relaxed) >= device.limits.allocations
+        {
+            return Err(if export {
+                Error::capability(VulkanError::AllocationLimit)
+            } else {
+                Error::backend(VulkanError::AllocationLimit)
+            });
+        }
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw.buffer);
+        let mut exported = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
+        let mut info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(index)
+            .push_next(&mut flags)
+            .push_next(&mut dedicated);
+        if export {
+            info = info.push_next(&mut exported);
+        }
+        // SAFETY: allocation is serialized by the pool, with the type and size required by this buffer.
+        let allocate = || unsafe { driver.allocate_memory(&info, None) };
+        raw.memory = match allocate() {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_TOO_MANY_OBJECTS)
+                if pool.freed.cost() != 0 =>
+            {
+                pool.freed.clear();
+                allocate().map_err(map_error)?
+            }
+            result => result.map_err(map_error)?,
+        };
+        pool.count.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: one binding at offset zero, one coherent mapping, valid until the last reservation is gone.
+        unsafe {
+            driver
+                .bind_buffer_memory(raw.buffer, raw.memory, 0)
+                .map_err(map_error)?;
+            let address = driver
+                .map_memory(raw.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                .map_err(map_error)?;
+            raw.host = Some(
+                NonNull::new(address.cast())
+                    .ok_or_else(|| Error::capability(VulkanError::Mapping))?,
+            );
+            raw.address = driver.get_buffer_device_address(
+                &vk::BufferDeviceAddressInfo::default().buffer(raw.buffer),
+            );
+        }
+        if raw.address == 0
+            || !raw.address.is_multiple_of(RECORD_ALIGN as u64)
+            || raw.address.checked_add(bytes as u64).is_none()
+        {
+            return Err(Error::capability(VulkanError::Address));
+        }
+        Ok(raw)
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let driver = &self.device.raw;
+        // SAFETY: no reservations survive. Only owned handles or null handles reach destruction.
+        unsafe {
+            if self.host.is_some() {
+                driver.unmap_memory(self.memory);
+            }
+            driver.destroy_buffer(self.buffer, None);
+            if self.memory != vk::DeviceMemory::null() {
+                driver.free_memory(self.memory, None);
+                self.count.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Active reservations share one mapping and one range tracker.
+#[derive(Debug)]
+struct Page {
+    id: u64,
+    access: Access,
+    /// Highest reserved end on this page. First-fit always takes the start of a free range.
+    initialized: AtomicUsize,
+    space: Mutex<Space>,
+    raw: Option<Raw>,
+    freed: Option<Arc<Freed<Raw>>>,
+}
+
+impl Page {
+    /// Reserve the first slot. Only ordinary pages can return to the cache.
+    fn new(raw: Raw, size: usize, freed: Option<Arc<Freed<Raw>>>) -> Arc<Self> {
+        let bytes = raw.bytes;
+        let mut space = Space::default();
+        if size < bytes {
+            space.release(size..bytes);
+        }
+        Arc::new(Self {
+            id: access::unique_id(),
+            access: Access::default(),
+            initialized: AtomicUsize::new(0),
+            space: Mutex::new(space),
+            raw: Some(raw),
+            freed,
+        })
+    }
+
+    fn raw(&self) -> &Raw {
+        self.raw
+            .as_ref()
+            .expect("mapped until the last slot is returned")
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if let (Some(raw), Some(freed)) = (self.raw.take(), &self.freed) {
+            freed.keep(raw.bytes, raw.cost, raw);
+        }
+    }
+}
+
+/// Keep frequent small reservations away from slabs full of expert records.
+#[derive(Debug, Default)]
+struct Pages {
+    small: Vec<Weak<Page>>,
+    large: Vec<Weak<Page>>,
+}
+
+/// Pages are retained while in use, then cached within the backend's freed-memory budget.
+#[derive(Debug, Default)]
+pub struct Pool {
+    /// Both size classes share the same allocation-count limit.
+    pages: Mutex<Pages>,
+    freed: Arc<Freed<Raw>>,
+    count: Arc<AtomicU32>,
+}
+
+impl Pool {
+    /// Set how many bytes of fully free pages may stay mapped.
+    pub fn keep(&self, bytes: usize) {
+        self.freed.limit(bytes);
+    }
+
+    /// Keep a private copy outside both page lists. A DMA-BUF must never cover unrelated data.
+    pub fn export_table(&self, source: &Allocation) -> Result<Option<Arc<Hint>>> {
+        let device = source.device();
+        device.health.check()?;
+        let Some(file) = device.render.and_then(Node::open) else {
+            return Ok(None);
+        };
+        let len = source.len;
+        let raw = {
+            let _held = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+            Raw::new(device, len, self, true)?
+        };
+
+        // SAFETY: the fresh, coherent mapping has exactly len writable bytes and no aliases.
+        source.read_with(|bytes| unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                raw.host.expect("mapped table").as_ptr(),
+                len,
+            );
+        })?;
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(raw.memory)
+            .handle_type(DMA_BUF);
+        // SAFETY: this dedicated allocation was created for DMA-BUF export. Success transfers fd ownership.
+        let shared = unsafe {
+            OwnedFd::from_raw_fd(device.export().get_memory_fd(&info).map_err(export_error)?)
+        };
+        let table = Arc::new(Allocation {
+            page: Page::new(raw, len, None),
+            range: 0..len,
+            len,
+            id: access::unique_id(),
+        });
+        Ok(Hint::import(file, table, &shared))
+    }
+
+    /// Suballocate a slot. Unset slots may keep initialized bytes from an earlier use.
+    pub fn allocate(
+        &self,
+        device: &Arc<Device>,
+        len: usize,
+        zero: bool,
+    ) -> Result<Arc<Allocation>> {
+        device.health.check()?;
+        // A small tensor should not pin a fraction of a discrete device's entire heap.
+        let target = (device.limits.buffer / 128).min(32 << 20);
+        let target = target / RECORD_ALIGN * RECORD_ALIGN;
+        let large = len > target / 8;
+        let alignment = if large { COPY_BLOCK } else { RECORD_ALIGN };
+        let size = len
+            .max(1)
+            .checked_next_multiple_of(alignment)
+            .filter(|&n| n <= device.limits.buffer)
+            .ok_or_else(|| Error::capability(VulkanError::BufferSize))?;
+        let mut held = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        let pages = if large {
+            &mut held.large
+        } else {
+            &mut held.small
+        };
+        pages.retain(|page| page.strong_count() != 0);
+        let mut slot = None;
+        for page in pages.iter().rev().filter_map(Weak::upgrade) {
+            let available = page
+                .space
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(size);
+            if let Some(range) = available {
+                slot = Some((page, range));
+                break;
+            }
+        }
+
+        let (page, range) = if let Some(found) = slot {
+            found
+        } else {
+            // Size ordinary slabs as a fraction of the largest buffer. Fit an integral number of large records.
+            let bytes = if size > target / 2 {
+                size
+            } else if size > target / 8 {
+                target / size * size
+            } else {
+                target
+            };
+            // Do not pin a previously freed, oversized record slab for a small tensor.
+            let cached = if large {
+                self.freed.take_at_least(size)
+            } else {
+                self.freed.take(bytes)
+            };
+            let raw = match cached {
+                Some(raw) => raw,
+                None => {
+                    Raw::new(device, bytes, self, false).map_err(|e| device.health.observe(e))?
+                }
+            };
+            let page = Page::new(raw, size, Some(Arc::clone(&self.freed)));
+            pages.push(Arc::downgrade(&page));
+            (page, 0..size)
+        };
+        // Under the pool lock a first-fit reservation cannot skip virgin bytes. Zero padding too, as future
+        // reservations can split a returned slot differently. The reservation stays exclusive until initialized.
+        let initialized = page.initialized.fetch_max(range.end, Ordering::Relaxed);
+        drop(held);
+        let slot = Arc::new(Allocation {
+            page,
+            range,
+            len,
+            id: access::unique_id(),
+        });
+        if zero || slot.range.end > initialized {
+            // SAFETY: the slot is exclusively ours and no uninitialized bytes may become visible to Rust.
+            unsafe {
+                ptr::write_bytes(slot.host(), 0, slot.range.len());
+            }
+        }
+        Ok(slot)
+    }
+}
+
+/// One independently tracked slot. Commands and grants keep it alive.
+#[derive(Debug)]
+pub struct Allocation {
+    page: Arc<Page>,
+    range: Range<usize>,
+    pub len: usize,
+    pub id: u64,
+}
+
+impl Allocation {
+    pub fn device(&self) -> &Arc<Device> {
+        &self.page.raw().device
+    }
+    pub fn address(&self) -> u64 {
+        self.page.raw().address + self.range.start as u64
+    }
+
+    fn host(&self) -> *mut u8 {
+        self.page
+            .raw()
+            .host
+            .expect("mapped slot")
+            .as_ptr()
+            .wrapping_add(self.range.start)
+    }
+
+    /// Borrow the initialized contents only under a host read grant.
+    pub fn read_with<T>(&self, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        let _held = self.page.access.hold(self.range.clone(), Use::Read);
+        self.device().health.check()?;
+        // SAFETY: a granted, initialized range. Device and host writes are excluded.
+        Ok(look(unsafe {
+            slice::from_raw_parts(self.host(), self.len)
+        }))
+    }
+
+    /// Write only the granted interval. Independent SSD reads may proceed concurrently.
+    pub fn write_with(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(Error::mismatch(BufferError::Write {
+                offset,
+                len,
+                held: self.len,
+            }));
+        }
+        if len == 0 {
+            self.device().health.check()?;
+            return fill(&mut []);
+        }
+        let start = self.range.start + offset;
+        let _held = self.page.access.hold(start..start + len, Use::Write);
+        self.device().health.check()?;
+        // SAFETY: the bounds check and the write grant make this slice exclusive.
+        fill(unsafe { slice::from_raw_parts_mut(self.host().add(offset), len) })
+    }
+
+    pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.write_with(offset, bytes.len(), |dest| {
+            dest.copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        self.page
+            .space
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release(self.range.clone());
+    }
+}
+
+impl Claimed for Allocation {
+    fn memory_id(&self) -> u64 {
+        self.page.id
+    }
+    fn claim(&self, user: User, mode: Use) -> Claim {
+        Claim {
+            user,
+            mode,
+            bytes: self.range.clone(),
+        }
+    }
+    fn access(&self) -> &Access {
+        &self.page.access
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::{Error, Space, export_error, vk};
+
+    /// Missing support permits fallback. Device loss must reach the caller.
+    #[test]
+    fn export_failures() {
+        assert_matches!(
+            export_error(vk::Result::ERROR_DEVICE_LOST),
+            Error::DeviceLost(_)
+        );
+        assert_matches!(
+            export_error(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE),
+            Error::Capability(_)
+        );
+    }
+
+    /// A recycled hole fits exactly and may coalesce with both neighbours.
+    #[test]
+    fn slots_do_not_overlap() {
+        let mut free = Space::default();
+        free.release(0..96);
+        assert_eq!(free.take(32), Some(0..32));
+        assert_eq!(free.take(16), Some(32..48));
+        assert_eq!(free.take(32), Some(48..80));
+        free.release(32..48);
+        assert_eq!(free.take(32), None);
+        free.release(0..32);
+        free.release(48..80);
+        assert_eq!(free.take(96), Some(0..96));
+        assert_eq!(free.take(1), None);
+    }
+}

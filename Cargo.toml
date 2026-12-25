@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/cylewitruk/rheon"
 
 [workspace.dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 rheon = { path = "crates/rheon" }
 rheon-core = { path = "crates/rheon-core" }
 rheon-decoder = { path = "crates/rheon-decoder" }

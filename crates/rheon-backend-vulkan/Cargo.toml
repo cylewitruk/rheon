@@ -1,0 +1,27 @@
+[package]
+name = "rheon-backend-vulkan"
+description = "Vulkan backend for rheon: a rank that serves experts on a GPU that shares the host's memory."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ash.workspace = true
+half.workspace = true
+libc.workspace = true
+rheon-core.workspace = true
+rheon-layers.workspace = true
+rheon-quant-mlx.workspace = true
+rheon-queue.workspace = true
+rheon-settings.workspace = true
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
+rheon-quant-mlx = { workspace = true, features = ["testing"] }
+rheon-testing.workspace = true
+
+[lints]
+workspace = true
