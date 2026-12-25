@@ -191,7 +191,7 @@ row waited before it and `e` 1 if its last kept row waits after it, as a prompt 
 - **One pair goes on:** every pair fills the cache; only each sequence's last kept pair goes on to the guess.
 - **Published together:** the trunk's kept rows, the guessing layer's pairs and the new waiting row, all or none. A failure in the
   guessing layer, after the head, publishes nothing either.
-- **Its own residual:** the join says how the guessing layer's parts join its streams (`DraftJoin::Shortcut`, the trunk's kind or
+- **Its own residual:** the join says how the guessing layer's parts join its streams (`JoinKind::Shortcut`, the trunk's kind or
   another) and what it's fed of each trunk row (`Fed`): its streams, or the row merged, every row once, the head reading its rows of
   those.
   No step crosses kinds: the trunk exits, the join makes the guessing layer's streams, and its first part enters them. The waiting

@@ -5,7 +5,7 @@ use rheon_decoder::Feed;
 use rheon_devices::Opens;
 use rheon_layers::base::{CopyRows, Keep, NoTerm, Term};
 
-use crate::{Carry, Elsewhere, ElsewhereParams, Sent, There};
+use crate::{Carry, Elsewhere, ElsewhereParams};
 
 impl<B, Q, D, F, H> Feed<B, Q> for Elsewhere<D, F, H>
 where
@@ -35,26 +35,18 @@ where
         x: &B::Buffer,
         (out, _): (&mut B::Buffer, Option<&mut Keep<B>>),
     ) -> Result<()> {
-        let record = |there: There<'_, D::Backend>| {
-            let ([x], [out]) = (there.sent, there.out) else {
-                unreachable!("its rows were sent, and come back");
-            };
+        params.run(batch, [x], out, |backend, batch, [x], out| {
+            let terms = Default::default();
             F::encode::<NoTerm>(
-                there.backend,
-                there.batch,
+                backend,
+                batch,
                 &params.inner,
                 weights,
-                &Default::default(),
+                &terms,
                 arithmetic,
                 x,
                 (out, None),
-            )?;
-            Ok(Vec::new())
-        };
-        let sends = [Sent::whole(x)];
-        params
-            .crossing
-            .cross(batch, &sends, &mut [out], record, |_| Ok(()))?;
-        Ok(())
+            )
+        })
     }
 }

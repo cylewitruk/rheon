@@ -114,8 +114,8 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 
 ### A part of the model on another device
 
-A model runs on one device, and a part of it may run on another beside it: a mixer, a feed, also the one beside routed experts, or a
-token part. `attention.on(&cores)` describes one, a value in the model's spec like any other:
+A model runs on one device, and a part of it may run on another beside it: a mixer, a feed, also the one beside routed experts, a token
+part, the ends, together or either alone, or the join of a layer that guesses. `attention.on(&cores)` describes one, a value in the model's spec like any other:
 
 ```rust
 type Mine = Composed<Elsewhere<Cpu, Attention>>;
@@ -128,6 +128,10 @@ layer.token_mixer(Or::Second(attention.clone().on(&cores)), "self_attn").after("
 // Feeds and token parts alike.
 type Fed = Composed<Attention, Elsewhere<Cpu, Gated>>;
 layer.feed(feed.clone().on(&cores), "mlp").after("post_attention_layernorm");
+
+// The embedding in the host's memory, the head with the rest of the model.
+type Split = Composed<Attention, Gated, Plain, Apart<Elsewhere<Cpu, Table>, Table>>;
+spec.ends(table.clone().on(&cores).with_head(table));
 ```
 
 **A `Crossing<B, C>`** (`rheon-elsewhere`) is the way from one device to another and back, and knows nothing of a model's parts. A call is told which
@@ -160,6 +164,9 @@ all of that in the model's batch, or nothing.
 | `Feed` | Rows | Rows |
 | `TokenPart` | Streams, tokens, and rows of its tables that the host gathered | Streams |
 | `TokenPart`, the ids of those rows | Tokens | Ids |
+| `Embeds`, and `Ends`' embedding | Tokens | Rows |
+| `Scores`, and `Ends`' head | The rows to score | Scores, a row of the vocabulary each |
+| `DraftJoin` | What it is fed of the trunk's rows, and the next tokens' embeddings | The layer that guesses' streams |
 
 The step is cut where it was, and its plan is the one it had. A piece that sends something else, such as a mixer its queries, keys and
 values alone, is written over the same crossing (`examples/composed/tests/elsewhere.rs`).
@@ -171,7 +178,12 @@ values alone, is written over the same crossing (`examples/composed/tests/elsewh
   it: the same device may run experts for a pool. Its settings are at `devices.{its name}`, over the host's.
 - **Rows of tables that the host gathers** go to the model's device first (`TokenPart::finish`), and cross from there with the streams: a
   value of a step is a buffer of the model's device.
-- **How a part joins the stream** stays on the model's device, with its norm.
+- **Two halves of ends** (`Apart<E, H>`) are an `Embeds` and a `Scores`, of one vocabulary, each of which loads its own table alone. Tied ones are
+  a copy on each device; whether they are tied is decided as for a `Table`.
+- **Rows to score are picked** on the model's device (`Ends::Picking`), before they cross, and tokens there or on the host, from the scores that
+  came back. The other device needn't be able to pick.
+- **How a part joins the stream** stays on the model's device, with its norm, also in a layer that guesses, whatever residual its join has
+  (`JoinKind`, `LoadJoinShortcut`).
 - **Ranks compare the piece,** not where it runs.
 - **It takes no terms and has no backward,** so a model of it doesn't train, nor does a term file load for it, by types.
 - **It ends before the devices do.** `Devices` ends what works on them first (`Works`), once nobody else has it and nothing is out.

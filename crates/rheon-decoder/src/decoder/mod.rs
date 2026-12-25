@@ -29,8 +29,8 @@ use rheon_states::{Held, Or, Paired, Pairing, RowTensor, State, States, pair};
 
 use crate::{
     Blocking, DecoderError, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Fed, Feed,
-    FeedSlots, JoinSlots, Layout, Model, NoExperts, ProductsOf, StateBeside as _, TokenPart,
-    TokenSlots, Uses, Work, part_number,
+    FeedSlots, JoinKind, JoinSlots, Layout, Model, NoExperts, Picking, ProductsOf,
+    StateBeside as _, TokenPart, TokenSlots, Uses, Work, part_number,
 };
 
 mod draft;
@@ -319,8 +319,7 @@ pub type StateOf<M, B> =
 pub type KeptOf<M, B> = Paired<StateOf<M, B>>;
 
 /// How a model's layer that guesses joins its streams.
-pub type DraftShortcut<M, B> =
-    <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Shortcut<<M as Model>::Shortcut>;
+pub type DraftShortcut<M> = <<M as Model>::Join as JoinKind>::Shortcut<<M as Model>::Shortcut>;
 
 type StateParams<M, B> = <StateOf<M, B> as State<B>>::Params;
 type JoinParams<M, B> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Params;
@@ -336,6 +335,7 @@ type TokenParams<M, B> = <<M as Model>::Tokens as TokenPart<B, <M as Model>::Qua
 type TokenPending<M, B> = <<M as Model>::Tokens as TokenPart<B, <M as Model>::Quant>>::Pending;
 type TokenWeights<M, B> = <<M as Model>::Tokens as TokenPart<B, <M as Model>::Quant>>::Weights;
 type EndParams<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Params;
+type EndsPicking<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Picking;
 type EndWeights<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Weights;
 
 type TokenMixerTerms<M, B, R> =
@@ -675,13 +675,13 @@ where
     /// The states that it keeps of a sequence over pairs, numbered after the layers'.
     pub states: Vec<StateParams<M, B>>,
     /// Its parts, numbered after the layers'.
-    pub parts: Vec<Part<M, B, DraftShortcut<M, B>>>,
+    pub parts: Vec<Part<M, B, DraftShortcut<M>>>,
     /// Settings of how its parts join its streams, whose rows are the trunk's.
-    pub shortcut: <DraftShortcut<M, B> as ResidualKind>::Params,
+    pub shortcut: <DraftShortcut<M> as ResidualKind>::Params,
     /// How it joins what it's fed of the trunk's rows and the tokens after them.
     pub join: (JoinParams<M, B>, JoinWeights<M, B>),
     /// Weights of what joins its streams into the rows that the head reads.
-    pub last: <DraftShortcut<M, B> as ResidualKind>::Last<B>,
+    pub last: <DraftShortcut<M> as ResidualKind>::Last<B>,
 }
 
 /// A decoder with the choices of `M`, routed experts `E` if it has any, and terms `T` on its products, which give each row alone,
@@ -1232,7 +1232,7 @@ where
     }
 
     /// The weights of how part `at` of the layer that guesses joins its streams.
-    fn draft_joins(&self, at: u16) -> Result<&<DraftShortcut<M, B> as ResidualKind>::Weights<B>> {
+    fn draft_joins(&self, at: u16) -> Result<&<DraftShortcut<M> as ResidualKind>::Weights<B>> {
         let own = usize::from(at).checked_sub(self.loaded.parts.len());
         let part = own.and_then(|own| self.loaded.draft.as_ref()?.parts.get(own));
         let part = part.ok_or_else(|| Error::contract(ExecutionError::Draft { at }))?;
@@ -1248,11 +1248,11 @@ where
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Architecture<B>
     for Decoder<M, B, E, T, S>
 where
-    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M>>,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant>,
-    M::Ends: Ends<B, M::Quant>,
+    M::Ends: Ends<B, M::Quant, Picking: Picking<B>>,
     M::Join: DraftJoin<B, M::Quant>,
 {
     type Config = M::Config;
@@ -1511,11 +1511,11 @@ where
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>>
     Decoder<M, B, E, T, S>
 where
-    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>>,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M>>,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant>,
-    M::Ends: Ends<B, M::Quant>,
+    M::Ends: Ends<B, M::Quant, Picking: Picking<B>>,
     M::Join: DraftJoin<B, M::Quant>,
 {
     /// Rows like those of `stage`'s first input: the step's, or, in the layer that guesses, its pairs' or one a sequence.
@@ -1609,7 +1609,7 @@ where
             .ok_or_else(|| Error::mismatch(ExecutionError::Extent { bytes, rows }))?;
         let desc = TensorDesc::new(DType::U8, [ends.len(), width]);
         let mut out = self.backend.alloc_unset(&desc)?;
-        M::Ends::pick(&self.backend, batch, x, (width, ends), &mut out)?;
+        EndsPicking::<M, B>::pick(&self.backend, batch, x, (width, ends), &mut out)?;
         Ok(out)
     }
 
@@ -1703,7 +1703,7 @@ where
             (true, Some(draft)) => {
                 let joins = |at| self.draft_joins(at);
                 let kind = (&draft.shortcut, &draft.last, joins);
-                self.residual_of::<DraftShortcut<M, B>>(kind, stage, cx)
+                self.residual_of::<DraftShortcut<M>>(kind, stage, cx)
             }
             (true, None) => Err(Error::capability(DecoderError::Block {
                 block: stage.block.name(),
@@ -1987,11 +1987,11 @@ where
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Drive<B>
     for Decoder<M, B, E, T, S>
 where
-    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + ReadBack,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M>> + ReadBack,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant>,
-    M::Ends: Ends<B, M::Quant>,
+    M::Ends: Ends<B, M::Quant, Picking: Picking<B>>,
     M::Join: DraftJoin<B, M::Quant>,
 {
     type Landing = Landing<TokenPending<M, B>>;
@@ -2006,12 +2006,12 @@ where
     fn scoring(&self) -> Scoring {
         let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
         let last_only = if self.guessing.is_some() && M::Join::FED == Fed::Merged {
-            M::Ends::picks(b, shortcut.rows(1).byte_len())
+            EndsPicking::<M, B>::picks(b, shortcut.rows(1).byte_len())
         } else {
             let mut widths = [shortcut.streams(1).byte_len()]
                 .into_iter()
                 .chain(shortcut.mix_widths());
-            widths.all(|width| M::Ends::picks(b, width))
+            widths.all(|width| EndsPicking::<M, B>::picks(b, width))
         };
         Scoring {
             last_only,
@@ -2267,7 +2267,7 @@ struct Settings<'d, H, S, A> {
     arithmetic: A,
     /// Whether each head's scores are followed by each row's best token, picked on the device ([`Block::Best`]).
     picks: bool,
-    /// What its layer that guesses, if it has one, is fed of the trunk's rows ([`DraftJoin::FED`]).
+    /// What its layer that guesses, if it has one, is fed of the trunk's rows ([`JoinKind::FED`]).
     fed: Fed,
     /// The declaration each part of its trunk runs ([`Model::declared`]).
     declared: &'d [u32],

@@ -26,8 +26,8 @@ use super::{
     Resolved, RouteSpec, TokenTable,
 };
 use crate::{
-    ConcatJoin, Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled, StreamJoin,
-    Table, Work,
+    Apart, ConcatJoin, Gated, Layout, NGrams, NoDraft, NoExperts, NoFeed, NoTokens, Scaled,
+    StreamJoin, Table, Work,
 };
 
 /// What piece it is and what it computes, written for another rank to compare. Asked only of a model run over ranks.
@@ -621,6 +621,24 @@ impl<P: 'static, S: 'static> Compared for Table<P, S> {
             "logits": desc.logits.map(|logits| named(&logits)),
             "tied": desc.tied,
         })
+    }
+}
+
+/// As the piece that both halves are, where they are described alike: which half runs where is each rank's own.
+impl<E: Compared, H: Compared> Compared for Apart<E, H> {
+    const PIECE: &'static str = "apart";
+
+    fn compared(desc: &Self::Description) -> Value {
+        json!({ "embedding": tree::<E>(&desc.embedding), "head": tree::<H>(&desc.head) })
+    }
+
+    fn tree(desc: &Self::Description) -> Value {
+        let (embedding, head) = (tree::<E>(&desc.embedding), tree::<H>(&desc.head));
+        if embedding == head {
+            embedding
+        } else {
+            json!({ "piece": Self::PIECE, "settings": Self::compared(desc) })
+        }
     }
 }
 

@@ -129,18 +129,28 @@ fn attention(keyed: bool) -> AttentionSpec<GroupedSpec, (), (), (), Frequencies>
 
 /// A model's settings, its ends, its last merge and its prefix, as a small Llama's, ending at `stops`; nothing declared yet.
 fn bare<C: Choices<Shortcut = Plain, Ends = Table>>(stops: &[u32]) -> Spec<C> {
+    bare_with(table(), stops)
+}
+
+/// The embedding and the head of a small Llama, apart.
+fn table() -> TableSpec {
+    TableSpec {
+        vocab: VOCAB,
+        logits: None,
+        embedding: Name::under("embed_tokens"),
+        head: Name::root("lm_head"),
+        tied: false,
+    }
+}
+
+/// [`bare`]'s, of `ends`.
+fn bare_with<C: Choices<Shortcut = Plain>>(ends: Desc<C::Ends>, stops: &[u32]) -> Spec<C> {
     Spec::new(HIDDEN)
         .joins(PlainSpec {
             eps: 1e-5,
             rounding: NormRounding::Twice,
         })
-        .ends(TableSpec {
-            vocab: VOCAB,
-            logits: None,
-            embedding: Name::under("embed_tokens"),
-            head: Name::root("lm_head"),
-            tied: false,
-        })
+        .ends(ends)
         .last("norm")
         .within("model")
         .stops(stops)
@@ -933,8 +943,14 @@ fn guessed<A: Drive<Backend>>(model: &A, config: &A::Config, state: A::State) ->
 /// Made-up `f32` weights of [`guessing`]'s model: [`weights`], and its layer that guesses'.
 fn guessing_weights() -> TensorFile {
     let mut file = weights();
+    add_guessing(&mut file);
+    file
+}
+
+/// `file` with made-up weights of a layer that guesses, as [`guessing`] names them.
+fn add_guessing(file: &mut TensorFile) {
     for part in ["input_layernorm", "post_attention_layernorm"] {
-        add(&mut file, &format!("mtp.layers.0.{part}"), &[HIDDEN]);
+        add(file, &format!("mtp.layers.0.{part}"), &[HIDDEN]);
     }
     for (part, shape) in [
         ("self_attn.q_proj", [32, HIDDEN]),
@@ -945,15 +961,14 @@ fn guessing_weights() -> TensorFile {
         ("mlp.up_proj", [INNER, HIDDEN]),
         ("mlp.down_proj", [HIDDEN, INNER]),
     ] {
-        add(&mut file, &format!("mtp.layers.0.{part}"), &shape);
+        add(file, &format!("mtp.layers.0.{part}"), &shape);
     }
     for norm in ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"] {
-        add(&mut file, &format!("mtp.{norm}"), &[HIDDEN]);
+        add(file, &format!("mtp.{norm}"), &[HIDDEN]);
     }
     for product in ["fc_embedding", "fc_hidden"] {
-        add(&mut file, &format!("mtp.{product}"), &[HIDDEN, HIDDEN]);
+        add(file, &format!("mtp.{product}"), &[HIDDEN, HIDDEN]);
     }
-    file
 }
 
 #[test]

@@ -40,7 +40,7 @@ tokens. Two kinds in one model are `Either`, or `Same` if they share a state.
 | State space: a selective scan | | Not built |
 | Convolution: the last few rows, weighed | `ShortConv`, as a step inside n-grams, not as a mixer | Not built as a mixer |
 | Cross: rows of another input | | Not built |
-| Any of these on another device of the host, as also a feed or a token part | `Elsewhere<D, P>` ([how](cluster.md#a-part-of-the-model-on-another-device)) | Built: CPU, Metal |
+| Any of these on another device of the host, as also a feed, a token part, ends or a join | `Elsewhere<D, P>` ([how](cluster.md#a-part-of-the-model-on-another-device)) | Built: CPU, Metal |
 | One's own | A `TokenMixer` | Built |
 
 | Slot of `Attention` | Choices |
@@ -164,11 +164,12 @@ inside GLM-5's index.
 | Name | Type | Found in | Status |
 | ---- | ---- | ---- | ---- |
 | A head of its own, or the embedding as the head | `Table`, scoring every row (`Whole`) or some (`Copied`) | Most | Built |
+| An embedding and a head apart, such as on two devices | `Apart<E, H>`, of an `Embeds` and a `Scores` | | Built: CPU, Metal |
 | Scaled embedding; squashed scores | | Gemma | Not built |
 | Inputs for every layer | | Gemma 3n | Not built |
 | Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk; `arch-deepseek4`'s own `NGrams`, of compressed ids, its tables with scales | Qwen4; DeepSeek-V4.1 | Qwen4's: CPU, Metal. DeepSeek-V4.1's: built |
 | A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`, fed the trunk's streams (in a spec, `StreamJoinSpec`); `ConcatJoin` (GLM-5's), fed its rows merged, its own residual plain (in a spec, `ConcatJoinSpec`) | DeepSeek-V3, GLM-5, Qwen4 | Built |
-| One's own | `Ends`, `TokenPart`, `DraftJoin` | | Built |
+| One's own | `Ends`, or a half of them (`Embeds`, `Scores`), `TokenPart`, `DraftJoin` | | Built |
 
 ## How it is run
 

@@ -134,7 +134,7 @@ const fn blocking(block: Option<NonZeroUsize>) -> Blocking {
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>, S: TermsOf<M, B>> Stats<B>
     for Decoder<M, B, E, T, S>
 where
-    B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + TokenStats + CopyRows,
+    B: Residual<M::Shortcut> + Residual<DraftShortcut<M>> + TokenStats + CopyRows,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
     M::Tokens: TokenPart<B, M::Quant>,
@@ -362,7 +362,7 @@ impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Trains<B>
     for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
-        + Residual<DraftShortcut<M, B>>
+        + Residual<DraftShortcut<M>>
         + ResidualBack<M::Shortcut>
         + TokenStatsBack
         + CopyRows
@@ -621,7 +621,7 @@ type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
-        + Residual<DraftShortcut<M, B>>
+        + Residual<DraftShortcut<M>>
         + ResidualBack<M::Shortcut>
         + TokenStatsBack
         + CopyRows
