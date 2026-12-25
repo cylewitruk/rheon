@@ -15,8 +15,8 @@ use rheon_mixers::TokenMixer;
 
 use super::{
     Choices, Declaration, Desc, DescribesShortcut, DraftKind, ExpertsChoice as _, ExpertsOn,
-    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadShortcut, LoadTokenMixer, LoadTokens,
-    LoadedDeclaration, OpenTables, Resolved, SpecState, TokenPartOf, load,
+    InMemory, LoadCx, LoadEnds, LoadFeed, LoadJoin, LoadOn, LoadShortcut, LoadTokenMixer,
+    LoadTokens, LoadedDeclaration, OpenTables, Resolved, TokenPartOf, load,
 };
 use crate::{
     Decoder, DraftJoin, DraftLayout, Ends, Feed, Layout, Loaded, LoadedDraft, Model, NoExperts,
@@ -235,10 +235,10 @@ where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
-    TokenPartOf<C, Infallible>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, Infallible>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
@@ -251,7 +251,8 @@ where
 /// must hold what it describes, and which their way of running must run ([`ExpertsOn::runs`]). Each
 /// declaration is loaded once, and every part that runs it shares its weights and those of its entry into the streams. The decoder's
 /// settings are `resolved`, its rows' type known, held once by `Arc`, and its token parts' tables are read into memory. Its layer that
-/// guesses, if it has one, is loaded as its join says ([`LoadJoin`]), after the trunk.
+/// guesses, if it has one, is loaded as its join says ([`LoadJoin`]), after the trunk. No other device is open for it, so a piece that
+/// names one fails.
 pub fn build_with<C, B, Q, S, T>(
     resolved: Resolved<C>,
     backend: Arc<B>,
@@ -269,10 +270,10 @@ where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
-    TokenPartOf<C, Infallible>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, Infallible>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, Infallible>, Infallible>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, Infallible>, Infallible>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
@@ -285,10 +286,11 @@ where
 
 /// The same of `resolved`, its rows' type known ([`Resolved::typed`]), shared with whoever else holds it, its layer that guesses too, if
 /// it has one; its token parts' tables' rows those `open` opens, which the host gathers, else read into memory. Whether their way of
-/// running runs its experts is the caller's to ask, of those it runs ([`ExpertsOn::runs`] for all of them).
-pub fn build_shared<C, B, Q, S, T, O>(
+/// running runs its experts is the caller's to ask, of those it runs ([`ExpertsOn::runs`] for all of them). The devices that its pieces
+/// [name](super::Named::devices) have to be open beside the backend that it is loaded `on`, until the decoder has gone.
+pub fn build_shared<'a, C, B, Q, S, T, O>(
     resolved: Arc<Resolved<C>>,
-    backend: Arc<B>,
+    on: impl Into<LoadOn<'a, B>>,
     format: &Q,
     source: &T,
     experts: <C::Experts as ExpertsOn<B, Q, S>>::Input,
@@ -305,25 +307,26 @@ where
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
     C::Ends: Ends<B, Q>,
-    TokenPartOf<C, O::Rows>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, O::Rows>: TokenPart<B, Q>,
     Desc<C::TokenMixer>: LoadTokenMixer<B, Q, C::TokenMixer>,
     Desc<C::Feed>: LoadFeed<B, Q, C::Feed>,
-    Desc<C::Tokens>: LoadTokens<B, Q, SpecState<C, B, Q>, TokenPartOf<C, O::Rows>, O::Rows>,
+    Desc<C::Tokens>: LoadTokens<B, Q, TokenPartOf<C, O::Rows>, O::Rows>,
     Desc<C::Shortcut>: LoadShortcut<B, Q, C::Shortcut>,
     Desc<C::Ends>: LoadEnds<B, Q, C::Ends>,
     Desc<C::Join>: LoadJoin<B, Q, C::Join, C::Shortcut>,
 {
     // The experts are what the spec describes before the decoder's weights are uploaded.
     C::Experts::check(&resolved, &experts, resolved.ends().vocab())?;
-    let spec = load(&resolved, &*backend, format, source, open)?;
+    let on = on.into();
+    let spec = load(&resolved, &on, format, source, open)?;
 
     // The experts' part, of the rows the rest is loaded for.
     let reads = Loader {
-        backend: &*backend,
+        backend: &*on.backend,
         format,
         source,
     };
-    let cx = LoadCx::new(reads, spec.dtype, resolved.hidden());
+    let cx = LoadCx::new(reads, spec.dtype, resolved.hidden()).beside(&on);
     let experts = C::Experts::part(&resolved, experts, &cx)?;
 
     // Each declaration's weights once, and the entry's, for every part that runs it to share; the layer that guesses' after the trunk's.
@@ -357,7 +360,7 @@ where
         from_host,
         ..Running::from(resolved)
     };
-    Decoder::with_experts(backend, running, loaded, experts)
+    Decoder::with_experts(on.backend, running, loaded, experts)
 }
 
 /// The parts of `layout`, numbered from `first`, each running its declaration of `declarations` as `declared` says and sharing its
@@ -378,7 +381,7 @@ where
     K: ResidualKind,
     C::TokenMixer: TokenMixer<B, Q>,
     C::Feed: Feed<B, Q>,
-    TokenPartOf<C, H>: TokenPart<B, Q, SpecState<C, B, Q>>,
+    TokenPartOf<C, H>: TokenPart<B, Q>,
 {
     // A token part enters the streams by none; experts declared for their records alone keep their place, and no part runs them.
     let declarations: Vec<_> = (declarations.into_iter())

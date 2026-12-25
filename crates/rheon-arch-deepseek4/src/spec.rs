@@ -10,7 +10,7 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Gated, Holds, NoDraft, Table, Tables, part_number,
+    Gated, NoDraft, Table, Tables, part_number,
     spec::{
         Built, Compared, Composed, Describe, ExpertsSpec, GatedSpec, HyperSpec, LoadCx,
         LoadTokenMixer, LoadTokens, Name, Named, OfScoresSpec, OpenTables, Passed, RouteSpec,
@@ -31,7 +31,7 @@ use rheon_layers::{
     },
 };
 use rheon_quant_fp::ScaledRows;
-use rheon_states::Recurrent;
+use rheon_states::RecurrentParams;
 use serde_json::json;
 
 use crate::{
@@ -870,17 +870,16 @@ impl Named for NGramsSpec {
     }
 }
 
-/// Its state is the hashed history, of the model's kind. Its gate is `f32 [streams, hidden]`, and `wkv` `[(streams + 1) · hidden, ids ·
+/// Its state is the hashed history. Its gate is `f32 [streams, hidden]`, and `wkv` `[(streams + 1) · hidden, ids ·
 /// width]`. A hash that reads past its tables' rows is refused before anything is read.
-impl<B, Q, S, H> LoadTokens<B, Q, S, NGrams<ScaledRows<H, H>>, H> for NGramsSpec
+impl<B, Q, H> LoadTokens<B, Q, NGrams<ScaledRows<H, H>>, H> for NGramsSpec
 where
     B: NGramIds + Embedding<Q> + BiasedLinear<Q> + KeyedGate,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     H: TableRows,
 {
-    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<S::Params> {
-        Ok(S::of(self.params(cx.dtype, cx.hidden).state()))
+    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<RecurrentParams> {
+        Ok(self.params(cx.dtype, cx.hidden).state())
     }
 
     fn load<T: TensorSource>(

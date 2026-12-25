@@ -1,11 +1,11 @@
 use std::{fmt, mem, sync::Arc};
 
 use rheon_core::{
-    Backend, BufferId, Commit, DeviceBuffer as _, Error, Result, SequenceState,
+    Backend, BufferId, Commit, Error, Result, SequenceState,
     ir::{Effect, StateUse},
 };
 
-use crate::{Access, Held, Place, State};
+use crate::{Access, Held, Place, State, StepBuffer};
 
 /// State addressing and staging failures.
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +56,7 @@ pub struct Pending<B: Backend, S: State<B>> {
 }
 
 impl<B: Backend, S: State<B>> Pending<B, S> {
-    fn buffers(&self) -> impl Iterator<Item = &B::Buffer> {
+    fn buffers(&self) -> impl Iterator<Item = StepBuffer> {
         self.steps.iter().flat_map(S::buffers)
     }
 }
@@ -262,11 +262,11 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
         // Nothing is published of a step that keeps no rows, whatever it decided.
         let mut all = step.params.iter().zip(&step.steps);
         let recorded = accepted == 0 || all.all(|(p, own)| S::recorded(p, own, step.at, accepted));
-        recorded && !step.buffers().any(B::Buffer::in_use)
+        recorded && !step.buffers().any(|buffer| buffer.in_use)
     }
 
     fn buffers(step: &Self::Pending) -> Vec<BufferId> {
-        step.buffers().map(B::Buffer::id).collect()
+        step.buffers().map(|buffer| buffer.id).collect()
     }
 
     fn publish(&mut self, step: Self::Pending, accepted: usize) -> Commit {

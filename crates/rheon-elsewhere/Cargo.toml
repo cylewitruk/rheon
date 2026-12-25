@@ -1,0 +1,29 @@
+[package]
+name = "rheon-elsewhere"
+description = "Parts of a model on another device of its host, and what crosses to it and back."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rheon-core.workspace = true
+rheon-decoder.workspace = true
+rheon-devices.workspace = true
+rheon-layers.workspace = true
+rheon-mixers.workspace = true
+rheon-states.workspace = true
+rheon-topology.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu.workspace = true
+rheon-devices = { workspace = true, features = ["testing"] }
+rheon-settings.workspace = true
+rheon-testing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rheon-backend-metal.workspace = true
+
+[lints]
+workspace = true

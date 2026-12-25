@@ -9,12 +9,10 @@ use rheon_layers::{
     embed::{NGramHash, NGramIds, StreamGate},
     ssm::ShortConv,
 };
-use rheon_states::{Recurrent, State};
+use rheon_states::{RecurrentParams, State};
 
 use super::{Choices, Describe, LoadCx, Named, NormWeight, joined};
-use crate::{
-    ExactPiece, Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart,
-};
+use crate::{ExactPiece, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
 
 /// Tables and persisted n-gram hash inputs.
 #[derive(Debug, thiserror::Error)]
@@ -132,31 +130,17 @@ impl<O: OpenTables> OpenTables for Option<O> {
     }
 }
 
-/// How a token part's description loads part `U`, of a model whose states are `S`, the rows of its tables that the host gathers `H`.
-///
-/// N-grams keep a recurrent state, so a model whose states can't hold one loads none:
-///
-/// ```compile_fail,E0277
-/// use std::convert::Infallible;
-///
-/// use rheon_backend_cpu::Backend;
-/// use rheon_core::Dense;
-/// use rheon_decoder::{NGrams, spec::{LoadTokens, NGramsSpec}};
-/// use rheon_states::Rows;
-///
-/// fn loads<D: LoadTokens<Backend, Dense, Rows, NGrams, Infallible>>() {}
-///
-/// loads::<NGramsSpec>();
-/// ```
+/// How a token part's description loads part `U`, the rows of its tables that the host gathers `H`.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't load `{U}` on `{B}` with weights in format `{Q}`, in a model of states `{S}`",
-    label = "this doesn't implement `LoadTokens<{B}, {Q}, {S}, {U}, {H}>`"
+    message = "`{Self}` can't load `{U}` on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `LoadTokens<{B}, {Q}, {U}, {H}>`"
 )]
-pub trait LoadTokens<B: Backend, Q: QuantFormat, S: State<B>, U: TokenPart<B, Q, S>, H: TableRows>:
-    Named
-{
-    /// The settings of the state it keeps, as the model's states have them.
-    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<S::Params>;
+pub trait LoadTokens<B: Backend, Q: QuantFormat, U: TokenPart<B, Q>, H: TableRows>: Named {
+    /// The settings of the state it keeps.
+    fn state<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+    ) -> Result<<U::State as State<B>>::Params>;
 
     /// Its settings and weights, its tensors named under `name`: its tables' rows those `open` opens, else read into memory.
     fn load<T: TensorSource>(
@@ -168,10 +152,8 @@ pub trait LoadTokens<B: Backend, Q: QuantFormat, S: State<B>, U: TokenPart<B, Q,
 }
 
 /// None to load: a model without token parts declares none.
-impl<B: Backend, Q: QuantFormat, S: State<B>, H: TableRows> LoadTokens<B, Q, S, NoTokens, H>
-    for Never
-{
-    fn state<T: TensorSource>(&self, _: &LoadCx<'_, B, Q, T>) -> Result<S::Params> {
+impl<B: Backend, Q: QuantFormat, H: TableRows> LoadTokens<B, Q, NoTokens, H> for Never {
+    fn state<T: TensorSource>(&self, _: &LoadCx<'_, B, Q, T>) -> Result<Self> {
         match *self {}
     }
 
@@ -396,9 +378,9 @@ impl Named for NGramsSpec {
     }
 }
 
-/// Its state of the model's kind holds the hashed history and the convolution's window. Its norms and convolution are `[streams ·
+/// Its state holds the hashed history and the convolution's window. Its norms and convolution are `[streams ·
 /// hidden]` wide, its keys' product `[streams · hidden, embedding]` and its value's `[hidden, embedding]`.
-impl<B, Q, S, H> LoadTokens<B, Q, S, NGrams<H>, H> for NGramsSpec
+impl<B, Q, H> LoadTokens<B, Q, NGrams<H>, H> for NGramsSpec
 where
     B: NGramIds
         + Embedding<Q>
@@ -409,11 +391,10 @@ where
         + ShortConv
         + Elementwise,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     H: TableRows,
 {
-    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<S::Params> {
-        Ok(S::of(self.params(cx.dtype, cx.hidden).state()?))
+    fn state<T: TensorSource>(&self, cx: &LoadCx<'_, B, Q, T>) -> Result<RecurrentParams> {
+        self.params(cx.dtype, cx.hidden).state()
     }
 
     fn load<T: TensorSource>(

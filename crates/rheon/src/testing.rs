@@ -42,6 +42,7 @@ use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded as LoadedParts, Model, NoDraft, NoTokens, Part,
     Routed as RoutedExperts, Table, TableParams, TableWeights, Work, experts_arithmetic,
 };
+use rheon_devices::VisitDevices;
 use rheon_experts::{Home, Stacks};
 use rheon_layers::{
     attn::{Attend, AttendParams, Softmax as SoftmaxOfScores, sources::All},
@@ -75,8 +76,8 @@ pub use devices::{Given, device_of};
 use crate::builder::{
     BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
     family::{
-        self, Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Family, FromFolder,
-        LoadDense, LoadRouted, Loaded, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, Told,
+        self, Chosen, ConfigOf, ExpertParts, ExpertSource, Family, FromFolder, LoadDense,
+        LoadRouted, Loaded, Loading, Names, Opened, OptionsOf, Reads, Release, Size, Sizes, Told,
         tagged_as,
     },
     guesser::Routers,
@@ -955,7 +956,7 @@ impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
         tensors: &Opened<'_, T, Q>,
         config: Config,
         _: &Options,
-        _: &DiskTables,
+        _: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model>> {
         let model = load_dense(backend, config, &tensors.format, &tensors.tensors)?;
         let (config, state) = (model.config().clone(), model.state()?);
@@ -1148,7 +1149,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
         backend: Arc<B>,
         prepared: &Prepared<'a, T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
-        _: &DiskTables,
+        _: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
         let (config, folder) = (prepared.config.clone(), &prepared.folder);
         let model =
@@ -1316,13 +1317,20 @@ impl<M: Told<Q>, Q: FromFiles> Told<Q> for WithoutRouters<M> {
 impl<B: Backend, Q: FromFiles, M: LoadRouted<B, Q>> LoadRouted<B, Q> for WithoutRouters<M> {
     type Model<S: ExpertStore<B> + 'static> = M::Model<S>;
 
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        visit: &mut impl VisitDevices,
+    ) -> Result<()> {
+        M::devices(prepared, visit)
+    }
+
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        M::load(backend, prepared, parts, tables)
+        M::load(backend, prepared, parts, with)
     }
 }
 

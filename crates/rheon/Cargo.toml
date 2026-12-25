@@ -48,6 +48,7 @@ rheon-quant-mlx = { workspace = true, optional = true }
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-decoder.workspace = true
 rheon-devices.workspace = true
+rheon-elsewhere.workspace = true
 rheon-mixers.workspace = true
 rheon-settings.workspace = true
 rheon-states.workspace = true

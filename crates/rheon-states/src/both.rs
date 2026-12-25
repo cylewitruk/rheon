@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use rheon_core::{Backend, Result};
 
-use crate::{Access, Held, Place, State};
+use crate::{Access, Held, Place, State, StepBuffer};
 
 /// Two states of one sequence, kept together.
 pub struct Both<A, C>(PhantomData<(A, C)>);
@@ -40,7 +40,7 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Both<A, C> {
         ))
     }
 
-    fn buffers((a, c): &Self::Step) -> Vec<&B::Buffer> {
+    fn buffers((a, c): &Self::Step) -> Vec<StepBuffer> {
         let mut all = A::buffers(a);
         all.extend(C::buffers(c));
         all

@@ -26,6 +26,7 @@ use rheon_core::{
     Backend, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, Listed,
     Result, TensorSource,
 };
+use rheon_devices::VisitDevices;
 use rheon_experts_ssd::contiguous::{Manifest, Progress};
 use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Settings};
@@ -35,8 +36,8 @@ use serde_json::Value;
 use super::{
     ModelError,
     family::{
-        Chosen, ConfigOf, DiskTables, ExpertParts, ExpertSource, Form, FromFolder, LoadDense,
-        LoadRouted, Loaded, Migrate, Model, Opened, OptionsOf, Tensors, Told,
+        Chosen, ConfigOf, ExpertParts, ExpertSource, Form, FromFolder, LoadDense, LoadRouted,
+        Loaded, Loading, Migrate, Model, Opened, OptionsOf, Tensors, Told,
     },
     guesser::Routers,
     text::{HasText, HasTokenizer},
@@ -178,9 +179,9 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
         tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model>> {
-        S::Model::load(backend, tensors, config, options, tables)
+        S::Model::load(backend, tensors, config, options, with)
     }
 }
 
@@ -273,12 +274,19 @@ impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
 impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, Q> for Release<S> {
     type Model<E: ExpertStore<B> + 'static> = <S::Model as LoadRouted<B, Q>>::Model<E>;
 
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        visit: &mut impl VisitDevices,
+    ) -> Result<()> {
+        S::Model::devices(prepared, visit)
+    }
+
     fn load<'a, T: TensorSource + 'a, E: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, E>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<E>>> {
-        S::Model::load(backend, prepared, parts, tables)
+        S::Model::load(backend, prepared, parts, with)
     }
 }

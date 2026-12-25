@@ -956,7 +956,7 @@ fn pooled(
     };
     let state = usize::from(uses.states[0].state);
     let Some(KeptPaired::Pairs {
-        inner: Or::Second((_, kept)),
+        inner: Or::First(Or::Second((_, kept))),
         ..
     }) = sequence.state().kept(state)
     else {

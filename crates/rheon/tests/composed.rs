@@ -24,9 +24,10 @@ use rheon::{
     decoder::{
         Gated, NGrams, NoDraft, NoTokens, StreamJoin, Table,
         spec::{
-            self, AttentionSpec, Choices, Composed, ExpertsSpec, GatedSpec, GroupedSpec, HeadSizes,
-            InMemory, Layer, NGramsSpec, Name, OfScoresSpec, Passed, PlainSpec, RouteSpec,
-            RoutedExperts, RoutesSpec, Spec, StreamJoinSpec, TableSpec, UsedState,
+            self, AttentionSpec, Choices, Composed, Desc, Describe, ExpertsSpec, GatedSpec,
+            GroupedSpec, HeadSizes, InMemory, Layer, NGramsSpec, Name, OfScoresSpec, Passed,
+            PlainSpec, RouteSpec, RoutedExperts, RoutesSpec, Spec, StreamJoinSpec, TableSpec,
+            UsedState,
         },
     },
     family::Tensors,
@@ -58,12 +59,17 @@ use rheon_testing::{
     values,
 };
 
+mod elsewhere;
+
 /// Attention and a gated feed, as Llama is.
 type Llamalike = Composed<Attention>;
 
 /// Attention and routed experts, routes landing on the host.
-type Routedlike = Composed<
-    Attention,
+type Routedlike = RoutedOf<Attention>;
+
+/// The same of mixer `M`.
+type RoutedOf<M> = Composed<
+    M,
     Gated,
     Plain,
     Table,
@@ -73,7 +79,10 @@ type Routedlike = Composed<
 >;
 
 /// Llama's choices, with a layer that guesses joined as Qwen4's is.
-type Guessing = Composed<Attention, Gated, Plain, Table, NoTokens, StreamJoin>;
+type Guessing = GuessingOf<Attention>;
+
+/// The same of mixer `M`.
+type GuessingOf<M> = Composed<M, Gated, Plain, Table, NoTokens, StreamJoin>;
 
 /// Attention, or gated delta attention, which no layer runs but whose state holds the n-grams'; a gated feed; and n-grams.
 type Tokened = Composed<Either<GatedDelta, Attention>, Gated, Plain, Table, NGrams>;
@@ -151,6 +160,11 @@ fn spec(stops: &[u32]) -> Spec<Llamalike> {
 
 /// [`spec`]'s model, but each layer's feed is routed experts, two of [`EXPERTS`] a row, under `mlp`.
 fn routed() -> Spec<Routedlike> {
+    routed_of(|| attention(true))
+}
+
+/// The same, of the mixer that `mixer` describes.
+fn routed_of<M: Describe>(mixer: impl Fn() -> Desc<M>) -> Spec<RoutedOf<M>> {
     let route = RouteSpec {
         rounded: false,
         order: CombineOrder::ExpertId,
@@ -171,7 +185,7 @@ fn routed() -> Spec<Routedlike> {
         })
         .layers(LAYERS, |layer| {
             layer
-                .token_mixer(attention(true), "self_attn")
+                .token_mixer(mixer(), "self_attn")
                 .after("input_layernorm");
             layer
                 .experts(experts.clone(), "mlp")
@@ -181,14 +195,19 @@ fn routed() -> Spec<Routedlike> {
 
 /// [`spec`]'s model, but its layers after the first make no keys and values, and read the first's.
 fn sharing() -> Spec<Llamalike> {
+    sharing_of(attention)
+}
+
+/// The same, of the mixer that `mixer` describes, with keys and values of its own or without.
+fn sharing_of<M: Describe>(mixer: impl Fn(bool) -> Desc<M>) -> Spec<Composed<M>> {
     let mut spec = bare(&[]);
     for n in 0..LAYERS {
         let keyed = n == 0;
-        let (mixer, entry) = (
+        let (name, entry) = (
             format!("layers.{n}.self_attn"),
             format!("layers.{n}.input_layernorm"),
         );
-        let mixer = spec.declare_token_mixer(attention(keyed), &mixer, &entry);
+        let mixer = spec.declare_token_mixer(mixer(keyed), &name, &entry);
         let effect = if keyed {
             Effect::Writes
         } else {
@@ -865,10 +884,15 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
 
 /// [`spec`]'s model and a layer that guesses under `mtp` from the root, of attention over pairs and a feed, joined as Qwen4's is.
 fn guessing() -> Spec<Guessing> {
+    guessing_of(|| attention(true))
+}
+
+/// The same, of the mixer that `mixer` describes.
+fn guessing_of<M: Describe>(mixer: impl Fn() -> Desc<M>) -> Spec<GuessingOf<M>> {
     let feed = GatedSpec::new(INNER, SwigluArithmetic::DEFAULT);
-    let layer = |layer: &mut Layer<'_, Guessing>| {
+    let layer = |layer: &mut Layer<'_, GuessingOf<M>>| {
         layer
-            .token_mixer(attention(true), "self_attn")
+            .token_mixer(mixer(), "self_attn")
             .after("input_layernorm");
         layer
             .feed(feed.clone(), "mlp")
@@ -902,8 +926,8 @@ fn guessed<A: Drive<Backend>>(model: &A, config: &A::Config, state: A::State) ->
     scores.into_iter().map(f32::to_bits).collect()
 }
 
-#[test]
-fn a_dense_spec_with_a_layer_that_guesses_loads_through_the_builder_as_it_is_built_by_hand() {
+/// Made-up `f32` weights of [`guessing`]'s model: [`weights`], and its layer that guesses'.
+fn guessing_weights() -> TensorFile {
     let mut file = weights();
     for part in ["input_layernorm", "post_attention_layernorm"] {
         add(&mut file, &format!("mtp.layers.0.{part}"), &[HIDDEN]);
@@ -925,6 +949,12 @@ fn a_dense_spec_with_a_layer_that_guesses_loads_through_the_builder_as_it_is_bui
     for product in ["fc_embedding", "fc_hidden"] {
         add(&mut file, &format!("mtp.{product}"), &[HIDDEN, HIDDEN]);
     }
+    file
+}
+
+#[test]
+fn a_dense_spec_with_a_layer_that_guesses_loads_through_the_builder_as_it_is_built_by_hand() {
+    let file = guessing_weights();
 
     // By hand, and through the builder, as a dense model composed in code loads.
     let resolved = Arc::new(guessing().resolve().unwrap().typed(&Dense, &file).unwrap());

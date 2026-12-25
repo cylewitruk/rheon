@@ -439,7 +439,8 @@ fn built(resolved: Resolved<Choices>, file: &TensorFile) -> Built {
 fn by_hand(resolved: Resolved<Choices>, file: &TensorFile) -> HandMade {
     let resolved = Arc::new(resolved);
     let backend = Backend::new();
-    let loaded = load(&resolved, &backend, &Dense, file, &InMemory).unwrap();
+    let on = Arc::new(Backend::new()).into();
+    let loaded = load(&resolved, &on, &Dense, file, &InMemory).unwrap();
 
     // Each part, in order, of its declaration's weights.
     let keys = resolved.layout().iter().map(|work| match work {

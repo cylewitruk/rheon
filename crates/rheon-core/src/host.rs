@@ -4,7 +4,10 @@ use std::{
     collections::BTreeMap,
     fmt, mem,
     ops::Range,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::{Error, Faults, Resource, Result, backend, records::RECORD_ALIGN, unwind};
@@ -22,6 +25,12 @@ pub enum HostRangeError {
         /// Required alignment.
         alignment: usize,
     },
+}
+
+/// A number that no other memory, allocation or queue of this process has, whichever backend's.
+pub fn unique_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Outcome shared by a completion's handles. Failures are shared, not re-wrapped, along a chain of waits.

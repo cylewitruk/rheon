@@ -3,19 +3,13 @@
 use std::{
     ops::Range,
     slice,
-    sync::{
-        Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
 };
 
 use rheon_core::host::Ranges;
 
 /// A number that no other memory, allocation or queue of this process has.
-pub fn unique_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
+pub use rheon_core::host::unique_id;
 
 /// What a user does with bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

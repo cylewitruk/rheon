@@ -10,7 +10,7 @@ use rheon_layers::{base::ExactTerm, residual::Streams as _};
 use rheon_mixers::TokenMixer;
 use rheon_states::{Decided, Held, Paired, State, States, successors as after_pairs};
 
-use super::{Decoder, KeptOf, StateOf, TermsOf, map_mix};
+use super::{Decoder, KeptOf, TermsOf, map_mix};
 use crate::{DraftJoin, Ends, ExpertPart, Feed, JoinError, Model, ProductsOf, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
@@ -62,7 +62,7 @@ where
     B: Backend,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
@@ -228,7 +228,7 @@ where
     B: Backend,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
@@ -254,7 +254,7 @@ where
     B: Backend,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
@@ -321,7 +321,7 @@ where
     B: Backend,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {

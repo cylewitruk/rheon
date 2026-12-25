@@ -215,7 +215,7 @@ use rheon_core::{
 };
 use rheon_decoder::spec::{Choices, ExpertsChoice, RoutedKind, Spec};
 use rheon_devices::Devices;
-pub use rheon_devices::Opens;
+pub use rheon_devices::{Opens, VisitDevices, Works};
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
 use rheon_layers::{
@@ -238,8 +238,8 @@ use crate::{
 };
 use composed::ComposedChoices;
 use family::{
-    ConfigOf, DiskTables, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded, Model,
-    Opened, OptionsOf, Tables, Tensors,
+    ConfigOf, DiskTables, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded, Loading,
+    Model, Opened, OptionsOf, Tables, Tensors,
 };
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
@@ -808,25 +808,30 @@ where
         text: X,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let settings = DenseSettings::<B, M>::read(&mut settings, device.id())?;
-        let options = &settings.options;
+        let read = DenseSettings::<B, M>::read(&mut settings, device.id())?;
+        let options = &read.options;
         tensors.read_by::<M>()?;
         let chosen = tensors.chosen::<M>(config, options)?;
         let text = text.read(tensors.dir, &chosen)?;
-        let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
-        let (backend, devices) = opened(&device, &settings.backend)?;
+        let tables = sections::opener(read.tables.as_ref(), Some(tensors.dir))?;
+        let (backend, mut devices) = opened(&device, &read.backend)?;
 
         let ending = chosen.ending(tensors.dir);
         let Chosen {
             running, document, ..
         } = chosen;
         let opened = Opened::of::<M>(&tensors, (&running, &document), options, false)?;
-        let loaded = M::load(Arc::clone(&backend), &opened, running, options, &tables)?;
+        let mut with = Loading {
+            tables: &tables,
+            devices: &mut devices,
+            settings: &mut settings,
+        };
+        let loaded = M::load(Arc::clone(&backend), &opened, running, options, &mut with)?;
         let model_ends = loaded.model.ends();
-        let engine_settings = parts::engine_settings(&settings.engine, ending, model_ends)
-            .map_err(ModelError::from)?;
+        let engine_settings =
+            parts::engine_settings(&read.engine, ending, model_ends).map_err(ModelError::from)?;
         X::agrees(&text, engine_settings.ends_for(model_ends))?;
-        let on_device = settings.engine.choose_on_device;
+        let on_device = read.engine.choose_on_device;
         let loaded = (loaded, &tables);
         ReadyOn::new(
             (backend, devices),
@@ -1082,16 +1087,16 @@ where
         } = experts;
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
-        let settings = RoutedSettings::<B, M, Own<(S::Settings, G::Settings)>>::read(
+        let read = RoutedSettings::<B, M, Own<(S::Settings, G::Settings)>>::read(
             &mut settings,
             device.id(),
         )?;
-        let tables = sections::opener(settings.tables.as_ref(), Some(tensors.dir))?;
-        let made = opened(&device, &settings.backend)?;
+        let tables = sections::opener(read.tables.as_ref(), Some(tensors.dir))?;
+        let made = opened(&device, &read.backend)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
             tensors.read_by::<M>()?;
-            let level = settings.build.validation;
-            let own = RankFiles::of(&tensors, (config, &settings.options), level)?;
+            let level = read.build.validation;
+            let own = RankFiles::of(&tensors, (config, &read.options), level)?;
             let chosen = &own.said.chosen;
             let text = text.read(tensors.dir, chosen)?;
             let text = (
@@ -1099,8 +1104,8 @@ where
                 text,
                 X::agrees as fn(&_, &[u32]) -> BuildResult<()>,
             );
-            let parts = (device.id(), &settings.parts, &providing);
-            let parts = (parts, (&settings.engine, &tables));
+            let parts = (device.id(), &read.parts, &providing);
+            let parts = (parts, (&read.engine, &tables, &mut settings));
             let chosen = (store, guesser);
             routing::<B, M, F::Quant, T, _, P, _, S, G>(&own, parts, made, stage, text, chosen)
         })
@@ -1532,9 +1537,9 @@ where
 )]
 fn routing<'a, B, M, Q, T, W, P, X, S, G>(
     own: &RankFiles<'a, M, Q, T, W>,
-    ((device, Own((stored, guessing)), providing), settings): (
+    ((device, Own((stored, guessing)), providing), (settings, tables, others)): (
         (&DeviceId, &Own<(S::Settings, G::Settings)>, &P::Settings),
-        (&EngineSettings, &DiskTables),
+        (&EngineSettings, &DiskTables, &mut Settings),
     ),
     (backend, devices): (Arc<B>, &mut Devices),
     stage: &mut Stage<P::Started, P::Running>,
@@ -1555,6 +1560,14 @@ where
     Slot: ChoosingOn<B>,
 {
     let source = &own.source;
+    let mut with = Loading {
+        tables,
+        devices,
+        settings: others,
+    };
+    // Before a store takes its room, and reads what it loads first.
+    M::devices(&source.prepared, &mut with)?;
+
     let catalog = P::describe(stage.started()?, own, providing)?;
     catalog.whole()?;
     let catalog = Arc::new(catalog);
@@ -1571,7 +1584,7 @@ where
     let owned: Vec<ExpertKey> = placement.keys_of(0).collect();
     let size = S::size(&opened, &owned, stored)?;
     let mut rooms = vec![Room::of_store(device, size, S::records(stored))];
-    let rows = settings.0.chunk;
+    let rows = settings.chunk;
     let others = P::rooms(
         stage.started()?,
         own,
@@ -1592,17 +1605,17 @@ where
         catalog,
         made,
     };
-    let (routing, tables) = engine::<B, M, _, T, P::Running, S, G>(
+    let routing = engine::<B, M, _, T, P::Running, S, G>(
         &host,
         &source.prepared,
         (ending, |ends: &[u32]| agrees(&text, ends)),
         (placement, provider, guesses.clone()),
-        settings,
+        (settings, &mut with),
     )?;
     Ok(ReadyRouted {
         routing,
         guesses,
-        tables,
+        tables: tables.tables().clone(),
         text,
         host,
         devices: mem::take(devices),
@@ -1610,7 +1623,7 @@ where
 }
 
 /// The model and the engine of the rank that runs it, its end tokens read as `ending` says, over `provider`, by `placement`,
-/// guessing with `guesses`, once `agrees` passes the engine's end ids, its tables opened by `tables`; and what they read.
+/// guessing with `guesses`, once `agrees` passes the engine's end ids, its tables and devices opened by `with`.
 #[expect(
     clippy::type_complexity,
     reason = "the routing rank, as its parts make it"
@@ -1620,8 +1633,8 @@ fn engine<'a, B, M, Q, T, R, S, G>(
     prepared: &M::Prepared<'a, T>,
     (ending, agrees): (Ending<'_>, impl FnOnce(&[u32]) -> BuildResult<()>),
     (placement, provider, guesses): (Placement, Arc<R>, GuesserOf<B, M, Q, T, S, G>),
-    (settings, tables): (&EngineSettings, &DiskTables),
-) -> BuildResult<(RoutingRank<B, M, Q, T, R, S, G>, Tables)>
+    (settings, with): (&EngineSettings, &mut Loading<'_>),
+) -> BuildResult<RoutingRank<B, M, Q, T, R, S, G>>
 where
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, Q>,
@@ -1641,7 +1654,7 @@ where
         model,
         config,
         state,
-    } = M::load(Arc::clone(&host.backend), prepared, parts, tables)?;
+    } = M::load(Arc::clone(&host.backend), prepared, parts, with)?;
     let engine_settings =
         parts::engine_settings(settings, ending, model.ends()).map_err(ModelError::from)?;
     agrees(engine_settings.ends_for(model.ends()))?;
@@ -1656,7 +1669,7 @@ where
         engine_settings,
         slot,
     )?;
-    Ok((routing, tables.tables().clone()))
+    Ok(routing)
 }
 
 /// What a rank that serves experts did.

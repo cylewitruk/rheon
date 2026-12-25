@@ -20,7 +20,7 @@ use rheon_core::{
 };
 use rheon_decoder::{
     Decoder, DraftJoin, Ends, ExpertPart, Feed, Gated, KeptOf, Model, NGramsParams, NoDraft,
-    NoTokens, ProductsOf, StateOf, Table, TokenPart,
+    NoTokens, ProductsOf, Table, TokenPart,
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers::{
@@ -592,7 +592,7 @@ where
     Self: Drive<Backend, State = States<Backend, KeptOf<M, Backend>>>,
     M::TokenMixer: TokenMixer<Backend, M::Quant>,
     M::Feed: Feed<Backend, M::Quant>,
-    M::Tokens: TokenPart<Backend, M::Quant, StateOf<M, Backend>>,
+    M::Tokens: TokenPart<Backend, M::Quant>,
     M::Ends: Ends<Backend, M::Quant>,
     M::Join: DraftJoin<Backend, M::Quant>,
 {

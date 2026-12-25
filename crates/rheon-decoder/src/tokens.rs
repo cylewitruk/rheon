@@ -15,7 +15,9 @@ use rheon_layers::{
     residual::Streams,
     ssm::{ShortConv, ShortConvParams},
 };
-use rheon_states::{Access, Either, Held, Or, Recurrent, RecurrentParams, State};
+use rheon_states::{
+    Access, Either, Held, Or, Place, Recurrent, RecurrentParams, State, StepBuffer,
+};
 
 use crate::Never;
 
@@ -61,9 +63,6 @@ pub enum TokenError {
         /// Local settings.
         own: RecurrentParams,
     },
-    /// The state has the wrong kind.
-    #[error("n-grams with a state of another kind")]
-    StateKind,
     /// The host table requires gathered rows.
     #[error("tables from the host without the rows gathered")]
     MissingRows,
@@ -84,14 +83,18 @@ pub enum TokenError {
     WrongStep,
 }
 
-/// A part that adds to the streams what it makes of the step's tokens and a state of its own, of a model whose states are `S`.
+/// A part that adds to the streams what it makes of the step's tokens and a state of its own.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` can't add to the streams on `{B}` with weights in format `{Q}`, in a model of states `{S}`",
-    label = "this doesn't implement `TokenPart<{B}, {Q}, {S}>`"
+    message = "`{Self}` can't add to the streams on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `TokenPart<{B}, {Q}>`"
 )]
-pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
+pub trait TokenPart<B: Backend, Q: QuantFormat>: 'static {
     /// Sizes and settings.
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+    /// What it keeps of a sequence.
+    type State: State<B>;
+    /// A state of a model with such parts whose mixers keep `S`: `Either<S, Self::State>`, or `S` if there are none.
+    type Beside<S: State<B>>: StateBeside<B, S, Self::State>;
     /// What a part keeps.
     type Weights: Send + Sync;
     /// Each of its products' term, if it has one, of records `R`; none by default.
@@ -114,7 +117,7 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         params: &Self::Params,
         weights: &Self::Weights,
         streams: &impl Streams,
-        state: &S::Params,
+        state: &<Self::State as State<B>>::Params,
         effect: Effect,
     ) -> Result<()>;
 
@@ -128,7 +131,7 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         part: (&Self::Weights, &Self::Terms<&T::Record>),
         tokens: (&B::Buffer, Option<&B::Buffer>),
         streams: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Self::State>],
         out: &mut B::Buffer,
     ) -> Result<()>;
 
@@ -143,7 +146,7 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         params: &Self::Params,
         weights: &Self::Weights,
         tokens: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Self::State>],
     ) -> Result<B::Buffer> {
         let _ = (backend, batch, params, weights, tokens, states);
         Err(Error::capability(TokenError::Ids))
@@ -166,8 +169,10 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
 #[derive(Clone, Copy, Debug)]
 pub struct NoTokens;
 
-impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
+impl<B: Backend, Q: QuantFormat> TokenPart<B, Q> for NoTokens {
     type Params = Never;
+    type State = Never;
+    type Beside<S: State<B>> = S;
     type Weights = Never;
     type Pending = Never;
     type Terms<R: Send + Sync> = ();
@@ -178,7 +183,7 @@ impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
         match *params {}
     }
 
-    fn check(params: &Never, _: &Never, _: &impl Streams, _: &S::Params, _: Effect) -> Result<()> {
+    fn check(params: &Never, _: &Never, _: &impl Streams, _: &Never, _: Effect) -> Result<()> {
         match *params {}
     }
 
@@ -189,57 +194,82 @@ impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
         _: (&Never, &()),
         _: (&B::Buffer, Option<&B::Buffer>),
         _: &B::Buffer,
-        _: &mut [Held<'_, B, S>],
+        _: &mut [Held<'_, B, Never>],
         _: &mut B::Buffer,
     ) -> Result<()> {
         match *params {}
     }
 }
 
-/// A model's state type that holds a part's, of type `S`, or may.
-pub trait Holds<B: Backend, S: State<B>>: State<B> + Sized {
-    /// Its settings, if it is of the part's kind.
-    fn params(params: &Self::Params) -> Option<&S::Params>;
+/// A model's state, which is a mixer's, `S`, or a token part's, `P`: `S` itself where there are no such parts, whose `P` is [`Never`],
+/// or [`Either`].
+pub trait StateBeside<B: Backend, S: State<B>, P: State<B>>: State<B> + Sized {
+    /// Its settings, of a mixer's or a token part's.
+    fn of(params: Or<S::Params, P::Params>) -> Self::Params;
 
-    /// Its settings of the part's, `params`.
-    fn of(params: S::Params) -> Self::Params;
+    /// Whose they are.
+    fn whose(params: &Self::Params) -> Or<&S::Params, &P::Params>;
 
-    /// The part's state, as a stage has it, if it is of its kind.
-    fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>>;
+    /// It, as a stage has it, as whose it is.
+    fn held(held: Held<'_, B, Self>) -> Or<Held<'_, B, S>, Held<'_, B, P>>;
 }
 
-impl<B: Backend, S: State<B>> Holds<B, S> for S {
-    fn params(params: &S::Params) -> Option<&S::Params> {
-        Some(params)
-    }
-
-    fn of(params: S::Params) -> S::Params {
+impl<B: Backend, S: State<B>> StateBeside<B, S, Never> for S {
+    fn of(params: Or<S::Params, Never>) -> S::Params {
+        let Or::First(params) = params;
         params
     }
 
-    fn held(held: Held<'_, B, S>) -> Option<Held<'_, B, S>> {
-        Some(held)
-    }
-}
-
-/// As the first kind.
-impl<B: Backend, S: State<B>, C: State<B>> Holds<B, S> for Either<S, C> {
-    fn params(params: &Or<S::Params, C::Params>) -> Option<&S::Params> {
-        match params {
-            Or::First(params) => Some(params),
-            Or::Second(_) => None,
-        }
-    }
-
-    fn of(params: S::Params) -> Or<S::Params, C::Params> {
+    fn whose(params: &S::Params) -> Or<&S::Params, &Never> {
         Or::First(params)
     }
 
-    fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>> {
-        match held.split() {
-            Or::First(held) => Some(held),
-            Or::Second(_) => None,
+    fn held(held: Held<'_, B, S>) -> Or<Held<'_, B, S>, Held<'_, B, Never>> {
+        Or::First(held)
+    }
+}
+
+impl<B: Backend, S: State<B>, P: State<B>> StateBeside<B, S, P> for Either<S, P> {
+    fn of(params: Or<S::Params, P::Params>) -> Self::Params {
+        params
+    }
+
+    fn whose(params: &Self::Params) -> Or<&S::Params, &P::Params> {
+        match params {
+            Or::First(params) => Or::First(params),
+            Or::Second(params) => Or::Second(params),
         }
+    }
+
+    fn held(held: Held<'_, B, Self>) -> Or<Held<'_, B, S>, Held<'_, B, P>> {
+        held.split()
+    }
+}
+
+/// There is none.
+impl<B: Backend> State<B> for Never {
+    type Params = Self;
+    type Kept = Self;
+    type Step = Self;
+
+    fn empty(_: &B, params: &Self) -> Result<Self> {
+        match *params {}
+    }
+
+    fn stage(_: &B, params: &Self, _: &Self, _: Place) -> Result<Self> {
+        match *params {}
+    }
+
+    fn buffers(step: &Self) -> Vec<StepBuffer> {
+        match *step {}
+    }
+
+    fn can_keep(params: &Self, _: &Self, _: Place, _: usize) -> bool {
+        match *params {}
+    }
+
+    fn kept(_: &B, params: &Self, _: Self, _: Self, _: Place, _: usize) -> Self {
+        match *params {}
     }
 }
 
@@ -361,7 +391,7 @@ pub struct NGramsWeights<M, B: Backend, R = Infallible> {
     pub conv: B::Buffer,
 }
 
-impl<B, Q, S, R> TokenPart<B, Q, S> for NGrams<R>
+impl<B, Q, R> TokenPart<B, Q> for NGrams<R>
 where
     B: NGramIds
         + Embedding<Q>
@@ -371,10 +401,11 @@ where
         + ShortConv
         + Elementwise,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     R: TableRows,
 {
     type Params = NGramsParams;
+    type State = Recurrent;
+    type Beside<S: State<B>> = Either<S, Recurrent>;
     type Weights = NGramsWeights<B::Matrix, B, R>;
     type Pending = (R::Gather, usize);
     type Terms<P: Send + Sync> = NGramsTerms<TermSlot<P>>;
@@ -400,7 +431,7 @@ where
         params: &NGramsParams,
         weights: &Self::Weights,
         streams: &impl Streams,
-        state: &S::Params,
+        state: &RecurrentParams,
         effect: Effect,
     ) -> Result<()> {
         if effect != Effect::Writes {
@@ -430,7 +461,7 @@ where
             }));
         }
         let own = params.state()?;
-        if S::params(state) != Some(&own) {
+        if *state != own {
             return Err(Error::request(TokenError::State { own }));
         }
         Ok(())
@@ -443,18 +474,13 @@ where
         (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         (tokens, gathered): (&B::Buffer, Option<&B::Buffer>),
         streams: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Recurrent>],
         out: &mut B::Buffer,
     ) -> Result<()> {
         let b = backend;
         let t = p.dtype;
-        let mut held = (states.iter_mut())
-            .map(|held| {
-                S::held(held.reborrow()).ok_or_else(|| Error::contract(TokenError::StateKind))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows: usize = held.iter().map(|h| h.at.rows).sum();
-        let (history, window) = kept(&mut held)?;
+        let rows: usize = states.iter().map(|held| held.at.rows).sum();
+        let (history, window) = kept(states)?;
         let alloc = |width| b.alloc_unset(&TensorDesc::new(t, [rows, width]));
         let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
         let mut history = history;
@@ -508,7 +534,7 @@ where
         p: &NGramsParams,
         _: &Self::Weights,
         tokens: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Recurrent>],
     ) -> Result<B::Buffer> {
         hashed_ids(backend, batch, (&p.hash, None), tokens, states)
     }
@@ -523,17 +549,14 @@ where
 }
 
 /// The ids of the rows of tables that each row of a step reads, hashed by `hash` from `tokens`, mapped by `map` first if given, and the
-/// history kept in tensor `0` of each sequence's state in `states`, which is only read: what the step would keep goes nowhere.
-pub fn hashed_ids<B: NGramIds, S: Holds<B, Recurrent>>(
+/// history kept in tensor `0` of each sequence's state in `held`, which is only read: what the step would keep goes nowhere.
+pub fn hashed_ids<B: NGramIds>(
     b: &B,
     batch: &mut B::Batch,
     (hash, map): (&NGramHash, Option<&B::Buffer>),
     tokens: &B::Buffer,
-    states: &mut [Held<'_, B, S>],
+    held: &[Held<'_, B, Recurrent>],
 ) -> Result<B::Buffer> {
-    let held = (states.iter_mut())
-        .map(|held| S::held(held.reborrow()).ok_or_else(|| Error::contract(TokenError::StateKind)))
-        .collect::<Result<Vec<_>>>()?;
     let rows: usize = held.iter().map(|h| h.at.rows).sum();
     let mut scratch = (held.iter())
         .map(|_| b.alloc_unset(&hash.history()))
@@ -643,7 +666,7 @@ fn kept<'s, B: Backend>(
 }
 
 /// A [`TokenPart`] that names its terms' slots, for term files.
-pub trait TokenSlots<B: Backend, Q: QuantFormat, S: State<B>>: TokenPart<B, Q, S> {
+pub trait TokenSlots<B: Backend, Q: QuantFormat>: TokenPart<B, Q> {
     /// Visits each of `terms`' slots that a part of `params` and `weights` has, by name.
     fn slots<R: Send + Sync>(
         part: (&Self::Params, &Self::Weights),
@@ -652,7 +675,7 @@ pub trait TokenSlots<B: Backend, Q: QuantFormat, S: State<B>>: TokenPart<B, Q, S
     ) -> Result<()>;
 }
 
-impl<B: Backend, Q: QuantFormat, S: State<B>> TokenSlots<B, Q, S> for NoTokens {
+impl<B: Backend, Q: QuantFormat> TokenSlots<B, Q> for NoTokens {
     fn slots<R: Send + Sync>(
         (params, _): (&Never, &Never),
         (): &mut (),
@@ -662,7 +685,7 @@ impl<B: Backend, Q: QuantFormat, S: State<B>> TokenSlots<B, Q, S> for NoTokens {
     }
 }
 
-impl<B, Q, S, R> TokenSlots<B, Q, S> for NGrams<R>
+impl<B, Q, R> TokenSlots<B, Q> for NGrams<R>
 where
     B: NGramIds
         + Embedding<Q>
@@ -672,7 +695,6 @@ where
         + ShortConv
         + Elementwise,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     R: TableRows,
 {
     /// `key` and `value`.

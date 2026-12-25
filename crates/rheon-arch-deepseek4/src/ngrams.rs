@@ -7,14 +7,14 @@ use rheon_core::{
     WeightArithmetic, ir::Effect,
 };
 use rheon_decoder::{
-    Holds, Tables, TokenPart, TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
+    Tables, TokenPart, TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 use rheon_layers::{
     base::{BiasedLinear, Embedding, KeptTensor, Product, SlotVisit, Term},
     embed::{KeyedGate, KeyedParams, NGramHash, NGramIds},
     residual::Streams,
 };
-use rheon_states::{Access, Held, Recurrent, RecurrentParams};
+use rheon_states::{Access, Either, Held, Recurrent, RecurrentParams, State};
 
 /// State and weights used by the compressed token tables.
 #[derive(Debug, thiserror::Error)]
@@ -55,9 +55,6 @@ pub enum NGramError {
         /// Expected state.
         own: RecurrentParams,
     },
-    /// The held state is not recurrent.
-    #[error("n-grams with a state of another kind")]
-    Kind,
     /// Missing token history.
     #[error("n-grams without their state to write")]
     Missing,
@@ -134,14 +131,15 @@ pub struct NGramsWeights<M, B: Backend, R = Infallible> {
     pub gate: B::Buffer,
 }
 
-impl<B, Q, S, R> TokenPart<B, Q, S> for NGrams<R>
+impl<B, Q, R> TokenPart<B, Q> for NGrams<R>
 where
     B: NGramIds + Embedding<Q> + BiasedLinear<Q> + KeyedGate,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     R: TableRows,
 {
     type Params = NGramsParams;
+    type State = Recurrent;
+    type Beside<S: State<B>> = Either<S, Recurrent>;
     type Weights = NGramsWeights<B::Matrix, B, R>;
     type Pending = (R::Gather, usize);
     type Terms<P: Send + Sync> = ();
@@ -156,7 +154,7 @@ where
         p: &NGramsParams,
         weights: &Self::Weights,
         streams: &impl Streams,
-        state: &S::Params,
+        state: &RecurrentParams,
         effect: Effect,
     ) -> Result<()> {
         if effect != Effect::Writes {
@@ -185,7 +183,7 @@ where
             }));
         }
         let own = p.state();
-        if S::params(state) != Some(&own) {
+        if *state != own {
             return Err(Error::request(NGramError::State { own }));
         }
         Ok(())
@@ -198,15 +196,12 @@ where
         (weights, ()): (&Self::Weights, &()),
         (tokens, gathered): (&B::Buffer, Option<&B::Buffer>),
         streams: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Recurrent>],
         out: &mut B::Buffer,
     ) -> Result<()> {
         let t = p.dtype;
-        let mut held = (states.iter_mut())
-            .map(|held| S::held(held.reborrow()).ok_or_else(|| Error::contract(NGramError::Kind)))
-            .collect::<Result<Vec<_>>>()?;
-        let rows: usize = held.iter().map(|h| h.at.rows).sum();
-        let mut history = written(&mut held)?;
+        let rows: usize = states.iter().map(|held| held.at.rows).sum();
+        let mut history = written(states)?;
         let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
         b.ngram_ids(
             batch,
@@ -230,7 +225,7 @@ where
         p: &NGramsParams,
         weights: &Self::Weights,
         tokens: &B::Buffer,
-        states: &mut [Held<'_, B, S>],
+        states: &mut [Held<'_, B, Recurrent>],
     ) -> Result<B::Buffer> {
         hashed_ids(
             backend,
@@ -251,11 +246,10 @@ where
 }
 
 /// None.
-impl<B, Q, S, R> TokenSlots<B, Q, S> for NGrams<R>
+impl<B, Q, R> TokenSlots<B, Q> for NGrams<R>
 where
     B: NGramIds + Embedding<Q> + BiasedLinear<Q> + KeyedGate,
     Q: QuantFormat,
-    S: Holds<B, Recurrent>,
     R: TableRows,
 {
     fn slots<P: Send + Sync>(

@@ -29,8 +29,8 @@ use rheon_mixers::{StatesBack, TokenMixer, TokenMixerBack, TokenMixerSlots};
 use rheon_states::{StateBack, States};
 
 use super::{
-    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, StateOf, TermsOf,
-    TokenMixerParams, TokenMixerTerms, TokenMixerWeights, layers,
+    Decoder, DraftShortcut, FeedParams, FeedTerms, FeedWeights, KeptOf, TermsOf, TokenMixerParams,
+    TokenMixerTerms, TokenMixerWeights, mixer_states,
 };
 use crate::{
     Asked, Blocking, DecoderError, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart,
@@ -137,7 +137,7 @@ where
     B: Residual<M::Shortcut> + Residual<DraftShortcut<M, B>> + TokenStats + CopyRows,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: EndsStats<B, M::Quant, T>,
     M::Join: DraftJoin<B, M::Quant>,
 {
@@ -372,7 +372,7 @@ where
     M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
     <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
-    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
@@ -525,7 +525,7 @@ where
     T: ExactTerm<B> + TermBack<B>,
     M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
-    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
@@ -575,7 +575,7 @@ where
     T: ExactTerm<B> + TermBack<B> + TermFile<B>,
     M::TokenMixer: TokenMixerSlots<B, M::Quant>,
     M::Feed: FeedSlots<B, M::Quant>,
-    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
@@ -631,7 +631,7 @@ where
     M::TokenMixer: TokenMixerBack<B, M::Quant> + TokenMixerSlots<B, M::Quant>,
     <M::TokenMixer as TokenMixer<B, M::Quant>>::State: StateBack<B>,
     M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
-    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenSlots<B, M::Quant>,
     M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
@@ -684,7 +684,7 @@ where
         };
         let shape = cx.shape();
         let sequences = cx.sequences.iter().len();
-        let mut states = layers(cx.sequences.read(used.state)?)?;
+        let mut states = mixer_states::<M, B>(sublayer, cx.sequences.read(used.state)?)?;
         // Each slot's owner: the part, or the declaration it runs.
         let effects = [used.effect];
         let mut owners = Owners::own(token_mixer_records::<M, B, T::Record>(

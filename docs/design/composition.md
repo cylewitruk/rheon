@@ -84,13 +84,15 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **A piece describes itself** without `B` or `Q` (`Describe`): plain data, its sizes and the names of its tensors under its own,
   which it lists (`Named`). A piece without a description isn't held by a spec.
 - **A description loads its piece,** by a trait of its slot over `B` and `Q`: `LoadTokenMixer<B, Q, M>` (its states' settings, its own
-  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens` (a token part's kept state, as the model's states hold
-  it, and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk, and its residual's
+  settings and weights), `LoadFeed`, `LoadShortcut`, `LoadEnds`, `LoadTokens` (the settings of a token part's own state,
+  and its weights, handed what opens its tables), `LoadJoin` (how a layer that guesses joins the trunk, and its residual's
   weights, as `DraftJoin::Shortcut` has them: by the trunk's description, handed in, or by its own); and attention's pieces, its keys (`LoadKeys<B, Q, K>`), its
   reading (`LoadReading<B, Q, A>`: the state it keeps beside its keys', none for `All`, an index's pooled rows, which its run must
   write), its norms of heads (`LoadHeadNorms<B, Q, N>`) and its rotation (`LoadRotation<B, Q, R>`). It is handed a `LoadCx`: the
-  loader, the rows' type and width, and what several parts read, each made once a load: rotation tables by their frequencies
-  (`LoadCx::table`), and arrays of ids by the `Arc` that holds them (`LoadCx::ids`). A family that loads by hand makes one
+  loader, the rows' type and width, and what several parts read, each made once for each backend of a loading context (a model's experts have one of their own): rotation tables by their frequencies
+  (`LoadCx::table`), and arrays of ids by the `Arc` that holds them (`LoadCx::ids`). A piece that runs on another device names it
+  (`Named::devices`) and is loaded there (`LoadCx::on`), over a way that leads there for every part (`LoadCx::way`;
+  [a part on another device](cluster.md#a-part-of-the-model-on-another-device)). A family that loads by hand makes one
   (`LoadCx::new`) to load described pieces among its own. The running traits (`TokenMixer`, `Feed`, …) don't change for it. A shortcut's settings are its
   description's, without a backend (`DescribesShortcut`, which `LoadShortcut` extends), so the mixes a composed model's residual
   reads (`Model::mix_reads`) come of the same arithmetic, worked out once when it is built (`Running`), not each step.
@@ -146,7 +148,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 - **The stream's type** (held, built with the first model whose residual is kept otherwise, as Mamba-2's in `f32`) is a setting of the
   residual's description, the rows' type by default.
 - **Token parts.** A layer may declare a part that reads the step's tokens (`Layer::tokens`). It enters the streams by no weights of its
-  own and writes a state of its own; parts and states are numbered in the order they run. Its choice names the part that runs for the
+  own and writes a state of its own kind, so a model's state is its mixers' or either that or its token parts' (`TokenPart::Beside`); parts and states are numbered in the order they run. Its choice names the part that runs for the
   rows its tables come in (`TokensChoice`). Its runs share its weights, each with a state of its own; given states or passing values,
   it is refused. A hash that reads past its tables' rows is refused before that part's tensors are read (`NGramHash::check_rows`).
 - **A layer that guesses** (`Spec::draft`): its join, a name its tensors are under (from the root, or under the prefix), its layers,
@@ -270,7 +272,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   name the piece gives itself and keeps (`PIECE`), whatever its Rust type is called, so that pieces described alike (`Rotary` and
   `PartialRotary`, or several by `()`) stay apart, and apart from the name its settings and its pieces', recursively, with every
   arithmetic choice, numbers with fractions written so that they reach another rank as they are (`exact`); never its tensors' names,
-  nor where a table's rows are; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
+  nor where a table's rows are or which device a mixer is on; of two kinds of mixers (`Either`), the one that a layer has; a gated feed's stacking as described, not as a checkpoint lays it out, which sets only how the rank
   that runs the feed groups it, and serving ranks run routed experts alone, never as laid out. Hyper-connections' arithmetic, a bias to pick by, token parts, the layer that guesses and its join are
   in the tree; a token map by its length. A family's own pieces write their trees by the same helpers (`exact`, `named`,
   `frequencies`, `ngram_hash`, `pooled_index`). A route's scores have no description and are named alone (`ComparedKind`); its picks are pieces, a table compared by its length; routed experts write their expert,

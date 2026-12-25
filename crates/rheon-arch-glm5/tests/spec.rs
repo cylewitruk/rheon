@@ -195,8 +195,8 @@ fn it_names_the_matrices_the_hand_loader_reads_and_reads_what_it_reads() {
 
         // Loading it reads each tensor that the hand loader does, the routers' among them, and no other.
         let noted = Noted::new(&weights);
-        let backend = Backend::new();
-        described::load(&resolved, &backend, &Dense, &noted, &InMemory).unwrap();
+        let on = Arc::new(Backend::new()).into();
+        described::load(&resolved, &on, &Dense, &noted, &InMemory).unwrap();
         resolved.each_router(&Dense, &noted, |_, _| Ok(())).unwrap();
         assert_eq!(noted.asked(), asked, "{what}");
 

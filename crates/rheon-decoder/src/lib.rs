@@ -34,7 +34,7 @@ pub use feed::{
 };
 pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, StatsError, Trained};
 pub use tokens::{
-    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, NoTokens, Tables, TokenError,
+    NGrams, NGramsParams, NGramsTerms, NGramsWeights, NoTokens, StateBeside, Tables, TokenError,
     TokenPart, TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 

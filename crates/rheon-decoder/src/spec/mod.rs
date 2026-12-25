@@ -15,6 +15,7 @@ use std::{
 use rheon_core::{
     Backend, DType, Error, QuantFormat, RecordArithmetic, Result, WeightArithmetic, ir::Effect,
 };
+use rheon_devices::VisitDevices;
 use rheon_layers::{
     attn::{Frequencies, PooledIndex, Softmax, sources::All},
     base::ExactLinear,
@@ -53,8 +54,8 @@ pub use experts::{
 };
 pub use load::{
     DraftKind, LayerLoadError, LoadCx, LoadEnds, LoadFeed, LoadHeadNorms, LoadJoin, LoadKeys,
-    LoadReading, LoadRotation, LoadShortcut, LoadTokenMixer, LoadedDeclaration, LoadedDraftSpec,
-    LoadedSpec, RowType, SpecState, StateParamsOf, load,
+    LoadOn, LoadReading, LoadRotation, LoadShortcut, LoadTokenMixer, LoadedDeclaration,
+    LoadedDraftSpec, LoadedSpec, RowType, SpecState, StateParamsOf, load,
 };
 pub use resolve::{ResolveError, Resolved, ResolvedDraft};
 pub use tokens::{
@@ -97,6 +98,13 @@ pub trait Named {
     fn tables(&self, under: Option<&str>) -> Vec<String> {
         let _ = under;
         Vec::new()
+    }
+
+    /// Has `visit` ask of each device that its piece runs on beside the model's own, those within that piece's after it: none by default. A
+    /// piece made of others gives theirs. The builder opens them before anything is loaded.
+    fn devices(&self, visit: &mut impl VisitDevices) -> Result<()> {
+        let _ = visit;
+        Ok(())
     }
 }
 

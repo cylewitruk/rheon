@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use rheon_core::{Backend, CacheRows, DType, Error, Result};
 use rheon_layers::base::CopyRows;
 
-use crate::{Access, Grown, GrownStep, Held, Place, State, StateBack};
+use crate::{Access, Grown, GrownStep, Held, Place, State, StateBack, StepBuffer};
 
 /// Failures accessing the row tensors of a state.
 #[derive(Debug, thiserror::Error)]
@@ -200,11 +200,12 @@ impl<B: Backend> State<B> for Rows {
         })
     }
 
-    fn buffers(step: &RowsStep<B>) -> Vec<&B::Buffer> {
+    fn buffers(step: &RowsStep<B>) -> Vec<StepBuffer> {
         step.tensors
             .iter()
             .flat_map(GrownStep::buffers)
             .flatten()
+            .map(StepBuffer::of)
             .collect()
     }
 

@@ -1747,6 +1747,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-devices",
+ "rheon-elsewhere",
  "rheon-experts",
  "rheon-experts-ssd",
  "rheon-layers",
@@ -2050,12 +2051,14 @@ dependencies = [
  "half",
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-devices",
  "rheon-experts",
  "rheon-layers",
  "rheon-mixers",
  "rheon-parallel-expert",
  "rheon-states",
  "rheon-testing",
+ "rheon-topology",
  "rheon-transport",
  "rheon-weights-safetensors",
  "serde_json",
@@ -2069,6 +2072,24 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-settings",
+ "rheon-testing",
+ "rheon-topology",
+ "thiserror",
+]
+
+[[package]]
+name = "rheon-elsewhere"
+version = "0.1.0"
+dependencies = [
+ "rheon-backend-cpu",
+ "rheon-backend-metal",
+ "rheon-core",
+ "rheon-decoder",
+ "rheon-devices",
+ "rheon-layers",
+ "rheon-mixers",
+ "rheon-settings",
+ "rheon-states",
  "rheon-testing",
  "rheon-topology",
  "thiserror",

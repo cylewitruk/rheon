@@ -162,7 +162,7 @@ pub trait TokenMixer<B: Backend, Q: QuantFormat>: 'static {
     ) -> Result<()>;
 
     /// Encodes a layer of weights and terms `layer`, for all sequences of a step: rows of the first one come first in `x` and `out`,
-    /// and in the values of `passed`. What its terms keep for their backward goes into `layer`'s keep, where it wants it.
+    /// which it fills, and in the values of `passed`. What its terms keep for their backward goes into `layer`'s keep, where it wants it.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn encode<T: Term<B>>(
         backend: &B,

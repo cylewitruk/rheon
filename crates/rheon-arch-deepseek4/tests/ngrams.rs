@@ -251,14 +251,13 @@ fn part(
         source: f,
     };
     let mut cx = LoadCx::new(loader, T, HIDDEN);
-    let (mut params, mut weights) =
-        LoadTokens::<Backend, BlockFloat, Recurrent, Part, HostRows>::load(
-            &spec,
-            &mut cx,
-            "layers.1.engram",
-            &open,
-        )
-        .unwrap();
+    let (mut params, mut weights) = LoadTokens::<Backend, BlockFloat, Part, HostRows>::load(
+        &spec,
+        &mut cx,
+        "layers.1.engram",
+        &open,
+    )
+    .unwrap();
     assert_eq!((params.streams, params.width), (STREAMS, WIDTH));
 
     if !from_host {
@@ -333,7 +332,7 @@ fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
         let token_buffer = Buffer::from_bytes(token_bytes);
         let queue = b.new_queue().unwrap();
         let mut batch = queue.batch();
-        let read = <Part as TokenPart<Backend, BlockFloat, Recurrent>>::ids(
+        let read = <Part as TokenPart<Backend, BlockFloat>>::ids(
             &b,
             &mut batch,
             &params,
@@ -358,12 +357,10 @@ fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
         ids.extend(&read_ids);
         let gathered = from_host.then(|| {
             let ids_bytes: Vec<u8> = read_ids.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let pending = <Part as TokenPart<Backend, BlockFloat, Recurrent>>::start(
-                &params, &weights, &ids_bytes,
-            )
-            .unwrap();
-            <Part as TokenPart<Backend, BlockFloat, Recurrent>>::finish(&b, &params, pending)
-                .unwrap()
+            let pending =
+                <Part as TokenPart<Backend, BlockFloat>>::start(&params, &weights, &ids_bytes)
+                    .unwrap();
+            <Part as TokenPart<Backend, BlockFloat>>::finish(&b, &params, pending).unwrap()
         });
         let streams: Vec<u8> = x[start * STREAMS * HIDDEN..end * STREAMS * HIDDEN]
             .iter()
@@ -381,7 +378,7 @@ fn steps(of: (bool, bool)) -> (Vec<u32>, Vec<f32>) {
             step: Access::Write(&mut step),
             at,
         }];
-        <Part as TokenPart<Backend, BlockFloat, Recurrent>>::encode::<NoTerm>(
+        <Part as TokenPart<Backend, BlockFloat>>::encode::<NoTerm>(
             &b,
             &mut batch,
             &params,

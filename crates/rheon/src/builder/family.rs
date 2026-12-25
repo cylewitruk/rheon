@@ -16,9 +16,10 @@ use rheon_core::{
     FromFiles, LayerNames, Listed, Result, TensorSource, error::Cause,
 };
 use rheon_decoder::{
-    self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, StateOf, TokenPart,
+    self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, TokenPart,
     spec::{self, Choices, ComparedChoices, OpenTables, Spec, TokensChoice},
 };
+use rheon_devices::{Devices, Opens, VisitDevices};
 use rheon_experts::Home;
 use rheon_experts_ssd::{
     DiskRows, Reading, RowReads,
@@ -30,6 +31,7 @@ use rheon_predict::{Gate, Order};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
 use rheon_tokens::Tokens;
+use rheon_topology::DeviceRef;
 use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -42,7 +44,9 @@ pub use super::{
         Tensors, Unsaid,
     },
 };
-use super::{ModelError, composed::DenseSpecModel, guesser::Routers, parts, parts::AgreementError};
+use super::{
+    ModelError, composed::DenseSpecModel, guesser::Routers, parts, parts::AgreementError, sections,
+};
 use crate::migrate::MigrateSettings;
 
 /// An architecture, apart from any backend: what its models share.
@@ -272,7 +276,7 @@ where
     Decoder<M, B, E>: Drive<B, Config = M::Config, State = States<B, KeptOf<M, B>>>,
     M::TokenMixer: TokenMixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
-    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Tokens: TokenPart<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
     M::Join: DraftJoin<B, M::Quant>,
 {
@@ -359,6 +363,30 @@ impl OpenTables for DiskTables {
     }
 }
 
+/// What a model loads with beside its tensors: what opens its tables, and the devices of its host. The devices that its pieces name are
+/// opened as it is [asked](VisitDevices) for them, each once, with the settings that they have of their own, at `devices.{name}`, over the
+/// host's.
+pub struct Loading<'a> {
+    /// What opens its tables.
+    pub tables: &'a DiskTables,
+    /// The devices that are open, the model's own among them.
+    pub devices: &'a mut Devices,
+    /// Where the others' settings are read.
+    pub settings: &'a mut Settings,
+}
+
+impl VisitDevices for Loading<'_> {
+    fn device<D: Opens>(&mut self, device: &DeviceRef<D>) -> Result<()> {
+        let id = device.id();
+        if self.devices.is_open(id) {
+            return self.devices.get(device).map(drop);
+        }
+        let own = sections::of_device::<D::Backend>(self.settings, id, false);
+        let own = own.map_err(Error::request)?;
+        self.devices.open(device, &own).map(drop)
+    }
+}
+
 /// What a model with experts `X` runs over: their catalog, and the store `S` of them.
 pub type ExpertParts<X, S> = (Arc<ExpertCatalog<X>>, Arc<S>);
 
@@ -368,14 +396,14 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     /// `config.json` is read as.
     type Model: Drive<B>;
 
-    /// Loads it from `tensors` on `backend`, of `config`, the config that runs ([`Family::running`]), as `options` say, its tables
-    /// opened by `tables`.
+    /// Loads it from `tensors` on `backend`, of `config`, the config that runs ([`Family::running`]), as `options` say, its tables and the
+    /// devices that its pieces name opened by `with`.
     fn load<T: TensorSource>(
         backend: Arc<B>,
         tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
@@ -530,12 +558,22 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
     /// The model, on `B`, over the store `S` of its experts.
     type Model<S: ExpertStore<B> + 'static>: Drive<B, Experts = Self::Experts>;
 
-    /// Its model over `parts`, a catalog and the store of its experts, its tables opened by `tables`.
+    /// Has `visit` ask of each device that its pieces run on beside `B`'s, before its experts' store is made. By default there is none.
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        visit: &mut impl VisitDevices,
+    ) -> Result<()> {
+        let _ = (prepared, visit);
+        Ok(())
+    }
+
+    /// Its model over `parts`, a catalog and the store of its experts, its tables opened by `with`, which has opened its
+    /// [devices](Self::devices).
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>>;
 }
 
@@ -800,12 +838,12 @@ where
         tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model>> {
         let tokenizer = tokenizer::<M, _, _>(tensors)?;
         let resolved = M::spec(&config, options, tensors.home, tokenizer.as_ref())?.resolve()?;
         let (format, source) = (&tensors.format, &tensors.tensors);
-        <Spec<M::Choices> as DenseSpec<B, Q>>::load(resolved, backend, format, source, tables)
+        <Spec<M::Choices> as DenseSpec<B, Q>>::load(resolved, backend, format, source, with)
     }
 }
 
@@ -816,13 +854,20 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = <Spec<M::Choices> as LoadRouted<B, Q>>::Model<S>;
 
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        visit: &mut impl VisitDevices,
+    ) -> Result<()> {
+        <Spec<M::Choices> as LoadRouted<B, Q>>::devices(&prepared.spec, visit)
+    }
+
     fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
-        tables: &DiskTables,
+        with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
-        <Spec<M::Choices> as LoadRouted<B, Q>>::load(backend, &prepared.spec, parts, tables)
+        <Spec<M::Choices> as LoadRouted<B, Q>>::load(backend, &prepared.spec, parts, with)
     }
 }
 
