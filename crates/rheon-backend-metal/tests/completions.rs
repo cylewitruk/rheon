@@ -7,11 +7,12 @@ use std::thread;
 use common::{desc, device, upload};
 use rheon_backend_metal::{Backend, Queue};
 use rheon_core::{Backend as _, Batch as _, Completion as _, Error, Queue as _, Signal as _};
-use rheon_testing::completions_contract;
+use rheon_testing::{completions_contract, handed_contract};
 
 mod common;
 
 completions_contract!(device());
+handed_contract!(device());
 
 /// A batch's command buffers end at its waits for what isn't done. Each has its times, once, and only on a queue that takes them.
 #[test]

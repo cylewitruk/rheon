@@ -1,10 +1,13 @@
-//! A queue's worker: runs a batch's steps in parts between its waits and checks, and the commits that bring it batches.
+//! A queue's worker: runs a batch's steps in parts between its waits, checks and hand-overs, and the commits that bring it batches.
 
 use std::{
     collections::BTreeMap,
     convert::Infallible,
-    fmt, mem,
+    fmt,
+    iter::Peekable,
+    mem,
     sync::{Arc, mpsc},
+    vec,
 };
 
 use rheon_core::{
@@ -42,12 +45,34 @@ impl HostCheck for Infallible {
     }
 }
 
+/// What a batch [hands over](rheon_core::Batch::hand_over) to, once the commands before it have finished.
+pub struct HandOver {
+    work: Box<dyn FnOnce(Result<()>, Signal) + Send>,
+    signal: Signal,
+    done: Completion,
+}
+
+impl HandOver {
+    /// Hands over to `work`, and the completion of the signal that `work` is given.
+    pub fn new(work: impl FnOnce(Result<()>, Signal) + Send + 'static) -> (Self, Completion) {
+        let (signal, done) = Signal::new();
+        let handed = Self {
+            work: Box::new(work),
+            signal,
+            done: done.clone(),
+        };
+        (handed, done)
+    }
+}
+
 /// A step of a batch of commands `C`.
 pub enum Step<C, K = Infallible> {
     /// Checks tokens, once the commands before it have succeeded.
     Check(K),
     /// Waits for a completion.
     Wait(Completion),
+    /// Hands over, once the commands before it have finished, and goes on.
+    HandOver(HandOver),
     /// Runs a command.
     Run(C),
     /// Ends a part: what follows is committed apart, as when each launch is timed alone.
@@ -98,28 +123,62 @@ fn after_running<T>(
     })
 }
 
-/// Parts, and how many of them have been committed: the place of the next.
-struct Counted<'a, P> {
+/// Parts, and the batch they are of, with how many parts and hand-overs it has started: the place of the next.
+struct Counted<'a, P, O> {
     parts: &'a mut P,
-    committed: usize,
+    owner: &'a Owner<O>,
+    started: usize,
 }
 
-impl<P> Counted<'_, P> {
+impl<P, O: Send + 'static> Counted<'_, P, O> {
     /// Commits `prepared` as the next part. It counts even if committing fails, so that its failure comes after every part before.
     fn commit<C>(&mut self, prepared: P::Prepared) -> Result<Completion>
     where
         P: Parts<C>,
     {
-        let at = self.committed;
-        self.committed += 1;
+        let at = self.next();
         self.parts.commit(prepared, at)
+    }
+
+    /// Hands over to `handed`, telling it how what was `before` went. From then on it has a share in the batch, and fails it at a place
+    /// of its own, until its signal has resolved. Fails if it panics.
+    fn hand_over(&mut self, handed: HandOver, before: Outcome) -> Outcome {
+        let at = self.next();
+        let HandOver { work, signal, done } = handed;
+        let given = contained(|| {
+            work(before.map_err(Error::Upstream), signal);
+            Ok(())
+        });
+        if let Err(error) = &given {
+            self.owner.fail_at(at, Arc::clone(error));
+        }
+
+        let share = self.owner.clone();
+        done.then_outcome(move |outcome| {
+            if let Err(error) = outcome {
+                share.fail_at(at, error);
+            }
+        });
+        given
+    }
+
+    /// Fails the batch after all that it has started, and before what is still to start.
+    fn fail(&self, error: &Arc<Error>) {
+        self.owner.fail_at(self.started, Arc::clone(error));
+    }
+
+    /// The next place.
+    const fn next(&mut self) -> usize {
+        let at = self.started;
+        self.started += 1;
+        at
     }
 }
 
 /// Commits `part`, if there is any, after `running`, and returns its completion.
-fn commit<C, P: Parts<C>>(
+fn commit<C, P: Parts<C>, O: Send + 'static>(
     part: &mut Vec<C>,
-    parts: &mut Counted<'_, P>,
+    parts: &mut Counted<'_, P, O>,
     running: &mut Vec<Completion>,
 ) -> std::result::Result<Option<Completion>, Arc<Error>> {
     if part.is_empty() {
@@ -148,21 +207,32 @@ fn failed(completion: &Completion) -> bool {
     matches!(completion.poll(), Some(Err(_)))
 }
 
-/// Passes the commands between waits and checks to `parts`, stopping at the first failure. Commands that aren't committed drop here.
+/// Fails as the first of `handed` that has failed so far.
+fn none_failed(handed: &[Completion]) -> Outcome {
+    let failed = handed.iter().find(|done| failed(done));
+    failed.map_or(Ok(()), Completion::wait_outcome)
+}
+
+/// Passes the commands between waits, checks and hand-overs to `parts`, stopping at the first failure. Commands that aren't committed drop here.
 /// Waits for what has already succeeded cut nothing: otherwise the GPU would stop there.
 ///
-/// At waits, the commands up to the next wait for what hasn't succeeded yet, or check, are encoded while what is before them, and what
+/// At waits, the commands up to the next wait for what hasn't succeeded yet, check or hand-over are encoded while what is before them, and what
 /// they wait for, run. They are committed once the waits have succeeded, behind what is before them, which may still run: if that
 /// fails, their outputs aren't known. They are dropped if a wait, or what is before them, fails first. Failures are reported in
 /// batch order, encoding's last; of adjacent waits, the first known to have failed. Commands after a wait for what has already
 /// failed aren't encoded.
-fn run<C, K: HostCheck, P: Parts<C>>(
-    steps: Vec<Step<C, K>>,
-    parts: &mut Counted<'_, P>,
+///
+/// What the batch hands over to is waited for only where a wait says so. If it fails first, the batch stops at its next wait or
+/// hand-over. The steps after a failure stay in `steps`.
+fn run<C, K: HostCheck, P: Parts<C>, O: Send + 'static>(
+    steps: &mut Peekable<vec::IntoIter<Step<C, K>>>,
+    parts: &mut Counted<'_, P, O>,
 ) -> Outcome {
-    let (mut part, mut steps) = (Vec::new(), steps.into_iter().peekable());
+    let mut part = Vec::new();
     // The parts committed, in order, not known to have succeeded yet.
     let mut running: Vec<Completion> = Vec::new();
+    // What the batch has handed over to, in order, not known to have succeeded yet.
+    let mut handed: Vec<Completion> = Vec::new();
     // Waits so far, and of those before the part to come, the places of those that hadn't succeeded.
     let (mut seen, mut unresolved) = (0, Vec::new());
     while let Some(step) = steps.next() {
@@ -172,7 +242,9 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 let committed = commit(&mut part, parts, &mut running)?;
                 running.extend(committed);
             }
-            Step::Wait(completion) if succeeded(&completion) => seen += 1,
+            Step::Wait(completion) if succeeded(&completion) && none_failed(&handed).is_ok() => {
+                seen += 1;
+            }
             Step::Wait(completion) => {
                 let committed = commit(&mut part, parts, &mut running)?;
                 running.extend(committed);
@@ -183,7 +255,7 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 while let Some(step) = steps.next_if(|step| match step {
                     Step::Run(_) => true,
                     Step::Wait(completion) => after.is_empty() || succeeded(completion),
-                    Step::Check(_) | Step::Cut => false,
+                    Step::Check(_) | Step::HandOver(_) | Step::Cut => false,
                 }) {
                     match step {
                         Step::Run(command) => after.push(command),
@@ -196,7 +268,7 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                             }
                             seen += 1;
                         }
-                        Step::Check(_) | Step::Cut => {}
+                        Step::Check(_) | Step::HandOver(_) | Step::Cut => {}
                     }
                 }
                 let known = waits.iter().any(failed);
@@ -206,7 +278,7 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 // a failure of everything.
                 let failure = parts.parts.failure();
                 let mut watched = running.clone();
-                watched.extend(failure.iter().cloned());
+                watched.extend(handed.iter().chain(&failure).cloned());
                 if !Completion::wait_all(&waits, &watched) {
                     // Keep the first diagnostic without hiding a known fault in
                     // another dependency. Unresolved waits must not hold us up.
@@ -214,7 +286,7 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                     if let Err(error) = settle(&mut running) {
                         failures.record(0, error);
                     }
-                    for wait in waits.iter().chain(failure.iter()) {
+                    for wait in waits.iter().chain(&handed).chain(&failure) {
                         if failed(wait)
                             && let Err(error) = wait.wait_outcome()
                         {
@@ -224,10 +296,11 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                     if let Some(Err(error)) = prepared {
                         failures.record(2, error);
                     }
-                    // A false result requires a failed running part, wait or device signal.
+                    // A false result requires a failed running part, wait, hand-over or device signal.
                     return Err(failures.into_error().expect("wait_all reported failure"));
                 }
                 running.retain(|done| !succeeded(done));
+                handed.retain(|done| !succeeded(done));
                 if let Some(prepared) = prepared {
                     let prepared = after_running(prepared, &mut running)?;
                     parts.parts.after_waits(&unresolved);
@@ -242,27 +315,57 @@ fn run<C, K: HostCheck, P: Parts<C>>(
                 settle(&mut running)?;
                 check.run()?;
             }
+            Step::HandOver(work) => {
+                let before = commit(&mut part, parts, &mut running)
+                    .and_then(|committed| {
+                        running.extend(committed);
+                        settle(&mut running)
+                    })
+                    .and_then(|()| none_failed(&handed));
+                // Told first, as `work` may fail with it.
+                if let Err(error) = &before {
+                    parts.fail(error);
+                }
+                let done = work.done.clone();
+                let given = parts.hand_over(work, before.clone());
+                before.and(given)?;
+                handed.push(done);
+            }
         }
     }
     commit(&mut part, parts, &mut running)?;
     Ok(())
 }
 
-/// Runs a committed batch's `steps` with `parts`, in parts between its waits and checks, and tells `owner` how that went: every part committed, or a failure
-/// after every part committed, a panic as one. Whoever commits a part fails the batch if the part fails.
-pub fn run_batch<C, K: HostCheck, P>(
+/// Runs a committed batch's `steps` with `parts`, in parts between its waits, checks and hand-overs, and tells `owner` how that went:
+/// every part committed, or a failure after every part committed, a panic as one. Whoever commits a part fails the batch if the part
+/// fails. What the batch hasn't handed over to by then is told of the failure.
+pub fn run_batch<C, K: HostCheck, P: Send + 'static>(
     steps: Vec<Step<C, K>>,
     parts: &mut impl Parts<C>,
     owner: &Owner<P>,
 ) {
+    let mut steps = steps.into_iter().peekable();
     let mut parts = Counted {
         parts,
-        committed: 0,
+        owner,
+        started: 0,
     };
-    let outcome = contain(|| run(steps, &mut parts)).unwrap_or_else(|| Err(panic()));
-    match outcome {
-        Ok(()) => owner.ran(),
-        Err(error) => owner.fail_at(parts.committed, error),
+    let outcome = contain(|| run(&mut steps, &mut parts)).unwrap_or_else(|| Err(panic()));
+    let Err(error) = outcome else {
+        owner.ran();
+        return;
+    };
+
+    parts.fail(&error);
+    for step in steps {
+        // Dropping a step may run code of others, too.
+        contain(|| match step {
+            Step::HandOver(work) => {
+                parts.hand_over(work, Err(Arc::clone(&error))).ok();
+            }
+            other => drop(other),
+        });
     }
 }
 
@@ -359,20 +462,26 @@ mod tests {
     };
 
     use super::{
-        BatchPanic, Commits, Counted, Parts, run as run_counted, run_batch, strongest, succeeded,
+        BatchPanic, Commits, Counted, HandOver, Parts, run as run_counted, run_batch, strongest,
+        succeeded,
     };
-    use crate::{access::Use, order::Owner};
+    use crate::{
+        access::Use,
+        order::{Order, Owner},
+    };
 
     /// Steps of numbered commands, without checks.
     type Step = super::Step<i32>;
 
     /// Runs `steps` with `parts`, counting its parts from the first.
     fn run(steps: Vec<Step>, parts: &mut impl Parts<i32>) -> Outcome {
+        let owner = Order::new().add(Signal::new().0, (), |owner| owner);
         run_counted(
-            steps,
+            &mut steps.into_iter().peekable(),
             &mut Counted {
                 parts,
-                committed: 0,
+                owner: &owner,
+                started: 0,
             },
         )
     }
@@ -1094,6 +1203,150 @@ mod tests {
         running.fail_at(at, Arc::new(Error::backend(Failure::Device)));
         drop(running);
         assert!(failed_for(&done.wait_outcome(), Failure::Device));
+    }
+
+    /// Commits `steps`, runs them, and returns their batch's completion. The part with command `failing` fails to commit.
+    fn ran(steps: Vec<Step>, failing: i32) -> Completion {
+        let (commits, jobs) = Commits::new();
+        let done = commits.commit(BatchId::unique(), steps, ());
+        let job = jobs.recv().unwrap();
+        let mut parts = |part: Vec<i32>| {
+            if part.contains(&failing) {
+                return Err(Error::backend(Failure::Part));
+            }
+            Ok(resolved(Ok(())))
+        };
+        run_batch(job.steps, &mut parts, &job.owner);
+        done
+    }
+
+    /// Hands over to a channel.
+    fn hand_over() -> (Step, mpsc::Receiver<(Outcome, Signal)>) {
+        let (tell, told) = mpsc::channel();
+        let (work, _) = HandOver::new(move |before, signal| {
+            tell.send((before.map_err(Arc::new), signal)).ok();
+        });
+        (Step::HandOver(work), told)
+    }
+
+    /// What a batch handed over to fails it at its place: before a part after it, though that failed first, and after a failure that it
+    /// was told of.
+    #[test]
+    fn a_hand_over_fails_its_batch_at_its_place() {
+        let (step, told) = hand_over();
+        let done = ran(vec![step, Step::Run(1)], 1);
+        let (before, signal) = told.recv().unwrap();
+        before.unwrap();
+        assert!(done.poll().is_none());
+        signal.resolve(failed(Failure::Earlier));
+        assert!(failed_for(&done.wait_outcome(), Failure::Earlier));
+
+        let (step, told) = hand_over();
+        let done = ran(vec![Step::Run(1), step], 1);
+        let (before, signal) = told.recv().unwrap();
+        assert!(failed_for(&before, Failure::Part), "{before:?}");
+        assert!(done.poll().is_none());
+        signal.resolve(failed(Failure::Second));
+        assert!(failed_for(&done.wait_outcome(), Failure::Part));
+    }
+
+    /// What is before it has finished once a batch hands over: a part that still ran, and what it waited for.
+    #[test]
+    fn a_hand_over_comes_after_all_before_it() {
+        for waits in [false, true] {
+            let (finish, before) = Signal::new();
+            let (tell, told) = mpsc::channel();
+            let (work, _) = HandOver::new({
+                let before = before.clone();
+                move |_, _| tell.send(succeeded(&before)).unwrap()
+            });
+            let first = if waits {
+                Step::Wait(before.clone())
+            } else {
+                Step::Run(1)
+            };
+            thread::spawn(move || {
+                let steps = vec![first, Step::HandOver(work)];
+                run(steps, &mut |_| Ok(before.clone()))
+            });
+            // Long enough for one that doesn't wait to be told.
+            thread::sleep(Duration::from_millis(20));
+            finish.resolve(Ok(()));
+            assert!(told.recv_timeout(Duration::from_secs(10)).unwrap());
+        }
+    }
+
+    /// A failure that is replaced by that of an earlier hand-over may hold another's signal, whose end fails the batch in turn.
+    #[test]
+    fn a_failure_that_holds_a_signal_may_be_replaced() {
+        let [(one, first), (two, second), (three, third)] = [0; 3].map(|_| hand_over());
+        let done = ran(vec![one, two, three], 0);
+        let [first, second, third] = [first, second, third].map(|told| told.recv().unwrap().1);
+
+        let (ended, outcome) = mpsc::channel();
+        done.then_outcome(move |outcome| ended.send(outcome).unwrap());
+        thread::spawn(move || {
+            let holds = Error::backend(mpsc::SendError(third));
+            second.resolve(Err(Arc::new(holds)));
+            first.resolve(failed(Failure::First));
+        });
+        let outcome = outcome.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(failed_for(&outcome, Failure::First), "{outcome:?}");
+    }
+
+    /// One known to have failed stops its batch at a wait for what has succeeded, too.
+    #[test]
+    fn a_failed_hand_over_stops_its_batch_at_any_wait() {
+        let (work, _) = HandOver::new(|_, signal| signal.resolve(failed(Failure::First)));
+        let done = Step::Wait(resolved(Ok(())));
+        let steps = vec![Step::HandOver(work), Step::Run(1), done, Step::Run(2)];
+        let mut committed = Vec::new();
+        let outcome = run(steps, &mut |part| {
+            committed.push(part);
+            Ok(resolved(Ok(())))
+        });
+        assert!(failed_for(&outcome, Failure::First), "{outcome:?}");
+        assert_eq!(committed, [[1]]);
+    }
+
+    /// One known to have failed stops its batch before the next, which is told, though nothing waits for the first.
+    #[test]
+    fn a_failed_hand_over_stops_its_batch_before_the_next() {
+        let (first, _) = HandOver::new(|_, signal| signal.resolve(failed(Failure::First)));
+        let (second, told) = hand_over();
+        let done = ran(vec![Step::HandOver(first), Step::Run(1), second], 0);
+        let (before, signal) = told.recv().unwrap();
+        assert!(failed_for(&before, Failure::First), "{before:?}");
+        signal.resolve(Ok(()));
+        assert!(failed_for(&done.wait_outcome(), Failure::First));
+    }
+
+    /// Work that panics fails its batch as a panic, whether it had passed its signal on, which the batch outlasts, or not; those after
+    /// it are told, also past another that panics.
+    #[test]
+    fn a_hand_over_that_panics_fails_its_batch() {
+        for passes in [false, true] {
+            let (pass, passed) = mpsc::channel();
+            let (first, _) = HandOver::new(move |_, signal| {
+                if passes {
+                    pass.send(signal).unwrap();
+                }
+                panic!("test hand-over");
+            });
+            let (second, _) = HandOver::new(|_, _| panic!("test hand-over"));
+            let (third, told) = hand_over();
+            let steps = vec![Step::HandOver(first), Step::HandOver(second), third];
+            let done = ran(steps, 0);
+            let (before, signal) = told.recv().unwrap();
+            assert!(failed_for(&before, Failure::Panic), "{before:?}");
+            signal.resolve(Ok(()));
+
+            if passes {
+                assert!(done.poll().is_none());
+                passed.recv().unwrap().resolve(failed(Failure::First));
+            }
+            assert!(failed_for(&done.wait_outcome(), Failure::Panic));
+        }
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub use rheon_queue::kept::Kept;
 use rheon_queue::{
     access::{self, Use, User},
     order::Owner,
-    worker::{self, Commits, HostCheck, Job, Parts, run_batch, strongest},
+    worker::{self, Commits, HandOver, HostCheck, Job, Parts, run_batch, strongest},
 };
 
 use crate::{
@@ -273,6 +273,12 @@ impl backend::Batch<Backend> for Batch {
 
     fn wait(&mut self, completion: &Completion) {
         self.steps.push(Step::Wait(completion.clone()));
+    }
+
+    fn hand_over(&mut self, work: impl FnOnce(Result<()>, Signal) + Send + 'static) -> Completion {
+        let (work, done) = HandOver::new(work);
+        self.steps.push(Step::HandOver(work));
+        done
     }
 
     fn retain(&mut self, lease: Lease<Backend>) {

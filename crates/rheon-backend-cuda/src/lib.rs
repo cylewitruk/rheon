@@ -271,7 +271,7 @@ pub struct Batch {
     steps: Vec<Step>,
     leases: Leases,
     kept: Kept,
-    /// Sticky device error shared by all resident routes in the batch.
+    /// Sticky device error shared by the resident routes since the last that was checked.
     route_error: Option<Arc<Allocation>>,
 }
 

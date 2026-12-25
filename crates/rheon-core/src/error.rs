@@ -285,8 +285,9 @@ pub struct Failures {
 }
 
 impl Failures {
-    /// Ties at the same position keep the first observed failure.
-    pub fn record(&mut self, at: usize, error: Arc<Error>) {
+    /// Ties at the same position keep the first observed failure. Returns the one that isn't kept, if any: whoever holds a lock drops it
+    /// afterwards, as that may run code of others.
+    pub fn record(&mut self, at: usize, error: Arc<Error>) -> Option<Arc<Error>> {
         if self.fault.is_none() {
             self.fault = error.shared_fault();
         }
@@ -295,8 +296,10 @@ impl Failures {
             .as_ref()
             .is_none_or(|(earliest, _)| at < *earliest)
         {
-            self.first = Some((at, error));
+            let replaced = self.first.replace((at, error));
+            return replaced.map(|(_, error)| error);
         }
+        Some(error)
     }
 
     /// Keeps the original shared error unless two different causes must travel together.

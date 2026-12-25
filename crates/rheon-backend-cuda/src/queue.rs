@@ -21,7 +21,7 @@ pub use rheon_queue::kept::Kept;
 use rheon_queue::{
     access::{self, Use, User},
     order::Owner,
-    worker::{self, Commits, Job, Parts, run_batch, strongest},
+    worker::{self, Commits, HandOver, Job, Parts, run_batch, strongest},
 };
 
 use crate::{
@@ -158,6 +158,13 @@ impl Batch {
         copy(&mut self.steps, from, 0, to, 0, from.byte_len());
         Ok(())
     }
+
+    /// Checks the routes recorded since this was last called, once they have run.
+    fn check_routes(&mut self) {
+        if let Some(flag) = self.route_error.take() {
+            self.steps.push(Step::Check(Check::Route(flag)));
+        }
+    }
 }
 
 /// Adds a copy of `len` bytes of `from`, at `from_at`, to `to`, at `to_at`, to `steps`, unless there are none.
@@ -189,6 +196,14 @@ impl backend::Batch<Backend> for Batch {
         self.steps.push(Step::Wait(completion.clone()));
     }
 
+    /// Its routes so far are checked first.
+    fn hand_over(&mut self, work: impl FnOnce(Result<()>, Signal) + Send + 'static) -> Completion {
+        self.check_routes();
+        let (work, done) = HandOver::new(work);
+        self.steps.push(Step::HandOver(work));
+        done
+    }
+
     fn retain(&mut self, lease: Lease<Backend>) {
         self.leases.push(lease);
     }
@@ -200,12 +215,10 @@ impl backend::Batch<Backend> for Batch {
 
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let (steps, leases, kept) = (self.steps.len(), self.leases.len(), self.kept.0.len());
-        let checked = self.route_error.is_some();
+        let route_error = self.route_error.clone();
         let done = record(self);
         if done.is_err() {
-            if !checked {
-                self.route_error = None;
-            }
+            self.route_error = route_error;
             self.steps.truncate(steps);
             self.leases.truncate(leases);
             self.kept.0.truncate(kept);
@@ -299,17 +312,15 @@ impl backend::Queue<Backend> for Queue {
         }
     }
 
-    fn commit(&self, batch: Batch) -> Completion {
+    fn commit(&self, mut batch: Batch) -> Completion {
+        batch.check_routes();
         let Batch {
             id,
-            mut steps,
+            steps,
             leases,
             kept,
-            route_error,
+            route_error: _,
         } = batch;
-        if let Some(flag) = route_error {
-            steps.push(Step::Check(Check::Route(flag)));
-        }
         self.commits.commit(id, steps, (leases, kept))
     }
 }

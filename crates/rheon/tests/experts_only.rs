@@ -76,6 +76,13 @@ impl Batch<ExpertsOnly> for OnlyBatch {
         self.inner.wait(completion);
     }
 
+    fn hand_over(
+        &mut self,
+        work: impl FnOnce(Result<()>, cpu::Signal) + Send + 'static,
+    ) -> cpu::Completion {
+        self.inner.hand_over(work)
+    }
+
     /// A lease of another backend can't be retained as the CPU's: kept instead, which holds it as long.
     fn retain(&mut self, lease: Lease<ExpertsOnly>) {
         self.inner.keep(lease);

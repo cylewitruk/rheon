@@ -138,7 +138,9 @@ impl<P> Owner<P> {
 
     /// Fails the batch at its `at`th part. The error of its earliest failed part counts, and of those the first.
     pub fn fail_at(&self, at: usize, error: Arc<Error>) {
-        self.0.lock().failures.record(at, error);
+        let left = self.0.lock().failures.record(at, error);
+        // Unlocked, as dropping it may fail this batch again.
+        unwind::contain(|| drop(left));
     }
 }
 

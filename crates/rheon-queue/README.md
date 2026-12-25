@@ -14,7 +14,7 @@ run on its worker, order and grants, and whose memory takes its `access`. It nam
 
 | Module | What it does |
 | ---- | ---- |
-| `worker` | Runs a batch in parts between its waits and checks: each encoded early, committed once its waits succeed; `Commits` sends batches to it |
+| `worker` | Runs a batch in parts between its waits, checks and hand-overs to work elsewhere: each encoded early, committed once its waits succeed; `Commits` sends batches to it |
 | `order` | Resolves a queue's batches in commit order, whatever order they finish in, each with its own first error |
 | `access`, `grant` | Who uses which bytes of a memory; a part's hold on them, from its commit until its device finishes |
 | `freed` | Memories nobody uses any more, kept by size up to a limit, oldest first |

@@ -545,7 +545,7 @@ impl CopyRows for Backend {
 #[derive(Debug)]
 pub enum Check {
     Tokens(Tokens),
-    /// Check the shared invalid-pick flag after every route in this batch.
+    /// Check the invalid-pick flag that the routes before it share.
     Route(Arc<Allocation>),
     Picked(crate::attn::Picked),
 }

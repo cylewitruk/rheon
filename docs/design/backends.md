@@ -15,9 +15,9 @@ is static: no `dyn` in a backend's traits, and a model that needs an op a backen
 | `DeviceBuffer` | Not `Clone` outside the backend (a compile-fail doctest per backend). A writer comes only from `&mut`. `in_use` is true while a writer or an unfinished command holds the memory; owners that recycle memory (expert slots) wait for it. `id` is unique, also against freed memory |
 | `BufferWriter::write_with` | Fills bytes where they are if the backend can (shared memory), else through a staging copy |
 | `Queue` | In order; `commit` never blocks. A failed wait or command skips the rest of its batch; work already submitted behind a failed part may still run, so its outputs aren't known. A stopped queue or a panic fails the batch rather than leaving it unresolved |
-| `Batch` | Records commands; nothing runs until commit. `wait` gates later commands on a completion, `retain` pins a lease until the batch resolves, `atomically` takes back everything a failed recording added |
-| Memory a batch uses | A batch runs in parts, split at its waits for what hasn't succeeded (and on a GPU at its checks and cuts). While a part runs it holds the bytes its commands use, by buffer: what it writes alone, what it only reads beside other readers. The host's reads of bytes a part writes, and its writes of bytes a part uses, wait for it, and it for them, so a host read never sees half of a part and a write never lands inside one. A callback of `read_with` or `write_with` uses no buffer but through the slice it is given, and doesn't wait, itself or through other work, for anything that waits for what the callback holds: its bytes, or a lock of their memory. Other threads may use other bytes meanwhile |
-| `Completion`, `Signal` | One producer each, resolved once. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
+| `Batch` | Records commands; nothing runs until commit. `wait` gates later commands on a completion, `hand_over` tells work elsewhere that the commands before have finished and goes on beside it, `retain` pins a lease until the batch resolves, `atomically` takes back everything a failed recording added |
+| Memory a batch uses | A batch runs in parts, split at its waits for what hasn't succeeded and its hand-overs (and on a GPU at its checks and cuts). While a part runs it holds the bytes its commands use, by buffer: what it writes alone, what it only reads beside other readers. The host's reads of bytes a part writes, and its writes of bytes a part uses, wait for it, and it for them, so a host read never sees half of a part and a write never lands inside one. A callback of `read_with` or `write_with` uses no buffer but through the slice it is given, and doesn't wait, itself or through other work, for anything that waits for what the callback holds: its bytes, or a lock of their memory. Other threads may use other bytes meanwhile |
+| `Completion`, `Signal` | One producer each, resolved once; `then` tells of the outcome when there is one. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
 | `keep_ready` | A residency hint, by buffer: a memory is kept ready while any of its buffers wishes it, and a wish goes with its buffer. It never changes an answer; a backend without such memory does nothing |
 | `Blocks` | Memory that its user divides: `block` makes one (`largest_block` says how large it can be), which starts at a multiple of `COPY_BLOCK`, and `take` gives a part as a buffer like any other. A part starts at a multiple of `RECORD_ALIGN`, may have any length, and has its bytes up to the next such multiple until its last handle, writer or command has gone, or that of anything frozen of it or put behind it. `take` refuses bytes in use (`Error::Pinned`) and ranges that can't be (`Error::Mismatch`). Safe, as the backend counts every handle's range (`core::host::Reach`) |
 | `ReadBack` | The host reads a buffer once the work that wrote it has completed: in place where it can, else a copy |
@@ -25,6 +25,22 @@ is static: no `dyn` in a backend's traits, and a model that needs an op a backen
 **Checks on the host.** A command that can reject values (an embedding of an unknown token) can't fail on a GPU as on the CPU. A GPU
 batch holds a check that the worker runs on the host, once what comes before has succeeded: it copies the values with read access, fails
 the batch if one is wrong, and the commands after it read the copy, so nothing changes a value once it has passed.
+
+**Hand-overs.** `Batch::hand_over(work)` lets a batch have something done elsewhere, such as on another device, and go on. Once the
+commands before it have finished, `work` is told how that went and given a `Signal`; the batch waits for its completion only where it
+is told to.
+
+- **The batch outlasts it.** It doesn't resolve before the signal has, whatever else fails, so what it keeps stays until then. A signal
+  that fails, or is dropped, fails the batch, also if nothing waits for it.
+- **Every hand-over hears how it went.** After a failure, each that is still to come is told the cause, given its signal, and waited for
+  too. One that is taken back, or whose batch is dropped, is dropped, and its completion fails.
+- **Failures keep the batch's order.** A hand-over has a place among the parts: its failure comes before that of a part after it,
+  whichever happened first. One that fails stops the batch at its next wait or hand-over.
+- **Batches behind it may run meanwhile,** also when the batch has failed. So `work` should lead to writes of
+  memory that nothing else uses, and whoever records the batch should have it copy that to where it belongs, after the wait: a batch that
+  has failed never gets there.
+- **`work`, and what `Completion::then` tells, only pass things on.** The first runs on the queue's worker; the second on the thread that
+  resolves the completion, outside its lock, or at once on the thread that asks if it is resolved already. A batch may so resolve, and drop what it keeps, on the thread that completes a signal.
 
 **Rows in place.** A cache's rows are written once and never again: checkpoints, forks and late batches read what they were recorded
 for. The backend provides the means, and `rheon-states` (`Grown`) uses them:
@@ -128,7 +144,7 @@ start at any byte, and every family that a GPU backend has, it has too.
 What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike; the CPU's queues use its worker,
 order and grants, and its `Access` for their memory:
 
-- **Worker.** Splits a batch at its waits and checks. A wait for what has already succeeded doesn't split it, so such work runs back to
+- **Worker.** Splits a batch at its waits, checks and hand-overs. A wait for what has already succeeded doesn't split it, so such work runs back to
   back. The part after a wait is encoded while what it waits for runs, and committed once that has succeeded, behind earlier parts that
   may still run. Failures are reported in batch order. A queue's `Commits` send its batches to the worker, each with its share in how
   it resolves; the worker tells each part its place in the batch, which a failure of the part reports.
@@ -374,7 +390,7 @@ retired, faults the engine and leaves its first cause available for inspection.
   require Native. Staged reads remain unsupported.
 - **Resident routing.** For a fully listed layer, finish a softmax route and run its leased
   dense or affine SwiGLU records on device. Perform the same stable ordering, weighting and
-  rounding as the host route. Check one invalid-pick flag before batch completion. Failed
+  rounding as the host route. Check one invalid-pick flag before the batch completes, and before each hand-over. Failed
   batches have unspecified outputs. A partial list falls back to the host route.
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
   `ExpertStore` still hands out device leases. Tests put it there; the builder takes a reader given in code that does, but no setting
