@@ -280,6 +280,11 @@ impl Host<Remote> {
 }
 
 impl<W> Host<W> {
+    /// What it is called.
+    pub fn name(&self) -> String {
+        self.said.name()
+    }
+
     fn new(name: String) -> Self {
         Self {
             said: Said::new(name),

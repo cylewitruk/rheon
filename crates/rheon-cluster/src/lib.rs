@@ -9,6 +9,9 @@
 //! the hosts come to, and asks each one's [`NetworkKind`], which its transport gives, how messages cross it. What comes out
 //! ([`Resolved`]) has every [`Pair`] of hosts that can talk. From any host it gives the [`Ways`] to the others: a [`Leg`] is one host
 //! asking another, and a route is legs one after another, the cheapest first.
+//!
+//! All of that is worked out from what hosts say, and opens nothing. In [`join`] hosts that run find each other: they join a leader over TCP,
+//! each with its description.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +25,7 @@ mod driver;
 mod error;
 mod forming;
 mod hardware;
+pub mod join;
 mod names;
 mod network;
 mod profile;
