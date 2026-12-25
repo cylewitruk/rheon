@@ -1,0 +1,20 @@
+name: Vulkan shader tools
+description: Build the pinned command-line tools for Vulkan 1.3 including SPV_KHR_fma
+runs:
+  using: composite
+  steps:
+    - id: shaders
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shader-tools/bin
+        key: shader-tools-${{ env.ImageOS }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/vulkan-tools/shader-tools.sh') }}
+    - if: steps.shaders.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash .github/actions/vulkan-tools/shader-tools.sh "$RUNNER_TEMP/shader-tools"
+    - if: github.ref == 'refs/heads/main' && steps.shaders.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/shader-tools/bin
+        key: ${{ steps.shaders.outputs.cache-primary-key }}
+    - shell: bash
+      run: echo "$RUNNER_TEMP/shader-tools/bin" >> "$GITHUB_PATH"
