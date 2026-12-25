@@ -3,12 +3,20 @@
 
 #![cfg(unix)]
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use foreign_expert::halves::Halves;
 use rheon::{
-    Dense, Engine, ExpertKey, Sequence, TensorDesc, TensorSource as _, TensorView,
-    builder::ExpertPool,
+    Dense, Engine, ExpertCatalog, ExpertKey, Experts, Result, Sequence, TensorDesc,
+    TensorSource as _, TensorView,
+    builder::{
+        ExpertPool, Ready,
+        placement::{AssignExperts, Offer, Owners},
+    },
     cluster::{Cpu, Host},
     cpu::Backend,
     family::Tensors,
@@ -111,6 +119,73 @@ fn experts_shared_by_two_devices_give_one_devices_tokens() {
                 experts.without_guesses().provided_by(halves)
             });
             assert_eq!(got, want);
+        },
+    );
+}
+
+/// Gives each expert to the last target that can run it and has a slot left for its layer.
+struct LastWithRoom;
+
+impl AssignExperts for LastWithRoom {
+    type Settings = ();
+
+    fn assign<X: Experts>(
+        self,
+        catalog: &ExpertCatalog<X>,
+        offers: &[Offer],
+        (): &(),
+    ) -> Result<Owners> {
+        let mut owners = Owners::new();
+        for (layer, experts) in catalog.layers() {
+            let mut left: Vec<_> = offers
+                .iter()
+                .map(|offer| offer.slots.unwrap_or(usize::MAX))
+                .collect();
+            for expert in experts.ids() {
+                let takes = |at: &usize| offers[*at].takes(ExpertKey { layer, expert });
+                let target = (0..offers.len())
+                    .rev()
+                    .find(|at| takes(at) && left[*at] > 0);
+                let target = target.unwrap_or(0);
+                left[target] = left[target].saturating_sub(1);
+                owners.entry(layer).or_default().push(target as u16);
+            }
+        }
+        Ok(owners)
+    }
+}
+
+/// A rule of this crate's own places by what a pool's targets offer, this crate's provider among them.
+#[test]
+fn a_rule_of_ones_own_places_by_what_is_offered() {
+    on_folder(
+        |_, _| false,
+        |dir| {
+            let want = said!(dir, |experts| experts);
+            let desk = Host::local("desk");
+            let [gpu, beside] =
+                ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+            let tensors = Checkpoint::read(dir).unwrap();
+            // Two of a layer's six on the device beside, and the rest with the halves, which say no slots.
+            let pool = ExpertPool::over(&gpu)
+                .and(Halves::beside(Backend::new()))
+                .and(&beside)
+                .placed_by(LastWithRoom);
+            let mut ready = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+                .on(&gpu)
+                .with_experts(|experts| experts.provided_by(pool))
+                .with_settings(routed_settings(&["devices.beside.store.slots=2"]))
+                .build()
+                .unwrap();
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            assert_eq!(got, want.1);
+            // Both answer: the halves, target 1, and the device beside, target 2.
+            let answers = ready.marks().answers().kept;
+            let asked: BTreeSet<_> = answers.iter().map(|answer| answer.peer).collect();
+            assert_eq!(asked, BTreeSet::from([1, 2]));
+            let ((), report) = Ready::finish(ready, Ok(())).unwrap();
+            assert_eq!(report["exchanges"]["desk.beside"]["room"][0], 2);
         },
     );
 }

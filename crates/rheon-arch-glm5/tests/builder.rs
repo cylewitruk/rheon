@@ -18,7 +18,7 @@ use rheon::{
     Engine, ExpertCatalog, Experts, Result,
     builder::{
         BuildError, BuildResult, ExpertPool, LinkedExperts, ModelError, Ready, Served, TextError,
-        placement::{AssignExperts, Held, Owners},
+        placement::{AssignExperts, CannotRun, Offer, Owners},
         provider::ProviderError,
     },
     cluster::{Cpu, Host},
@@ -330,7 +330,12 @@ struct ExtraBeside;
 impl AssignExperts for ExtraBeside {
     type Settings = ();
 
-    fn assign<X: Experts>(self, catalog: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+    fn assign<X: Experts>(
+        self,
+        catalog: &ExpertCatalog<X>,
+        _: &[Offer],
+        (): &(),
+    ) -> Result<Owners> {
         let layers = catalog.layers();
         Ok(layers
             .map(|(layer, experts)| (layer, vec![u16::from(layer == 3); experts.count()]))
@@ -372,6 +377,35 @@ fn experts_that_a_model_does_not_run_are_sent_no_rows() {
     let slots = 1 << 24;
     assert_eq!(takes(false, 2 * slots), 2 * takes(false, slots));
     assert!(takes(true, slots) > takes(false, slots));
+}
+
+/// Experts that a model only describes need a device that holds them, and no slots there: only a layer that runs is held to those.
+#[test]
+fn experts_that_a_model_does_not_run_take_no_slots() {
+    let folder = guessing_folder();
+    let tensors = Checkpoint::read(&folder.0).unwrap();
+    let desk = Host::local("desk");
+    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let build = |drafts| {
+        Engine::for_model::<Glm5>()
+            .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
+            .on(&gpu)
+            .with_settings(given_settings(&[drafts, "devices.cores.store.slots=1"]))
+            .with_experts(|experts| {
+                experts.provided_by(ExpertPool::over(&gpu).and(&beside).placed_by(ExtraBeside))
+            })
+            .build()
+    };
+
+    build("model.drafts=false").unwrap().finish(Ok(())).unwrap();
+    let refused = build("model.drafts=true").map(drop).unwrap_err();
+    std::assert_matches!(
+        cause(&refused),
+        ProviderError::CannotRun {
+            target,
+            source: CannotRun::Slots { layer: 3, target: 1, slots: 1, .. },
+        } if target == "desk.cores"
+    );
 }
 
 /// Ranks whose models round otherwise are refused once they have linked: the spec that each serves computes otherwise.

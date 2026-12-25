@@ -10,13 +10,21 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{LinkedExperts, parts::AgreementError},
+    builder::{ExpertPool, LinkedExperts, LocalExperts, parts::AgreementError},
+    cluster::{Cpu, Host},
     decoder::spec::Difference,
     records::RecordError,
-    testing::{cores, rejection},
+    testing::{Given as InPlace, cores, rejection},
 };
-use std::{assert_matches, error::Error as _, path::Path, sync::Arc, thread};
+use std::{
+    assert_matches,
+    error::Error as _,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+};
 
+use crate::experts_only::ExpertsOnly;
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
     LayerNames, Result, Sequence, Set, TensorDesc, TensorFile,
@@ -64,7 +72,7 @@ use rheon::{
     states::{KeptPaired, Paired, Rows, States},
     testing::{
         self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
-        Stays,
+        Stays, Written,
         given::{sourced, without_config},
         picks, weights,
     },
@@ -714,11 +722,15 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     );
 }
 
+/// Held by the tests of layers started early, one at a time, as they count these.
+static EARLY: Mutex<()> = Mutex::new(());
+
 #[test]
 fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_built_by_hand() {
     let c = Config::routed();
     let file = Arc::new(with_bias(&weights(&c), &c));
     let every = c.layers * c.experts;
+    let _alone = EARLY.lock().unwrap_or_else(PoisonError::into_inner);
 
     // Picking by a bias besides its scores. Built by hand, its routes landed on the host; through the builder, its experts read from
     // the tensors given and kept, layers started early with them.
@@ -730,10 +742,50 @@ fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_bu
         .with_settings(settings(every, &[]))
         .build()
         .unwrap();
+    let before = counted::started();
     let model = ready.engine().model();
     assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
     ready.finish(Ok(())).unwrap();
-    assert!(counted::started() > 0);
+    assert!(counted::started() > before);
+}
+
+/// Beside layers started early, one split over two devices, in either order, with just as many slots on each as a layer asks for.
+#[test]
+fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
+    let c = Config::routed();
+    let file = Arc::new(with_bias(&weights(&c), &c));
+    let desk = Host::local("desk");
+    let [gpu, beside] =
+        ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let _alone = EARLY.lock().unwrap_or_else(PoisonError::into_inner);
+    let run = |room, layers: Vec<Vec<u16>>| {
+        let store = || OnDemand::keeping(KeepAll).reading(Given);
+        let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .on(&gpu)
+            .with_experts(|experts| {
+                let local = LocalExperts::on(&beside).cached_in(store());
+                let pool = ExpertPool::over(&gpu).and(local.without_guesses());
+                let experts = experts.cached_in(store()).without_guesses();
+                experts.provided_by(pool.placed_by(Written(layers)))
+            })
+            .with_settings(settings(room, &["devices.beside.store.slots=3"]))
+            .build()
+            .unwrap();
+        let before = counted::started();
+        let got = picks(ready.engine(), &PROMPT, NEW);
+        ready
+            .finish(Ok((got, counted::started() - before)))
+            .unwrap()
+    };
+
+    let (whole, split) = (vec![0; 6], vec![0, 1, 0, 1, 0, 1]);
+    let (want, _) = run(c.layers * c.experts, vec![whole.clone(), whole.clone()]);
+    for layers in [[whole.clone(), split.clone()], [split, whole]] {
+        let (got, started) = run(c.experts, layers.to_vec());
+        assert_eq!(got, want, "{layers:?}");
+        assert!(started > 0, "{layers:?}");
+    }
 }
 
 #[test]
@@ -1582,4 +1634,49 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         RecordError::Gap { layer, expert: 0, .. }
             if usize::from(*layer) == extra
     );
+}
+
+/// A device whose backend couldn't run them, and with fewer slots than they are, may hold experts declared for their records alone: it is
+/// asked for neither.
+#[test]
+fn records_alone_need_a_device_that_holds_them_and_no_more() {
+    let c = Config::routed();
+    let mut file = with_extra(&weights(&c), &(0..c.experts).collect::<Vec<_>>());
+    for (name, (desc, bytes)) in &mut file.tensors {
+        if name.starts_with("extra.") {
+            *bytes = values::bytes(DType::BF16, &values::floats(desc.dtype, bytes));
+            desc.dtype = DType::BF16;
+        }
+    }
+    let file = Arc::new(file);
+    let desk = Host::local("desk");
+    let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+    let run = |name, layers: [Vec<u16>; 3]| {
+        let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16));
+        let narrow = desk.device(name).driven_by(driver).own_memory();
+        let store = || OnDemand::keeping(KeepAll).reading(Given);
+        let slots = format!("devices.{name}.store.slots=3");
+        let built = Engine::composed(with_records(&c))
+            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .on(&gpu)
+            .with_experts(|experts| {
+                let local = LocalExperts::on(&narrow).cached_in(store());
+                let pool = ExpertPool::over(&gpu).and(local);
+                let placed = Written(layers.into());
+                experts
+                    .cached_in(store())
+                    .provided_by(pool.placed_by(placed))
+            })
+            .with_settings(settings(3 * c.experts, &[&slots]))
+            .build();
+        built.and_then(|mut ready| {
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got)).map_err(Into::into)
+        })
+    };
+
+    let (own, split, beside) = (vec![0; 6], vec![0, 1, 0, 1, 0, 1], vec![1; 6]);
+    let want = run("idle", [own.clone(), own.clone(), own]).unwrap();
+    let got = run("narrow", [split.clone(), split, beside]).unwrap();
+    assert_eq!(got, want);
 }

@@ -449,8 +449,9 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
 **A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
 built by them. Whatever can't work whatever the model is is refused first (`check`). Once the backend is prepared the provider starts,
 before the model's files are read, so that files that can't be read let whoever waits elsewhere go. Then it describes
-the experts that this rank's files lack (`describe`), says what each of its targets holds of all that are described (`hold`), and assigns
-every expert (`assign`). Once the placement is checked it says what room each device of this host takes for its part (`rooms`), so that
+the experts that this rank's files lack (`describe`), says what each of its targets
+[offers](cluster.md#what-a-target-offers) of all that are described (`offers`), and assigns every expert (`assign`). Once the placement is
+held to the offers (`can_run`) it says what room each device of this host takes for its part (`rooms`), so that
 what doesn't fit is refused before any store is made, and is set to work (`run`); the engine is made over it, and it tells its targets the placement (`Provides::placed`). If a step fails, or
 the builder does between two, what was started is ended: links by one deadline.
 
@@ -461,8 +462,9 @@ one, and of their tensors as the model reads them (`ExpertFiles`): `Disks` reads
 tensors the builder is given, slices of
 stacks among them, which it holds for as long as the store lives (an `Arc` of them shares them, where a bare `TensorFile` is copied whole); it has an
 expert if they hold its record, and its slots are as large as the largest of those. A rank that serves makes its store and its guesser when it hears its
-number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each target holds, and gives each expert an owner;
-the builder refuses a placement that leaves an expert out, names a rank that isn't there, or gives a rank one it lacks.
+number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each target
+[offers](cluster.md#what-a-target-offers), and gives each expert an owner; the builder refuses a placement that leaves an expert out, names a rank
+that isn't there, or gives a rank one it lacks, and of a pool one that a device can't run.
 
 **What a guesser observes** is its own (`Guesses::observing`), as made: none for one that isn't, as when guessing is off or a rank's
 experts stay. It may need the rows each layer's router read, and take or need each layer's whole route, which only the rank that

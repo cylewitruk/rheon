@@ -100,6 +100,13 @@ pub trait MakeStore<B: Backend, X: Experts, T>: Sized {
     /// Whether what it `opened` holds the expert `key`.
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool;
 
+    /// The slots that any expert may use of a store made of what it `opened`, without those that some take for good, if they are a fixed
+    /// number whichever experts it is made for. A step can't ask for more experts at once. By default it doesn't say.
+    fn slots(opened: &Self::Opened, settings: &Self::Settings) -> Result<Option<usize>> {
+        let _ = (opened, settings);
+        Ok(None)
+    }
+
     /// The room that a store made of what it `opened` for `owned` will take, as [`room`](Self::room) says it then: asked before any store
     /// is made, so that what doesn't fit is refused before it takes anything.
     fn size(
@@ -346,8 +353,12 @@ where
         reader.has(key)
     }
 
-    /// As many slots as `store.gib` holds, or `store.slots`, each as large as the largest record that it reads; none for a rank that runs no
-    /// experts.
+    /// As many as `store.gib` holds, or `store.slots`.
+    fn slots((reader, _): &Self::Opened, settings: &Self::Settings) -> Result<Option<usize>> {
+        slots(&settings.store, reader.size()).map(Some)
+    }
+
+    /// Its [slots](Self::slots), each as large as the largest record that it reads; none for a rank that runs no experts.
     fn size(
         (reader, _): &Self::Opened,
         owned: &[ExpertKey],

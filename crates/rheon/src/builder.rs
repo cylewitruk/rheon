@@ -245,7 +245,7 @@ use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
 pub use local::LocalExperts;
 use parts::{Ending, ExpertError};
-use placement::Held;
+use placement::{Offer, PlacementError};
 pub use pool::ExpertPool;
 pub use provider::{ExpertProvider, LinkedExperts};
 use provider::{OwnDevice, OwnExperts, Reports, Room, SharedExperts, Start, StoredExperts};
@@ -630,7 +630,7 @@ where
         let own = RankFiles::<M, F::Quant, T, _>::serving(&tensors, said, level)?;
         let made = opened(&device, &settings.backend)?;
         let parts = (stored, guessing, linking);
-        serve(&own, made, parts, link, self.experts)
+        serve(&own, (device.id(), made), parts, link, self.experts)
     }
 }
 
@@ -1237,6 +1237,29 @@ where
         self.source.open::<B, S>(catalog, make, settings)
     }
 
+    fn offer<B, S>(
+        &self,
+        (backend, catalog): (&B, &ExpertCatalog<M::Experts>),
+        opened: &S::Opened,
+        settings: &S::Settings,
+    ) -> BuildResult<Offer>
+    where
+        B: ExpertBackend<M::Experts>,
+        S: MakeStore<B, M::Experts, T>,
+        <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
+    {
+        let holds: Vec<ExpertKey> = catalog.keys().filter(|&key| S::has(opened, key)).collect();
+        let runs: Vec<ExpertKey> = (holds.iter().copied())
+            .filter(|&key| self.runs(key))
+            .collect();
+        let arithmetic = M::arithmetic(&self.source.prepared);
+        Ok(Offer {
+            refused: parts::refused(backend, catalog, &runs, arithmetic)?,
+            slots: S::slots(opened, settings)?,
+            ..Offer::holding(holds)
+        })
+    }
+
     fn store<B, S>(
         &self,
         on: (&Arc<B>, &ExpertCatalog<M::Experts>),
@@ -1399,21 +1422,17 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
         settings: &S::Settings,
     ) -> BuildResult<Made<S::Store>>
     where
-        B: Backend + Reads<ExpertLayout<M::Experts>> + MoeCombine,
+        B: ExpertBackend<M::Experts>,
         S: MakeStore<B, M::Experts, T>,
         <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     {
-        parts::holds(placement, rank, |key| S::has(&opened, key))?;
+        parts::holds(placement, rank, |key| S::has(&opened, key)).map_err(PlacementError::from)?;
         let owned: Vec<ExpertKey> = placement.keys_of(rank).collect();
         let runs: Vec<ExpertKey> = (owned.iter().copied())
             .filter(|&key| M::runs(&self.prepared, key))
             .collect();
-        parts::reads(
-            &**backend,
-            catalog,
-            runs.iter().copied(),
-            M::arithmetic(&self.prepared),
-        )?;
+        let arithmetic = M::arithmetic(&self.prepared);
+        parts::reads(&**backend, catalog, runs.iter().copied(), arithmetic)?;
         parts::runs::<B, M::Experts>(catalog, &runs)?;
         S::make(opened, backend, &owned, settings).map_err(Into::into)
     }
@@ -1571,14 +1590,19 @@ where
     let catalog = P::describe(stage.started()?, own, providing)?;
     catalog.whole()?;
     let catalog = Arc::new(catalog);
-    let others = P::hold(stage.started()?, own, &catalog, providing)?;
+    let others = P::offers(stage.started()?, own, &catalog, providing)?;
     let opened = source.open::<B, _>(&catalog, makes.0, stored)?;
 
-    // What each target holds, this rank's own part first.
-    let here = catalog.keys().filter(|&key| S::has(&opened, key));
-    let targets: Vec<Held> = iter::once(here.collect()).chain(others).collect();
-    let owners = P::assign(stage.started()?, &catalog, &targets, providing)?;
-    let placement = placement::placed(&catalog, owners, &targets)?;
+    // What each target could run, this rank's own part first.
+    let here = if P::asks_own(stage.started()?) {
+        own.offer::<B, S>((&backend, &catalog), &opened, stored)?
+    } else {
+        Offer::holding(catalog.keys().filter(|&key| S::has(&opened, key)))
+    };
+    let offers: Vec<Offer> = iter::once(here).chain(others).collect();
+    let owners = P::assign(stage.started()?, &catalog, &offers, providing)?;
+    let placement = placement::placed(&catalog, owners, offers.len())?;
+    P::can_run(stage.started()?, &offers, &placement, |key| own.runs(key))?;
 
     // Before any store takes its room.
     let owned: Vec<ExpertKey> = placement.keys_of(0).collect();
@@ -1699,7 +1723,7 @@ pub struct Served {
 /// the serving's failure first, then the hold's.
 fn serve<'a, B, M, Q, T, W, L, S, G>(
     own: &RankFiles<'a, M, Q, T, W>,
-    (backend, devices): (Arc<B>, Devices),
+    (device, (backend, devices)): (&DeviceId, (Arc<B>, Devices)),
     settings: (&S::Settings, &G::Settings, &L::Settings),
     link: L,
     experts: ExpertChoices<S, G>,
@@ -1715,7 +1739,7 @@ where
     G: MakeGuesser<B, S::Store, M, Q>,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
-    let served = serve_on(own, &backend, settings, link, experts);
+    let served = serve_on(own, (device, &backend), settings, link, experts);
     drop(backend);
     let finished = devices.finish();
     let served = served?;
@@ -1729,7 +1753,7 @@ where
 /// experts that gives it, and closes the link at the end.
 fn serve_on<'a, B, M, Q, T, W, L, S, G>(
     own: &RankFiles<'a, M, Q, T, W>,
-    backend: &Arc<B>,
+    (device, backend): (&DeviceId, &Arc<B>),
     (stored, guessing, linking): (&S::Settings, &G::Settings, &L::Settings),
     link: L,
     experts: ExpertChoices<S, G>,
@@ -1774,6 +1798,11 @@ where
     let mut kept = None;
     let make = |told: &Told| {
         let runs = (&told.placement, told.rank);
+        // Before the store takes its room.
+        let owned: Vec<ExpertKey> = told.placement.keys_of(told.rank).collect();
+        let size = S::size(&opened, &owned, stored)?;
+        provider::fit_own(&[Room::of_store(device, size, S::records(stored))])?;
+
         let made = source
             .store::<B, S>((backend, &catalog), opened, runs, stored)
             .map_err(error::serving_failure)?;
@@ -2165,19 +2194,19 @@ mod tests {
             Ok(self.0)
         }
 
-        fn hold(
+        fn offers(
             _: &mut Ended,
             _: &NoFiles,
             _: &Arc<ExpertCatalog<<NoFiles as OwnExperts>::Experts>>,
             (): &(),
-        ) -> BuildResult<Vec<Held>> {
+        ) -> BuildResult<Vec<Offer>> {
             Ok(Vec::new())
         }
 
         fn assign(
             _: &mut Ended,
             _: &ExpertCatalog<<NoFiles as OwnExperts>::Experts>,
-            _: &[Held],
+            _: &[Offer],
             (): &(),
         ) -> Result<placement::Owners> {
             Err(Error::Abandoned)

@@ -5,7 +5,10 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{BuildError, LinkedExperts, placement::PlacementError},
+    builder::{
+        BuildError, LinkedExperts,
+        placement::{CannotRun, PlacementError},
+    },
     parallel_expert::ObservationError,
     ranks::RankError,
     settings::Error as SettingsError,
@@ -26,7 +29,7 @@ use rheon::{
     Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing, TensorSource,
     builder::{
         guesser::{GuessFor, MakeGuesser, NoGuesses},
-        placement::{AssignExperts, Held, HelperShare, Owners},
+        placement::{AssignExperts, HelperShare, Offer, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
     },
@@ -651,7 +654,7 @@ struct Written(Owners);
 impl AssignExperts for Written {
     type Settings = ();
 
-    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Offer], (): &()) -> Result<Owners> {
         Ok(self.0)
     }
 }
@@ -703,6 +706,9 @@ fn experts_run_where_a_placement_written_out_says() {
     );
     std::assert_matches!(
         invalid(&part.0, [vec![0; 6], vec![1; 6]]),
-        BuildError::Placement(PlacementError::Missing { rank: 0, .. })
+        BuildError::Placement(PlacementError::CannotRun(CannotRun::Missing {
+            target: 0,
+            ..
+        }))
     );
 }

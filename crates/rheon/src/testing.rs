@@ -82,7 +82,7 @@ use crate::builder::{
     },
     guesser::Routers,
     link::MakeLink,
-    placement::{AssignExperts, Held, Owners},
+    placement::{AssignExperts, Offer, Owners},
     text::{HasText, HasTokenizer},
 };
 
@@ -1018,7 +1018,7 @@ pub struct Written(pub Vec<Vec<u16>>);
 impl AssignExperts for Written {
     type Settings = ();
 
-    fn assign<X: ExpertSet>(self, _: &ExpertCatalog<X>, _: &[Held], (): &()) -> Result<Owners> {
+    fn assign<X: ExpertSet>(self, _: &ExpertCatalog<X>, _: &[Offer], (): &()) -> Result<Owners> {
         Ok((0..).zip(self.0).collect())
     }
 }

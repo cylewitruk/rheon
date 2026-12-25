@@ -20,7 +20,9 @@ use rheon_core::{
 };
 use rheon_devices::Devices;
 use rheon_layers::moe::RunsExperts;
-use rheon_parallel_expert::{self as parallel, Exchange, Linked, Placement, Provides};
+use rheon_parallel_expert::{
+    self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides,
+};
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_topology::{DeviceId, Gib, description::Memory};
 use rheon_transport::Requests;
@@ -31,7 +33,7 @@ use super::{
     family::ExpertSource,
     guesser::MakeGuesser,
     link::{MakeLink, MakeLinks, MakeRequesting, Requesting},
-    placement::{AssignExperts, Held, HelperShare, Owners},
+    placement::{AssignExperts, HelperShare, Owners, PlacementError},
     store::{Made, MakeStore},
 };
 use crate::ranks::{RankError, SHUTDOWN};
@@ -76,6 +78,19 @@ pub trait StoredExperts: OwnExperts {
         make: S,
         settings: &S::Settings,
     ) -> Result<S::Opened>;
+
+    /// What a target on `backend` could run of the experts of `catalog`, over the store that `S` makes of what was `opened`: those that it
+    /// holds, which of them the model runs and the backend can't, and its slots.
+    fn offer<B, S>(
+        &self,
+        on: (&B, &ExpertCatalog<Self::Experts>),
+        opened: &S::Opened,
+        settings: &S::Settings,
+    ) -> BuildResult<Offer>
+    where
+        B: ExpertBackend<Self::Experts>,
+        S: MakeStore<B, Self::Experts, Self::Tensors>,
+        <Self::Experts as Experts>::By: RunsExperts<B, Self::Experts>;
 
     /// Makes the store of the experts that target `runs.1` runs by placement `runs.0`, on a backend, of what was `opened`: fails unless it
     /// holds each of them and the backend reads and runs them.
@@ -166,21 +181,41 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         Ok(own.catalog()?)
     }
 
-    /// What each of its targets holds of `catalog`, every expert that anybody described, target 1 first.
-    fn hold(
+    /// Whether the model's own device is asked for all that it could run of what it holds: its backend, and its slots. By default, only for
+    /// what it holds.
+    fn asks_own(started: &Self::Started) -> bool {
+        let _ = started;
+        false
+    }
+
+    /// What each of its targets could run of `catalog`, every expert that anybody described, target 1 first.
+    fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
-    ) -> BuildResult<Vec<Held>>;
+    ) -> BuildResult<Vec<Offer>>;
 
-    /// Assigns every expert of `catalog` to one of the targets that `held` lists, each with what it holds, the model's own device first.
+    /// Assigns every expert of `catalog` to one of the targets that `offers` lists, the model's own device first.
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &Self::Settings,
     ) -> Result<Owners>;
+
+    /// Fails if `placement` can't run by what `offers` say, `runs` saying which experts the model runs ([`can_run`](parallel::can_run)). By
+    /// default the target is named by its number.
+    fn can_run(
+        started: &Self::Started,
+        offers: &[Offer],
+        placement: &Placement,
+        runs: impl Fn(ExpertKey) -> bool,
+    ) -> BuildResult<()> {
+        let _ = started;
+        let ran = parallel::can_run(offers, placement, runs);
+        ran.map_err(|error| PlacementError::from(error).into())
+    }
 
     /// What it will take of the host's memory, each expert run where `placement` says, for steps of at most `rows` rows: asked before any
     /// store is made, the model's device's too. By default nothing that it knows of.
@@ -249,6 +284,11 @@ impl<'a, B> Start<'a, B> {
         self.taken.contains(self.device)
     }
 
+    /// Whether a pool starts what is started now.
+    pub const fn is_pooled(&self) -> bool {
+        self.pooled
+    }
+
     /// Says that a pool starts what is started from now on. Fails if one does already.
     pub const fn pool(&mut self) -> Result<(), ProviderError> {
         if self.pooled {
@@ -304,8 +344,9 @@ impl Room {
     }
 }
 
-/// Fails if `rooms`, of devices of one host, the model's first, can't be together: if two record in one file, or if they are more than the
-/// host says that it may use, of what is in its memory and what is copied through it. A host that doesn't say holds them to nothing.
+/// Fails if `rooms`, of devices of one host, the model's first, can't be together: if two record in one file, or if they are more than a
+/// memory's size as it is said: the host's, of what is in it and what is copied through it, or a device's own, of what is in that. One
+/// that isn't said holds them to nothing.
 pub fn fit(rooms: &[Room]) -> Result<()> {
     let Some(first) = rooms.first() else {
         return Ok(());
@@ -327,38 +368,78 @@ pub fn fit(rooms: &[Room]) -> Result<()> {
     }
 
     let host = first.device.described().map_err(Error::request)?;
-    let Some(has) = host.memory_gib.map(Gib::bytes) else {
-        return Ok(());
-    };
-    let within = |device: &DeviceId| {
-        let device = host.devices.get(&device.name());
-        device.is_some_and(|device| device.memory == Memory::Host)
-    };
-    let results = within(&first.device);
+    if let Some(has) = host.memory_gib.map(Gib::bytes) {
+        let within = |device: &DeviceId| {
+            let device = host.devices.get(&device.name());
+            device.is_some_and(|device| device.memory == Memory::Host)
+        };
+        let taken = taken(rooms, within, |room| room.copies);
+        taken.within(has).map_err(|(needs, of)| {
+            Error::request(ProviderError::Memory {
+                host: host.name.clone(),
+                has,
+                needs,
+                of,
+            })
+        })?;
+    }
+    fit_own(rooms)
+}
+
+/// Fails if `rooms`, of devices of one host, the model's first, are more than a device says that it may use of memory of its own.
+pub fn fit_own(rooms: &[Room]) -> Result<()> {
+    for device in rooms.iter().map(|room| &room.device) {
+        let host = device.described().map_err(Error::request)?;
+        let described = host.devices.get(&device.name());
+        let Some(Memory::Own(Some(has))) = described.map(|device| device.memory) else {
+            continue;
+        };
+        let has = has.bytes();
+        let taken = taken(rooms, |other| other == device, |_| 0);
+        taken.within(has).map_err(|(needs, of)| {
+            Error::request(ProviderError::OwnMemory {
+                device: called(device),
+                has,
+                needs,
+                of,
+            })
+        })?;
+    }
+    Ok(())
+}
+
+/// Bytes that each device's room takes in one memory, by what settings call the device.
+struct Taken(Vec<(String, u64)>);
+
+/// What `rooms`, the model's device's first, take in the memory that the devices `within` it work in, through which `copies` of each go.
+fn taken(
+    rooms: &[Room],
+    within: impl Fn(&DeviceId) -> bool,
+    copies: impl Fn(&Room) -> usize,
+) -> Taken {
+    let results = rooms.first().is_some_and(|model| within(&model.device));
     let taken = rooms.iter().map(|room| {
         let own = [room.store, room.rows].map(|bytes| if within(&room.device) { bytes } else { 0 });
-        let there = [room.copies, if results { room.results } else { 0 }];
+        let there = [copies(room), if results { room.results } else { 0 }];
         let bytes = own.into_iter().chain(there).fold(0, usize::saturating_add);
         (called(&room.device), bytes as u64)
     });
-    let taken: Vec<_> = taken.collect();
-    let needs = taken
-        .iter()
-        .fold(0_u64, |all, (_, bytes)| all.saturating_add(*bytes));
-    if needs <= has {
-        return Ok(());
-    }
+    Taken(taken.collect())
+}
 
-    let of: Vec<_> = taken
-        .iter()
-        .map(|(device, bytes)| format!("{device} {bytes}"))
-        .collect();
-    Err(Error::request(ProviderError::Memory {
-        host: host.name,
-        has,
-        needs,
-        of: of.join(", "),
-    }))
+impl Taken {
+    /// Fails if it is more than `has` in all: with how much it is, and what takes how much.
+    fn within(&self, has: u64) -> Result<(), (u64, String)> {
+        let bytes = self.0.iter().map(|(_, bytes)| *bytes);
+        let needs = bytes.fold(0, u64::saturating_add);
+        if needs <= has {
+            return Ok(());
+        }
+        let of = (self.0.iter())
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(device, bytes)| format!("{device} {bytes}"));
+        Err((needs, of.collect::<Vec<_>>().join(", ")))
+    }
 }
 
 /// Providers that can't work together as they were chosen.
@@ -399,6 +480,28 @@ pub enum ProviderError {
         /// Given.
         given: usize,
     },
+    /// A target can't run what it is given.
+    #[error("{target}: {source}")]
+    CannotRun {
+        /// What settings call the target.
+        target: String,
+        /// What it can't run, and why.
+        source: CannotRun,
+    },
+    /// What a device takes of its own memory is more than it may use.
+    #[error(
+        "device {device} may use {has} bytes of its own memory, and {needs} are taken for experts: {of}"
+    )]
+    OwnMemory {
+        /// The device.
+        device: String,
+        /// Bytes that it may use.
+        has: u64,
+        /// Bytes taken.
+        needs: u64,
+        /// The part of each device that has something there.
+        of: String,
+    },
     /// What devices take together is more than their host may use.
     #[error("host {host} may use {has} bytes, and its devices take {needs} for experts: {of}")]
     Memory {
@@ -434,19 +537,19 @@ impl<B: Backend, E: OwnExperts> ExpertProvider<B, E> for OwnDevice {
         Ok(())
     }
 
-    fn hold(
+    fn offers(
         (): &mut (),
         _: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
         (): &(),
-    ) -> BuildResult<Vec<Held>> {
+    ) -> BuildResult<Vec<Offer>> {
         Ok(Vec::new())
     }
 
     fn assign(
         (): &mut (),
         catalog: &ExpertCatalog<E::Experts>,
-        _: &[Held],
+        _: &[Offer],
         (): &(),
     ) -> Result<Owners> {
         let layers = catalog.layers();
@@ -532,7 +635,7 @@ pub struct LinkedRanks<B: Backend, L: Requesting<B>, P> {
     /// Until it has assigned the experts.
     placed: Option<P>,
     /// What each rank said that it has.
-    held: Vec<Held>,
+    offers: Vec<Offer>,
 }
 
 impl<B, E, L, P> ExpertProvider<B, E> for LinkedExperts<L, P>
@@ -587,7 +690,7 @@ where
         Ok(LinkedRanks {
             provider: over(linked),
             placed: Some(self.placed),
-            held: Vec::new(),
+            offers: Vec::new(),
         })
     }
 
@@ -598,28 +701,29 @@ where
         _: &Self::Settings,
     ) -> BuildResult<ExpertCatalog<E::Experts>> {
         let (catalog, others) = own.agreed(&started.provider.links())?;
-        started.held = others.values().map(|has| has.held().collect()).collect();
+        let offers = others.values().map(|has| Offer::holding(has.held()));
+        started.offers = offers.collect();
         Ok(catalog)
     }
 
-    fn hold(
+    fn offers(
         started: &mut Self::Started,
         _: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Self::Settings,
-    ) -> BuildResult<Vec<Held>> {
-        Ok(mem::take(&mut started.held))
+    ) -> BuildResult<Vec<Offer>> {
+        Ok(mem::take(&mut started.offers))
     }
 
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         (_, placing): &Self::Settings,
     ) -> Result<Owners> {
         let placed = started.placed.take();
         let placed = placed.ok_or_else(|| Error::contract(RankError::Repeated))?;
-        placed.assign(catalog, held, placing)
+        placed.assign(catalog, offers, placing)
     }
 
     /// The ranks are told once the engine is made: until then a failure lets them go before they load anything.
@@ -707,7 +811,7 @@ mod tests {
     use std::assert_matches;
 
     use rheon_testing::cause;
-    use rheon_topology::{Host, Local, testing::MadeUp};
+    use rheon_topology::{Device, Host, InMemory, Local, testing::MadeUp};
 
     use super::*;
 
@@ -749,6 +853,51 @@ mod tests {
                 assert!(of.starts_with("desk.gpu 1073742324, desk.cores "), "{of}");
             }
         }
+    }
+
+    /// A device's own memory has its store and its rows, and for the model's, what the others make for it. What is copied through the host's
+    /// isn't there.
+    #[test]
+    fn a_device_takes_as_much_of_its_own_memory_as_it_may_and_no_more() {
+        let host = Host::local("desk");
+        let [gpu, card] =
+            ["gpu", "card"].map(|name| host.device(name).driven_by(MadeUp(0)).own_memory_gib(1));
+        let of = |device: &Device<MadeUp, InMemory>, [store, rows]: [usize; 2]| Room {
+            rows,
+            results: 500,
+            copies: GIB,
+            ..Room::of_store(device.reference().id(), [1, store], None)
+        };
+        for (more, fits) in [(0, true), (1, false)] {
+            let rooms = [
+                of(&gpu, [GIB - 1000, 0]),
+                of(&card, [GIB - 100 + more, 100]),
+            ];
+            let error = match fit(&rooms) {
+                Ok(()) => {
+                    assert!(fits);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            assert_eq!(
+                cause::<ProviderError>(&error),
+                &ProviderError::OwnMemory {
+                    device: "desk.card".into(),
+                    has: 1 << 30,
+                    needs: (1 << 30) + 1,
+                    of: "desk.card 1073741825".into(),
+                }
+            );
+            assert!(!fits);
+        }
+
+        let error = fit(&[of(&gpu, [GIB - 999, 0]), of(&card, [1, 1])]).unwrap_err();
+        assert_matches!(
+            cause(&error),
+            ProviderError::OwnMemory { device, of, .. }
+                if device == "desk.gpu" && of == "desk.gpu 1073741325, desk.card 500"
+        );
     }
 
     /// Two stores don't record in one file, whatever the host says of its memory.

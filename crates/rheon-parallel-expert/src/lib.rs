@@ -10,6 +10,7 @@ mod hello;
 mod landing;
 mod linked;
 mod marks;
+mod offer;
 mod pass;
 mod placement;
 mod provider;
@@ -26,6 +27,7 @@ pub use hello::{
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use linked::Linked;
 pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
+pub use offer::{CannotRun, Offer, can_run};
 pub use pass::{ExchangeError, ExpertParallel, Lowerer, ObservationError, Peers, SplitError};
 pub use placement::Placement;
 pub use provider::{Placed, Provides, Share, StillUsed, Underway, finish_when_free, give_up};

@@ -5,14 +5,16 @@
 
 #![cfg(unix)]
 
-use std::{mem, path::Path, sync::Arc, thread};
+use std::{assert_matches, collections::BTreeMap, fs, mem, path::Path, sync::Arc, thread};
 
 use rheon::{
-    Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, Lease, QueueId,
-    ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
+    Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, ExpertKey, Lease,
+    QueueId, ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
-    builder::Served,
-    builder::{BuildResult, ExpertPool, LinkedExperts},
+    builder::{
+        BuildError, BuildResult, ExpertPool, LinkedExperts, Ready, Served, parts::ExpertError,
+        placement::CannotRun, provider::ProviderError,
+    },
     cluster::{Cpu, Host},
     cpu,
     family::Tensors,
@@ -22,11 +24,11 @@ use rheon::{
         moe::{ExpertRows, MoeBlock, MoeCombine, MoeExperts, PickRows, Sum, Swiglu},
     },
     prepare::{BackendSettings, Hold, Prepare},
-    safetensors::Checkpoint,
+    safetensors::{Checkpoint, write},
     settings::{self, Layers, Settings},
     testing::{
-        Given, MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, routed_settings,
-        serves_experts,
+        Config, Given, MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, routed_settings,
+        serves_experts, weights,
     },
     transport::inproc,
 };
@@ -38,19 +40,25 @@ const NEW: usize = 12;
 
 // ---- a backend with only the experts' ops ----
 
-use rheon_testing::cause;
+use rheon_testing::{cause, values};
 
 /// Failure injected at the end of a hold.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("a launch failed")]
 struct LaunchFailed;
 
-/// The CPU backend, narrowed to what a rank that serves experts runs; its hold fails with the reason given, if one is.
+/// The CPU backend, narrowed to what a rank that serves experts runs; its hold fails with the reason given, if one is, and it reads no
+/// matrix of the type given, if one is.
 #[derive(Clone, Copy, Debug, Default)]
-struct ExpertsOnly(cpu::Backend, Option<LaunchFailed>);
+pub struct ExpertsOnly(cpu::Backend, Option<LaunchFailed>, Option<DType>);
+
+/// What [`ExpertsOnly`] says of a matrix that it doesn't read.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("no kernel for {0:?}")]
+struct NoKernel(DType);
 
 /// What `ExpertsOnly` keeps while it runs: a hold that fails with its reason when finished, if it has one.
-struct Kept(Option<LaunchFailed>);
+pub struct Kept(Option<LaunchFailed>);
 
 impl Hold for Kept {
     fn finish(self) -> Result<()> {
@@ -59,10 +67,10 @@ impl Hold for Kept {
 }
 
 /// Its queue: the CPU's.
-struct OnlyQueue(Arc<cpu::Queue>);
+pub struct OnlyQueue(Arc<cpu::Queue>);
 
 /// Its batch: the CPU's, and where a spare one comes from, for `atomically`.
-struct OnlyBatch {
+pub struct OnlyBatch {
     inner: cpu::Batch,
     queue: Arc<cpu::Queue>,
 }
@@ -168,11 +176,16 @@ impl ReadBack for ExpertsOnly {
 
 impl Reads<DenseLayout> for ExpertsOnly {
     fn reads(&self, usage: Usage, layout: &DenseLayout) -> Result<()> {
+        if self.2 == Some(layout.dtype()) {
+            return Err(Error::backend(NoKernel(layout.dtype())));
+        }
         Reads::<DenseLayout>::reads(&self.0, usage, layout)
     }
 
     fn key(&self) -> u32 {
-        Reads::<DenseLayout>::key(&self.0)
+        // One for each type that it doesn't read.
+        let refused = self.2.map_or(0, |dtype| 1 + dtype as u32);
+        Reads::<DenseLayout>::key(&self.0) + (refused << 16)
     }
 }
 
@@ -230,6 +243,11 @@ impl MoeExperts<Swiglu, Dense> for ExpertsOnly {
 impl MoeBlock<Swiglu, Dense> for ExpertsOnly {}
 
 impl ExpertsOnly {
+    /// One that reads no matrix of `dtype`.
+    pub fn refusing(dtype: DType) -> Self {
+        Self(cpu::Backend::new(), None, Some(dtype))
+    }
+
     /// `rows`, its expert's weights copied into a slot of the CPU's own once they have loaded, as a lease is a backend's.
     fn on_cpu(self, rows: ExpertRows<Self>) -> Result<ExpertRows<cpu::Backend>> {
         let ExpertRows {
@@ -309,7 +327,7 @@ fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
     let dir = &made.0;
     let want = alone(dir);
 
-    let (got, served) = served_on(dir, ExpertsOnly(cpu::Backend::new(), None));
+    let (got, served) = served_on(dir, ExpertsOnly(cpu::Backend::new(), None, None));
 
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
@@ -327,7 +345,7 @@ fn a_device_beside_needs_only_the_experts_ops() {
     for (share, fails) in [("1.0", None), ("0.5", None), ("0.5", Some(LaunchFailed))] {
         let desk = Host::local("desk");
         let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
-        let driver = Given::new(ExpertsOnly(cpu::Backend::new(), fails));
+        let driver = Given::new(ExpertsOnly(cpu::Backend::new(), fails, None));
         let only = desk.device("only").driven_by(driver).own_memory();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -349,13 +367,89 @@ fn a_device_beside_needs_only_the_experts_ops() {
     }
 }
 
+/// A device of a pool isn't given the experts that its backend can't run: the others run them. Where nobody can, the build is refused
+/// with the expert and why; and without a pool, as the store is made.
+#[test]
+fn a_pools_device_is_given_only_what_its_backend_runs() {
+    // Each layer's expert 1 and 4 are stored in `bf16`.
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let mut file = weights(&Config::routed());
+    for (name, (desc, bytes)) in &mut file.tensors {
+        if name.contains(".experts.1.") || name.contains(".experts.4.") {
+            *bytes = values::bytes(DType::BF16, &values::floats(desc.dtype, bytes));
+            desc.dtype = DType::BF16;
+        }
+    }
+    let views = file.tensors.iter().map(|(name, (desc, bytes))| {
+        let view = TensorView::new(desc.clone(), bytes).unwrap();
+        (name.as_str(), view)
+    });
+    let bytes = write(views, &BTreeMap::new()).unwrap();
+    fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    let want = alone(dir);
+    let tensors = Checkpoint::read(dir).unwrap();
+
+    let desk = Host::local("desk");
+    let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+    let narrow = |name| {
+        let driver = Given::new(ExpertsOnly::refusing(DType::BF16));
+        desk.device(name).driven_by(driver).own_memory()
+    };
+    let builder = || {
+        Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .on(&gpu)
+            .with_settings(routed_settings(&["placement.helper_share=1.0"]))
+    };
+
+    let only = narrow("narrow");
+    let mut ready = builder()
+        .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&only)))
+        .build()
+        .unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    let ((), report) = Ready::finish(ready, Ok(())).unwrap();
+    assert!(report["exchanges"]["desk.narrow"]["answered"].as_u64() > Some(0));
+
+    // Nobody else in the pool has them.
+    let only = narrow("lone");
+    let refused = builder()
+        .with_experts(|experts| experts.provided_by(ExpertPool::over(&only)))
+        .build()
+        .map(drop)
+        .unwrap_err();
+    let ProviderError::CannotRun { target, source } = cause(&refused) else {
+        panic!("{refused}");
+    };
+    let key = ExpertKey {
+        layer: 0,
+        expert: 1,
+    };
+    assert_eq!(target, "desk.lone");
+    assert_matches!(
+        source,
+        CannotRun::Refused { key: of, target: 1, why }
+            if *of == key && why.contains("no kernel for BF16")
+    );
+
+    // Alone, it is given its share by what it holds.
+    let only = narrow("beside");
+    let refused = builder()
+        .with_experts(|experts| experts.provided_by(&only))
+        .build()
+        .map(drop)
+        .unwrap_err();
+    assert_matches!(&refused, BuildError::Expert(ExpertError::Matrix { .. }));
+}
+
 #[test]
 fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
     let made = MadeUpRouted::folder();
     let dir = &made.0;
     let want = alone(dir);
 
-    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed));
+    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed), None);
     let (got, served) = served_on(dir, backend);
 
     // The rank that routes is answered in full; the one that serves says why its hold failed.

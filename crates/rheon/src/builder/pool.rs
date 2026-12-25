@@ -41,10 +41,12 @@
 
 use std::{collections::BTreeMap, iter, sync::Arc, time::Instant};
 
-use rheon_core::{Activations, Backend, Error, ExpertCatalog, Experts, PickId, Result, Routing};
+use rheon_core::{
+    Activations, Backend, Error, ExpertCatalog, ExpertKey, Experts, PickId, Result, Routing,
+};
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_parallel_expert::{
-    self as parallel, Acknowledged, Placed, Placement, Provides, Share, Underway,
+    self as parallel, Acknowledged, CannotRun, Offer, Placed, Placement, Provides, Share, Underway,
 };
 use rheon_settings::{self as settings, Sections as _, Settings};
 use rheon_topology::DeviceId;
@@ -53,7 +55,7 @@ use serde_json::{Map, Value};
 use super::{
     BuildResult,
     parts::AgreementError,
-    placement::{AssignExperts, Held, HelperShare, Owners, PlacementError},
+    placement::{AssignExperts, HelperShare, Owners, PlacementError},
     provider::{ExpertProvider, Names, OwnExperts, ProviderError, Reports, Room, Start, called},
 };
 use crate::ranks::SHUTDOWN;
@@ -103,8 +105,8 @@ pub struct PoolStarted<M, P> {
     placed: Option<P>,
     /// Whether the model's own device is in it.
     own: bool,
-    /// How many others its providers named.
-    named: usize,
+    /// What settings call each target, the model's device first, in the pool or not.
+    names: Vec<String>,
 }
 
 /// The settings that a pool may be given by its targets' names.
@@ -151,12 +153,12 @@ where
         (settings, _): &Self::Settings,
     ) -> BuildResult<Self::Started> {
         on.pool().map_err(Error::request)?;
-        let Names { own, mut others } = self.members.names(on.device, 1);
-        let named = others.len();
+        let Names { own, others } = self.members.names(on.device, 1);
+        let names: Vec<_> = iter::once(called(on.device)).chain(others).collect();
         let members = self.members.start(on, settings)?;
-        others.extend(own.then(|| called(on.device)));
-        others.sort_unstable();
-        if let Some(twice) = others.windows(2).find(|two| two[0] == two[1]) {
+        let mut sorted = names[usize::from(!own)..].to_vec();
+        sorted.sort_unstable();
+        if let Some(twice) = sorted.windows(2).find(|two| two[0] == two[1]) {
             let error = ProviderError::Named(twice[0].clone());
             M::give_up(members, &error.to_string());
             return Err(Error::request(error).into());
@@ -165,7 +167,7 @@ where
             members,
             placed: Some(self.placed),
             own: on.takes_own(),
-            named,
+            names,
         })
     }
 
@@ -177,40 +179,62 @@ where
         M::describe(&mut started.members, own, settings)
     }
 
-    fn hold(
+    /// If it is in the pool.
+    fn asks_own(started: &Self::Started) -> bool {
+        started.own
+    }
+
+    fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         (settings, _): &Self::Settings,
-    ) -> BuildResult<Vec<Held>> {
-        let held = M::hold(&mut started.members, own, catalog, settings)?;
-        as_named(started.named, held)
+    ) -> BuildResult<Vec<Offer>> {
+        let offers = M::offers(&mut started.members, own, catalog, settings)?;
+        as_named(started.names.len() - 1, offers)
     }
 
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         (_, settings): &Self::Settings,
     ) -> Result<Owners> {
         let placed = started.placed.take();
         let placed = placed.ok_or_else(|| Error::contract(ProviderError::Assigned))?;
         if started.own {
-            return placed.assign(catalog, held, settings);
+            return placed.assign(catalog, offers, settings);
         }
 
         // The model's device has none for it, whatever its disks hold.
-        let mut held = held.to_vec();
-        if let Some(own) = held.first_mut() {
-            own.clear();
+        let mut offers = offers.to_vec();
+        if let Some(own) = offers.first_mut() {
+            *own = Offer::default();
         }
-        let owners = placed.assign(catalog, &held, settings)?;
+        let owners = placed.assign(catalog, &offers, settings)?;
         for (&layer, targets) in &owners {
             if let Some(expert) = targets.iter().position(|&target| target == 0) {
                 return Err(Error::request(PlacementError::Unassigned { layer, expert }));
             }
         }
         Ok(owners)
+    }
+
+    /// Names the target as settings call it.
+    fn can_run(
+        started: &Self::Started,
+        offers: &[Offer],
+        placement: &Placement,
+        runs: impl Fn(ExpertKey) -> bool,
+    ) -> BuildResult<()> {
+        parallel::can_run(offers, placement, runs).map_err(|source| {
+            let (CannotRun::Missing { target, .. }
+            | CannotRun::Refused { target, .. }
+            | CannotRun::Slots { target, .. }) = source;
+            let target = started.names.get(usize::from(target));
+            let target = target.cloned().unwrap_or_default();
+            Error::request(ProviderError::CannotRun { target, source }).into()
+        })
     }
 
     fn rooms(
@@ -239,11 +263,11 @@ where
     }
 }
 
-/// `held`, of a provider that named `named` targets. Fails if it gives others.
-fn as_named(named: usize, held: Vec<Held>) -> BuildResult<Vec<Held>> {
-    let given = held.len();
+/// `offers`, of a provider that named `named` targets. Fails if it gives others.
+fn as_named(named: usize, offers: Vec<Offer>) -> BuildResult<Vec<Offer>> {
+    let given = offers.len();
     if given == named {
-        Ok(held)
+        Ok(offers)
     } else {
         Err(Error::contract(ProviderError::Targets { named, given }).into())
     }
@@ -366,27 +390,27 @@ where
         Ok(first.filled_by(second))
     }
 
-    fn hold(
+    fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
-    ) -> BuildResult<Vec<Held>> {
+    ) -> BuildResult<Vec<Offer>> {
         let split = usize::from(started.split);
-        let first = A::hold(&mut started.first, own, catalog, &settings.0)?;
-        let mut held = as_named(split, first)?;
-        held.extend(C::hold(&mut started.second, own, catalog, &settings.1)?);
-        Ok(held)
+        let first = A::offers(&mut started.first, own, catalog, &settings.0)?;
+        let mut offers = as_named(split, first)?;
+        offers.extend(C::offers(&mut started.second, own, catalog, &settings.1)?);
+        Ok(offers)
     }
 
     /// As its first does alone: a pool's rule takes its place.
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
-        held: &[Held],
+        offers: &[Offer],
         settings: &Self::Settings,
     ) -> Result<Owners> {
-        A::assign(&mut started.first, catalog, held, &settings.0)
+        A::assign(&mut started.first, catalog, offers, &settings.0)
     }
 
     fn rooms(

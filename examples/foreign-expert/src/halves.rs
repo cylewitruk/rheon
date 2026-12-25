@@ -12,7 +12,7 @@ use std::{
 use rheon::{
     builder::{
         BuildResult, ExpertProvider,
-        placement::{Held, Owners},
+        placement::{Offer, Owners},
         provider::{Names, OwnExperts, Reports, Start},
     },
     cluster::DeviceId,
@@ -194,19 +194,19 @@ where
     }
 
     /// Those that this rank's files have, which are cut of them.
-    fn hold(
+    fn offers(
         _: &mut Self,
         own: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
         (): &(),
-    ) -> BuildResult<Vec<Held>> {
-        Ok(vec![own.catalog()?.keys().collect()])
+    ) -> BuildResult<Vec<Offer>> {
+        Ok(vec![Offer::holding(own.catalog()?.keys())])
     }
 
     fn assign(
         started: &mut Self,
         catalog: &ExpertCatalog<E::Experts>,
-        _: &[Held],
+        _: &[Offer],
         (): &(),
     ) -> Result<Owners> {
         let takes = started.takes;

@@ -563,8 +563,9 @@ pub struct PlacementSettings {
     /// as [`HelperShare`](super::placement::HelperShare) does.
     pub uses: Option<PathBuf>,
     /// For [`ByUse`](super::placement::ByUse): how many experts each rank, by number, is given for their use, at most; none for a rank not
-    /// listed. The rest are placed as without counts, on any rank that holds them.
-    pub rooms: Vec<usize>,
+    /// listed. The rest are placed as without counts, on any rank that holds them. Unless set, a [pool](super::ExpertPool)'s devices are each
+    /// given as many as their stores have slots, and ranks over links none.
+    pub rooms: Option<Vec<usize>>,
 }
 
 impl Section for PlacementSettings {

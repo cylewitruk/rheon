@@ -6,6 +6,7 @@
 use std::{
     assert_matches,
     borrow::Cow,
+    fs,
     ops::Range,
     path::Path,
     sync::{
@@ -17,10 +18,10 @@ use std::{
 };
 
 use rheon::{
-    Backend, Dense, Engine, Error, ExpertKey, Experts, Result, Sequence,
+    Backend, Dense, Engine, Error, ExpertKey, Experts, Resource, Result, Sequence,
     builder::{
         BuildError, ExpertPool, LinkedExperts, LocalExperts, Ready,
-        placement::{HelperShare, PlacementError},
+        placement::{ByUse, CannotRun, HelperShare, PlacementError},
         provider::ProviderError,
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
@@ -30,7 +31,7 @@ use rheon::{
     experts_store::{Reader, Recent},
     family::Tensors,
     safetensors::Checkpoint,
-    settings::{Error as SettingsError, Section},
+    settings::{Error as SettingsError, Layers, Section, Settings},
     testing::{Config, MadeUpRouted, Written, picks, routed_settings},
     transport::inproc,
 };
@@ -337,6 +338,156 @@ fn pools_that_cannot_work_are_refused() {
     assert_matches!(cause(&left), PlacementError::Unassigned { .. });
 }
 
+/// The settings of a model's device of `own` slots and of one beside it, `desk.cores`, of `beside`, with each of `changes`.
+fn slots([own, beside]: [usize; 2], changes: &[&str]) -> Settings {
+    let own = format!("store.slots={own}");
+    let beside = format!("devices.cores.store.slots={beside}");
+    let changes = [&[own.as_str(), &beside], changes].concat();
+    routed_settings(&changes)
+}
+
+/// Each device of a pool needs a slot for every expert of a layer that it runs, as one step may ask for them all. A model's device without
+/// a pool may have fewer.
+#[test]
+fn a_device_with_fewer_slots_than_it_runs_of_a_layer_is_refused() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores] = of(&desk, ["gpu", "cores"]);
+    // Three of the first layer's experts on each, and four of the second's on the cores.
+    let placed = || Written(vec![vec![0, 1, 0, 1, 0, 1], vec![1, 1, 0, 1, 0, 1]]);
+    let refused = |room| {
+        let built = built!(dir, &gpu, slots(room, &[]), |experts| {
+            experts.provided_by(ExpertPool::over(&gpu).and(&cores).placed_by(placed()))
+        });
+        let error = built.map(drop).unwrap_err();
+        cause::<ProviderError>(&error).clone()
+    };
+
+    let cannot = |called: &str, target, [layer, experts, slots]: [usize; 3]| {
+        let layer = u16::try_from(layer).unwrap();
+        ProviderError::CannotRun {
+            target: called.into(),
+            source: CannotRun::Slots {
+                layer,
+                target,
+                experts,
+                slots,
+            },
+        }
+    };
+    assert_eq!(refused([3, 3]), cannot("desk.cores", 1, [1, 4, 3]));
+    assert_eq!(refused([2, 4]), cannot("desk.gpu", 0, [0, 3, 2]));
+
+    // Without a pool that is found when a step asks for more.
+    let mut alone = built!(dir, &gpu, slots([1, 1], &[]), |experts| experts).unwrap();
+    let failed = alone.engine().read(&PROMPT).map(drop);
+    let error = failed.as_ref().unwrap_err();
+    assert_matches!(error.primary(), Error::Pinned(Resource::ExpertStore));
+    assert!(alone.finish(failed).is_err());
+}
+
+/// What a device that is given nothing says of its store is asked of nobody, without a pool and of a model's device that isn't in one.
+#[test]
+fn a_store_that_nobody_needs_may_be_set_to_anything() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores] = of(&desk, ["gpu", "cores"]);
+    // More GiB than there are bytes to count them in.
+    let settings = || {
+        let layers = Layers::new().toml(
+            "[store]\ngib = 9000000000000000000\n[devices.cores.store]\nslots = 12\n[placement]\nhelper_share = 1.0",
+        );
+        layers.settings().unwrap()
+    };
+    let alone = built!(dir, &gpu, settings(), |experts| experts.provided_by(&cores));
+    alone.unwrap().finish(Ok(())).unwrap();
+    let pooled = built!(dir, &gpu, settings(), |experts| {
+        experts.provided_by(ExpertPool::over(&cores))
+    });
+    pooled.unwrap().finish(Ok(())).unwrap();
+}
+
+/// With just as many slots as a layer asks for, no layer finds them held by the one before it, whichever of the two is split over the
+/// devices, and whether either of them guesses.
+#[test]
+fn as_many_slots_as_a_layer_asks_for_are_enough() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores] = of(&desk, ["gpu", "cores"]);
+    let (want, _) = said!(built!(dir, &gpu, routed_settings(&[]), |experts| experts));
+
+    let (whole, split) = (vec![0; 6], vec![0, 1, 0, 1, 0, 1]);
+    let (most, others) = (vec![0, 0, 0, 0, 1, 1], vec![1, 1, 1, 1, 0, 0]);
+    let mut guessed = [0, 0];
+    for (layers, room) in [
+        ([split.clone(), whole.clone()], [6, 3]),
+        ([whole.clone(), split.clone()], [6, 3]),
+        ([split.clone(), split], [3, 3]),
+        ([most, others], [4, 4]),
+        ([whole.clone(), vec![1; 6]], [6, 6]),
+        ([whole.clone(), whole], [6, 0]),
+    ] {
+        for ahead in ["guesses.ahead=[]", "guesses.ahead=[1]"] {
+            let settings = || slots(room, &["load.preload=false", ahead]);
+            let pool = || {
+                let placed = Written(layers.to_vec());
+                ExpertPool::over(&gpu).and(&cores).placed_by(placed)
+            };
+            let ready = built!(dir, &gpu, settings(), |e| e.provided_by(pool()));
+            let mut ready = ready.unwrap();
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            assert_eq!(got, want.1, "{layers:?} {ahead}");
+            let own = ready.guessed().map_or(0, |[guessed, _]| guessed);
+            let ((), report) = Ready::finish(ready, Ok(())).unwrap();
+            let beside = &report["exchanges"]["desk.cores"]["guessed_new"][0];
+            guessed[0] += own;
+            guessed[1] += beside.as_u64().unwrap_or(0);
+
+            // The model's device guessing nothing, a layer that is whole there isn't split for the guesser.
+            let (got, _) = said!(built!(dir, &gpu, settings(), |experts| {
+                experts.without_guesses().provided_by(pool())
+            }));
+            assert_eq!(got, want, "{layers:?} {ahead}, the model's device without");
+        }
+    }
+    assert!(guessed.iter().all(|&count| count > 0), "{guessed:?}");
+}
+
+/// Without `placement.rooms`, each device of a pool is given as many of the most used experts as it has slots.
+#[test]
+fn a_pool_gives_each_device_as_many_of_the_most_used_as_it_has_slots() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores] = of(&desk, ["gpu", "cores"]);
+    let (want, _) = said!(built!(dir, &gpu, routed_settings(&[]), |experts| experts));
+
+    // The second layer's are used the most: the model's device has slots for them alone, though its share is none.
+    let path = made.0.join("uses.json");
+    let uses = (0..2).flat_map(|layer| (0..6).map(move |expert| [layer, expert, 1 + layer]));
+    fs::write(&path, json!(uses.collect::<Vec<_>>()).to_string()).unwrap();
+    let uses = format!("placement.uses={path:?}");
+    let asked = |rooms: &[&str]| {
+        let changes = [&["placement.helper_share=1.0", uses.as_str()], rooms].concat();
+        let (got, report) = said!(built!(dir, &gpu, slots([6, 12], &changes), |experts| {
+            experts.provided_by(ExpertPool::over(&gpu).and(&cores).placed_by(ByUse))
+        }));
+        assert_eq!(got, want, "{rooms:?}");
+        let layers = &report["exchanges"]["desk.cores"]["layers_asked_ready_late"];
+        let layers = layers.as_array().unwrap().iter();
+        layers.map(|of| of[0].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&[]), [json!(0)]);
+    // As the settings say, where they do: also that nobody is given any.
+    for rooms in ["{\"desk.cores\": 12}", "{}", "[]"] {
+        let rooms = format!("placement.rooms={rooms}");
+        assert_eq!(asked(&[&rooms]), [json!(0), json!(1)], "{rooms}");
+    }
+}
+
 /// Makes the store that a builder makes unless told otherwise, and says that it will take what `sized.bytes` says.
 struct Sized(Arc<AtomicBool>);
 
@@ -431,6 +582,108 @@ fn the_hosts_memory_is_counted_once_over_its_devices() {
     assert!(made);
     let (over, made) = run(1001, gib - 1000 - copied);
     assert!(over.is_err() && !made);
+}
+
+/// A device takes no more of its own memory than it says that it may, whatever its host says, alone as in a pool: its store, and the rows
+/// that it is sent and makes. With one byte more no store is made.
+#[test]
+fn a_devices_own_memory_is_held_to_what_it_says() {
+    let folder = MadeUpRouted::folder();
+    let dir = &folder.0;
+    let desk = Host::local("desk");
+    let [gpu] = of(&desk, ["gpu"]);
+    let card = desk.device("card").driven_by(Cpu).own_memory_gib(1);
+    let settings = |bytes: usize| {
+        let bytes = format!("devices.card.sized.bytes={bytes}");
+        routed_settings(&["placement.helper_share=0.5", "sized.bytes=1", &bytes])
+    };
+    let run = |pooled, bytes| {
+        let made = Arc::new(AtomicBool::new(false));
+        let sized = || Sized(Arc::clone(&made));
+        let beside = LocalExperts::on(&card).cached_in(sized());
+        let settings = settings(bytes);
+        let ran = if pooled {
+            let pool = ExpertPool::over(&gpu).and(beside);
+            let built = built!(dir, &gpu, settings, |experts| {
+                experts.cached_in(sized()).provided_by(pool)
+            });
+            built.map(|ready| ready.finish(Ok(())).unwrap())
+        } else {
+            let built = built!(dir, &gpu, settings, |experts| {
+                experts.cached_in(sized()).provided_by(beside)
+            });
+            built.map(|ready| ready.finish(Ok(())).unwrap())
+        };
+        (ran, made.load(Ordering::Relaxed))
+    };
+
+    let gib = 1 << 30;
+    for pooled in [true, false] {
+        // The rows are what is missing where the store alone takes it all.
+        let (over, made) = run(pooled, gib);
+        let over = over.unwrap_err();
+        let ProviderError::OwnMemory {
+            device,
+            has,
+            needs,
+            of,
+        } = cause(&over)
+        else {
+            panic!("{over}");
+        };
+        assert_eq!((device.as_str(), *has, made), ("desk.card", 1 << 30, false));
+        assert_eq!(*of, format!("desk.card {needs}"));
+        let rows = usize::try_from(needs - has).unwrap();
+        assert!(rows > 0);
+
+        let (ran, made) = run(pooled, gib - rows);
+        ran.unwrap();
+        assert!(made);
+        let (over, made) = run(pooled, gib - rows + 1);
+        assert!(over.is_err() && !made);
+    }
+
+    // A rank that serves over a link: its store.
+    let far = Host::local("far");
+    let run = |name: &str, bytes: usize| {
+        let card = far.device(name).driven_by(Cpu).own_memory_gib(1);
+        let (asks, answers) = inproc::link();
+        let tensors = Checkpoint::read(dir).unwrap();
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                Engine::for_model::<MadeUpRouted>()
+                    .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+                    .on(&card)
+                    .with_experts(|experts| experts.cached_in(Sized(Arc::default())))
+                    .serving_over(answers)
+                    .with_settings(routed_settings(&[&format!("sized.bytes={bytes}")]))
+                    .serve_experts()
+            });
+            let linked = LinkedExperts::over(asks);
+            let routing = built!(dir, &gpu, routed_settings(&[]), |e| e.provided_by(linked));
+            let routed = routing.map(|ready| ready.finish(Ok(())).unwrap());
+            (routed, serving.join().unwrap())
+        })
+    };
+    let (routed, served) = run("card", gib);
+    routed.unwrap();
+    served.unwrap();
+    let (routed, served) = run("smaller", gib + 1);
+    assert!(routed.is_err());
+    let over = served.unwrap_err();
+    assert_matches!(cause(&over), ProviderError::OwnMemory { device, .. } if device == "far.smaller");
+
+    // The model's own device, which nothing is provided for.
+    let card = desk.device("own").driven_by(Cpu).own_memory_gib(1);
+    let run = |bytes: usize| {
+        let settings = routed_settings(&[&format!("sized.bytes={bytes}")]);
+        let sized = Sized(Arc::default());
+        let built = built!(dir, &card, settings, |experts| experts.cached_in(sized));
+        built.map(|ready| ready.finish(Ok(())).unwrap())
+    };
+    run(gib).unwrap();
+    let over = run(gib + 1).unwrap_err();
+    assert_matches!(cause(&over), ProviderError::OwnMemory { device, .. } if device == "desk.own");
 }
 
 /// How a reader is held up, or made to fail.

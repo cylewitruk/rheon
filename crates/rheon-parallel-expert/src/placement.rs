@@ -56,10 +56,15 @@ impl Placement {
 
     /// The experts that `rank` runs among those listed, by layer and expert.
     pub fn keys_of(&self, rank: u16) -> impl Iterator<Item = ExpertKey> + '_ {
-        self.owners.iter().flat_map(move |(&layer, ranks)| {
+        let owned = self.owners().filter(move |&(_, owner)| owner == rank);
+        owned.map(|(key, _)| key)
+    }
+
+    /// The experts that are listed, by layer and expert, each with the rank that runs it.
+    pub fn owners(&self) -> impl Iterator<Item = (ExpertKey, u16)> + '_ {
+        self.owners.iter().flat_map(|(&layer, ranks)| {
             let ids = (0..=u16::MAX).zip(ranks);
-            ids.filter(move |&(_, &owner)| owner == rank)
-                .map(move |(expert, _)| ExpertKey { layer, expert })
+            ids.map(move |(expert, &owner)| (ExpertKey { layer, expert }, owner))
         })
     }
 
