@@ -1661,11 +1661,46 @@ where
 }
 
 /// The kind's own.
+impl<B, Q, A, C, DA, DC> LoadFeed<B, Q, Either<A, C>> for Or<DA, DC>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: Feed<B, Q>,
+    C: Feed<B, Q>,
+    DA: LoadFeed<B, Q, A>,
+    DC: LoadFeed<B, Q, C>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(Or<A::Params, C::Params>, Or<A::Weights, C::Weights>)> {
+        Ok(match self {
+            Self::First(own) => {
+                let (params, weights) = own.load(cx, name)?;
+                (Or::First(params), Or::First(weights))
+            }
+            Self::Second(own) => {
+                let (params, weights) = own.load(cx, name)?;
+                (Or::Second(params), Or::Second(weights))
+            }
+        })
+    }
+}
+
+/// The kind's own.
 impl<A: Named, C: Named> Named for Or<A, C> {
     fn names(&self, under: Option<&str>) -> Vec<String> {
         match self {
             Self::First(own) => own.names(under),
             Self::Second(own) => own.names(under),
+        }
+    }
+
+    fn tables(&self, under: Option<&str>) -> Vec<String> {
+        match self {
+            Self::First(own) => own.tables(under),
+            Self::Second(own) => own.tables(under),
         }
     }
 

@@ -2,13 +2,20 @@
 
 use std::{fmt, sync::Arc};
 
-use rheon_core::{QuantFormat, ReadBack, Result, TensorSource, ir::StateUse};
-use rheon_decoder::spec::{
-    Compared, Desc, Describe, LoadCx, LoadTokenMixer, Named, StateParamsOf, Value, tree,
+use rheon_core::{
+    QuantFormat, ReadBack, RecordArithmetic, Result, TableRows, TensorSource, ir::StateUse,
+};
+use rheon_decoder::{
+    Feed, TokenPart,
+    spec::{
+        Compared, Desc, Describe, FeedChoice, LoadCx, LoadFeed, LoadTokenMixer, LoadTokens, Named,
+        OpenTables, StateParamsOf, TokensChoice, Value, tree,
+    },
 };
 use rheon_devices::{Opens, VisitDevices};
 use rheon_layers::base::CopyRows;
 use rheon_mixers::TokenMixer;
+use rheon_states::State;
 use rheon_topology::{Device, DeviceRef, InMemory};
 
 use crate::{Carry, Crossing, Elsewhere, ElsewhereParams, StateParams};
@@ -68,8 +75,21 @@ pub trait Beside: Named + Sized {
 
 impl<P: Named> Beside for P {}
 
-impl<D: Opens, M: Describe, H: 'static> Describe for Elsewhere<D, M, H> {
-    type Description = OnDevice<D, Desc<M>>;
+impl<D: Opens, P: Describe, H: 'static> Describe for Elsewhere<D, P, H> {
+    type Description = OnDevice<D, Desc<P>>;
+}
+
+/// Its feed's.
+impl<D: Opens, F: FeedChoice, H: 'static> FeedChoice for Elsewhere<D, F, H> {
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
+        F::arithmetic(&desc.piece)
+    }
+}
+
+/// Its part's, whichever that is of the rows that the host gathers, on the same device.
+impl<D: Opens, P: TokensChoice, H: 'static> TokensChoice for Elsewhere<D, P, H> {
+    const TABLES: bool = P::TABLES;
+    type Part<R: TableRows> = Elsewhere<D, P::Part<R>, H>;
 }
 
 /// Its piece's, and its device, before those that its piece names.
@@ -88,20 +108,44 @@ impl<D: Opens, P: Named> Named for OnDevice<D, P> {
     }
 }
 
-/// As its mixer: where that runs is each rank's own.
-impl<D: Opens, M: Compared, H: 'static> Compared for Elsewhere<D, M, H> {
-    const PIECE: &'static str = M::PIECE;
+/// As its piece: where that runs is each rank's own.
+impl<D: Opens, P: Compared, H: 'static> Compared for Elsewhere<D, P, H> {
+    const PIECE: &'static str = P::PIECE;
 
-    fn compared(desc: &OnDevice<D, Desc<M>>) -> Value {
-        M::compared(&desc.piece)
+    fn compared(desc: &OnDevice<D, Desc<P>>) -> Value {
+        P::compared(&desc.piece)
     }
 
-    fn tree(desc: &OnDevice<D, Desc<M>>) -> Value {
-        tree::<M>(&desc.piece)
+    fn tree(desc: &OnDevice<D, Desc<P>>) -> Value {
+        tree::<P>(&desc.piece)
     }
 }
 
-/// Its mixer's, loaded on its device. One way leads there for all of the layers that are there.
+/// A piece's settings `S` and weights `W`, loaded on another device.
+type Loaded<B, C, H, S, W> = (ElsewhereParams<B, C, H, S>, W);
+
+impl<D: Opens, P> OnDevice<D, P> {
+    /// What `load` loads of the piece on its device: its weights, and its settings with the way there. One way leads there for all of the
+    /// parts that are there.
+    fn loaded<B, Q, T, H, S, W>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+        load: impl FnOnce(&P, &mut LoadCx<'_, D::Backend, Q, T>) -> Result<(S, W)>,
+    ) -> Result<Loaded<B, D::Backend, H, S, W>>
+    where
+        B: ReadBack + CopyRows,
+        D: Opens<Backend: ReadBack>,
+        H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    {
+        let crossing = cx.way(&self.device, |here, there| {
+            Crossing::<B, D::Backend, H>::new(Arc::clone(here), there)
+        })?;
+        let (inner, weights) = cx.on(&self.device, |there| load(&self.piece, there))?;
+        Ok((ElsewhereParams::new(&self.device, crossing, inner), weights))
+    }
+}
+
+/// Its mixer's, loaded on its device.
 impl<B, Q, D, M, H, P> LoadTokenMixer<B, Q, Elsewhere<D, M, H>> for OnDevice<D, P>
 where
     B: ReadBack + CopyRows,
@@ -127,10 +171,55 @@ where
         cx: &mut LoadCx<'_, B, Q, T>,
         name: &str,
     ) -> Result<(ElsewhereParams<B, D::Backend, H, M::Params>, M::Weights)> {
-        let crossing = cx.way(&self.device, |here, there| {
-            Crossing::<B, D::Backend, H>::new(Arc::clone(here), there)
-        })?;
-        let (inner, weights) = cx.on(&self.device, |there| self.piece.load(there, name))?;
-        Ok((ElsewhereParams::new(&self.device, crossing, inner), weights))
+        self.loaded(cx, |mixer, there| mixer.load(there, name))
+    }
+}
+
+/// Its feed's, loaded on its device.
+impl<B, Q, D, F, H, P> LoadFeed<B, Q, Elsewhere<D, F, H>> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    F: Feed<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    P: LoadFeed<D::Backend, Q, F>,
+{
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, F::Params>, F::Weights)> {
+        self.loaded(cx, |feed, there| feed.load(there, name))
+    }
+}
+
+/// Its part's, loaded on its device. The host gathers its tables' rows as it does for a part on the model's.
+impl<B, Q, D, U, H, R, P> LoadTokens<B, Q, Elsewhere<D, U, H>, R> for OnDevice<D, P>
+where
+    B: ReadBack + CopyRows,
+    Q: QuantFormat,
+    D: Opens<Backend: ReadBack>,
+    U: TokenPart<D::Backend, Q>,
+    H: Carry<B, D::Backend> + Carry<D::Backend, B>,
+    R: TableRows,
+    P: LoadTokens<D::Backend, Q, U, R>,
+{
+    fn state<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+    ) -> Result<StateParams<D::Backend, <U::State as State<D::Backend>>::Params>> {
+        let backend = cx.backend(&self.device)?;
+        let inner = cx.on(&self.device, |there| self.piece.state(there))?;
+        Ok(StateParams::new(&self.device, &backend, inner))
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+        open: &impl OpenTables<Rows = R>,
+    ) -> Result<(ElsewhereParams<B, D::Backend, H, U::Params>, U::Weights)> {
+        self.loaded(cx, |part, there| part.load(there, name, open))
     }
 }

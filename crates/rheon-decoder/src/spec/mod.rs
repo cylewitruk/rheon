@@ -373,9 +373,19 @@ impl Describe for NoExperts {
 /// It runs nothing: it owns no blocks and makes no cuts.
 impl<B: Backend, Q: QuantFormat> ExactPiece<B, Q> for NoExperts {}
 
-/// The description of the kind a mixer is.
+/// The description of the kind a piece is.
 impl<A: Describe, C: Describe> Describe for Either<A, C> {
     type Description = Or<Desc<A>, Desc<C>>;
+}
+
+/// The kind's own.
+impl<A: FeedChoice, C: FeedChoice> FeedChoice for Either<A, C> {
+    fn arithmetic(desc: &Self::Description) -> RecordArithmetic {
+        match desc {
+            Or::First(own) => A::arithmetic(own),
+            Or::Second(own) => C::arithmetic(own),
+        }
+    }
 }
 
 /// Both of its kinds claim it.

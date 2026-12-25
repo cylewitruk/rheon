@@ -121,8 +121,8 @@ pub trait TokenPart<B: Backend, Q: QuantFormat>: 'static {
         effect: Effect,
     ) -> Result<()>;
 
-    /// Encodes `out`, the streams after the part of weights and terms `part`, of `streams`, for all sequences of a step: rows of the
-    /// first one come first in `tokens`, `streams` and `out`. Its rows of tables are those given, which the host gathered, if any.
+    /// Encodes the streams after the part of weights and terms `part`, of `streams`, into `out`, which it fills, for all sequences of a
+    /// step: rows of the first one come first in `tokens`, `streams` and `out`. Its rows of tables are those given, which the host gathered, if any.
     #[expect(clippy::too_many_arguments, reason = "the operands of a part")]
     fn encode<T: Term<B>>(
         backend: &B,
@@ -158,8 +158,13 @@ pub trait TokenPart<B: Backend, Q: QuantFormat>: 'static {
         Err(Error::capability(TokenError::Host))
     }
 
-    /// The rows of `pending`, once gathered, in a buffer of `backend`, as [`encode`](Self::encode) takes them.
-    fn finish(backend: &B, params: &Self::Params, pending: Self::Pending) -> Result<B::Buffer> {
+    /// The rows of `pending`, once gathered, in a buffer of `backend`, the one that the model runs on, wherever the part does. They are
+    /// as [`encode`](Self::encode) takes them.
+    fn finish<U: Backend>(
+        backend: &U,
+        params: &Self::Params,
+        pending: Self::Pending,
+    ) -> Result<U::Buffer> {
         let _ = (backend, params, pending);
         Err(Error::capability(TokenError::Host))
     }
@@ -235,10 +240,7 @@ impl<B: Backend, S: State<B>, P: State<B>> StateBeside<B, S, P> for Either<S, P>
     }
 
     fn whose(params: &Self::Params) -> Or<&S::Params, &P::Params> {
-        match params {
-            Or::First(params) => Or::First(params),
-            Or::Second(params) => Or::Second(params),
-        }
+        params.as_ref()
     }
 
     fn held(held: Held<'_, B, Self>) -> Or<Held<'_, B, S>, Held<'_, B, P>> {
@@ -543,8 +545,12 @@ where
         start_gather(&weights.tables, ids)
     }
 
-    fn finish(backend: &B, p: &NGramsParams, pending: Self::Pending) -> Result<B::Buffer> {
-        finish_gather::<B, R>(backend, (p.dtype, p.width), pending)
+    fn finish<U: Backend>(
+        backend: &U,
+        p: &NGramsParams,
+        pending: Self::Pending,
+    ) -> Result<U::Buffer> {
+        finish_gather::<U, R>(backend, (p.dtype, p.width), pending)
     }
 }
 

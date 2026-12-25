@@ -40,7 +40,7 @@ tokens. Two kinds in one model are `Either`, or `Same` if they share a state.
 | State space: a selective scan | | Not built |
 | Convolution: the last few rows, weighed | `ShortConv`, as a step inside n-grams, not as a mixer | Not built as a mixer |
 | Cross: rows of another input | | Not built |
-| Any of these on another device of the host | `Elsewhere<D, M>` ([how](cluster.md#a-part-of-the-model-on-another-device)) | Built: CPU, Metal |
+| Any of these on another device of the host, as also a feed or a token part | `Elsewhere<D, P>` ([how](cluster.md#a-part-of-the-model-on-another-device)) | Built: CPU, Metal |
 | One's own | A `TokenMixer` | Built |
 
 | Slot of `Attention` | Choices |
@@ -229,7 +229,7 @@ and keeps the path and I/O error.
 | ---- | ---- | ---- |
 | A window on a recurrent layer | It keeps no rows | By types |
 | Experts on several hosts without a transport | Nothing to send with | By types |
-| Training a mixer on another device | It has no backward | By types |
+| Training a part on another device | It has no backward | By types |
 | A layer that reads the state of one on another device | What is kept doesn't cross | When a model is loaded |
 | A way to run something, on a backend without its steps | It can't be calculated | By types |
 | A layer that reads another's state, of other sizes or kind, or before it is written | It isn't what it reads | When a model is made |

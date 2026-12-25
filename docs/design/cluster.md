@@ -114,19 +114,23 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 
 ### A part of the model on another device
 
-A model runs on one device, and a part of it may run on another beside it: for now what reads the past. `attention.on(&cores)` describes
-one, a value in the model's spec like any other:
+A model runs on one device, and a part of it may run on another beside it: a mixer, a feed, also the one beside routed experts, or a
+token part. `attention.on(&cores)` describes one, a value in the model's spec like any other:
 
 ```rust
 type Mine = Composed<Elsewhere<Cpu, Attention>>;
-layer.token_mixer(attention.clone().on(&cores), "self_attn");
+layer.token_mixer(attention.clone().on(&cores), "self_attn").after("input_layernorm");
 
 // Or in some layers only.
 type Mixed = Composed<Either<Attention, Elsewhere<Cpu, Attention>>>;
-layer.token_mixer(Or::Second(attention.clone().on(&cores)), "self_attn");
+layer.token_mixer(Or::Second(attention.clone().on(&cores)), "self_attn").after("input_layernorm");
+
+// Feeds and token parts alike.
+type Fed = Composed<Attention, Elsewhere<Cpu, Gated>>;
+layer.feed(feed.clone().on(&cores), "mlp").after("post_attention_layernorm");
 ```
 
-**A `Crossing<B, C>`** (`rheon-elsewhere`) is the way from one device to another and back, and knows nothing of mixers. A call is told which
+**A `Crossing<B, C>`** (`rheon-elsewhere`) is the way from one device to another and back, and knows nothing of a model's parts. A call is told which
 rows of which buffers go; what is recorded there on them; into which buffers it comes back; and what goes on here meanwhile. It records
 all of that in the model's batch, or nothing.
 
@@ -148,18 +152,28 @@ all of that in the model's batch, or nothing.
   From an Apple M4 Max's GPU to its cores and back, a row of 8 KiB takes about 0.2 ms and 512 of them about 1 ms
   ([record](../benchmarks/backends/crossings.md)).
 
-**`Elsewhere<D, M>`** is a `TokenMixer` that has mixer `M` run whole on the device that `D` drives, its weights and states there. The part's
-rows go there, and the values of the step that it reads; its rows come back, and the values that it writes. The step isn't cut, and
-its plan is the one it had. A mixer that sends something else, such as its queries, keys and values alone, is written over the same crossing
-(`examples/composed/tests/elsewhere.rs`).
+**`Elsewhere<D, P>`** has piece `P` run whole on the device that `D` drives, its weights and states there. It is what the piece is:
 
-- **Its state stays there** (`StateElsewhere`): checkpoints share it, going back and checks of guesses do what the mixer's own state does, and it is
+| Piece | Goes there | Comes back |
+| ---- | ---- | ---- |
+| `TokenMixer` | Rows, and the values of the step that it reads | Rows, and the values that it writes |
+| `Feed` | Rows | Rows |
+| `TokenPart` | Streams, tokens, and rows of its tables that the host gathered | Streams |
+| `TokenPart`, the ids of those rows | Tokens | Ids |
+
+The step is cut where it was, and its plan is the one it had. A piece that sends something else, such as a mixer its queries, keys and
+values alone, is written over the same crossing (`examples/composed/tests/elsewhere.rs`).
+
+- **Its state stays there** (`StateElsewhere`): checkpoints share it, going back and checks of guesses do what the piece's own state does, and it is
   published with the model's others, all or none. A checkpoint holds no device, so one that somebody still has keeps no engine from ending.
 - **Layers that share a state** are on one device. A model where one isn't is refused, naming both layers and where each runs.
 - **The builder opens each device that a piece names** (`Named::devices`), beside the model's and before experts are read, once, whoever else uses
   it: the same device may run experts for a pool. Its settings are at `devices.{its name}`, over the host's.
-- **Ranks compare the mixer,** not where it runs.
-- **It takes no terms and has no backward,** so a model of it doesn't train.
+- **Rows of tables that the host gathers** go to the model's device first (`TokenPart::finish`), and cross from there with the streams: a
+  value of a step is a buffer of the model's device.
+- **How a part joins the stream** stays on the model's device, with its norm.
+- **Ranks compare the piece,** not where it runs.
+- **It takes no terms and has no backward,** so a model of it doesn't train, nor does a term file load for it, by types.
 - **It ends before the devices do.** `Devices` ends what works on them first (`Works`), once nobody else has it and nothing is out.
 - **Memory there isn't counted** against the host's `memory_gib`, as experts' stores are.
 

@@ -9,7 +9,7 @@ use rheon_layers::{
     embed::{NGramHash, NGramIds, StreamGate},
     ssm::ShortConv,
 };
-use rheon_states::{RecurrentParams, State};
+use rheon_states::{Either, Or, RecurrentParams, State};
 
 use super::{Choices, Describe, LoadCx, Named, NormWeight, joined};
 use crate::{ExactPiece, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
@@ -82,6 +82,12 @@ impl TokensChoice for NoTokens {
 impl<R: 'static> TokensChoice for NGrams<R> {
     const TABLES: bool = true;
     type Part<H: TableRows> = NGrams<H>;
+}
+
+/// Either kind's part.
+impl<A: TokensChoice, C: TokensChoice> TokensChoice for Either<A, C> {
+    const TABLES: bool = A::TABLES || C::TABLES;
+    type Part<H: TableRows> = Either<A::Part<H>, C::Part<H>>;
 }
 
 /// The token part that choices `C` run, of the rows of its tables that the host gathers, `H`.
@@ -164,6 +170,46 @@ impl<B: Backend, Q: QuantFormat, H: TableRows> LoadTokens<B, Q, NoTokens, H> for
         _: &impl OpenTables<Rows = H>,
     ) -> Result<(Never, Never)> {
         match *self {}
+    }
+}
+
+/// The kind's own.
+impl<B, Q, A, C, H, DA, DC> LoadTokens<B, Q, Either<A, C>, H> for Or<DA, DC>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: TokenPart<B, Q>,
+    C: TokenPart<B, Q>,
+    H: TableRows,
+    DA: LoadTokens<B, Q, A, H>,
+    DC: LoadTokens<B, Q, C, H>,
+{
+    fn state<T: TensorSource>(
+        &self,
+        cx: &LoadCx<'_, B, Q, T>,
+    ) -> Result<<Either<A::State, C::State> as State<B>>::Params> {
+        match self {
+            Self::First(own) => own.state(cx).map(Or::First),
+            Self::Second(own) => own.state(cx).map(Or::Second),
+        }
+    }
+
+    fn load<T: TensorSource>(
+        &self,
+        cx: &mut LoadCx<'_, B, Q, T>,
+        name: &str,
+        open: &impl OpenTables<Rows = H>,
+    ) -> Result<(Or<A::Params, C::Params>, Or<A::Weights, C::Weights>)> {
+        Ok(match self {
+            Self::First(own) => {
+                let (params, weights) = own.load(cx, name, open)?;
+                (Or::First(params), Or::First(weights))
+            }
+            Self::Second(own) => {
+                let (params, weights) = own.load(cx, name, open)?;
+                (Or::Second(params), Or::Second(weights))
+            }
+        })
     }
 }
 

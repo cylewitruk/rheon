@@ -55,7 +55,7 @@ has one, by `Arc`, so parts may share them.
   declaration as often as asked, each mixer's run with its own state unless its layer names the states it uses and the values it
   passes (`Layer::uses`, `Layer::passes`). A spec resolves once into the decoder's layout, each part naming its declaration and
   each state its writer, names numbered (`Resolved`) and refused where they don't resolve (`tests/spec_load.rs`), and loads each declaration once onto a backend (`load`): two kinds
-  of mixers (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
+  of mixers, feeds or token parts (`Either`), grouped attention of plain or gated keys, over all rows or those an index picks, with or without norms of
   heads, turned whole, in part or not, gated delta attention, a gated feed and one scaled by a gate, plain residuals, gated streams,
   hyper-connections (`HyperSpec`, whose `pre` may be carried, the mixes their residual reads worked out once of the description,
   an entry's norm named by pattern or apart: a made-up model of them equals one built by hand, `tests/spec_hyper.rs`), a gated feed's
