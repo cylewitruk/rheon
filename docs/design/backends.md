@@ -547,6 +547,10 @@ shared affine task layout and the in-order stream queue. Its worker blocks on an
 Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs Python 3,
 `glslangValidator` and SPIRV-Tools with `SPV_KHR_fma` support.
 
+- **Selection.** Count integrated and discrete GPUs from zero in Vulkan enumeration order.
+  Select before testing features. A missing index or an unsupported device fails that request.
+  Keep the selected GPU's index, UUID, name, type, vendor and device IDs, driver name and
+  API and driver versions with the open device. Ordinals can change between runs. Report versions as raw Vulkan integers.
 - **Device.** Load Vulkan at runtime. Check buffer device addresses, a compute queue, coherent host-visible
   memory and the shader's integer widths, storage, subgroup operations and size requirements. Require
   FP32 denormal and signed-zero/Inf/NaN preservation, nearest-even rounding and

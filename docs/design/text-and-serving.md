@@ -300,7 +300,10 @@ none is lost. The options override the conversation's file, which overrides the 
   [affine expert operations](backends.md#vulkan-expert-serving). The lead combines replies and chooses tokens.
   The builder opens the selected device once, using the same logical device for settings
   and execution. The Vulkan driver counts only integrated and discrete GPUs in enumeration
-  order, before checking their capabilities. It uses coherent mapped memory.
+  order, before checking their capabilities. The CLI declares host memory for coherent
+  mapped buffers. The driver checks all expert pipelines at open. Use
+  `--vulkan-device 1` for the second GPU. The default is zero. Check the adapter that
+  opened in `rank.device` in the helper report.
 
 ## What is checked
 

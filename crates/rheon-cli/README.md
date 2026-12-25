@@ -27,7 +27,7 @@ go to standard error and exit with 2. A failed command exits with 1. With no inp
 reads standard input. Repeated `--set` and `--alias` values keep their order.
 
 ```text
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
@@ -83,11 +83,14 @@ On a helper of a routed set (`JACCL_RS_ROUTED`), set `MODEL` to the checkpoint f
 `SETTINGS` to a settings file with the helper's `store.gib` budget. Then run
 
 ```sh
-target/release/rheon run --model "$MODEL" --role helper --backend vulkan --settings "$SETTINGS"
+target/release/rheon run --model "$MODEL" --role helper --backend vulkan --vulkan-device 0 --settings "$SETTINGS"
 ```
 
-The helper opens the first hardware GPU in Vulkan enumeration order. Its report includes
-`settings.vulkan` with the requested tuning. The lead routes and combines. Use compatible affine experts with BF16 rows, fused 4-bit products
+The index counts integrated and discrete GPUs in Vulkan enumeration order, starting at zero.
+Omitting the option selects zero. A missing index or an incompatible GPU fails the run.
+Enumeration order can change. Check `rank.device` for the index, device UUID, name,
+type, vendor and device IDs, driver name and raw API and driver versions. The report
+also includes `settings.vulkan` with the requested tuning. The lead routes and combines. Use compatible affine experts with BF16 rows, fused 4-bit products
 and hidden and intermediate widths divisible by 256. See [device requirements and settings](../../docs/design/backends.md#vulkan-expert-serving).
 An explicit selection fails if unavailable. The default backend stays the same.
 

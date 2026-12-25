@@ -11,6 +11,7 @@ use std::{
 use ash::{Entry, Instance, ext, khr, util, vk};
 use rheon_core::{Error, Result};
 use rheon_queue::device::Health;
+use serde::Serialize;
 
 use crate::i915::Node;
 
@@ -37,8 +38,8 @@ pub const PUSH_BYTES: u32 = 80;
 #[derive(Debug, thiserror::Error)]
 pub enum VulkanError {
     /// No such Vulkan GPU.
-    #[error("no such Vulkan GPU")]
-    Gpu,
+    #[error("no Vulkan hardware GPU at index {0}")]
+    Gpu(usize),
     /// No Vulkan compute queue.
     #[error("no Vulkan compute queue")]
     Queue,
@@ -139,23 +140,34 @@ struct Context {
     instance: Instance,
 }
 
+/// Select by hardware ordinal before checking capabilities, so a failed check cannot change the choice.
+fn select_gpu(
+    devices: impl Iterator<Item = (vk::PhysicalDevice, vk::PhysicalDeviceProperties)>,
+    index: usize,
+) -> Result<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> {
+    devices
+        .filter(|(_, props)| {
+            matches!(
+                props.device_type,
+                vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::DISCRETE_GPU
+            )
+        })
+        .nth(index)
+        .ok_or_else(|| Error::capability(VulkanError::Gpu(index)))
+}
+
 impl Context {
     /// Select a hardware device, skipping software adapters.
-    fn hardware(&self, index: usize) -> Result<vk::PhysicalDevice> {
-        // SAFETY: all queried handles belong to this live instance.
+    fn hardware(&self, index: usize) -> Result<(vk::PhysicalDevice, vk::PhysicalDeviceProperties)> {
+        // SAFETY: the instance is live and owned by this context.
         let devices = unsafe { self.instance.enumerate_physical_devices() }.map_err(failed)?;
-        devices
-            .into_iter()
-            .filter(|&handle| {
-                // SAFETY: handle was enumerated by this instance.
-                let props = unsafe { self.instance.get_physical_device_properties(handle) };
-                matches!(
-                    props.device_type,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::DISCRETE_GPU
-                )
+        let properties = devices.into_iter().map(|handle| {
+            // SAFETY: the handle was enumerated by this instance.
+            (handle, unsafe {
+                self.instance.get_physical_device_properties(handle)
             })
-            .nth(index)
-            .ok_or_else(|| Error::capability(VulkanError::Gpu))
+        });
+        select_gpu(properties, index)
     }
 
     fn open() -> Result<Self> {
@@ -190,8 +202,33 @@ pub struct Limits {
     pub allocations: u32,
 }
 
+/// Identity of the selected physical device. Ordinals can change between invocations.
+#[derive(Debug, Serialize)]
+pub struct Adapter {
+    /// Zero-based ordinal among integrated and discrete GPUs.
+    pub index: usize,
+    /// Physical device identifier supplied by Vulkan.
+    pub uuid: [u8; 16],
+    /// Name from the selected device's properties.
+    pub name: String,
+    /// Hardware class.
+    pub kind: &'static str,
+    /// Vendor identifier.
+    pub vendor_id: u32,
+    /// Vendor's product identifier.
+    pub device_id: u32,
+    /// Raw Vulkan API version.
+    pub api_version: u32,
+    /// Name of the Vulkan driver.
+    pub driver_name: String,
+    /// Raw vendor-defined driver version.
+    pub driver_version: u32,
+}
+
 /// A compute device with one externally synchronized queue and both projection paths.
 pub struct Device {
+    /// The selected device and driver.
+    pub adapter: Adapter,
     context: Context,
     pub render: Option<Node>,
     pub raw: ash::Device,
@@ -217,12 +254,11 @@ impl Device {
     pub fn new(index: usize) -> Result<Arc<Self>> {
         let context = Context::open()?;
         let instance = &context.instance;
-        let gpu = context.hardware(index)?;
+        let (gpu, props) = context.hardware(index)?;
 
-        // SAFETY: the device is live for all three queries.
-        let (props, families, extensions) = unsafe {
+        // SAFETY: the device is live for both queries.
+        let (families, extensions) = unsafe {
             (
-                instance.get_physical_device_properties(gpu),
                 instance.get_physical_device_queue_family_properties(gpu),
                 instance
                     .enumerate_device_extension_properties(gpu)
@@ -241,7 +277,7 @@ impl Device {
         {
             return Err(Error::capability(VulkanError::Features));
         }
-        let mut limits = Self::check(instance, gpu)?;
+        let (mut limits, adapter) = Self::check(instance, gpu, index)?;
         // SAFETY: the memory properties belong to this GPU.
         let memory = unsafe { instance.get_physical_device_memory_properties(gpu) };
 
@@ -299,6 +335,7 @@ impl Device {
         // SAFETY: queue zero in this family was requested at creation.
         let queue = Mutex::new(unsafe { raw.get_device_queue(family, 0) });
         let mut device = Self {
+            adapter,
             context,
             render,
             raw,
@@ -320,7 +357,11 @@ impl Device {
     }
 
     /// Check the capabilities used even by rare branches in the shaders.
-    fn check(instance: &Instance, gpu: vk::PhysicalDevice) -> Result<Limits> {
+    fn check(
+        instance: &Instance,
+        gpu: vk::PhysicalDevice,
+        index: usize,
+    ) -> Result<(Limits, Adapter)> {
         let mut fp = ShaderFma::new(vk::FALSE);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -340,7 +381,8 @@ impl Device {
             instance.get_physical_device_features2(gpu, &mut features);
             instance.get_physical_device_properties2(gpu, &mut props);
         }
-        let limits = props.properties.limits;
+        let properties = props.properties;
+        let limits = properties.limits;
         let compute = vk::ShaderStageFlags::COMPUTE;
         if [
             features.features.shader_int64,
@@ -366,13 +408,39 @@ impl Device {
             return Err(Error::capability(VulkanError::Shader));
         }
         // Vulkan 1.3 guarantees the 64 invocations, 3 KiB shared memory and push range used here.
-        Ok(Limits {
+        let limits = Limits {
             buffer: usize::try_from(v13.max_buffer_size.min(v11.max_memory_allocation_size))
                 .unwrap_or(usize::MAX)
                 .min(isize::MAX.unsigned_abs()),
             groups: limits.max_compute_work_group_count,
             allocations: limits.max_memory_allocation_count,
-        })
+        };
+
+        let adapter = Adapter {
+            index,
+            uuid: v11.device_uuid,
+            name: properties
+                .device_name_as_c_str()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            kind: match properties.device_type {
+                vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+                vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+                vk::PhysicalDeviceType::CPU => "cpu",
+                _ => "other",
+            },
+            vendor_id: properties.vendor_id,
+            device_id: properties.device_id,
+            api_version: properties.api_version,
+            driver_name: v12
+                .driver_name_as_c_str()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            driver_version: properties.driver_version,
+        };
+        Ok((limits, adapter))
     }
 
     /// Compile the stages once. Keep partially created handles under the device's destructor.
@@ -436,6 +504,55 @@ impl Drop for Device {
             }
             self.raw.destroy_pipeline_layout(self.layout, None);
             self.raw.destroy_device(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_gpu;
+    use ash::vk::{self, Handle as _};
+
+    /// Software adapters consume no ordinal, even between identical hardware classes.
+    #[test]
+    fn hardware_selection() {
+        let cpu = vk::PhysicalDeviceType::CPU;
+        let discrete = vk::PhysicalDeviceType::DISCRETE_GPU;
+        let integrated = vk::PhysicalDeviceType::INTEGRATED_GPU;
+
+        let empty = select_gpu(std::iter::empty(), 0).expect_err("no GPUs");
+        assert!(empty.to_string().contains("index 0"));
+
+        for (first, second) in [
+            (integrated, discrete),
+            (discrete, integrated),
+            (discrete, discrete),
+        ] {
+            let devices = [
+                vk::PhysicalDeviceType::VIRTUAL_GPU,
+                first,
+                cpu,
+                second,
+                vk::PhysicalDeviceType::OTHER,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(id, kind)| {
+                let properties = vk::PhysicalDeviceProperties::default()
+                    .device_type(kind)
+                    .device_id(u32::try_from(id).unwrap());
+                (
+                    vk::PhysicalDevice::from_raw(u64::from(properties.device_id) + 1),
+                    properties,
+                )
+            });
+            for (index, id) in [(0, 1_u32), (1, 3)] {
+                let (handle, props) = select_gpu(devices.clone(), index).unwrap();
+                assert_eq!(handle.as_raw(), u64::from(id) + 1);
+                assert_eq!(props.device_id, id);
+            }
+            let error = select_gpu(devices, 2).expect_err("no third GPU");
+            assert!(error.to_string().contains("index 2"));
         }
     }
 }
