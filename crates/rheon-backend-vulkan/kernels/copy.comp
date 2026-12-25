@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "forward.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer Byte { uint8_t value; };
+
+void main() {
+    uint64_t src = packUint2x32(uvec2(pc.arg[0], pc.arg[1]));
+    uint64_t dst = packUint2x32(uvec2(pc.arg[2], pc.arg[3]));
+    EACH(i) {
+        Byte(pc.ptr[1] + dst + i).value = Byte(pc.ptr[0] + src + i).value;
+    }
+}
