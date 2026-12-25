@@ -1,12 +1,14 @@
 //! The device: its context, streams, events, and pinned host memory for copies.
 
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, mem,
     ptr::{self, NonNull},
     slice,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, Weak,
+        Arc, Mutex, PoisonError, RwLockReadGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -16,11 +18,8 @@ use cudarc::driver::{
     result::{self, DriverError, stream::StreamKind},
     sys::{self, CUresult as Code},
 };
-use rheon_core::{
-    Error, Result,
-    host::{Completion, Signal},
-};
-use rheon_queue::freed::Freed;
+use rheon_core::{Error, Result};
+use rheon_queue::{device::Health, freed::Freed};
 
 /// The CUDA device or its bindings are unavailable.
 #[derive(Debug, thiserror::Error)]
@@ -177,11 +176,7 @@ pub struct Device {
     context: Arc<CudaContext>,
     staging: Freed<Staging>,
     /// Whether work on the device failed in a way that leaves it unknown what is still running: nothing may use it any more.
-    broken: OnceLock<Arc<Error>>,
-    /// Held to put work on the device, and taken whole to mark it broken, so nothing is put there after.
-    gate: RwLock<()>,
-    /// Fails when the device breaks, for those who wait for something else meanwhile.
-    failure: (Mutex<Option<Signal>>, Completion),
+    health: Health,
     /// The most blocks a launch's grid has.
     max_grid: u32,
     /// Bytes of its memory.
@@ -244,13 +239,10 @@ impl Device {
         let memory = context
             .total_mem()
             .map_err(|e| failed(DriverOperation::Memory, e))?;
-        let (signal, failure) = Signal::new();
         Ok(Arc::new(Self {
             context,
             staging: Freed::default(),
-            broken: OnceLock::new(),
-            gate: RwLock::new(()),
-            failure: (Mutex::new(Some(signal)), failure),
+            health: Health::default(),
             max_grid: u32::try_from(max_grid).unwrap_or(u32::MAX),
             memory,
             traffic: Default::default(),
@@ -290,54 +282,17 @@ impl Device {
 
     /// Fails once the device is broken.
     pub fn check(&self) -> Result<()> {
-        if let Some(error) = self.broken.get() {
-            return Err(Error::Upstream(Arc::clone(error)));
-        }
-        Ok(())
+        self.health.check()
     }
 
-    /// Publish permanent driver failures to the other queues sharing this context.
-    /// Call only after releasing submission permission.
+    /// Publish driver loss once the submission guard has been released.
     pub fn observe(&self, error: Error) -> Error {
-        match error {
-            Error::DeviceLost(_) => Error::Upstream(self.fail(error)),
-            other => other,
-        }
-    }
-
-    /// Waits for active submissions and stops further work after loss or uncertain retirement.
-    pub fn fail(&self, error: Error) -> Arc<Error> {
-        let gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
-        let cause = self.broken.get_or_init(|| {
-            Arc::new(match error {
-                Error::DeviceLost(_) => error,
-                other => Error::device_lost(other),
-            })
-        });
-        drop(gate);
-
-        let signal = self
-            .failure
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(signal) = signal {
-            signal.resolve(Err(Arc::clone(cause)));
-        }
-        Arc::clone(cause)
+        self.health.observe(error)
     }
 
     /// Leave to put work on the device, until it is dropped. Fails once the device is broken.
     pub fn submitting(&self) -> Result<RwLockReadGuard<'_, ()>> {
-        let gate = self.gate.read().unwrap_or_else(PoisonError::into_inner);
-        self.check()?;
-        Ok(gate)
-    }
-
-    /// Fails when the device breaks.
-    pub fn failure(&self) -> Completion {
-        self.failure.1.clone()
+        self.health.submitting()
     }
 
     /// The most blocks a launch's grid has.
@@ -398,7 +353,7 @@ impl Device {
         // A failure before the copy changes nothing on the device; after it, what runs isn't known.
         match done {
             Ok(copied) => Ok(copied),
-            Err(error) if issued => Err((Error::Upstream(self.fail(error)), true)),
+            Err(error) if issued => Err((Error::Upstream(self.health.fail(error)), true)),
             Err(error) => Err((self.observe(error), false)),
         }
     }
@@ -492,6 +447,9 @@ impl Drop for Staging {
 pub struct Stream {
     device: Arc<Device>,
     raw: sys::CUstream,
+    /// Makes recording the next part's event fail, once.
+    #[cfg(test)]
+    pub fail_event: Arc<AtomicBool>,
 }
 
 // SAFETY: a stream's handle may be used from any thread that has its context bound, which every use here does first.
@@ -506,6 +464,8 @@ impl Stream {
         Ok(Self {
             device: Arc::clone(device),
             raw,
+            #[cfg(test)]
+            fail_event: Arc::default(),
         })
     }
 
@@ -531,11 +491,43 @@ impl Stream {
     }
 }
 
+// SAFETY: each thread binds the stream's context before use. Only the worker submits to the
+// stream. The completer waits on recorded events, and both threads keep the stream alive.
+unsafe impl Sync for Stream {}
+
+impl rheon_queue::device::Stream for Stream {
+    type Event = Event;
+
+    fn health(&self) -> &Health {
+        &self.device.health
+    }
+
+    fn bind(&self) -> Result<()> {
+        self.device.bind_thread()
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Self::synchronize(self)
+    }
+
+    fn record(&self) -> Result<Event> {
+        #[cfg(test)]
+        if self.fail_event.swap(false, Ordering::Relaxed) {
+            return Err(Error::backend(crate::QueueError::Injected));
+        }
+        Event::record(self)
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         if self.device.bind_thread().is_ok() {
             // SAFETY: the stream is alive and dropped once. Work still on it runs, and its resources go after.
             let _ = unsafe { result::stream::destroy(self.raw) };
+        } else if self.device.check().is_err() {
+            // The stream outlives both queue threads' work. Even a command without an allocation
+            // may still need its context after a failed wait.
+            mem::forget(Arc::clone(&self.device));
         }
     }
 }
@@ -570,11 +562,6 @@ impl Event {
         Ok(event)
     }
 
-    /// Its device.
-    pub const fn device(&self) -> &Arc<Device> {
-        &self.device
-    }
-
     /// Waits until the work before it has run. Fails if the device failed meanwhile.
     pub fn synchronize(&self) -> Result<()> {
         self.device
@@ -584,6 +571,16 @@ impl Event {
         // SAFETY: the event is alive and recorded.
         unsafe { result::event::synchronize(self.raw) }
             .map_err(|e| failed(DriverOperation::Complete, e))
+    }
+}
+
+impl rheon_queue::device::Event for Event {
+    fn synchronize(&self) -> Result<()> {
+        Self::synchronize(self)
+    }
+
+    fn health(&self) -> &Health {
+        &self.device.health
     }
 }
 
