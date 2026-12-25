@@ -80,6 +80,23 @@ impl<T> Freed<T> {
         kept.remove(place)
     }
 
+    /// Reuse the smallest cached allocation large enough for a suballocator.
+    pub fn take_at_least(&self, size: usize) -> Option<T> {
+        let mut kept = self.lock();
+        let size = kept.places.keys().copied().filter(|&n| n >= size).min()?;
+        let place = kept.places.get_mut(&size)?.pop_back()?;
+        kept.remove(place)
+    }
+
+    /// Return all unused allocations to the driver without changing the configured cache size.
+    pub fn clear(&self) {
+        let mut kept = self.lock();
+        let limit = kept.most;
+        let gone = kept.trim(limit);
+        drop(kept);
+        drop(gone);
+    }
+
     fn lock(&self) -> MutexGuard<'_, Kept<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -126,6 +143,22 @@ mod tests {
         assert_eq!(freed.cost(), 1);
         assert_eq!(freed.take(1), None);
         assert_eq!(freed.take(2), Some('b'));
+    }
+
+    /// A larger slab may satisfy a smaller request. Trimming leaves the cache enabled.
+    #[test]
+    fn reuses_the_smallest_fitting_slab() {
+        let freed = up_to(50);
+        for size in [4, 8, 16] {
+            freed.keep(size, size, 'a');
+        }
+        assert_eq!(freed.take_at_least(5), Some('a'));
+        assert_eq!(freed.cost(), 20);
+        assert_eq!(freed.take_at_least(17), None);
+        freed.clear();
+        assert_eq!(freed.cost(), 0);
+        freed.keep(8, 8, 'b');
+        assert_eq!(freed.take_at_least(8), Some('b'));
     }
 
     fn up_to(most: usize) -> Freed<char> {

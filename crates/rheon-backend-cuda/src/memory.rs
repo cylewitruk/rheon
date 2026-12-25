@@ -353,12 +353,6 @@ impl Claimed for Allocation {
     }
 }
 
-/// A use of an allocation, held until it has ended: a queue's, when the device has finished.
-pub type Grant = rheon_queue::grant::Grant<Allocation>;
-
-/// Uses of allocations, set out before they are granted, so that granting only waits for them.
-pub type Wanted = rheon_queue::grant::Wanted<Allocation>;
-
 /// `len` rounded up to whole words, at least one.
 fn padded(len: usize) -> Option<usize> {
     len.max(1).checked_next_multiple_of(WORD)

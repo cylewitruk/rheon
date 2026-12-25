@@ -1,0 +1,230 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "values.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Long { uint64_t value; };
+
+uint64_t entry(uint slot, uint64_t i) {
+    uint64_t start = slot==2 ? 0 : pc.arg[slot+5];
+    return Long(pc.ptr[2]+(start+i)*8).value;
+}
+
+void rotateValue(uint64_t i) {
+    uint heads = pc.arg[1], dim = pc.arg[2], width = pc.arg[3], start = pc.arg[4];
+    uint channel = uint(i%dim);
+    if (channel < start || channel-start >= width) {
+        outputValue(i,activation(1,i));
+        return;
+    }
+    uint local = channel-start;
+    bool adjacent = pc.arg[5]!=0;
+    uint pair = adjacent ? local/2 : local%(width/2);
+    uint gap = adjacent ? 1 : width/2;
+    bool right = adjacent ? local%2!=0 : local>=gap;
+    uint64_t at = i/dim/heads*width + 2*pair;
+    float s = loadValue(pc.ptr[2],at,0), c = loadValue(pc.ptr[2],at+1,0);
+    uint64_t first = right ? i-gap : i;
+    float x = activation(1,first), y = activation(1,first+gap);
+    precise float v = right ? y*c+x*s : x*c-y*s;
+    outputValue(i,v);
+}
+
+float transformScore(float score, uint head, uint64_t place, uint64_t key) {
+    precise float x = score;
+    for (uint64_t i = 0; i < pc.arg[6]; ++i) {
+        uint64_t at = i*5;
+        uint code = uint(entry(5,at));
+        uint64_t arg = entry(5,at+1);
+        if (code < 9) {
+            x = unaryValue(code,x,uintBitsToFloat(uint(arg)),uintBitsToFloat(uint(entry(5,at+2))),
+                uintBitsToFloat(uint(entry(5,at+3))),uint(entry(5,at+4)));
+        } else {
+            float v = loadValue(arg,head,0);
+            float dist = place >= key ? float(place-key) : -float(key-place);
+            x += code==9 ? v : v*dist;
+        }
+    }
+    return x;
+}
+
+// The first dispatch writes the softmax in read order. The second assigns one
+// invocation per value channel, preserving that order for every partial window.
+void attend(uint64_t i, bool scores) {
+    uint heads = pc.arg[1], keyDim = pc.arg[3], valueDim = pc.arg[4];
+    uint64_t q = (scores ? i : i/valueDim)+uint64_t(pc.arg[7])*heads;
+    uint head = uint(q%heads), kv = head/(heads/pc.arg[2]);
+    uint64_t row = q/heads*8;
+    uint64_t cache = entry(2,row+(scores?0:1)), first = entry(2,row+2), end = first+entry(2,row+3);
+    uint64_t place = entry(2,row+4), origin = entry(2,row+5), count = entry(2,row+7);
+    uint64_t start = entry(2,row+6)+head*(count+1), at = start;
+    uint64_t stride = uint64_t(pc.arg[2])*(scores ? keyDim : valueDim)*(pc.arg[0]==0 ? 4 : 2);
+    float top = uintBitsToFloat(0xff800000u);
+    precise float value = 0.0, correction = 0.0, scale = 1.0;
+    for (uint64_t r=first; r<end; ++r) {
+        uint64_t segment = cache;
+        uint64_t stop = entry(3,2*r+1);
+        for (uint64_t j=entry(3,2*r); j<stop; ++j) {
+            while (j>=entry(4,segment+1)) segment+=3;
+            uint64_t address = entry(4,segment+2)+(j-entry(4,segment))*stride;
+            if (scores) {
+                uint64_t key = address;
+                precise float dotProduct = 0.0;
+                for (uint k=0; k<keyDim; ++k) {
+                    dotProduct += activation(1,q*keyDim+k) * loadValue(key,uint64_t(kv)*keyDim+k,pc.arg[0]);
+                }
+                precise float scaled = dotProduct*uintBitsToFloat(pc.arg[5]);
+                float score = transformScore(scaled,head,place,origin+j);
+                top = max(top,score);
+                storeValue(pc.ptr[0],at++,score,0);
+            } else {
+                uint64_t v = address;
+                float vj = loadValue(v,uint64_t(kv)*valueDim+i%valueDim,pc.arg[0]);
+                precise float product = loadValue(pc.ptr[1],at++,0)*(vj*scale);
+                precise float addend = product - correction;
+                precise float next = value + addend;
+                // Rescale finite terms by exact powers of two only on overflow.
+                // A true infinity must not contaminate the compensation term.
+                if (isinf(next) && !isinf(value) && !isinf(product)) {
+                    value *= 0.5;
+                    addend = product*0.5 - correction*0.5;
+                    scale *= 0.5;
+                    next = value + addend;
+                }
+                correction = isinf(next) ? 0.0 : (next-value)-addend;
+                value = next;
+            }
+        }
+    }
+    if (!scores) {
+        precise float result = count==0 ? 0.0 : (value/loadValue(pc.ptr[1],at,0))/scale;
+        // Finite softmax inputs have a bounded weighted mean. Rounding the
+        // quotient before undoing the scale can overflow at that boundary.
+        if (isinf(result) && !isinf(value)) result = sign(result)*uintBitsToFloat(0x7f7fffffu);
+        outputValue(i + uint64_t(pc.arg[7])*heads*valueDim,result);
+        return;
+    }
+    bool sink = (pc.present & 8u)!=0;
+    float extra = optionalFloat(3,head,uintBitsToFloat(0xff800000u));
+    top = max(top,extra);
+    precise float total = 0.0;
+    for (uint64_t k=start; k<at; ++k) {
+        precise float centered = loadValue(pc.ptr[0],k,0)-top;
+        float weight = portableExp(centered);
+        precise float addend = weight-correction;
+        precise float next = total+addend;
+        correction = (next-total)-addend;
+        total = next;
+        storeValue(pc.ptr[0],k,weight,0);
+    }
+    if (sink) {
+        precise float centered = extra-top;
+        total += portableExp(centered)-correction;
+    }
+    storeValue(pc.ptr[0],at,total,0);
+}
+
+// A header holds start, count, logical place, and output row. Picks follow
+// the headers in source order, even when their physical addresses differ.
+uint64_t field(uint64_t row, uint col) {
+    return Long(pc.ptr[4]+row*32+col*8).value;
+}
+
+void picked(uint64_t i, bool scores) {
+    uint heads=pc.arg[1], key=pc.arg[3], dim=pc.arg[4];
+    uint64_t q=scores?i:i/dim, r=q/heads;
+    uint h=uint(q%heads), kv=h/(heads/pc.arg[2]);
+    uint64_t first=field(r,0), end=first+field(r,1), place=field(r,2);
+    uint64_t head=field(r,3)*heads+h;
+    // Interleave the heads so the header index also reserves the denominator.
+    uint64_t denom=(r*heads+h)*2;
+    bool blocks=pc.arg[7]==1, latent=pc.arg[7]==2;
+    float scale=uintBitsToFloat(pc.arg[5]);
+    float sink=optionalFloat(3,h,uintBitsToFloat(0xff800000u));
+    precise float largest=blocks ? -1e30 : sink, total=0.0;
+    for (uint64_t a=first;a<end;) {
+        uint64_t b=end;
+        if (blocks) {
+            b=a+1;
+            while (b<end && field(b,3)/pc.arg[8]==field(a,3)/pc.arg[8]) ++b;
+        }
+        precise float sum=0.0, factor=1.0;
+        if (scores) {
+            precise float top=largest;
+            for (uint64_t j=a;j<b;++j) {
+                precise float dotProduct=-0.0;
+                uint64_t addr=field(j,0);
+                for (uint k=0;k<key;++k) {
+                    precise float x=activation(1,head*key+k);
+                    if (latent) x*=scale;
+                    dotProduct+=x*loadValue(addr,uint64_t(kv)*key+k,pc.arg[0]);
+                }
+                if (!latent) dotProduct*=scale;
+                float v=transformScore(dotProduct,h,place,field(j,2));
+                storeValue(pc.ptr[0],(j*heads+h)*2,v,0);
+                top=max(top,v);
+            }
+            precise float delta=largest-top;
+            if (blocks) factor=portableExp(delta);
+            largest=top;
+            for (uint64_t j=a;j<b;++j) {
+                uint64_t at=(j*heads+h)*2;
+                precise float centered=loadValue(pc.ptr[0],at,0)-top;
+                float weight=portableExp(centered);
+                sum+=weight;
+                if (pc.arg[9]==1) weight=uintBitsToFloat(bf16(weight)<<16);
+                if (pc.arg[9]==2) weight=unpackHalf2x16(packHalf2x16(vec2(weight,0))).x;
+                storeValue(pc.ptr[0],at,weight,0);
+            }
+            storeValue(pc.ptr[0],(a*heads+h)*2+1,factor,0);
+        } else {
+            factor=loadValue(pc.ptr[1],(a*heads+h)*2+1,0);
+            for (uint64_t j=a;j<b;++j) {
+                precise float weight=loadValue(pc.ptr[1],(j*heads+h)*2,0);
+                if (!blocks) weight/=loadValue(pc.ptr[1],denom,0);
+                sum+=weight*loadValue(field(j,1),uint64_t(kv)*dim+i%dim,pc.arg[0]);
+            }
+        }
+        total=factor*total+sum;
+        a=b;
+    }
+    if (scores) {
+        if ((pc.present&8)!=0) {
+            precise float x=sink-largest;
+            total+=portableExp(x);
+        }
+        storeValue(pc.ptr[0],denom,total,0);
+    } else {
+        if (blocks && first<end) total/=loadValue(pc.ptr[1],denom,0);
+        outputValue(head*dim+i%dim,total);
+    }
+}
+
+float logit(uint64_t base,uint64_t i) {
+    precise float x=loadValue(pc.ptr[2],base+i,pc.arg[1])+optionalFloat(3,i,0.0);
+    return x;
+}
+
+void pool(uint64_t i) {
+    uint64_t width=pc.arg[3], n=width*pc.arg[2], base=i/width*n;
+    float top=uintBitsToFloat(0xff800000u);
+    for (uint64_t j=i%width;j<n;j+=width) top=max(top,logit(base,j));
+    precise float denom=-0.0, sum=uintBitsToFloat(pc.arg[4]);
+    for (uint64_t j=i%width;j<n;j+=width) {
+        precise float x=logit(base,j)-top;
+        denom+=portableExp(x);
+    }
+    for (uint64_t j=i%width;j<n;j+=width) {
+        precise float x=logit(base,j)-top;
+        sum+=portableExp(x)/denom*loadValue(pc.ptr[1],base+j,pc.arg[1]);
+    }
+    outputValue(i,sum);
+}
+
+void main() {
+    EACH(i) {
+        if (pc.op==0) rotateValue(i);
+        else if (pc.op<=2) attend(i,pc.op==1);
+        else if (pc.op<=4) picked(i,pc.op==3);
+        else pool(i);
+    }
+}

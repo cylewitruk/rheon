@@ -31,13 +31,16 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     family::Glm5,
-    testing::{TEXT_FILES, fixtures as glm5_fixtures, text_folder as glm5_text_folder},
+    testing::{TEXT_FILES, fixtures as glm5_fixtures, steps, text_folder as glm5_text_folder},
 };
 use rheon_arch_qwen4::{
     family::{Qwen4, Qwen4Moe},
     testing::folder_of as qwen4_folder_of,
 };
-use rheon_cli::{Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay, tok};
+use rheon_cli::{
+    CommandError, Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay,
+    serve_experts_on, tok,
+};
 use rheon_testing::{cause, folder::Folder as Made};
 use rheon_transport_jaccl::{Routed, builder::OnFabric, in_process_ranks};
 use serde_json::{Value, json};
@@ -73,6 +76,10 @@ fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
     };
     let outcome = parse(args).and_then(|command| match &command {
         args::Command::Relay(given) => relay::<K>(given, &mut io),
+        // Exercise the serving-only entry point without a GPU.
+        _ if command.backend() == Some(args::Chosen::Vulkan) => {
+            serve_experts_on::<cpu::Backend, K>(&command, &mut io)
+        }
         _ => main_on::<cpu::Backend, K>(&command, &mut io),
     });
     drop(stderr);
@@ -107,6 +114,15 @@ fn glm5(files: &[&str]) -> Made {
     let made = glm5_text_folder(&glm5_fixtures().path("text"), files);
     retag(&made, Some("glm5_next"), Some("glm5_next_text"));
     made
+}
+
+/// Generated four-bit expert matrices with no explicit format hint.
+fn affine_glm5() -> Made {
+    let mut text: Value = serde_json::from_str(steps::DOCUMENT).unwrap();
+    text["model_type"] = json!("glm5_next_text");
+    let config = json!({"model_type": "glm5_next", "text_config": text});
+    let checkpoint = steps::Made::new(DType::BF16, steps::Format::FourBit);
+    forms::folder("routed-affine", &config.to_string(), checkpoint.tensors())
 }
 
 /// `made`'s config with `outer` and `inner` as its tags.
@@ -761,6 +777,160 @@ fn a_folders_form_is_told_by_its_tensors_or_named() {
     refused(&gone, &["model.bits is gone", "the files say"]);
 }
 
+/// Reject a Vulkan index on every other backend before opening a model.
+#[test]
+fn vulkan_device_requires_vulkan() {
+    let args = ["run", "--model", "missing-model", "--vulkan-device", "1"];
+    assert_matches!(
+        program(&args, "").outcome,
+        Err(Failure::Command(CommandError::VulkanDevice))
+    );
+
+    for backend in [&[][..], &["--backend", "cuda"]] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .args(args)
+            .args(backend)
+            .output()
+            .unwrap();
+
+        assert_eq!(refused.status.code(), Some(1));
+        let message = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            message.contains("--vulkan-device requires --backend vulkan"),
+            "{message}"
+        );
+    }
+}
+
+/// An explicit Vulkan helper must never silently use the platform backend.
+#[cfg(not(all(target_os = "linux", feature = "backend-vulkan")))]
+#[test]
+fn vulkan_requires_an_enabled_linux_build() {
+    let refused = Command::new(env!("CARGO_BIN_EXE_rheon"))
+        .args([
+            "run",
+            "--model",
+            ".",
+            "--backend",
+            "vulkan",
+            "--role",
+            "helper",
+            "--vulkan-device",
+            "1",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .contains("requires a Linux build")
+    );
+}
+
+/// The Linux binary checks settings and the routed link before opening a device.
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+#[test]
+fn vulkan_checks_the_device_settings_before_connecting() {
+    let made = affine_glm5();
+    let refused = |extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .env_remove("JACCL_RS_ROUTED")
+            .args([
+                "run",
+                "--role",
+                "helper",
+                "--backend",
+                "vulkan",
+                "--model",
+                at(&made.0),
+            ])
+            .args(GLM5)
+            .args(extra)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        error
+    };
+
+    let error = refused(&["--set", "vulkan.min_picks_per_tile=0"]);
+    assert!(
+        error.contains("vulkan.min_picks_per_tile") && error.contains("expected 1..=8"),
+        "{error}"
+    );
+
+    // With valid settings the detected affine format must reach the link check.
+    let error = refused(&[]);
+    assert!(
+        error.contains(&CommandError::ExpertLink.to_string()),
+        "{error}"
+    );
+}
+
+/// Reject decoder roles before opening the model folder.
+#[test]
+fn expert_role() {
+    let base = [
+        "run",
+        "--model",
+        ".",
+        "--backend",
+        "vulkan",
+        "--vulkan-device",
+        "1",
+    ];
+    for role in [&[][..], &["--role", "alone"], &["--role", "lead"]] {
+        let args = [&base[..], role].concat();
+        assert_matches!(
+            program_linked::<Here>(&args, "").outcome,
+            Err(Failure::Command(CommandError::ExpertRole))
+        );
+    }
+}
+
+/// Reject a dense model, the wrong format and a missing routed set before connecting.
+#[test]
+fn an_expert_backend_needs_routed_affine_experts() {
+    let dense = qwen4_folder_of("dense", |_| false);
+    let routed = qwen4_folder_of("moe", |_| false);
+    let refused = |folder: &Made, extra: &[&str]| {
+        let args = [
+            "run",
+            "--backend",
+            "vulkan",
+            "--role",
+            "helper",
+            "--model",
+            at(&folder.0),
+            "--set",
+            "store.gib=1",
+        ];
+        let args = [&args[..], extra].concat();
+        program_linked::<Here>(&args, "").outcome.unwrap_err()
+    };
+
+    assert_matches!(
+        refused(&dense, &[]),
+        Failure::Command(CommandError::Dense(_, args::Role::Helper))
+    );
+    assert_matches!(
+        refused(&routed, &[]),
+        Failure::Command(CommandError::ExpertFormat)
+    );
+
+    let affine = affine_glm5();
+    assert_matches!(
+        refused(&affine, &["--stored-as", "dense"]),
+        Failure::Command(CommandError::ExpertFormat)
+    );
+    assert_matches!(
+        refused(&affine, &[]),
+        Failure::Command(CommandError::ExpertLink)
+    );
+}
+
 /// Explicit CUDA cannot fall back to another backend on builds without it.
 #[cfg(not(all(target_os = "linux", feature = "backend-cuda")))]
 #[test]
@@ -1215,29 +1385,54 @@ fn asked(lead: &Value) -> BTreeSet<(u64, u64)> {
 /// only forwards, which reads no model.
 #[test]
 fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
-    let made = glm5(&TEXT_FILES);
+    routed_ids(false);
+}
+
+/// Exercise the serving-only dispatch on the more distant rank with detected four-bit experts.
+#[test]
+fn a_serving_only_rank_gives_the_lone_ranks_ids() {
+    routed_ids(true);
+}
+
+/// The CPU stand-in must reject a GPU index before creating or truncating the report.
+fn check_rejected_index(args: &[&str], path: &Path) {
+    let indexed = [args, &["--vulkan-device", "1"]].concat();
+    for existing in [false, true] {
+        if existing {
+            fs::write(path, b"previous").unwrap();
+        }
+        assert_matches!(
+            program_linked::<Here>(&indexed, "").outcome,
+            Err(Failure::Command(CommandError::VulkanDevice))
+        );
+        if existing {
+            assert_eq!(fs::read(path).unwrap(), b"previous");
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+}
+
+/// Compare both helpers' work and generated IDs with one rank, optionally using the affine helper entry point.
+fn routed_ids(affine_helper: bool) {
+    let (made, prompt) = if affine_helper {
+        (affine_glm5(), steps::tokens(8))
+    } else {
+        (glm5(&TEXT_FILES), vec![261, 263, 100, 101])
+    };
     let out = Made::new("routed");
     let input = out.0.join("in.tok");
-    tok::write(&input, &[261, 263, 100, 101]).unwrap();
+    tok::write(&input, &prompt).unwrap();
     let ids = |name: &str| out.0.join(name);
     let run = |got: &Path| -> Vec<String> {
-        let mut args = vec![
-            "run".to_owned(),
-            "--model".to_owned(),
-            at(&made.0).to_owned(),
-        ];
+        let mut args = Vec::from(["run", "--model", at(&made.0)].map(str::to_owned));
         args.extend(GLM5.map(str::to_owned));
-        for arg in [
-            "--input-tokens",
-            at(&input),
-            "--greedy",
-            "--max-tokens",
-            "6",
-            "--output-tokens",
-            at(got),
-        ] {
-            args.push(arg.to_owned());
+        if affine_helper {
+            // The four-bit fixture has more experts than the text model.
+            args.extend(["--set", "store.slots=24"].map(str::to_owned));
         }
+        args.extend(["--input-tokens", at(&input), "--greedy"].map(str::to_owned));
+        args.extend(["--max-tokens", "6", "--output-tokens", at(got)].map(str::to_owned));
         args
     };
     let alone = ids("alone.tok");
@@ -1269,6 +1464,9 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
             2 => (vec![], relayed.to_vec()),
             _ => (vec![0], helper.clone()),
         };
+        if affine_helper && rank == 3 {
+            args.extend(["--backend", "vulkan"].map(str::to_owned));
+        }
         if let Some(report) = report_files.get(rank / 2).filter(|_| rank % 2 == 1) {
             args.extend(["--report".to_owned(), at(report).to_owned()]);
         }
@@ -1280,6 +1478,10 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
         }
         HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        if affine_helper && rank == 3 {
+            check_rejected_index(&args, &report_files[1]);
+        }
         let ran = program_linked::<Here>(&args, "");
         Ok::<_, rheon::Error>((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
     });
@@ -1295,7 +1497,9 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
     }
     // Each helper ran experts: none was left for the lead.
     for path in &reports {
-        let served = report(path)["rank"]["served"].as_u64().unwrap();
+        let recorded = report(path);
+        assert!(recorded["rank"].get("device").is_none());
+        let served = recorded["rank"]["served"].as_u64().unwrap();
         assert!(served > 0, "{}: {served}", path.display());
     }
     // Each ran the layers placed on it, and those alone.

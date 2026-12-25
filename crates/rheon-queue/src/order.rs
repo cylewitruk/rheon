@@ -13,7 +13,7 @@ use rheon_core::{
     unwind,
 };
 
-/// A queue's unresolved batches. Each holds `P` until just before it resolves: the leases it pins.
+/// A queue's unresolved batches. Each normally holds `P` until just before it resolves: the leases it pins.
 #[derive(Debug)]
 pub struct Order<P>(Mutex<Pending<P>>);
 
@@ -30,7 +30,7 @@ struct Pending<P> {
 struct Entry<P> {
     signal: Signal,
     pinned: P,
-    finished: Option<Outcome>,
+    finished: Option<(Outcome, bool)>,
 }
 
 impl<P> Order<P> {
@@ -69,13 +69,13 @@ impl<P> Order<P> {
         send(owner)
     }
 
-    fn finish(&self, number: u64, outcome: Outcome) {
+    fn finish(&self, number: u64, outcome: Outcome, retain_pins: bool) {
         let mut order = self.lock();
         let at = number
             .checked_sub(order.first)
             .and_then(|at| usize::try_from(at).ok());
         if let Some(entry) = at.and_then(|at| order.entries.get_mut(at)) {
-            entry.finished = Some(outcome);
+            entry.finished = Some((outcome, retain_pins));
         }
         if mem::replace(&mut order.publishing, true) {
             return;
@@ -97,7 +97,7 @@ impl<P> Order<P> {
 }
 
 impl<P> Entry<P> {
-    /// Unpin before resolving so observers see the slots free. An unpin panic
+    /// Unpin before resolving unless the device may still be running. An unpin panic
     /// faults even an already failed batch, preserving the operation error.
     fn publish(self) {
         let Self {
@@ -105,8 +105,14 @@ impl<P> Entry<P> {
             pinned,
             finished,
         } = self;
+        let (outcome, retain_pins) = finished.unwrap_or_else(|| (abandoned(), false));
+        if retain_pins {
+            mem::forget(pinned);
+            signal.resolve(outcome);
+            return;
+        }
+
         let unpinned = unwind::contain(|| drop(pinned));
-        let outcome = finished.unwrap_or_else(abandoned);
         let outcome = if unpinned.is_some() {
             outcome
         } else {
@@ -136,6 +142,11 @@ impl<P> Owner<P> {
         self.0.lock().ran = true;
     }
 
+    /// Keeps the whole batch pinned indefinitely when the device may still be using it.
+    pub fn retain_pins(&self) {
+        self.0.lock().retain_pins = true;
+    }
+
     /// Fails the batch at its `at`th part. The error of its earliest failed part counts, and of those the first.
     pub fn fail_at(&self, at: usize, error: Arc<Error>) {
         let left = self.0.lock().failures.record(at, error);
@@ -160,6 +171,8 @@ struct Finish<P> {
 #[derive(Debug, Default)]
 struct State {
     ran: bool,
+    /// A part may still be using the batch after a failed wait.
+    retain_pins: bool,
     failures: Failures,
 }
 
@@ -177,7 +190,7 @@ impl<P> Drop for Finish<P> {
             None if state.ran => Ok(()),
             None => abandoned(),
         };
-        self.order.finish(self.number, outcome);
+        self.order.finish(self.number, outcome, state.retain_pins);
     }
 }
 
@@ -224,6 +237,26 @@ mod tests {
         // The second one isn't the first one's failure.
         assert_matches!(second_done.poll(), Some(Ok(())));
         assert_eq!(Arc::strong_count(&pin), 1);
+    }
+
+    /// An unknown device wait retains only the affected batch, without delaying its successors.
+    #[test]
+    fn retained_pins_do_not_block_resolution() {
+        let order = Order::new();
+        let (first, first_done, pin) = add(&order);
+        let (second, second_done, next_pin) = add(&order);
+
+        second.ran();
+        drop(second);
+        first.clone().retain_pins();
+        first.fail_at(0, Arc::new(Error::Unassigned(0)));
+        assert!(second_done.poll().is_none());
+        drop(first);
+
+        assert_matches!(first_done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned(0)));
+        assert_matches!(second_done.poll(), Some(Ok(())));
+        assert_eq!(Arc::strong_count(&pin), 2);
+        assert_eq!(Arc::strong_count(&next_pin), 1);
     }
 
     #[test]
