@@ -30,7 +30,7 @@ use rheon_settings::{self as settings, Section, Settings};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use device::Device;
-pub use device::VulkanError;
+pub use device::{Adapter, VulkanError};
 use memory::{Allocation, Pool};
 use moe::Call;
 
@@ -82,6 +82,11 @@ impl Backend {
             hint: None,
             min_picks_per_tile: None,
         })
+    }
+
+    /// The physical device and driver used by this backend.
+    pub fn adapter(&self) -> &Adapter {
+        &self.device.adapter
     }
 
     /// Keep up to `bytes` of freed memory mapped for subsequent calls.

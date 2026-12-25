@@ -138,6 +138,9 @@ pub enum CommandError {
     /// Vulkan was requested on an unsupported build.
     #[error("Vulkan requires a Linux build with --features backend-vulkan")]
     Vulkan,
+    /// A device index belongs to the selected Vulkan backend.
+    #[error("--vulkan-device requires --backend vulkan")]
+    VulkanDevice,
     /// A serving-only backend cannot run a decoder.
     #[error("expert serving requires `run --role helper`")]
     ExpertRole,

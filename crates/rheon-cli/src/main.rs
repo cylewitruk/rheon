@@ -31,6 +31,11 @@ fn main() {
     };
     let command = args::Command::parse();
     let ran = match &command {
+        args::Command::Run(run)
+            if run.vulkan_device.is_some() && run.backend != Some(args::Chosen::Vulkan) =>
+        {
+            Err(CommandError::VulkanDevice.into())
+        }
         args::Command::Relay(given) => relay::<FromEnv>(given, &mut io),
         _ if command.backend() == Some(args::Chosen::Cuda) => {
             #[cfg(all(target_os = "linux", feature = "backend-cuda"))]

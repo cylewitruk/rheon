@@ -13,15 +13,13 @@ use std::{
     marker::PhantomData,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
 };
 
 #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
 use rheon::cluster::Cuda;
 #[cfg(target_os = "macos")]
 use rheon::cluster::Metal;
-#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
-use rheon::cluster::Vulkan;
 use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
@@ -36,7 +34,7 @@ use rheon::{
         text::HasText,
     },
     chat::{Defaults, Format as _},
-    cluster::{Cpu, Device, Host, InMemory, Local},
+    cluster::{Cpu, Device, DeviceId, Driver as _, Host, InMemory, Local, Vulkan},
     cpu,
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
@@ -75,6 +73,8 @@ pub use error::{CommandError, Failure, InputError, OutputError, ServeError};
 pub mod run;
 mod serve;
 pub mod tok;
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+pub mod vulkan;
 
 use args::{Command, Migrate, Model, Overrides, Role, Run, Serve};
 use run::TextPath;
@@ -171,6 +171,8 @@ pub struct Head {
     pub files: Files,
     /// The CPUs kept for a routed set's router and those left to the rank, if any were.
     pub affinity: Value,
+    /// Physical adapter reported by the driver when the builder opens it.
+    pub adapter: Arc<OnceLock<Value>>,
 }
 
 /// The files a model's settings name: those the engine reads, and those it writes itself.
@@ -234,7 +236,7 @@ pub trait Platform: Prepare + Sized + 'static {
     type Driver: Opens<Backend = Self>;
 
     /// The device.
-    fn device() -> Device<Self::Driver, InMemory>;
+    fn device(command: &Command, adapter: &Arc<OnceLock<Value>>) -> Device<Self::Driver, InMemory>;
 
     /// What makes the link; none for a backend whose ranks run alone.
     fn link() -> Option<Self::Link>;
@@ -251,7 +253,7 @@ impl Platform for rheon::cuda::Backend {
     type Link = CopiedRdma;
     type Driver = Cuda;
 
-    fn device() -> Device<Cuda, InMemory> {
+    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Cuda, InMemory> {
         let gpu = this_host().device("gpu").driven_by(Cuda::ordinal(0));
         gpu.own_memory()
     }
@@ -261,28 +263,11 @@ impl Platform for rheon::cuda::Backend {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
-impl Platform for rheon::vulkan::Backend {
-    type Link = Unlinked;
-    type Driver = Vulkan;
-
-    fn device() -> Device<Vulkan, InMemory> {
-        this_host()
-            .device("gpu")
-            .driven_by(Vulkan::ordinal(0))
-            .host_memory()
-    }
-
-    fn link() -> Option<Unlinked> {
-        None
-    }
-}
-
 impl Platform for cpu::Backend {
     type Link = Unlinked;
     type Driver = Cpu;
 
-    fn device() -> Device<Cpu, InMemory> {
+    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Cpu, InMemory> {
         this_host().device("cores").driven_by(Cpu).host_memory()
     }
 
@@ -296,7 +281,7 @@ impl Platform for rheon::metal::Backend {
     type Link = ThunderboltRdma;
     type Driver = Metal;
 
-    fn device() -> Device<Metal, InMemory> {
+    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Metal, InMemory> {
         this_host().device("gpu").driven_by(Metal).host_memory()
     }
 
@@ -316,16 +301,17 @@ impl Platform for rheon::metal::Backend {
 pub trait Configured<B>: Listed {
     /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
     /// link's settings (their defaults for a model that has no link).
-    fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure>;
+    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure>;
 }
 
 /// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
-pub trait Commands<B, Q, K>: Listed {
+pub trait Commands<B: Platform, Q, K>: Listed {
     /// `run`.
     fn run(
         run: &Run,
         tensors: &Mapped,
         settings: Settings,
+        device: Target<B>,
         head: &Head,
         io: &mut Io<'_>,
     ) -> Result<(), Failure>;
@@ -335,6 +321,7 @@ pub trait Commands<B, Q, K>: Listed {
         serve: &Serve,
         tensors: Mapped,
         settings: Settings,
+        device: Target<B>,
         head: &Head,
         io: &mut Io<'_>,
     ) -> Result<(), Failure>;
@@ -426,10 +413,10 @@ pub type Runs = fn(&Command, &mut Io<'_>) -> Result<(), Failure>;
 /// The command of the model it visits, on backend `B`, its ranks linked as `K` finds.
 pub struct On<B, K>(PhantomData<fn() -> (B, K)>);
 
-impl<B, K: Linking, M> Visit<M> for On<B, K>
+impl<B: Platform, K: Linking, M> Visit<M> for On<B, K>
 where
     M: Configured<B>,
-    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn>,
+    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn<B>>,
 {
     type Output = Runs;
 
@@ -438,8 +425,12 @@ where
     }
 }
 
+/// The device selected once for one invocation.
+pub type Target<B> = Device<<B as Platform>::Driver, InMemory>;
+
 /// A command for one model on one backend, its tensors, which are given opened, in one format.
-pub type RunsIn = fn(&Command, Mapped, Settings, &Head, &mut Io<'_>) -> Result<(), Failure>;
+pub type RunsIn<B> =
+    fn(&Command, Mapped, Settings, Target<B>, &Head, &mut Io<'_>) -> Result<(), Failure>;
 
 /// The command of the model `M` on backend `B`, its tensors in the format it visits, its ranks linked as `K` finds.
 pub struct In<B, M, K>(Of<(B, M, K)>);
@@ -447,10 +438,10 @@ pub struct In<B, M, K>(Of<(B, M, K)>);
 /// Of types `T` alone, holding no value of them.
 type Of<T> = PhantomData<fn() -> T>;
 
-impl<B, M: Commands<B, Q, K>, Q: FromFiles, K> VisitForm<Q> for In<B, M, K> {
-    type Output = RunsIn;
+impl<B: Platform, M: Commands<B, Q, K>, Q: FromFiles, K> VisitForm<Q> for In<B, M, K> {
+    type Output = RunsIn<B>;
 
-    fn visit(self) -> RunsIn {
+    fn visit(self) -> RunsIn<B> {
         command_in::<B, M, Q, K>
     }
 }
@@ -461,6 +452,10 @@ pub fn main_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), 
 where
     Models: detect::Models<On<B, K>, Output = Runs>,
 {
+    if matches!(command, Command::Run(run) if run.vulkan_device.is_some()) {
+        return Err(CommandError::VulkanDevice.into());
+    }
+
     let model = command.model()?;
     let family = model.family.as_deref();
     let runs = detect::detect::<Models, _>(&model.dir, family, On::<B, K>(PhantomData))?;
@@ -488,11 +483,11 @@ where
     runs(command, io)
 }
 
-impl<B, K, M> VisitForm<Dense> for Helper<B, K, M> {
-    type Output = RunsIn;
+impl<B: Platform, K, M> VisitForm<Dense> for Helper<B, K, M> {
+    type Output = RunsIn<B>;
 
-    fn visit(self) -> RunsIn {
-        |_, _, _, _, _| Err(CommandError::ExpertFormat.into())
+    fn visit(self) -> RunsIn<B> {
+        |_, _, _, _, _, _| Err(CommandError::ExpertFormat.into())
     }
 }
 
@@ -503,10 +498,10 @@ where
     B: Platform + ExpertBackend<M::Experts>,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
-    type Output = RunsIn;
+    type Output = RunsIn<B>;
 
-    fn visit(self) -> RunsIn {
-        |command, tensors, settings, head, io| {
+    fn visit(self) -> RunsIn<B> {
+        |command, tensors, settings, device, head, io| {
             let Command::Run(run) = command else {
                 return Err(CommandError::ExpertRole.into());
             };
@@ -517,25 +512,25 @@ where
 
             let served = Engine::for_model::<M>()
                 .with_tensors(opened(&run.model, &tensors).stored_as::<Affine>())
-                .on(&B::device())
+                .on(&device)
                 .with_settings(settings)
                 .serving_over(link)
                 .serve_experts()?;
 
-            run::helped(&served, report, head, io)
+            run::helped(&served, report, head, head.adapter.get().cloned(), io)
         }
     }
 }
 
 /// Detect the tensor format after reading settings and binding the router's CPU, before starting a backend.
-fn command_on<B, M, K: Linking, V>(
+fn command_on<B: Platform, M, K: Linking, V>(
     command: &Command,
     io: &mut Io<'_>,
     visit: V,
 ) -> Result<(), Failure>
 where
     M: Configured<B>,
-    M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn>,
+    M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn<B>>,
 {
     let model = command.model()?;
     let mut layers = Layers::new();
@@ -543,7 +538,15 @@ where
         layers = layers.toml(preset);
     }
     let mut settings = model.overrides.apply(layers)?;
-    let (files, link) = M::read(&mut settings)?;
+    // A stand-in can exercise the helper, but must never silently ignore an explicit GPU.
+    if matches!(command, Command::Run(run) if run.vulkan_device.is_some())
+        && B::Driver::NAME != Vulkan::NAME
+    {
+        return Err(CommandError::VulkanDevice.into());
+    }
+    let adapter = Arc::new(OnceLock::new());
+    let device = B::device(command, &adapter);
+    let (files, link) = M::read(&mut settings, device.reference().id())?;
     let options = M::options(&mut settings)?;
     let role = match command {
         Command::Run(run) => run.role,
@@ -565,6 +568,7 @@ where
         unread: settings.unread().into(),
         files,
         affinity,
+        adapter,
     };
     let tensors = mapped_of(model)?;
     let form = model.stored_as.as_deref();
@@ -575,20 +579,21 @@ where
         Command::Run(_) | Command::Serve(_) | Command::Relay(_) => options,
     };
     let runs = find_form::<M, M::Forms, _, _>(&opened, (&config, &options), form, visit)?;
-    runs(command, tensors, settings, &head, io)
+    runs(command, tensors, settings, device, &head, io)
 }
 
 /// `command`, for the model `M` on backend `B`, whose `tensors` are stored in format `Q`.
-fn command_in<B, M: Commands<B, Q, K>, Q, K>(
+fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
     command: &Command,
     tensors: Mapped,
     settings: Settings,
+    device: Target<B>,
     head: &Head,
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
     match command {
-        Command::Run(run) => M::run(run, &tensors, settings, head, io),
-        Command::Serve(serve) => M::serve(serve, tensors, settings, head, io),
+        Command::Run(run) => M::run(run, &tensors, settings, device, head, io),
+        Command::Serve(serve) => M::serve(serve, tensors, settings, device, head, io),
         Command::Migrate(args) => M::migrate(args, Migration::Write, &tensors, settings, io),
         Command::Verify(args) => M::migrate(args, Migration::Verify, &tensors, settings, io),
         Command::Relay(_) => Err(CommandError::Relay.into()),
@@ -692,7 +697,7 @@ macro_rules! routed {
     ($model:ty) => {
         impl<B: Platform, K: Linking> Visit<$model> for Helper<B, K>
         where
-            Helper<B, K, $model>: VisitForm<Affine, Output = RunsIn>,
+            Helper<B, K, $model>: VisitForm<Affine, Output = RunsIn<B>>,
         {
             type Output = Runs;
 
@@ -702,8 +707,8 @@ macro_rules! routed {
         }
 
         impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
-                let build = RoutedSettings::<B, Self>::read(settings, B::device().reference().id())?;
+            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
+                let build = RoutedSettings::<B, Self>::read(settings, device)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
                 let store = build.parts.store;
@@ -736,12 +741,13 @@ macro_rules! routed {
                 run: &Run,
                 tensors: &Mapped,
                 settings: Settings,
+                device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let builder = Engine::for_model::<Self>()
                     .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
-                    .on(&B::device())
+                    .on(&device)
                     .with_settings(settings);
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
@@ -761,13 +767,13 @@ macro_rules! routed {
                         let link = serving_peer(routed, connects)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = builder.serving_over(link).serve_experts()?;
-                        run::helped(&served, report, head, io)
+                        run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
                         let link = linked::<B>(run.role)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = builder.serving_over(link).serve_experts()?;
-                        run::helped(&served, report, head, io)
+                        run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                 }
             }
@@ -776,6 +782,7 @@ macro_rules! routed {
                 serve: &Serve,
                 tensors: Mapped,
                 settings: Settings,
+                device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
@@ -789,7 +796,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .on(&B::device())
+                                .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
                                     experts.provided_by(LinkedExperts::over(links).placed_by(ByUse))
@@ -804,7 +811,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .on(&B::device())
+                                .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
                                     experts.provided_by(LinkedExperts::over(link).placed_by(ByUse))
@@ -816,7 +823,7 @@ macro_rules! routed {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
-                                .on(&B::device())
+                                .on(&device)
                                 .with_settings(settings)
                                 .build()?)
                         })
@@ -863,8 +870,8 @@ macro_rules! dense {
         }
 
         impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings) -> Result<(Files, LinkSettings), Failure> {
-                let build = DenseSettings::<B, Self>::read(settings, B::device().reference().id())?;
+            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
+                let build = DenseSettings::<B, Self>::read(settings, device)?;
                 let files = Files {
                     reads: Vec::new(),
                     routing_reads: Vec::new(),
@@ -888,6 +895,7 @@ macro_rules! dense {
                 run: &Run,
                 tensors: &Mapped,
                 settings: Settings,
+                device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
@@ -896,7 +904,7 @@ macro_rules! dense {
                 }
                 let builder = Engine::for_model::<Self>()
                     .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
-                    .on(&B::device())
+                    .on(&device)
                     .with_settings(settings);
                 paths!(builder, run, head, io, $text)
             }
@@ -905,13 +913,14 @@ macro_rules! dense {
                 serve: &Serve,
                 tensors: Mapped,
                 settings: Settings,
+                device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 if serve.role != Role::Alone {
                     return Err(dense_alone(Self::NAME, serve.role));
                 }
-                dense!(@serve $text, Q, serve, tensors, settings, head, io)
+                dense!(@serve $text, Q, serve, tensors, settings, device, head, io)
             }
 
             fn migrate(
@@ -925,7 +934,7 @@ macro_rules! dense {
             }
         }
     };
-    (@serve chat, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $head:expr, $io:expr) => {{
+    (@serve chat, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $device:expr, $head:expr, $io:expr) => {{
         let text = text_of($serve.text.as_ref(), &$serve.model).to_path_buf();
         let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
         let (model, ends) = (owned(&$serve.model), format.defaults().end_ids().to_vec());
@@ -934,14 +943,14 @@ macro_rules! dense {
             serve::made(tensors, &ends, &text, |tensors| {
                 Ok(Engine::for_model::<Self>()
                     .with_tensors(opened(&model, tensors).stored_as::<$q>())
-                    .on(&B::device())
+                    .on(&$device)
                     .with_settings(settings)
                     .build()?)
             })
         })
     }};
-    (@serve tokenizer, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $head:expr, $io:expr) => {{
-        let _ = ($serve, $tensors, $settings, $head, $io);
+    (@serve tokenizer, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $device:expr, $head:expr, $io:expr) => {{
+        let _ = ($serve, $tensors, $settings, $device, $head, $io);
         Err(CommandError::Format(Self::NAME).into())
     }};
 }

@@ -685,13 +685,17 @@ pub fn helped(
     served: &Served,
     file: Option<File>,
     head: &Head,
+    device: Option<Value>,
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
-    let rank = json!({
+    let mut rank = json!({
         "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
         "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
         "room": served.room, "link": served.link,
     });
+    if let Some(device) = device {
+        rank["device"] = device;
+    }
     let report = head.report(json!({"rank": rank}));
     match file {
         Some(mut file) => {
@@ -704,7 +708,7 @@ pub fn helped(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, sync::Arc};
 
     use rheon::chat::Call;
 
@@ -913,6 +917,58 @@ mod tests {
         );
     }
 
+    /// Both helper outputs associate the device with the serving rank only when known.
+    #[test]
+    fn helper_device_report() {
+        let head = Head {
+            family: "test",
+            role: Role::Helper,
+            folder: model().dir,
+            settings: Value::Null,
+            unread: Value::Null,
+            files: Files::default(),
+            affinity: Value::Null,
+            adapter: Arc::default(),
+        };
+        let served = Served {
+            answered: 1,
+            marks: vec![],
+            layers: vec![],
+            guessed: None,
+            read: vec![],
+            reads: vec![],
+            in_place: 0,
+            room: [0; 2],
+            link: Value::Null,
+        };
+        let path = Temporary::new("helper-device.json");
+
+        for device in [None, Some(json!({"index": 1, "name": "test"}))] {
+            for to_file in [false, true] {
+                let mut stderr = Vec::new();
+                let mut io = Io {
+                    stdin: &mut &b""[..],
+                    stdout: &mut Vec::new(),
+                    stderr: &mut stderr,
+                    stop: None,
+                    listening: None,
+                };
+                let file = to_file.then(|| File::create(&path.0).unwrap());
+                helped(&served, file, &head, device.clone(), &mut io).unwrap();
+
+                let bytes = if to_file {
+                    assert_eq!(stderr, b"");
+                    fs::read(&path.0).unwrap()
+                } else {
+                    stderr
+                };
+                let report: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(report["rank"]["served"], 1);
+                assert_eq!(report["rank"].get("device"), device.as_ref());
+            }
+        }
+    }
+
     #[test]
     fn input_that_fails_builds_no_engine() {
         let run = Run {
@@ -928,6 +984,7 @@ mod tests {
             unread: Value::Null,
             files: Files::default(),
             affinity: Value::Null,
+            adapter: Arc::default(),
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut io = Io {

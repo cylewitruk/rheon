@@ -777,6 +777,31 @@ fn a_folders_form_is_told_by_its_tensors_or_named() {
     refused(&gone, &["model.bits is gone", "the files say"]);
 }
 
+/// Reject a Vulkan index on every other backend before opening a model.
+#[test]
+fn vulkan_device_requires_vulkan() {
+    let args = ["run", "--model", "missing-model", "--vulkan-device", "1"];
+    assert_matches!(
+        program(&args, "").outcome,
+        Err(Failure::Command(CommandError::VulkanDevice))
+    );
+
+    for backend in [&[][..], &["--backend", "cuda"]] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_rheon"))
+            .args(args)
+            .args(backend)
+            .output()
+            .unwrap();
+
+        assert_eq!(refused.status.code(), Some(1));
+        let message = String::from_utf8(refused.stderr).unwrap();
+        assert!(
+            message.contains("--vulkan-device requires --backend vulkan"),
+            "{message}"
+        );
+    }
+}
+
 /// An explicit Vulkan helper must never silently use the platform backend.
 #[cfg(not(all(target_os = "linux", feature = "backend-vulkan")))]
 #[test]
@@ -790,6 +815,8 @@ fn vulkan_requires_an_enabled_linux_build() {
             "vulkan",
             "--role",
             "helper",
+            "--vulkan-device",
+            "1",
         ])
         .output()
         .unwrap();
@@ -845,7 +872,15 @@ fn vulkan_checks_the_device_settings_before_connecting() {
 /// Reject decoder roles before opening the model folder.
 #[test]
 fn expert_role() {
-    let base = ["run", "--model", ".", "--backend", "vulkan"];
+    let base = [
+        "run",
+        "--model",
+        ".",
+        "--backend",
+        "vulkan",
+        "--vulkan-device",
+        "1",
+    ];
     for role in [&[][..], &["--role", "alone"], &["--role", "lead"]] {
         let args = [&base[..], role].concat();
         assert_matches!(
@@ -1359,6 +1394,25 @@ fn a_serving_only_rank_gives_the_lone_ranks_ids() {
     routed_ids(true);
 }
 
+/// The CPU stand-in must reject a GPU index before creating or truncating the report.
+fn check_rejected_index(args: &[&str], path: &Path) {
+    let indexed = [args, &["--vulkan-device", "1"]].concat();
+    for existing in [false, true] {
+        if existing {
+            fs::write(path, b"previous").unwrap();
+        }
+        assert_matches!(
+            program_linked::<Here>(&indexed, "").outcome,
+            Err(Failure::Command(CommandError::VulkanDevice))
+        );
+        if existing {
+            assert_eq!(fs::read(path).unwrap(), b"previous");
+        } else {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+}
+
 /// Compare both helpers' work and generated IDs with one rank, optionally using the affine helper entry point.
 fn routed_ids(affine_helper: bool) {
     let (made, prompt) = if affine_helper {
@@ -1424,6 +1478,10 @@ fn routed_ids(affine_helper: bool) {
         }
         HERE.with(|here| *here.borrow_mut() = Some((Routed::new(config, 1, peers), on.clone())));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        if affine_helper && rank == 3 {
+            check_rejected_index(&args, &report_files[1]);
+        }
         let ran = program_linked::<Here>(&args, "");
         Ok::<_, rheon::Error>((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
     });
@@ -1439,7 +1497,9 @@ fn routed_ids(affine_helper: bool) {
     }
     // Each helper ran experts: none was left for the lead.
     for path in &reports {
-        let served = report(path)["rank"]["served"].as_u64().unwrap();
+        let recorded = report(path);
+        assert!(recorded["rank"].get("device").is_none());
+        let served = recorded["rank"]["served"].as_u64().unwrap();
         assert!(served > 0, "{}: {served}", path.display());
     }
     // Each ran the layers placed on it, and those alone.

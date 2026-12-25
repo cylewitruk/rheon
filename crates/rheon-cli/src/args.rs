@@ -170,6 +170,9 @@ pub struct Run {
     /// Override the platform backend.
     #[arg(long, value_enum)]
     pub backend: Option<Chosen>,
+    /// Vulkan helper GPU index, counting integrated and discrete GPUs from zero.
+    #[arg(long, value_name = "INDEX")]
+    pub vulkan_device: Option<usize>,
 }
 
 impl Run {
@@ -408,6 +411,31 @@ mod tests {
             "vulkan",
         ]);
         assert_eq!(helper.unwrap().backend(), Some(Chosen::Vulkan));
+        let mut args = vec![
+            "run",
+            "--model",
+            ".",
+            "--role",
+            "helper",
+            "--backend",
+            "vulkan",
+            "--vulkan-device",
+        ];
+        for bad in ["-1", "abc", "18446744073709551616"] {
+            args.push(bad);
+            assert!(parse(&args).is_err());
+            args.pop();
+        }
+        args.push("1");
+        let Command::Run(run) = parse(&args).unwrap() else {
+            panic!()
+        };
+        assert_eq!(run.vulkan_device, Some(1));
+        for verb in ["serve", "migrate", "verify"] {
+            assert!(parse(&[verb, "--model", ".", "--vulkan-device", "0"]).is_err());
+        }
+        assert!(parse(&["relay", "--vulkan-device", "0"]).is_err());
+
         assert!(parse(&["serve", "--model", ".", "--backend", "vulkan"]).is_err());
 
         for backend in ["cuda", "vulkan"] {
