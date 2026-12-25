@@ -43,7 +43,7 @@ use rheon::{
     testing::{
         self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, cores, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
-        routed_settings as settings, weights,
+        let_go, routed_settings as settings, weights,
     },
     transport::{Requests, inproc},
 };
@@ -644,7 +644,11 @@ fn refused<T>(
         } else {
             match served {
                 Ok(served) => assert_eq!(served.answered, 0, "rank {rank}"),
-                Err(error) => assert_matches!(cause(&error), RankError::Stopped),
+                // One whose link the rank that routes never took up hears that it stopped.
+                Err(error @ BuildError::Component(Error::Contract(_))) => {
+                    assert_matches!(cause(&error), RankError::Stopped);
+                }
+                Err(error) => drop(let_go::<Served>(Err(error))),
             }
         }
     }
@@ -1021,6 +1025,14 @@ impl Requests for Frail {
     fn stop(&self, until: Option<Instant>) -> Result<()> {
         self.link.stop(until)
     }
+
+    fn abort(&self, why: &str) {
+        self.link.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.link.lost()
+    }
 }
 
 impl<B: Backend> Requesting<B> for Frail {
@@ -1191,8 +1203,8 @@ fn a_rank_that_fails_at_any_stage_lets_every_other_go() {
         match result {
             Ok(served) if at == 1 => assert_eq!(served.answered, 0),
             Err(error) if at == rank => assert_matches!(cause(&error), PolicyError::Fading { .. }),
-            Err(error @ BuildError::Component(Error::Contract(_))) => {
-                assert_matches!(cause(&error), RankError::Stopped);
+            Err(error @ BuildError::Component(Error::Transport(_))) => {
+                drop(let_go::<Served>(Err(error)));
             }
             Err(error) if at != 1 => assert_matches!(cause(&error), PolicyError::Fading { .. }),
             other => panic!("unexpected result on rank {at}: {:?}", other.map(drop)),

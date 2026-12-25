@@ -1825,12 +1825,14 @@ where
         link.abort(&error.to_string());
     }
     let closed = link.close(Some(Instant::now() + SHUTDOWN));
-    let (answered, guesses) = served?;
+    // The guesser holds what it guessed until it goes. Then what was recorded is saved, also by a rank that failed, which tells its own
+    // failure first.
+    let served = served.map(|(answered, guesses)| (answered, guesses.as_deref().map(G::counts)));
+    let saved = kept.as_ref().map_or(Ok(()), Made::save);
+    let (answered, counts) = served?;
     closed?;
-    let counts = guesses.as_deref().map(G::counts);
-    drop(guesses);
-    let Made { store, saved, .. } = kept.ok_or(StoreError::Missing)?;
-    saved.as_ref().map_or(Ok(()), Saved::save)?;
+    saved?;
+    let Made { store, .. } = kept.ok_or(StoreError::Missing)?;
     let BySource { bytes, reads } = S::read(&store);
     Ok(Served {
         answered,

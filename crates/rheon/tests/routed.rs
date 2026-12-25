@@ -30,6 +30,7 @@ use rheon::{
         routed_settings as settings,
         steps::{Stepped, stepped},
     },
+    transport::TransportError,
 };
 use rheon_testing::{cause, folder::Folder};
 use rheon_transport_jaccl::{
@@ -359,7 +360,8 @@ fn the_path_an_exchange_takes_changes_no_byte() {
     }
 }
 
-/// Checks the initiating failure separately from the peers released by the lost link.
+/// Checks the initiating failure separately from the peers released by the lost link. The rank that routes, the first, may be told by the
+/// failing rank why before the link is lost: that rank answers what it was asked, then aborts.
 #[track_caller]
 fn all_fail(began: Instant, came: Vec<BuildResult<Came>>, failing: usize, check: fn(&BuildError)) {
     assert!(began.elapsed() < SOON, "took {:?}", began.elapsed());
@@ -368,7 +370,15 @@ fn all_fail(began: Instant, came: Vec<BuildResult<Came>>, failing: usize, check:
         if rank == failing {
             check(&error);
         } else {
-            std::assert_matches!(&error, BuildError::Rank(e) | BuildError::Component(e) if e.is_lost());
+            let told = |error: &Error| {
+                let by = matches!(error, Error::Rank { rank, .. } if *rank == failing);
+                let refused = Error::primary(error);
+                by && matches!(refused, Error::Transport(TransportError::Rejected(_)))
+            };
+            std::assert_matches!(
+                &error,
+                BuildError::Rank(e) | BuildError::Component(e) if e.is_lost() || rank == 0 && told(e)
+            );
         }
     }
 }

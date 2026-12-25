@@ -108,6 +108,20 @@ pub fn rejection<T, S>((routing, serving): (BuildResult<T>, BuildResult<S>)) -> 
         .expect_err("the serving rank rejected the build")
 }
 
+/// Checks that a rank that serves ended because the one that routes failed: its link was aborted, and lost for that. Gives why, as this
+/// rank was told.
+#[track_caller]
+pub fn let_go<S>(serving: BuildResult<S>) -> String {
+    let error = serving
+        .map(drop)
+        .expect_err("the rank that routes let this one go");
+    let (BuildError::Rank(lost) | BuildError::Component(lost)) = &error else {
+        panic!("expected a lost link, got {error:?}");
+    };
+    assert!(lost.is_lost(), "{lost:?}");
+    lost.to_string()
+}
+
 /// An invalid configuration or unsupported operation of the made-up model.
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -818,6 +832,10 @@ impl Requests for Watched {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(why.to_owned());
         self.0.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.0.lost()
     }
 }
 

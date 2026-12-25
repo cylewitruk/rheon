@@ -27,6 +27,7 @@ fake = ["jaccl-rs/fake"]
 rheon-backend-cpu.workspace = true
 rheon-testing.workspace = true
 rheon-topology = { workspace = true, features = ["testing"] }
+rheon-transport = { workspace = true, features = ["testing"] }
 rheon-transport-jaccl = { path = ".", features = ["fake"] }
 
 [lints]

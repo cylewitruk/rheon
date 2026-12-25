@@ -26,14 +26,13 @@ use rheon::{
     decoder::spec::Difference,
     family::{ConfigSource, Tensors},
     quant_mlx::Affine,
-    ranks::RankError,
     records::RecordError,
     safetensors::{Checkpoint, Safetensors, write},
     settings::{Layers, Settings},
     testing::{
         Seen, Watched, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
-        picks, rejection,
+        let_go, picks, rejection,
     },
     transport::inproc,
 };
@@ -120,7 +119,7 @@ fn fails_after_linking(
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+    let_go(served);
     got.unwrap_err()
 }
 
@@ -285,7 +284,7 @@ fn ranks_that_hold_parts_are_one_and_have_the_extra_layer_between_them() {
         }
     );
     for served in served {
-        std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+        let_go(served);
     }
 }
 

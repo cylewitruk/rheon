@@ -1127,6 +1127,13 @@ mod tests {
             self.stopped.notify_all();
             Ok(())
         }
+
+        /// Whoever gives up on it stops it too, which ends its waits.
+        fn abort(&self, _: &str) {}
+
+        fn lost(&self) -> Option<Error> {
+            None
+        }
     }
 
     /// However the threads run, a rank that fails at once leaves no other's request behind its stop, where it would wait out its time: the
@@ -1140,9 +1147,14 @@ mod tests {
             thread::scope(|scope| {
                 // Acknowledges as a rank of no layers and no guesser does.
                 scope.spawn(|| {
-                    while let Some(request) = serves.next(None).unwrap() {
-                        serves.reply(request, &[0]).unwrap();
-                    }
+                    let ended = loop {
+                        let next = serves.next(None);
+                        match next.and_then(|next| next.ok_or(Error::Abandoned)) {
+                            Ok(request) => drop(serves.reply(request, &[0])),
+                            Err(error) => break error,
+                        }
+                    };
+                    assert!(ended.is_lost(), "{ended}");
                 });
                 let got = tell_by(&links, &Placement::default(), until);
                 assert!(got.is_err_and(|error| error.is_lost()));

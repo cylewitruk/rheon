@@ -83,6 +83,7 @@ rheon-testing.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 jaccl-rs.workspace = true
+rheon-transport = { workspace = true, features = ["testing"] }
 rheon-transport-jaccl = { workspace = true, features = ["fake"] }
 
 [[test]]

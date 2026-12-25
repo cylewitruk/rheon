@@ -10,6 +10,8 @@
 
 mod group;
 pub mod inproc;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use std::{
     ops::Range,
@@ -44,12 +46,17 @@ pub trait Requests: Send + Sync {
     /// served, and one submitted after fails at once, as a link that is [stopped](TransportError::Stopped). Stopping again does nothing.
     fn stop(&self, until: Option<Instant>) -> Result<()>;
 
-    /// Ends whatever fails with this link, at once, for `why`: a link that shares its fate with others (a set of links between several
-    /// ranks) fails all of them, on every rank, so that none waits for a rank that has failed. Called before a failed rank cleans up.
-    /// By default nothing: a link of its own fails its peer's waits when it is dropped.
-    fn abort(&self, why: &str) {
-        let _ = why;
-    }
+    /// Ends the link at once, for `why`: whatever waits on it, at either end, for a reply, a request or room, fails soon as on a link that
+    /// is [lost](TransportError::is_lost), and nothing more is sent or taken. So does everything that shares its fate, such as the other
+    /// links of a set, on every rank. For a rank that has failed, before it cleans up, so that nobody waits for it.
+    ///
+    /// Each end keeps the first reason that it hears of, and the other is told this one if the transport can. A reply that was there
+    /// already may still be waited for. Aborting again, or a link that is lost, does nothing.
+    fn abort(&self, why: &str);
+
+    /// Why the link is lost, if it is, without waiting for anything: it was aborted at either end, a deadline that it can't outlive passed,
+    /// or its peer went without a word. One that has stopped, and that its peer then let go of, isn't lost.
+    fn lost(&self) -> Option<Error>;
 }
 
 /// A request that was received.
@@ -75,11 +82,11 @@ pub trait Serves: Send {
     /// Answers `request` with a failure: the peer's wait for it fails with `why`.
     fn fail(&self, request: Self::Request, why: &str) -> Result<()>;
 
-    /// Ends whatever fails with this link, at once, for `why`, as [`Requests::abort`] does: for a rank that serves and has failed. By
-    /// default nothing.
-    fn abort(&self, why: &str) {
-        let _ = why;
-    }
+    /// Ends the link at once, for `why`, as [`Requests::abort`] does: for a rank that serves and has failed.
+    fn abort(&self, why: &str);
+
+    /// Why the link is lost, if it is, without waiting for anything, as [`Requests::lost`] says it.
+    fn lost(&self) -> Option<Error>;
 }
 
 impl<R: Requests + ?Sized> Requests for Arc<R> {
@@ -105,6 +112,10 @@ impl<R: Requests + ?Sized> Requests for Arc<R> {
 
     fn abort(&self, why: &str) {
         (**self).abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        (**self).lost()
     }
 }
 

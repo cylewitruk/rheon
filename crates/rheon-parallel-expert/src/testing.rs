@@ -428,6 +428,14 @@ impl<V: Serves> Serves for Serving<V> {
     fn fail(&self, request: Self::Request, why: &str) -> Result<()> {
         self.link.fail(request, why)
     }
+
+    fn abort(&self, why: &str) {
+        self.link.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.link.lost()
+    }
 }
 
 /// Ranks `1..ranks`, each serving the experts `placement` gives it from a store of its own, told of what it serves by `guesses` if

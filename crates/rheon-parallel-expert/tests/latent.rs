@@ -648,6 +648,14 @@ impl Requests for Counting {
     fn stop(&self, until: Option<Instant>) -> Result<()> {
         self.link.stop(until)
     }
+
+    fn abort(&self, why: &str) {
+        self.link.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.link.lost()
+    }
 }
 
 /// What the plain model makes of `x` on one rank, and what the pass makes of it over `ranks` ranks (expert `e` on rank `e % ranks`),

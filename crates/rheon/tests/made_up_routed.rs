@@ -13,7 +13,6 @@ use rheon::{
         parts::AgreementError,
         placement::{CannotRun, PlacementError},
     },
-    ranks::RankError,
     records::RecordError,
     settings::Error as SettingsError,
     testing::cores,
@@ -53,7 +52,7 @@ use rheon::{
     states::KeptPaired,
     testing::{
         self, Config, Lands, MadeUpRelease, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET,
-        Routing, Seen, Stays, Watched, picks,
+        Routing, Seen, Stays, Watched, let_go, picks,
     },
     transport::inproc,
 };
@@ -561,7 +560,7 @@ fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
         RecordError::Gap { layer: 0, expert: 0, matrices }
             if matrices[0] == "layers.0.experts.0.gate"
     );
-    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+    let_go(served);
 }
 
 #[test]
@@ -651,11 +650,12 @@ fn fails_after_linking(
     });
     let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
     assert_eq!(flags, [true; 3]);
-    std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
     let got = got.unwrap_err();
-    // Aborted first, for the routing rank's own failure, so that a link shared with other ranks lets them go at once.
+    // Aborted first, for the routing rank's own failure, which the other is told.
     let aborted = seen.aborted.lock().unwrap().clone();
     assert_eq!(aborted, Some(got.to_string()));
+    let why = let_go(served);
+    assert!(why.contains(&got.to_string()), "{why}");
     got
 }
 
@@ -686,7 +686,8 @@ fn a_fault_releases_the_peer_before_closing_the_link() {
 
         let cause = Error::WorkerLost;
         ready.release_peers(&cause);
-        serving.join().unwrap().unwrap();
+        let why = let_go(serving.join().unwrap());
+        assert!(why.contains(&cause.to_string()), "{why}");
         assert!(seen.stopped.load(Ordering::Relaxed));
         assert!(!seen.closed.load(Ordering::Relaxed));
         assert_eq!(*seen.aborted.lock().unwrap(), Some(cause.to_string()));

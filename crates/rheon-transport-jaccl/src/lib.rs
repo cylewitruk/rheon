@@ -26,7 +26,7 @@ use std::{env, fs::File, net::TcpListener};
 use std::{
     mem,
     sync::{
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, TryLockError,
+        Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -87,8 +87,8 @@ pub trait Holds<L: JacclLink>: Send + Sync + 'static {
     /// Fails the channel, and everything that shares its fate, for `why`.
     fn abort(&self, why: &str);
 
-    /// Fails what shares the channel's fate with this link, for `why`, when the link gives up (it is aborted, or dropped before it
-    /// closed): nothing, by default, as a channel of its own fails its peer's waits when it goes.
+    /// Fails what shares the channel's fate with this link, for `why`, when the link is dropped before it closed: nothing, by default, as
+    /// a channel of its own fails its peer's waits when it goes.
     fn give_up(&self, why: &str) {
         let _ = why;
     }
@@ -123,6 +123,8 @@ struct Channels<L: JacclLink, H = Own<L>> {
     small: Option<Small<L>>,
     /// What the link has carried, on either channel.
     traffic: Arc<Traffic>,
+    /// The first failure that was seen of either, which both have ended for.
+    failed: OnceLock<Arc<jaccl_rs::Error>>,
 }
 
 impl<L: JacclLink + 'static, H: Holds<L>> Channels<L, H> {
@@ -138,12 +140,12 @@ impl<L: JacclLink + 'static, H: Holds<L>> Channels<L, H> {
         1 + self.small.is_some() as usize
     }
 
-    /// `error`, as permanent link loss after stopping every channel if one of them has stopped: a ticket on the other then fails rather
-    /// than waits, and the link can't be used again.
+    /// What `error` comes to: if a channel has stopped, the link's first failure, as permanent loss, every channel having been stopped for it.
+    /// A ticket on the other then fails rather than waits, and the link can't be used again.
     fn fault(&self, error: jaccl_rs::Error) -> Error {
+        // Also if its peer closed one, which only something done on it since makes a failure.
         if self.all().any(|channel| channel.check().is_err()) {
-            self.abort(&error.to_string());
-            return lost(error);
+            return self.stopped_by(error);
         }
         // Idle serving and posts rejected before acceptance leave the channel usable.
         match error {
@@ -152,12 +154,39 @@ impl<L: JacclLink + 'static, H: Holds<L>> Channels<L, H> {
         }
     }
 
-    /// Stops every channel, and what shares their fate, so that every wait on them ends, for `reason`.
+    /// Stops every channel, and what shares their fate, so that every wait on them ends, for `reason`, unless one has failed already: then
+    /// for that.
     fn abort(&self, reason: &str) {
-        self.large.abort(reason);
-        if let Some(small) = &self.small {
-            small.channel.abort_handle().abort(reason);
+        if self.failed().is_none() {
+            self.end(jaccl_rs::Error::Aborted(reason.to_owned()));
         }
+    }
+
+    /// Stops every channel for `error`, unless one has failed already, and gives the link's first failure.
+    fn stopped_by(&self, error: jaccl_rs::Error) -> Error {
+        loss(self.failed().unwrap_or_else(|| self.end(error)))
+    }
+
+    /// The link's first failure, if a channel has failed. One that its peer closed hasn't.
+    fn failed(&self) -> Option<&Arc<jaccl_rs::Error>> {
+        self.failed.get().or_else(|| {
+            let error = self.all().find_map(|channel| match channel.check() {
+                Ok(()) | Err(jaccl_rs::Error::Closed(_)) => None,
+                Err(error) => Some(error),
+            })?;
+            Some(self.end(error))
+        })
+    }
+
+    /// Stops every channel for `error`, unless something else was first, and gives what was.
+    fn end(&self, error: jaccl_rs::Error) -> &Arc<jaccl_rs::Error> {
+        let first = self.failed.get_or_init(|| Arc::new(error));
+        let reason = first.to_string();
+        self.large.abort(&reason);
+        if let Some(small) = &self.small {
+            small.channel.abort_handle().abort(&reason);
+        }
+        first
     }
 
     /// Answers request `id` that came on the small channel if `small`, with `tag` and `payload`, counting it.
@@ -269,6 +298,16 @@ fn lost(error: jaccl_rs::Error) -> Error {
     match error {
         jaccl_rs::Error::TimedOut(_) => TransportError::DeadlineLost(Cause::new(error)).into(),
         _ => Error::link_lost(error),
+    }
+}
+
+/// As [`lost`], of a failure that is kept.
+fn loss(error: &Arc<jaccl_rs::Error>) -> Error {
+    match **error {
+        jaccl_rs::Error::TimedOut(_) => {
+            TransportError::DeadlineLost(Cause::new(Arc::clone(error))).into()
+        }
+        _ => Error::link_lost(Arc::clone(error)),
     }
 }
 
@@ -435,6 +474,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
             large: Own(large),
             small,
             traffic: Arc::default(),
+            failed: OnceLock::new(),
         };
         Ok(Self::over(channels, mode))
     }
@@ -607,7 +647,11 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Requests for Link<L, Z, H>
     }
 
     fn abort(&self, why: &str) {
-        self.channels.large.give_up(why);
+        self.channels.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.channels.failed().map(loss)
     }
 }
 
@@ -796,7 +840,11 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Serves for Link<L, Z, H> {
     }
 
     fn abort(&self, why: &str) {
-        self.channels.large.give_up(why);
+        self.channels.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.channels.failed().map(loss)
     }
 }
 
@@ -907,7 +955,7 @@ mod tests {
         ranks::SHUTDOWN,
     };
     use rheon_backend_cpu::Backend as Cpu;
-    use rheon_transport::{Lands as _, Lengths, Request as _};
+    use rheon_transport::{Lands as _, Lengths, Request as _, testing};
 
     use super::*;
 
@@ -958,6 +1006,113 @@ mod tests {
         let until = Some(Instant::now() + SHUTDOWN);
         let closing = thread::spawn(move || ServingLink::<Cpu>::close(serves, until));
         Requesting::<Cpu>::close(asks, until).unwrap();
+        closing.join().unwrap().unwrap();
+    }
+
+    /// With copies on both channels, without on the small one, and with one channel alone.
+    #[test]
+    fn a_link_ends_as_every_link_does() {
+        let zero_copy = || {
+            let pins = [(); 2].map(|()| Arc::new(Cpu::new()));
+            let slots = Slots {
+                large: 2,
+                small: Some([1, 1]),
+            };
+            in_process_zero_copy(slots, pins).unwrap()
+        };
+        let one = || {
+            let slots = Slots {
+                large: 2,
+                small: None,
+            };
+            in_process(slots).unwrap()
+        };
+        testing::aborting_ends_both_ends(pair);
+        testing::aborting_ends_both_ends(zero_copy);
+        testing::aborting_ends_both_ends(one);
+        testing::stopping_is_no_loss(pair);
+        testing::stopping_is_no_loss(zero_copy);
+        testing::stopping_is_no_loss(one);
+    }
+
+    /// What fails first on either channel is why the link is lost, also to what is on the other, and to an abort that comes after it.
+    #[test]
+    fn the_first_failure_of_either_channel_is_the_links() {
+        for small in [true, false] {
+            let (asks, serves) = pair();
+            let asks = Arc::new(asks);
+            let bytes = if small { 20_000 } else { 16 };
+            let ticket = asks.submit(1, &vec![1; bytes], 4, None).unwrap();
+            assert_eq!(ticket.small, !small);
+            let (done, waited) = mpsc::channel();
+            let waiting = Arc::clone(&asks);
+            thread::spawn(move || done.send(waiting.wait(ticket, &mut [0; 4], None)));
+
+            asks.channels.get(small).abort_handle().abort("this one");
+            // Looking is enough to end the other channel.
+            assert!(asks.lost().unwrap().to_string().contains("this one"));
+            asks.abort("another reason");
+            let error = waited.recv_timeout(Duration::from_secs(10));
+            let error = error.expect("a wait that ends").unwrap_err();
+            for error in [error, asks.lost().unwrap()] {
+                assert!(
+                    error.is_lost() && error.to_string().contains("this one"),
+                    "{error}"
+                );
+            }
+            drop(serves);
+        }
+    }
+
+    /// A request that waits for room, as many being under way as may, ends too, whichever end aborts.
+    #[test]
+    fn an_abort_ends_a_request_that_waits_for_room() {
+        for asking_aborts in [true, false] {
+            let (asks, serves) = pair();
+            let asks = Arc::new(asks);
+            for _ in 0..UNDER_WAY {
+                asks.submit(1, &[1; 16], 4, None).unwrap();
+            }
+            let (done, waited) = mpsc::channel();
+            let waiting = Arc::clone(&asks);
+            thread::spawn(move || done.send(waiting.submit(1, &[1; 16], 4, None).map(drop)));
+            // It is being posted, and there is no room for it: a request keeps the link from being stopped meanwhile.
+            let late = Instant::now() + Duration::from_secs(10);
+            while !matches!(asks.stopped.try_write(), Err(TryLockError::WouldBlock)) {
+                assert!(Instant::now() < late, "never posted");
+                thread::yield_now();
+            }
+            assert!(waited.try_recv().is_err(), "it had room");
+
+            if asking_aborts {
+                asks.abort("out of paper");
+            } else {
+                Serves::abort(&serves, "out of paper");
+            }
+            let ended = waited.recv_timeout(Duration::from_secs(10));
+            assert!(ended.expect("it ends").is_err_and(|error| error.is_lost()));
+            drop(serves);
+        }
+    }
+
+    /// A peer that closes once it was told to stop is no loss.
+    #[test]
+    fn a_peer_that_closes_in_order_is_no_loss() {
+        let (asks, serves) = pair();
+        let until = || Some(Instant::now() + Duration::from_secs(10));
+        asks.stop(until()).unwrap();
+        assert!(serves.next(until()).unwrap().is_none());
+        let closing = thread::spawn(move || serves.close(until()));
+        let closed = |channel: &Channel<FakeLink>| {
+            matches!(channel.check(), Err(jaccl_rs::Error::Closed(_)))
+        };
+        let late = until();
+        while !asks.channels.all().any(closed) && Some(Instant::now()) < late {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(asks.channels.all().any(closed));
+        assert!(Requests::lost(&asks).is_none());
+        asks.close(until()).unwrap();
         closing.join().unwrap().unwrap();
     }
 

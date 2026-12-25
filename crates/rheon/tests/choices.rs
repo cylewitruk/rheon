@@ -10,7 +10,6 @@ use rheon::{
         placement::{CannotRun, PlacementError},
     },
     parallel_expert::ObservationError,
-    ranks::RankError,
     settings::Error as SettingsError,
     testing::cores,
 };
@@ -40,7 +39,7 @@ use rheon::{
     settings::{Layers, Section, Settings},
     testing::{
         Config, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET, WithoutRouters, folder_of,
-        picks,
+        let_go, picks,
     },
     transport::inproc,
 };
@@ -685,7 +684,7 @@ fn experts_run_where_a_placement_written_out_says() {
             |experts| experts,
             placed.clone()
         );
-        std::assert_matches!(cause(&served.unwrap_err()), RankError::Stopped);
+        let_go(served);
         got.unwrap_err()
     };
     std::assert_matches!(

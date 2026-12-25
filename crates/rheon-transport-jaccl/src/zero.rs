@@ -476,8 +476,7 @@ fn land<L: JacclLink + 'static, B: Pins>(
             Ok(lease) => lease,
             Err(error) => {
                 // Unclaimed for good: the slot can't be trusted any more, so the link stops, and every wait on it ends.
-                channels.abort("a reply to land that wasn't claimed");
-                return Err(channels.fault(error));
+                return Err(channels.stopped_by(error));
             }
         };
         let traffic = &channels.traffic;

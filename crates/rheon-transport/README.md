@@ -8,8 +8,8 @@ over a network rheon doesn't have.
 
 | Trait | What it is | Implemented by |
 | ---- | ---- | ---- |
-| `Requests` | The asking end: `submit` a tagged request with its reply's size and a deadline, `wait` for the reply into a buffer, `stop`, `abort` | `inproc::Requester`, `rheon-transport-jaccl`'s `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Asks` |
-| `Serves`, `Request` | The serving end: `next` request, `reply` or `fail` | `inproc::Server`, `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Answers` |
+| `Requests` | The asking end: `submit` a tagged request with its reply's size and a deadline, `wait` for the reply into a buffer, `stop`, `abort`, and whether it is `lost` | `inproc::Requester`, `rheon-transport-jaccl`'s `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Asks` |
+| `Serves`, `Request` | The serving end: `next` request, `reply` or `fail`; `abort` and `lost` too | `inproc::Server`, `Link`, [`tcp.rs`](../rheon/tests/tcp.rs)' `Answers` |
 | `Lands`, `ServesInPlace` | Replies landing in a backend's pinned memory where the device reads them, and requests read where they landed | `rheon-transport-jaccl`'s link without copies |
 | `Group` | Ranks that gather each one's part by tag and deadline, in the ranks' order; sums of `f32` made from a gather | `inproc::group` |
 
@@ -55,6 +55,9 @@ Nothing but tests uses a `Group` yet. Nothing is measured of this crate; links a
 - **Every reply is waited for, once,** with a deadline; a reply longer than the buffer, a failed request and a lost link fail
   the wait.
 - **A stopped link** still serves what was sent before, and fails at once what is submitted after (`TransportError::Stopped`).
+- **An aborted link** ends at both ends at once: every wait on it fails as lost, with the reason where the other end can be told it. `lost`
+  says so without waiting, and says nothing of a link that stopped in order. The feature `testing` has what every link is held to
+  (`testing::aborting_ends_both_ends`, `testing::stopping_is_no_loss`): run it on a link of your own.
 - **A group fails as one, for good:** a part given after its deadline, a wait past its own or a rank that leaves end it. Its sums
   add parts in `f32` in the ranks' order and round once, so every transport gives the same bytes.
 - `inproc` copies bytes. Dropping its serving end fails the requests that wait.

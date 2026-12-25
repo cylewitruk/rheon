@@ -4,7 +4,7 @@
 
 use std::{sync::Arc, time::Instant};
 
-use rheon_core::{Backend, Result};
+use rheon_core::{Backend, Error, Result};
 use rheon_parallel_expert::{Copied, Exchange, Reads};
 use rheon_settings::Sections;
 use rheon_transport::{Requests, Serves, inproc};
@@ -136,6 +136,14 @@ impl Requests for Unlinked {
     fn stop(&self, _: Option<Instant>) -> Result<()> {
         match *self {}
     }
+
+    fn abort(&self, _: &str) {
+        match *self {}
+    }
+
+    fn lost(&self) -> Option<Error> {
+        match *self {}
+    }
 }
 
 impl<B: Backend> Requesting<B> for Unlinked {
@@ -163,6 +171,14 @@ impl Serves for Unlinked {
     }
 
     fn fail(&self, _: inproc::Incoming, _: &str) -> Result<()> {
+        match *self {}
+    }
+
+    fn abort(&self, _: &str) {
+        match *self {}
+    }
+
+    fn lost(&self) -> Option<Error> {
         match *self {}
     }
 }

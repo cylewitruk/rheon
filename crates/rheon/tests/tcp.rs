@@ -9,7 +9,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -30,7 +30,7 @@ use rheon::{
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
     testing::{MadeUpRouted, ROUTED_PRESET, cores, picks},
-    transport::{Request, Requests, Serves, TransportError},
+    transport::{Request, Requests, Serves, TransportError, testing},
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,9 @@ pub enum FrameError {
     /// Disconnected peer.
     #[error("the other end has gone")]
     Gone,
+    /// Aborted at this end.
+    #[error("{0}")]
+    Aborted(String),
     /// Request tag missing.
     #[error("a request without a tag")]
     Tag,
@@ -109,9 +112,16 @@ fn lost(why: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::link_lost(why)
 }
 
+/// Why a connection is lost: this end aborted it for a reason, or the other went without a word, which has none.
+type Ended = Arc<OnceLock<Option<String>>>;
+
 /// One end's connection: whoever holds it sends whole messages. It ends with the link.
 struct Connection {
     stream: Mutex<TcpStream>,
+    /// The same, to end it while somebody sends.
+    ends: TcpStream,
+    /// Why it is lost, if it is, first.
+    ended: Ended,
     most: usize,
     /// For a test: after how many uses it goes away, as a host that stops would, and how many there were.
     dies: Option<usize>,
@@ -119,15 +129,17 @@ struct Connection {
 }
 
 impl Connection {
-    /// Makes `stream` one, and hands each message that comes to `took`, and why there are no more, on a thread of its own.
+    /// Makes `stream` one, and hands each message that comes to `took`, and why there are no more, on a thread of its own, which says in
+    /// `ended` if that is a loss.
     fn new(
         stream: TcpStream,
         settings: &TcpSettings,
         dies: Option<usize>,
+        ended: Ended,
         mut took: impl FnMut(io::Result<Message>) + Send + 'static,
     ) -> Result<Arc<Self>> {
         stream.set_nodelay(true)?;
-        let (mut from, most) = (stream.try_clone()?, settings.most);
+        let (mut from, ends, most) = (stream.try_clone()?, stream.try_clone()?, settings.most);
         thread::spawn(move || {
             loop {
                 let message = receive(&mut from, most);
@@ -140,6 +152,8 @@ impl Connection {
         });
         Ok(Arc::new(Self {
             stream: Mutex::new(stream),
+            ends,
+            ended,
             most,
             dies,
             uses: AtomicUsize::new(0),
@@ -148,6 +162,8 @@ impl Connection {
 
     /// Sends a message of `bytes`, those of `parts` one after another.
     fn send(&self, kind: Kind, number: u64, parts: &[&[u8]]) -> Result<()> {
+        // What is known to be lost takes nothing more, though the socket might.
+        self.lost().map_or(Ok(()), Err)?;
         let len: usize = parts.iter().map(|part| part.len()).sum();
         if len > self.most {
             return Err(Error::mismatch(FrameError::Message {
@@ -172,7 +188,23 @@ impl Connection {
 
     fn end(&self) {
         // It may have ended already.
-        drop(lock(&self.stream).shutdown(Shutdown::Both));
+        drop(self.ends.shutdown(Shutdown::Both));
+    }
+
+    /// The other end hears that it was lost, and not why.
+    fn abort(&self, why: &str) {
+        drop(self.ended.set(Some(why.to_owned())));
+        self.end();
+    }
+
+    /// Why nothing more comes.
+    fn gone(&self) -> Error {
+        let why = self.ended.get().cloned().flatten();
+        lost(why.map_or(FrameError::Gone, FrameError::Aborted))
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.ended.get().map(|_| self.gone())
     }
 }
 
@@ -206,7 +238,7 @@ struct Asks {
     waiting: Waiting,
     next: AtomicUsize,
     /// Set while nothing else sends.
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
 }
 
 /// A request sent.
@@ -219,13 +251,17 @@ impl Requests for Asks {
         let number = self.next.fetch_add(1, Ordering::Relaxed) as u64;
         let (answer, ticket) = mpsc::channel();
         let mut waiting = lock(&self.waiting);
-        let waiting = waiting.as_mut().ok_or_else(|| lost(FrameError::Gone))?;
+        let waiting = waiting.as_mut().ok_or_else(|| self.connection.gone())?;
         if self.stopped.load(Ordering::Relaxed) {
             return Err(TransportError::Stopped.into());
         }
         waiting.insert(number, answer);
         let sent = [&tag.to_le_bytes(), request];
-        self.connection.send(Kind::Request, number, &sent)?;
+        if let Err(error) = self.connection.send(Kind::Request, number, &sent) {
+            // Nobody waits for it.
+            waiting.remove(&number);
+            return Err(error);
+        }
         self.connection.used();
         Ok(Ticket(ticket))
     }
@@ -236,7 +272,7 @@ impl Requests for Asks {
         into: &mut [u8],
         until: Option<Instant>,
     ) -> Result<usize> {
-        let gone = || lost(FrameError::Gone);
+        let gone = || self.connection.gone();
         let answer = match until {
             None => ticket.recv().map_err(|_| gone())?,
             Some(until) => ticket
@@ -261,6 +297,14 @@ impl Requests for Asks {
             drop(self.connection.send(Kind::Stop, 0, &[]));
         }
         Ok(())
+    }
+
+    fn abort(&self, why: &str) {
+        self.connection.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.connection.lost()
     }
 }
 
@@ -327,6 +371,8 @@ impl Serves for Answers {
 
     fn next(&self, until: Option<Instant>) -> Result<Option<Asked>> {
         let requests = lock(&self.requests);
+        // What came before is of no use to an end that has gone.
+        self.connection.lost().map_or(Ok(()), Err)?;
         let next = match until {
             None => requests.recv().map_err(lost)?,
             Some(until) => requests
@@ -364,6 +410,14 @@ impl Serves for Answers {
     fn fail(&self, request: Asked, why: &str) -> Result<()> {
         request.answer(Kind::Failed, why.as_bytes())
     }
+
+    fn abort(&self, why: &str) {
+        self.connection.abort(why);
+    }
+
+    fn lost(&self) -> Option<Error> {
+        self.connection.lost()
+    }
 }
 
 impl Drop for Answers {
@@ -398,12 +452,20 @@ impl<B: Backend> MakeRequesting<B> for To {
         let patience = Duration::from_millis(settings.patience_ms);
         let stream = TcpStream::connect_timeout(&self.0, patience)?;
         let waiting = Waiting::new(Mutex::new(Some(HashMap::new())));
-        let told = Arc::clone(&waiting);
+        let (stopped, ended) = (Arc::<AtomicBool>::default(), Ended::default());
+        let (told, over, lost) = (
+            Arc::clone(&waiting),
+            Arc::clone(&stopped),
+            Arc::clone(&ended),
+        );
         let took = move |message: io::Result<Message>| {
             let mut waiting = lock(&told);
             let Ok((kind, number, bytes)) = message else {
-                // Whoever waits hears of it as its sender goes.
-                *waiting = None;
+                // Whoever waits hears of it as its sender goes, after why is told.
+                let waited = waiting.take().unwrap_or_default();
+                if !waited.is_empty() || !over.load(Ordering::Relaxed) {
+                    drop(lost.set(None));
+                }
                 return;
             };
             let waits = waiting.as_mut().and_then(|all| all.remove(&number));
@@ -417,10 +479,10 @@ impl<B: Backend> MakeRequesting<B> for To {
             }
         };
         Ok(Asks {
-            connection: Connection::new(stream, settings, self.1, took)?,
+            connection: Connection::new(stream, settings, self.1, ended, took)?,
             waiting,
             next: AtomicUsize::new(0),
-            stopped: AtomicBool::new(false),
+            stopped,
         })
     }
 }
@@ -452,9 +514,18 @@ impl<B: Backend> MakeServing<B> for At {
         };
         stream.set_nonblocking(false)?;
         let (come, requests) = mpsc::channel();
-        let took = move |message| drop(come.send(message));
+        let ended = Ended::default();
+        let (lost, mut stopped) = (Arc::clone(&ended), false);
+        let took = move |message: io::Result<Message>| {
+            match &message {
+                Ok((kind, ..)) => stopped |= *kind == Kind::Stop,
+                Err(_) if stopped => {}
+                Err(_) => drop(lost.set(None)),
+            }
+            drop(come.send(message));
+        };
         Ok(Answers {
-            connection: Connection::new(stream, settings, self.1, took)?,
+            connection: Connection::new(stream, settings, self.1, ended, took)?,
             requests: Mutex::new(requests),
         })
     }
@@ -568,6 +639,25 @@ fn an_end_that_goes_away_ends_the_other_soon() {
             );
         }
     }
+}
+
+/// Both ends of a link over loopback.
+fn both_ends() -> (Asks, Answers) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let settings = settings(&[]).section::<TcpSettings>().unwrap();
+    let backend = Arc::new(cpu::Backend::new());
+    let asks = To(address, None).requesting(&backend, &settings).unwrap();
+    (
+        asks,
+        At(listener, None).serving(&backend, &settings).unwrap(),
+    )
+}
+
+#[test]
+fn a_link_ends_as_every_link_does() {
+    testing::aborting_ends_both_ends(both_ends);
+    testing::stopping_is_no_loss(both_ends);
 }
 
 /// A link that was stopped takes no request, though its other end is there.

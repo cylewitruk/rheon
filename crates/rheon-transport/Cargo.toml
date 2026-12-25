@@ -10,6 +10,10 @@ repository.workspace = true
 rheon-core.workspace = true
 thiserror.workspace = true
 
+[features]
+# What every link keeps to when it ends, for tests of links.
+testing = []
+
 [dev-dependencies]
 rheon-testing.workspace = true
 
