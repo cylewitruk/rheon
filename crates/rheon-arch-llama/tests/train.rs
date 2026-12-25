@@ -1,6 +1,8 @@
 //! LoRA on the `plain_f32` Llama: its gradients against its authors' code differentiated by `torch` and against numerical ones, one
 //! update against `torch.optim.Adam`'s, and what an update keeps and refuses. `fixtures/generate_train.py` records the reference.
 
+#[path = "train/chunks.rs"]
+mod chunks;
 #[path = "train/resume.rs"]
 mod resume;
 #[path = "sequences/mod.rs"]
@@ -13,6 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     ptr,
     sync::Arc,
@@ -201,8 +204,8 @@ fn snapshot<A: Trains<Backend>>(model: &A) -> Vec<Vec<u32>> {
 }
 
 /// The optimizer's state of every record, as `trainer` would save it into `run`.
-fn moments<A, P>(
-    trainer: &Trainer<Backend, A, Queue, CrossEntropy, P>,
+fn moments<A, Q, P>(
+    trainer: &Trainer<Backend, A, Q, CrossEntropy, P>,
     run: &Run,
 ) -> BTreeMap<String, Vec<u8>>
 where
@@ -300,8 +303,25 @@ fn numerical_at(examples: &[Example], product: &str, which: usize, entries: &[us
         .collect()
 }
 
+/// The gradient of `examples`' loss by `product`'s `A` (`which` 0) or `B` (1), each sequence in chunks of at most `rows` rows.
+fn gradient(product: &str, which: usize, examples: &[Example], rows: usize) -> Vec<f32> {
+    let sums = trainer(fixture_model(), &[product.to_owned()], adam())
+        .chunks(NonZeroUsize::new(rows).unwrap())
+        .gradients(examples)
+        .unwrap()
+        .unwrap()
+        .sums;
+    sums[&key(product)][which].to_f32s()
+}
+
+/// The numerical gradient of `examples`' loss by every value of `product`'s `A` (`which` 0) or `B` (1).
+fn numerical(product: &str, which: usize, examples: &[Example]) -> Vec<f32> {
+    let values = fixture(FILE, &format!("{product}.{}", ["a", "b"][which])).len();
+    numerical_at(examples, product, which, &(0..values).collect::<Vec<_>>())
+}
+
 #[test]
-fn gradients_agree_with_numerical_ones() {
+fn gradients_agree_with_numerical_ones_in_one_chunk_and_in_chunks() {
     let examples = update();
     // A deep term's `A` and a late one's `B`, and the head's `A`, whole.
     for (product, which) in [
@@ -309,19 +329,16 @@ fn gradients_agree_with_numerical_ones() {
         ("parts.5.down", 1),
         ("ends.head", 0),
     ] {
-        let trained = [product.to_owned()];
-        let got = trainer(fixture_model(), &trained, adam())
-            .gradients(&examples)
-            .unwrap()
-            .unwrap();
-        let got = &got.sums[&key(product)][which].to_f32s();
-        let every: Vec<usize> = (0..got.len()).collect();
-        near(
-            got,
-            &numerical_at(&examples, product, which, &every),
-            1e-3,
-            product,
-        );
+        let want = numerical(product, which, &examples);
+        // Each sequence in one chunk, and in chunks of three rows.
+        for rows in [7, 3] {
+            near(
+                &gradient(product, which, &examples, rows),
+                &want,
+                1e-3,
+                product,
+            );
+        }
     }
 }
 
@@ -636,8 +653,11 @@ fn a_backward_of_a_stage_without_one_is_refused_before_encoding() {
     plan.train(attention, [ParamUse::Part(0)]).unwrap();
     plan.train(at, [ParamUse::Part(1)]).unwrap();
     let derived = backward(&plan, &seeds).unwrap();
-    let folds: Folds<<Adapted as Trains<Backend>>::Grads, <Adapted as Trains<Backend>>::Written> =
-        Folds::new(BTreeMap::new());
+    let folds: Folds<
+        <Adapted as Trains<Backend>>::Grads,
+        <Adapted as Trains<Backend>>::Written,
+        <Adapted as Trains<Backend>>::KeptGrad,
+    > = Folds::new(BTreeMap::new());
     let lowerer = ArchBack(&model, &folds);
     let checked = lower::check(&derived.plan, &lowerer);
     assert_matches!(checked, Err(Error::Capability(_)));

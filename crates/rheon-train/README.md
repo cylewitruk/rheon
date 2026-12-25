@@ -11,6 +11,8 @@ optimizer. Its model must implement `rheon_core::capability::Trains` (`rheon-dec
 backward of), and its backend the op families `AddGradient`, `CopyRows` and, for `Adam`, `AdamStep` (`rheon-layers`' `base`
 module). A `Run` is a folder of one run of one base model, whose versions become current all at once.
 
+`Trainer::chunks` runs each sequence in chunks of at most so many rows; by default it is one chunk.
+
 It depends on `rheon-core`, `rheon-layers` and `rheon-weights-safetensors`, and is depended on directly: the facade has no feature
 for it. [Training](../../docs/design/training.md#the-trainer) owns the subject: the trainer, saved runs and model identity.
 
@@ -44,8 +46,8 @@ The rest is in [the crate's documentation](src/lib.rs).
 
 ## State
 
-Built: cross-entropy over masked rows, Adam as `torch.optim.Adam` steps (its single-tensor path, no weight decay), one sequence a
-step, partials added in data order, updates that publish all or nothing, and runs that save and go on.
+Built: cross-entropy over masked rows, Adam as `torch.optim.Adam` steps (its single-tensor path, no weight decay), sequences whole
+or in chunks, partials added in data order, updates that publish all or nothing, and runs that save and go on.
 
 Tested on the CPU only, in CI: this crate's tests cover a run's folder (what a failed or stopped save leaves, what reading refuses),
 the order of sums and what a backward lends; `rheon-arch-llama`'s train LoRA on its made-up Llama. Its gradients are within 10⁻⁵ of
@@ -55,7 +57,7 @@ is bitwise one that never stopped ([measured](../../docs/benchmarks/training/a-l
 training runs on the CPU alone.
 
 Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322):
-[sequences longer than a step and replays](https://github.com/cylewitruk/rheon/issues/323), then experts, and the checks that what is
+[replayed and spilled values, and recurrent states between chunks](https://github.com/cylewitruk/rheon/issues/323), then experts, and the checks that what is
 built left, each in its step. No real checkpoint has been trained.
 
 ## To know

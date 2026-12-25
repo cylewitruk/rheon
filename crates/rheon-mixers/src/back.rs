@@ -1,6 +1,6 @@
 //! Mixers' backwards: the gradients of a layer's input rows, of its terms, and of what its step wrote.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
     Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
@@ -18,7 +18,7 @@ use rheon_layers::{
         TermSlot, TrainedSlot, Unary, record_slot, trained_slot, trains,
     },
 };
-use rheon_states::{Either, Held, Or, Rows, StateBack};
+use rheon_states::{Either, Held, KeptGradRows, Or, Place, Rows, StateBack};
 
 use crate::{
     Attention, GatedGrouped, GatedGroupedTerms, Grouped, GroupedTerms, GroupedWeights, HeadNorms,
@@ -44,6 +44,14 @@ pub enum AttentionBackError {
     /// The saved places do not match the sequence count.
     #[error("places for what {actual} sequences wrote, for {expected}")]
     Places {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// The gradients of kept rows do not match the sequence count.
+    #[error("kept gradients of {actual} sequences for {expected}")]
+    Kept {
         /// Observed value.
         actual: usize,
         /// Required value.
@@ -77,6 +85,9 @@ pub enum AttentionBackError {
 /// The places of what each sequence's step wrote ([`StateBack::Written`]), one for each sequence, empty until a contribution comes.
 pub type WrittenGrads<'a, B, S> = &'a mut [Option<<S as StateBack<B>>::Written>];
 
+/// Each sequence's gradient of what it keeps, by the chunks that wrote it, where a later chunk's backward gave one.
+pub type KeptGrads<'a, B, S> = &'a mut [Option<<S as StateBack<B>>::KeptGrad>];
+
 /// A layer's states in a backward.
 pub struct StatesBack<'a, 'h, B: Backend, S: StateBack<B>> {
     /// How the layer used them.
@@ -87,6 +98,9 @@ pub struct StatesBack<'a, 'h, B: Backend, S: StateBack<B>> {
     /// The places of what each sequence's step wrote, given to a layer whose backward adds there (one that read the step's rows)
     /// or takes them (the one that wrote them).
     pub written: Option<WrittenGrads<'a, B, S>>,
+    /// Each sequence's gradient of what it keeps, given to a layer whose backward adds to it: one that read kept rows, after a chunk
+    /// whose parameters lie below.
+    pub kept_grads: Option<KeptGrads<'a, B, S>>,
 }
 
 /// A layer's weights, its terms, and the gradients in progress of those that train.
@@ -150,6 +164,7 @@ where
             effect,
             held,
             written,
+            kept_grads,
         } = states;
         let (mut first, mut second) = (Vec::new(), Vec::new());
         for held in held.iter_mut() {
@@ -164,22 +179,25 @@ where
                 let t = first_of(terms.as_ref(), &empty.0)?;
                 with_first(grads, |g| {
                     with_written(written, (first_written, Or::First), |written| {
-                        let held = &mut first[..];
-                        let states = StatesBack {
-                            effect,
-                            held,
-                            written,
-                        };
-                        A::encode_back::<T>(
-                            backend,
-                            batch,
-                            p,
-                            (w, t, g, kept),
-                            shape,
-                            states,
-                            operands,
-                            dx,
-                        )
+                        with_written(kept_grads, (first_written, Or::First), |kept_grads| {
+                            let held = &mut first[..];
+                            let states = StatesBack {
+                                effect,
+                                held,
+                                written,
+                                kept_grads,
+                            };
+                            A::encode_back::<T>(
+                                backend,
+                                batch,
+                                p,
+                                (w, t, g, kept),
+                                shape,
+                                states,
+                                operands,
+                                dx,
+                            )
+                        })
                     })
                 })
             }
@@ -187,22 +205,25 @@ where
                 let t = second_of(terms.as_ref(), &empty.1)?;
                 with_second(grads, |g| {
                     with_written(written, (second_written, Or::Second), |written| {
-                        let held = &mut second[..];
-                        let states = StatesBack {
-                            effect,
-                            held,
-                            written,
-                        };
-                        C::encode_back::<T>(
-                            backend,
-                            batch,
-                            p,
-                            (w, t, g, kept),
-                            shape,
-                            states,
-                            operands,
-                            dx,
-                        )
+                        with_written(kept_grads, (second_written, Or::Second), |kept_grads| {
+                            let held = &mut second[..];
+                            let states = StatesBack {
+                                effect,
+                                held,
+                                written,
+                                kept_grads,
+                            };
+                            C::encode_back::<T>(
+                                backend,
+                                batch,
+                                p,
+                                (w, t, g, kept),
+                                shape,
+                                states,
+                                operands,
+                                dx,
+                            )
+                        })
                     })
                 })
             }
@@ -1101,6 +1122,7 @@ where
             effect,
             held,
             mut written,
+            mut kept_grads,
         } = states;
         let spans = KeysCx::<B>::spans(held, params.shift);
         let cx = KeysCx {
@@ -1142,15 +1164,17 @@ where
         let trains = K::check_grads::<T>((&weights.keys, &terms.keys, &mut grads.keys))?;
         let asked = trains.map(|trains| trains || dx.is_some());
         let (inner, keyed_asked) = inside::<B>(asked, effect, written.as_deref());
+        // The gradient of kept rows an earlier chunk wrote, asked apart from all else.
+        let kept_asked = kept_grads.is_some();
         if dy.is_none() && !inner {
             return Ok(());
         }
-        let installs = batch.atomically(|batch| {
+        let (installs, given) = batch.atomically(|batch| {
             let keys = (&weights.keys, &terms.keys);
             let (queries, carried, made) =
                 K::again::<T>(&cx, batch, keys, x, writes && keyed_asked, (&norm, &rotate))?;
             let mut made_grads = MadeGrads::default();
-            let mut own = None;
+            let (mut own, mut given) = (None, Vec::new());
             if let Some(dy) = dy {
                 let keyed = K::keyed(held)?;
                 let combining = C::combining(&params.combine, &weights.combine);
@@ -1158,26 +1182,21 @@ where
                 let [read, normed] =
                     read_again(backend, batch, (p, reading, &combining), &queries, &keyed)?;
                 let layer = (&weights.keys, &terms.keys, &mut grads.keys);
-                let back = K::output_back::<T>(&cx, batch, layer, &carried, &read, (dy, inner))?;
+                let asked = (dy, inner || kept_asked);
+                let back = K::output_back::<T>(&cx, batch, layer, &carried, &read, asked)?;
                 if let Some((dread, dcarried)) = back {
-                    let reads = (reading, &combining);
+                    let reads = (p, (reading, &combining));
                     let saved = [&queries, &normed];
-                    let (dqueries, steps) = read_back(
-                        backend,
-                        batch,
-                        (p, reads),
-                        saved,
-                        &keyed,
-                        &dread,
-                        keyed_asked,
-                    )?;
-                    made_grads.queries = Some(dqueries);
+                    let asked = (keyed_asked, kept_grads.as_deref_mut());
+                    let read = (reads, saved, &dread);
+                    let held = read_held(backend, batch, read, (effect, &keyed), asked)?;
+                    (own, given) = (held.own, held.given);
+                    made_grads.queries = Some(held.dqueries);
                     made_grads.carried = Some(dcarried);
-                    own = steps;
                 }
             }
             if !inner {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), given));
             }
             let steps: Vec<usize> = held.iter().map(|held| held.at.rows).collect();
             let places = (effect, written.as_deref_mut());
@@ -1186,9 +1205,10 @@ where
             let layer = (&weights.keys, &terms.keys, &mut grads.keys);
             let turns = (&norm_back, &rotate_back);
             K::make_back::<T>(&cx, batch, layer, x, made, made_grads, turns, dx)?;
-            Ok(installs)
+            Ok((installs, given))
         })?;
         put_places::<B>(effect, written, installs);
+        mark_given(kept_grads, given);
         Ok(())
     }
 }
@@ -1418,7 +1438,7 @@ fn step_rows<B: CopyRows>(
     backend: &B,
     batch: &mut B::Batch,
     keyed: &[KeyedRows<'_, B>],
-    held: Vec<[B::Buffer; 2]>,
+    held: &[[B::Buffer; 2]],
     widths: [usize; 2],
 ) -> Result<Steps<B>> {
     let mut steps = Vec::with_capacity(held.len());
@@ -1443,8 +1463,69 @@ fn step_rows<B: CopyRows>(
     Ok(steps)
 }
 
+/// Each sequence's gradients of the keys and values of every row it read.
+type HeldGrads<B> = Vec<[<B as Backend>::Buffer; 2]>;
+
+/// Marks, in each sequence's gradient of what it keeps, the chunks `given` names, once all that added to them has succeeded.
+fn mark_given<B: Backend>(kept: Option<&mut [Option<KeptGradRows<B>>]>, given: Vec<Vec<Place>>) {
+    let all = kept.into_iter().flat_map(|kept| kept.iter_mut());
+    for (kept, given) in all.zip(given) {
+        if let Some(kept) = kept {
+            kept.given(&given);
+        }
+    }
+}
+
+/// What a read reads with: its settings, its sources' and its combining.
+type Reads<'a, B, S> = (
+    &'a AttendParams,
+    (&'a <S as Sources>::Params, &'a Combining<'a, B>),
+);
+
+/// What the read's backward gives the rows read.
+struct HeldRead<B: Backend> {
+    /// The gradient of the queries.
+    dqueries: B::Buffer,
+    /// Each sequence's of the keys and values its step wrote, if asked.
+    own: Option<Steps<B>>,
+    /// The places of the chunks each sequence's gradient of what it keeps was added to.
+    given: Vec<Vec<Place>>,
+}
+
+/// The read's backward, as [`read_back`], from its `saved` queries and norms and `dread`, and what it gives the rows read: the
+/// gradient of the queries; each sequence's of the keys and values its step wrote, if `keyed_asked`; and those of the kept rows it
+/// read, as `effect` says, added to `kept_grads`, if given.
+fn read_held<B: AttendBack<S> + AddGradient + CopyRows, S: Sources>(
+    backend: &B,
+    batch: &mut B::Batch,
+    (reads, saved, dread): (Reads<'_, B, S>, [&B::Buffer; 2], &B::Buffer),
+    (effect, keyed): (Effect, &[KeyedRows<'_, B>]),
+    (keyed_asked, kept_grads): (bool, Option<KeptGrads<'_, B, Rows>>),
+) -> Result<HeldRead<B>> {
+    let asked = keyed_asked || kept_grads.is_some();
+    let (dqueries, held) = read_back(backend, batch, reads, saved, keyed, dread, asked)?;
+    let mut given = Vec::new();
+    if let (Some(held), Some(kept_grads)) = (&held, kept_grads) {
+        let reading = (effect, reads.1.0);
+        given = kept_adds::<B, S>(backend, batch, (reading, keyed), held, kept_grads)?;
+    }
+    let widths = reads.0.widths()?;
+    let own = match (keyed_asked, held) {
+        (true, Some(held)) => {
+            let kv = [widths.keys, widths.values];
+            Some(step_rows(backend, batch, keyed, &held, kv)?)
+        }
+        _ => None,
+    };
+    Ok(HeldRead {
+        dqueries,
+        own,
+        given,
+    })
+}
+
 /// The read's backward, of what it read (`keyed`), its `saved` queries and norms and `dread`: the gradient of the queries, and, if
-/// `keyed_asked`, each sequence's of the keys and values of its step's rows.
+/// `keyed_asked`, each sequence's of the keys and values of every row it read.
 fn read_back<B: AttendBack<S> + CopyRows, S: Sources>(
     backend: &B,
     batch: &mut B::Batch,
@@ -1453,7 +1534,7 @@ fn read_back<B: AttendBack<S> + CopyRows, S: Sources>(
     keyed: &[KeyedRows<'_, B>],
     dread: &B::Buffer,
     keyed_asked: bool,
-) -> Result<(B::Buffer, Option<Steps<B>>)> {
+) -> Result<(B::Buffer, Option<HeldGrads<B>>)> {
     let widths = p.widths()?;
     let rows = TensorDesc::count_rows(DType::F32, widths.read, dread.byte_len())?;
     let f32s = |rows: usize, width: usize| {
@@ -1485,26 +1566,148 @@ fn read_back<B: AttendBack<S> + CopyRows, S: Sources>(
         sequences,
     };
     backend.attend_back(batch, p, reading, combining, saved, keyed, dread, gradients)?;
-    let steps = if keyed_asked {
-        Some(step_rows(
-            backend,
-            batch,
-            keyed,
-            held,
-            [widths.keys, widths.values],
-        )?)
+    Ok((dqueries, keyed_asked.then_some(held)))
+}
+
+/// Adds each sequence's keys' and values' gradients of the kept rows it read, of `held`, every row it held, to its gradient of what
+/// it keeps, if it has one, as [`kept_read`] says; gives the places of the chunks each sequence's were added to.
+fn kept_adds<B: CopyRows + AddGradient, S: Sources>(
+    backend: &B,
+    batch: &mut B::Batch,
+    ((effect, reading), keyed): ((Effect, &S::Params), &[KeyedRows<'_, B>]),
+    held: &[[B::Buffer; 2]],
+    kept: &mut [Option<KeptGradRows<B>>],
+) -> Result<Vec<Vec<Place>>> {
+    if kept.len() != keyed.len() {
+        return Err(Error::contract(AttentionBackError::Kept {
+            actual: kept.len(),
+            expected: keyed.len(),
+        }));
+    }
+    let mut given = Vec::with_capacity(kept.len());
+    for ((sequence, [keys, values]), kept) in keyed.iter().zip(held).zip(kept) {
+        let Some(kept) = kept else {
+            given.push(Vec::new());
+            continue;
+        };
+        let held = held_rows(sequence);
+        let step = Place {
+            start: sequence.start,
+            rows: sequence.rows,
+        };
+        let mut added = Vec::new();
+        for read in kept_read::<S>(reading, effect, (sequence.first, held), step)? {
+            let (rows, offset) = ((read.start, read.len()), read.start - sequence.first);
+            for place in kept.add(backend, batch, rows, (&[keys, values], offset))? {
+                if !added.contains(&place) {
+                    added.push(place);
+                }
+            }
+        }
+        given.push(added);
+    }
+    Ok(given)
+}
+
+/// The places of the kept rows that the rows of `step` read under `reading`, of `held` rows held from place `first`, in order, each
+/// once: all held rows are kept rows of a layer that reads only those (`ReadsKept`), and those before the step's of one that reads
+/// its step's too.
+fn kept_read<S: Sources>(
+    reading: &S::Params,
+    effect: Effect,
+    (first, held): (usize, usize),
+    step: Place,
+) -> Result<Vec<Range<usize>>> {
+    let end = first + held;
+    let kept_end = if effect == Effect::ReadsKept {
+        end
     } else {
-        None
+        end.checked_sub(step.rows).ok_or_else(|| {
+            Error::mismatch(AttentionBackError::Step {
+                step: step.rows,
+                all: held,
+            })
+        })?
     };
-    Ok((dqueries, steps))
+    let mut reads = Vec::new();
+    for row in 0..step.rows {
+        S::reads(reading, step.start + row, &mut reads);
+    }
+    let mut kept: Vec<Range<usize>> = (reads.into_iter())
+        .map(|range| range.start.max(first)..range.end.min(kept_end))
+        .filter(|range| !range.is_empty())
+        .collect();
+    kept.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(kept.len());
+    for range in kept {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    Ok(merged)
 }
 
 #[cfg(test)]
 mod tests {
     use rheon_backend_cpu::{Backend, Buffer};
     use rheon_core::ir::Effect;
+    use std::{num::NonZeroUsize, ops::Range};
 
-    use super::inside;
+    use rheon_layers::attn::{
+        Sources,
+        sources::{All, Window},
+    };
+    use rheon_states::Place;
+
+    use super::{inside, kept_read};
+
+    /// The first row and each row itself.
+    struct FirstAndOwn;
+
+    impl Sources for FirstAndOwn {
+        type Params = ();
+
+        fn reads((): &(), place: usize, out: &mut Vec<Range<usize>>) {
+            out.extend([0..1, place..place + 1]);
+        }
+
+        fn window((): &()) -> Option<NonZeroUsize> {
+            None
+        }
+
+        fn read_the_step((): &()) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn the_kept_rows_read_are_those_the_steps_rows_reach() {
+        // Kept rows 1 and 2, then a step of three rows from 3.
+        let step = Place { start: 3, rows: 3 };
+        let read =
+            |window: usize| kept_read::<Window>(&window, Effect::Writes, (1, 5), step).unwrap();
+        assert_eq!(read(3), [Range { start: 1, end: 3 }]);
+        // Row 1 is held but no row reads it.
+        assert_eq!(read(2), [Range { start: 2, end: 3 }]);
+        assert_eq!(read(1), []);
+        // A layer that reads only kept rows, three from 0, from rows of its step at 3 and 4.
+        let step = Place { start: 3, rows: 2 };
+        assert_eq!(
+            kept_read::<All>(&(), Effect::ReadsKept, (0, 3), step).unwrap(),
+            [Range { start: 0, end: 3 }]
+        );
+        assert_eq!(
+            kept_read::<Window>(&2, Effect::ReadsKept, (0, 3), step).unwrap(),
+            [Range { start: 2, end: 3 }]
+        );
+        // Rows that read the first kept row and themselves: none of the rows between.
+        let step = Place { start: 6, rows: 2 };
+        assert_eq!(
+            kept_read::<FirstAndOwn>(&(), Effect::Writes, (0, 8), step).unwrap(),
+            [Range { start: 0, end: 1 }]
+        );
+    }
 
     #[test]
     fn keys_and_values_are_asked_only_where_their_gradients_go() {

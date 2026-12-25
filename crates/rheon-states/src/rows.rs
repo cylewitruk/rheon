@@ -1,9 +1,11 @@
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, ops::Range};
 
-use rheon_core::{Backend, CacheRows, DType, Error, Result};
-use rheon_layers::base::CopyRows;
+use rheon_core::{
+    Backend, CacheRows, DType, DeviceBuffer as _, Error, Result, TensorDesc, TensorView,
+};
+use rheon_layers::base::{AddGradient, CopyRows};
 
-use crate::{Access, Grown, GrownStep, Held, Place, State, StateBack, StepBuffer};
+use crate::{Access, Freeze, Grown, GrownStep, Held, Place, State, StateBack, StepBuffer};
 
 /// Failures accessing the row tensors of a state.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +53,36 @@ pub enum RowError {
     Unfinished {
         /// Unfinished.
         unfinished: usize,
+    },
+    /// A sequence's chunks must be in order and apart.
+    #[error("chunks out of order or overlapping at {chunk:?}")]
+    Chunks {
+        /// The chunk that begins before the last ended.
+        chunk: Place,
+    },
+    /// Each tensor of kept rows takes a gradient.
+    #[error("gradients of {actual} tensors for {expected}")]
+    Gradients {
+        /// Observed value.
+        actual: usize,
+        /// Required value.
+        expected: usize,
+    },
+    /// A gradient of kept rows is shorter than the rows it is of.
+    #[error("{rows} rows from {first}, at row {offset}")]
+    Gradient {
+        /// Number of rows.
+        rows: usize,
+        /// Place of the first.
+        first: usize,
+        /// Its row in the gradient.
+        offset: usize,
+    },
+    /// No chunk wrote some of the rows.
+    #[error("a gradient of rows {rows:?}, which no chunk wrote")]
+    Unwritten {
+        /// Places of the rows.
+        rows: Range<usize>,
     },
 }
 
@@ -173,9 +205,185 @@ impl<B: Backend> RowsStep<B> {
     }
 }
 
-/// For each of its tensors, in order, the gradient of the step's rows, `[rows, width]`.
+/// For each of its tensors, in order, the gradient of the step's rows, `[rows, width]`; and of the rows kept, by chunk.
 impl<B: Backend> StateBack<B> for Rows {
     type Written = Vec<B::Buffer>;
+    type KeptGrad = KeptGradRows<B>;
+
+    fn kept_grad(backend: &B, params: &RowsParams, chunks: &[Place]) -> Result<KeptGradRows<B>> {
+        let mut end = 0;
+        for chunk in chunks {
+            let after = chunk.start.checked_add(chunk.rows);
+            end = match after {
+                Some(after) if chunk.start >= end => after,
+                _ => {
+                    return Err(Error::contract(RowError::Chunks { chunk: *chunk }));
+                }
+            };
+        }
+        let most = chunks.iter().map(|c| c.rows).max().unwrap_or(0);
+        let zeros = |width: usize, rows: usize| {
+            // `-0.0`, to which adding a value that arithmetic made gives its bits: so the first contribution is as if written.
+            let bytes: Vec<u8> = (0..rows * width)
+                .flat_map(|_| (-0.0_f32).to_le_bytes())
+                .collect();
+            backend.upload(&TensorView::new(
+                TensorDesc::new(DType::F32, [rows, width]),
+                &bytes,
+            )?)
+        };
+        let widths: Vec<usize> = params.tensors.iter().map(|t| t.width).collect();
+        let mut all = Vec::with_capacity(chunks.len());
+        for &chunk in chunks {
+            let tensors = widths.iter().map(|&w| zeros(w, chunk.rows));
+            all.push(ChunkGrad {
+                place: chunk,
+                tensors: tensors.collect::<Result<_>>()?,
+                given: false,
+            });
+        }
+        let zeros = widths.iter().map(|&w| zeros(w, most));
+        Ok(KeptGradRows {
+            chunks: all,
+            zeros: zeros.collect::<Result<_>>()?,
+            widths,
+        })
+    }
+
+    fn take_kept(grad: &mut KeptGradRows<B>, chunk: Place) -> Option<Vec<B::Buffer>> {
+        let at = grad
+            .chunks
+            .iter()
+            .position(|c| c.place == chunk && c.given)?;
+        Some(grad.chunks.remove(at).tensors)
+    }
+}
+
+/// A sequence's gradient of the rows [`Rows`] keeps: each tensor's, `f32`, by the chunk that wrote them.
+pub struct KeptGradRows<B: Backend> {
+    chunks: Vec<ChunkGrad<B>>,
+    /// Each tensor's `-0.0`, as many rows as the longest chunk.
+    zeros: Vec<B::Buffer>,
+    widths: Vec<usize>,
+}
+
+/// One chunk's part of [`KeptGradRows`].
+struct ChunkGrad<B: Backend> {
+    place: Place,
+    tensors: Vec<B::Buffer>,
+    /// Whether a reader's addition to it [succeeded](KeptGradRows::given).
+    given: bool,
+}
+
+impl<B: Backend> KeptGradRows<B> {
+    /// Adds `grads`, each tensor's gradient, `f32`, of `rows` rows of the sequence from place `first` on, the first of them at row
+    /// `offset` of its buffer, to the chunks that wrote those rows, each element once; gives the places of those chunks, which
+    /// [`given`](Self::given) marks once what encoded the addition has succeeded. Fails for rows of no chunk.
+    pub fn add(
+        &mut self,
+        backend: &B,
+        batch: &mut B::Batch,
+        (first, rows): (usize, usize),
+        (grads, offset): (&[&B::Buffer], usize),
+    ) -> Result<Vec<Place>>
+    where
+        B: CopyRows + AddGradient,
+    {
+        if grads.len() != self.widths.len() {
+            return Err(Error::mismatch(RowError::Gradients {
+                actual: grads.len(),
+                expected: self.widths.len(),
+            }));
+        }
+        let too_many = || {
+            Error::mismatch(RowError::Gradient {
+                rows,
+                first,
+                offset,
+            })
+        };
+        for (grad, &width) in grads.iter().zip(&self.widths) {
+            let held = TensorDesc::count_rows(DType::F32, width, grad.byte_len())?;
+            if offset.checked_add(rows).is_none_or(|end| end > held) {
+                return Err(too_many());
+            }
+        }
+        let end = first.checked_add(rows).ok_or_else(too_many)?;
+        let covered: usize = self
+            .chunks
+            .iter()
+            .map(|c| overlap(c.place, first, end))
+            .sum();
+        if covered != rows {
+            return Err(Error::contract(RowError::Unwritten { rows: first..end }));
+        }
+        let mut added = Vec::new();
+        for chunk in &mut self.chunks {
+            let (s, r) = (chunk.place.start, chunk.place.rows);
+            let (a, b) = (first.max(s), end.min(s + r));
+            if a >= b {
+                continue;
+            }
+            for ((grad, own), (zeros, &width)) in grads
+                .iter()
+                .zip(&mut chunk.tensors)
+                .zip(self.zeros.iter().zip(&self.widths))
+            {
+                // The chunk's rows, `-0.0` where `grad` has none.
+                let from = [
+                    CacheRows {
+                        buffer: zeros,
+                        start: 0,
+                        rows: a - s,
+                    },
+                    CacheRows {
+                        buffer: *grad,
+                        start: offset + (a - first),
+                        rows: b - a,
+                    },
+                    CacheRows {
+                        buffer: zeros,
+                        start: 0,
+                        rows: s + r - b,
+                    },
+                ];
+                let from: Vec<_> = from.into_iter().filter(|f| f.rows > 0).collect();
+                let mut part = backend.alloc_unset(&TensorDesc::new(DType::F32, [r, width]))?;
+                backend.copy_rows(batch, width * 4, &from, &mut part)?;
+                backend.add_gradient(batch, &part, own)?;
+            }
+            added.push(chunk.place);
+        }
+        Ok(added)
+    }
+
+    /// Marks the chunks at `places` as given to, once what added to them has succeeded.
+    pub fn given(&mut self, places: &[Place]) {
+        for chunk in &mut self.chunks {
+            chunk.given |= places.contains(&chunk.place);
+        }
+    }
+}
+
+/// Rows of the chunk at `place` among `first` to `end`.
+fn overlap(place: Place, first: usize, end: usize) -> usize {
+    end.min(place.start + place.rows)
+        .saturating_sub(first.max(place.start))
+}
+
+impl<B: CopyRows> Freeze<B> for Rows {
+    fn freeze(
+        backend: &B,
+        batch: &mut B::Batch,
+        _: &RowsParams,
+        _: &KeptRows<B>,
+        step: &RowsStep<B>,
+    ) -> Result<RowsStep<B>> {
+        let tensors = step.tensors.iter().map(|t| t.freeze(backend, batch));
+        Ok(RowsStep {
+            tensors: tensors.collect::<Result<_>>()?,
+        })
+    }
 }
 
 impl<B: Backend> State<B> for Rows {

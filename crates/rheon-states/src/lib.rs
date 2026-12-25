@@ -20,7 +20,7 @@ pub use grown::{Grown, GrownStep, GrowthError};
 pub use paired::{Decided, KeptPaired, PairError, Paired, PairedStep, Pairing, pair, successors};
 pub use pooled::{KeptPooled, Pooled, PooledParams, PooledStep};
 pub use recurrent::{KeptRecurrent, Recurrent, RecurrentParams, RecurrentStep};
-pub use rows::{KeptRows, RowError, RowTensor, Rows, RowsParams, RowsStep, Written};
+pub use rows::{KeptGradRows, KeptRows, RowError, RowTensor, Rows, RowsParams, RowsStep, Written};
 pub use states::{Pending, StateError, States, StatesCheckpoint};
 
 use std::fmt;
@@ -123,6 +123,28 @@ pub trait StateBack<B: Backend>: State<B> {
     /// The gradient of what one sequence's step wrote, `f32`. A stage that reads the step's rows adds to it; the stage that wrote
     /// them takes it.
     type Written: Send;
+    /// A sequence's gradient of what it keeps, by the chunks that wrote it, `f32`: a later chunk's stage that reads what is kept adds
+    /// to it, and an earlier chunk's writer begins its [`Written`](Self::Written) with its own part.
+    type KeptGrad: Send;
+
+    /// An empty gradient of what a sequence of `params`, in chunks at `chunks`, keeps.
+    fn kept_grad(backend: &B, params: &Self::Params, chunks: &[Place]) -> Result<Self::KeptGrad>;
+
+    /// The part of `grad` of the chunk at `chunk`, which later chunks' readers gave, taken: none if none gave any.
+    fn take_kept(grad: &mut Self::KeptGrad, chunk: Place) -> Option<Self::Written>;
+}
+
+/// A state whose step's part a backward reads after the step is published: copied as the step's readers see it.
+pub trait Freeze<B: Backend>: State<B> {
+    /// A copy of `step`, staged from `kept`, encoded into `batch`: a step that its readers read, with `kept` as it is now, as they read
+    /// `step`, whatever publishing `step` then does.
+    fn freeze(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        step: &Self::Step,
+    ) -> Result<Self::Step>;
 }
 
 /// Where each sequence's rows begin among a step's, of `held`, each sequence's state.

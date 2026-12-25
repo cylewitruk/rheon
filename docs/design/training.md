@@ -1,7 +1,7 @@
 # Pruning and training
 
 rheon trains LoRA terms on a made-up Llama, on the CPU. The backward of routed experts, recurrent layers and other residuals,
-sequences longer than a step, pruned models and direct training aren't built:
+gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training aren't built:
 [backward passes](https://github.com/cylewitruk/rheon/issues/322) has the design of training's rest, and the sections below marked so are
 constraints that everything else must leave room for.
 
@@ -10,7 +10,7 @@ constraints that everything else must leave room for.
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on the CPU and Metal, and on CUDA with the CPU in the device's place | `rheon_layers::base` |
 | [Backward families](#backward-families) | What LoRA on a Llama needs, on the CPU only | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
-| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence a step, one owner | `rheon-train` |
+| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
 How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
 
@@ -99,8 +99,10 @@ nothing.
   Its stages can't be lowered yet.
 - **States.** A backward stage reads a state as the forward's step left it, and never writes it. Its block says which states' gradients
   it adds to or reads (`GradientUse`): a stage that read what the step wrote adds to that gradient, and the stage that wrote it takes the
-  sum. A state's gradient types are its `StateBack<B>` (`rheon-states`): today `Written`, the `f32` gradient of what one sequence's step
-  wrote, which `Rows` and `Either` implement.
+  sum. A state's gradient types are its `StateBack<B>` (`rheon-states`), which `Rows` and `Either` implement: `Written`, the `f32`
+  gradient of what one sequence's step wrote, and `KeptGrad`, of what a sequence in chunks keeps, by the chunk that wrote it.
+- **Between chunks,** a state's gradient passes only if it leads to a parameter: `ir::between_chunks` finds those states from all of a
+  sequence's chunk plans, and `Seeds::chunk` seeds a chunk's backward with them. A model that trains only its head passes none.
 - **What is inside a block stays there:** its backward makes a gate or attention's weights again from its operands.
 
 **Lowering.** A model that makes statistics implements `Stats<B>`, and one whose stages' backwards run, `Trains<B>: Stats<B>`; a pass's
@@ -195,14 +197,29 @@ Metal and CUDA have none of them.
 
 - **An update** takes sequences, each with its targets and a mask. `CrossEntropy` seeds each row that counts with `(−1/N, 0)`, `N` the
   rows that count in the whole update; with none, the update is skipped and changes nothing.
-- **Each sequence is one step,** in data order: a training plan (`PlanCtx::training`), whose forward scores every row into statistics and
-  leaves one layer and enters the next in two stages (not the fused `ResidualStep`, which has no backward), and its backward plan, both
-  encoded together (`Step::encode_training`). The step is discarded, never published.
+- **Each sequence runs in data order,** by a training plan (`PlanCtx::training`), whose forward scores every row into statistics and
+  leaves one layer and enters the next in two stages (not the fused `ResidualStep`, which has no backward), and its backward plan,
+  each a step of its own. It is one chunk, or [several](#a-sequence-in-chunks).
 - **What the backward reads is kept:** every forward value it names, and, of terms that run together, their `x · Aᵀ` (`Captures`).
 - **A record's partials are added in data order,** the first written, each next added. `Adam` then steps each record into new memory, as
   `torch.optim.Adam` does on the CPU, without weight decay.
 - **An update is all or nothing.** Records, moments and the count are published together once the step has succeeded, and the model gets
   a new identity; a failure before leaves all of them as they were, and the next update is the one a clean trainer makes.
+
+### A sequence in chunks
+
+`Trainer::chunks` sets how many rows a chunk has at most; by default a sequence is one chunk, run the same way. `Trains<B>` asks
+`FreezeStep<B>` of the model's states.
+
+- **Forwards run in order,** each a step of its own that publishes its states (`Step::encode_kept`, `Submitted::forwarded`). What its
+  backward reads of them is frozen in the same batch, before publication can move or trim it: the rows the chunk wrote are copied, and
+  those it started from are pinned.
+- **Backwards run last chunk first,** each a step over its own forward's frozen states (`Step::encode_back`). One over another
+  forward's, or over its sequences in another order, is refused before anything is encoded.
+- **The gradient of kept rows** goes from the chunks that read them to the chunk that wrote them. A reader adds only the rows it read. A
+  chunk's `Written` begins with what later chunks gave, then its own readers add, then its writer its own read.
+- **Each chunk's partial folds on its own:** a sequence's chunks last first, the sequences in data order. So the statistics and the loss
+  are one chunk's bytes where a row's forward doesn't depend on its chunk, and the gradients are near.
 
 ### Training failures
 
@@ -271,7 +288,11 @@ Not built. Saved terms follow the same rule ([saved runs](#saved-runs)), and the
 
 Shown, on the CPU: gradients against numerical ones and the references' autograd in `f32`, and the gated feed's and attention's in
 `bf16` within 2e-2 of that autograd (of the larger of a value and one); LoRA with `B` zero leaving outputs unchanged and giving `B` a
-nonzero gradient; a run that stops and goes on, also from a save whose manifest was renamed and whose folder then failed to sync. With what they check, these come too:
+nonzero gradient; a run that stops and goes on, also from a save whose manifest was renamed and whose folder then failed to sync; a made-up
+Llama's sequences in two and three chunks against one, their statistics bitwise and every term's gradient within 2e-6 of its largest
+magnitude, bitwise its chunks' partials folded by hand, and against numerical gradients, also after a first chunk with nothing to learn; a
+failure in a later chunk's forward or backward changing nothing; and attention's gradient of kept rows against one chunk's, under
+windows, of another layer's rows and after a cache moved. Not shown: one chunk's partial alone against a reference, which needs one that splits a parameter's use by rows. With what they check, these come too:
 
 - Gradients that flow through the router, against numerical ones.
 - A pruned checkpoint, renumbered or not, equals the full one under the same mask, including a tie whose order renumbering

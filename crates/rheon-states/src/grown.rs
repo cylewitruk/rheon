@@ -3,6 +3,7 @@ use std::{fmt, sync::Arc};
 use rheon_core::{
     Backend, BufferId, CacheRows, DeviceBuffer as _, Error, Frozen, Result, TensorDesc,
 };
+use rheon_layers::base::CopyRows;
 
 use crate::RowTensor;
 
@@ -345,6 +346,39 @@ impl<B: Backend> GrownStep<B> {
     /// Where the step's rows are written.
     pub const fn next(&self) -> &B::Buffer {
         &self.next
+    }
+
+    /// The step's rows copied into a buffer of their own, encoded into `batch`, as a step that reads them as this one's readers do,
+    /// from the rows it was staged from where they are: whatever publishing this step then does to its memory.
+    pub fn freeze(&self, backend: &B, batch: &mut B::Batch) -> Result<Self>
+    where
+        B: CopyRows,
+    {
+        let mut next = backend.alloc_unset(&TensorDesc::new(
+            self.from.tensor.dtype,
+            [self.rows, self.from.tensor.width],
+        ))?;
+        if self.rows > 0 {
+            let width = self.from.tensor.width * self.from.tensor.dtype.size_bytes();
+            let from = [CacheRows {
+                buffer: &self.next,
+                start: 0,
+                rows: self.rows,
+            }];
+            backend.copy_rows(batch, width, &from, &mut next)?;
+        }
+        Ok(Self {
+            staged: next.id(),
+            next,
+            moved: None,
+            recorded: true,
+            room: 0,
+            from: Source {
+                tensor: self.from.tensor,
+                parts: self.from.parts.clone(),
+            },
+            rows: self.rows,
+        })
     }
 
     /// `kept`, which the step was staged from, as the step's readers see it: where it moved, once that is recorded; else where it is.

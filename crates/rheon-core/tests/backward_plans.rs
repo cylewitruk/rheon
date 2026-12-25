@@ -2,7 +2,9 @@
 
 mod common;
 
-use std::{assert_matches, collections::BTreeSet, convert::Infallible, error::Error as _};
+use std::{
+    assert_matches, collections::BTreeSet, convert::Infallible, error::Error as _, ops::Range,
+};
 
 use common::{Backend, Buffer};
 use rheon_core::{
@@ -12,7 +14,7 @@ use rheon_core::{
     ir::{
         Back, Block, Effect, Fragment, FragmentError, FragmentInput, FragmentOutput, FragmentStage,
         GradientUse, Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature, Stage, StateUse,
-        StepPlan, StepShape, Training, ValueId, ValueKind, backward,
+        StepPlan, StepShape, Training, ValueId, ValueKind, backward, between_chunks,
     },
     lower::{self, Arch, ArchBack, Captures, LowerCx},
     params::Lent,
@@ -775,6 +777,7 @@ impl Trains<Backend> for Stateful {
     type Gradient = Infallible;
     type Record = Infallible;
     type Written = Infallible;
+    type KeptGrad = Infallible;
 
     fn state(&self) -> Result<()> {
         Ok(())
@@ -808,6 +811,14 @@ impl Trains<Backend> for Stateful {
         Err(Error::capability(FixtureError::Train))
     }
 
+    fn kept_grads(&self, _: &[u16], _: &[Range<usize>]) -> Result<Vec<Option<Infallible>>> {
+        Err(Error::capability(FixtureError::Train))
+    }
+
+    fn take_kept(grad: &mut Infallible, _: Range<usize>) -> Option<Infallible> {
+        match *grad {}
+    }
+
     fn publish(&mut self, _: Vec<(ParamKey, Infallible)>) -> Result<()> {
         Ok(())
     }
@@ -819,7 +830,7 @@ impl Trains<Backend> for Stateful {
     fn lower_back(
         &self,
         _: &Stage,
-        _: &impl Lent<Infallible, Infallible>,
+        _: &impl Lent<Infallible, Infallible, Infallible>,
         _: &mut LowerCx<'_, Backend, ()>,
     ) -> Result<()> {
         Err(Error::capability(FixtureError::Encode))
@@ -829,7 +840,7 @@ impl Trains<Backend> for Stateful {
 /// Lends nothing.
 struct Nothing;
 
-impl Lent<Infallible, Infallible> for Nothing {
+impl Lent<Infallible, Infallible, Infallible> for Nothing {
     fn take(&self, _: &ParamKey) -> Option<Infallible> {
         None
     }
@@ -843,6 +854,12 @@ impl Lent<Infallible, Infallible> for Nothing {
     }
 
     fn give_places(&self, _: u16, _: Vec<Option<Infallible>>) {}
+
+    fn kept(&self, _: u16, _: usize) -> Vec<Option<Infallible>> {
+        Vec::new()
+    }
+
+    fn give_kept(&self, _: u16, _: Vec<Option<Infallible>>) {}
 }
 
 #[test]
@@ -1205,4 +1222,43 @@ fn captures_are_kept_by_their_forward_stages_place_and_key_and_taken_once() {
     assert!(captures.take(2).is_empty());
     assert_eq!(captures.take(3)[&gate].id(), apart_id);
     assert_eq!(captures.counts(), [2, 2]);
+}
+
+#[test]
+fn the_states_between_chunks_are_those_any_chunks_plan_reaches() {
+    // A trained feed, then a writer of state 0, or the writer first: a chunk of the second alone passes no gradient back.
+    let chunk = |trained_first: bool| {
+        let mut plan = prefill();
+        let rows = plan.input(ValueKind::Activation);
+        let (mid, out) = (
+            plan.value(ValueKind::Activation),
+            plan.value(ValueKind::Activation),
+        );
+        let write = StateUse {
+            state: 0,
+            effect: Effect::Writes,
+        };
+        let block = Block::Attention {
+            sublayer: 1,
+            passing: Passing::NONE,
+        };
+        if trained_first {
+            let at = plan.push(feed(0), Lane::Gpu, [rows], [mid]);
+            plan.train(at, [ParamUse::Part(0)]).unwrap();
+            plan.push_stateful(block, Lane::Gpu, [mid], [out], [write]);
+        } else {
+            plan.push_stateful(block, Lane::Gpu, [rows], [mid], [write]);
+            let at = plan.push(feed(0), Lane::Gpu, [mid], [out]);
+            plan.train(at, [ParamUse::Part(0)]).unwrap();
+        }
+        plan
+    };
+    let (full, tail) = (chunk(true), chunk(false));
+    assert_eq!(between_chunks(&[&tail]).unwrap(), Vec::<u16>::new());
+    assert_eq!(between_chunks(&[&full]).unwrap(), [0]);
+    assert_eq!(between_chunks(&[&full, &tail]).unwrap(), [0]);
+    // The tail after a full chunk reads its kept rows' gradient.
+    let between = between_chunks(&[&full, &tail]).unwrap();
+    let seeds = Seeds::chunk(&tail, Vec::new(), &between, (true, true));
+    assert_eq!(seeds.kept, [0]);
 }

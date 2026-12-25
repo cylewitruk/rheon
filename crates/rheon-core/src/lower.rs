@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    Architecture, Backend, Error, ParamKey, Result, SequenceState,
+    Architecture, Backend, BatchId, Error, ParamKey, Result, SequenceState,
     capability::{Stats, Trains},
     ir::{Bindings, Block, Effect, Stage, StateUse, StepPlan, StepShape},
     params::Lent,
@@ -37,6 +37,9 @@ pub enum LowerError {
         /// Stage index.
         at: usize,
     },
+    /// Another step's forward already kept into the captures.
+    #[error("captures of another step's forward")]
+    Forward,
     /// The requested state is not used.
     #[error("a stage doesn't use state {id}")]
     State {
@@ -101,6 +104,8 @@ pub struct Captures<B: Backend> {
     kept: BTreeMap<usize, BTreeMap<ParamKey, B::Buffer>>,
     puts: usize,
     takes: usize,
+    /// The step whose forward alone kept into it, and its sequences, if one did.
+    forward: Option<(BatchId, usize)>,
 }
 
 impl<B: Backend> Captures<B> {
@@ -118,7 +123,24 @@ impl<B: Backend> Captures<B> {
             kept: BTreeMap::new(),
             puts: 0,
             takes: 0,
+            forward: None,
         }
+    }
+
+    /// Notes `forward`, of `sequences` sequences, as the step whose forward alone keeps into it, for its backward, a step of its
+    /// own. Fails if another step's did.
+    pub fn kept_by(&mut self, forward: BatchId, sequences: usize) -> Result<()> {
+        let noted = (forward, sequences);
+        if self.forward.is_some_and(|other| other != noted) {
+            return Err(Error::contract(LowerError::Forward));
+        }
+        self.forward = Some(noted);
+        Ok(())
+    }
+
+    /// The step whose forward alone kept into it, and its sequences, if one did.
+    pub const fn forward(&self) -> Option<(BatchId, usize)> {
+        self.forward
     }
 
     /// The keys wanted of the stage at `at`.
@@ -311,7 +333,7 @@ impl<B: Backend, A: Stats<B>> Lower<B, A::State> for ArchStats<'_, A> {
 /// An architecture as a lowerer of its stages' backwards, adding its parameters' gradients to those the second lends.
 pub struct ArchBack<'a, A, L>(pub &'a A, pub &'a L);
 
-impl<B: Backend, A: Trains<B>, L: Lent<A::Grads, A::Written>> Lower<B, A::State>
+impl<B: Backend, A: Trains<B>, L: Lent<A::Grads, A::Written, A::KeptGrad>> Lower<B, A::State>
     for ArchBack<'_, A, L>
 {
     fn owns(&self, block: &Block) -> bool {

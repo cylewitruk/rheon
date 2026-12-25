@@ -26,3 +26,20 @@ an Apple silicon host (its chip wasn't noted), in release; no revision was noted
   launches is a GPU's, and [not measured](https://github.com/cylewitruk/rheon/issues/328): only the CPU has the kernels.
 - **Keeping `h` makes an update 1.9% faster** (the median, the arms' ranges apart) at the same peak, as each kept `h` stands for two `x ·
   Aᵀ`: the forward made again, and the backward's.
+
+## Forward and backward as steps of their own
+
+**What was measured.** The same three arms and workload, by the trainer of `4b20dbb`, which encoded a sequence's forward and backward into
+one step, and by the one that replaced it, which submits the forward first and then the backward, freezing the cache rows it wrote (one
+chunk a sequence). Runs of the two alternated, old, new, new, old, on an Apple M4 Max (64 GB) with other work on the host, in release, on
+2026-12-25. The loss and the low-rank operations are the same in all. The times are from just before the new trainer stopped allocating
+gradients of kept rows that a single chunk never uses; its heap is from after.
+
+| Arm | One step: median update, two runs | Two steps: median update, two runs | One step: peak heap | Two steps: peak heap |
+| ---- | ---- | ---- | ---- | ---- |
+| Terms one by one (`LowRank`) | 532.5, 537.0 ms | 529.9, 532.3 ms | 97.15 MiB | 71.78 MiB |
+| `Stacked<LowRank>`, nothing kept | 531.4, 535.5 ms | 529.9, 533.5 ms | 97.48 MiB | 71.78 MiB |
+| `Stacked<LowRank>`, `h` kept | 503.8, 510.2 ms | 502.7, 506.1 ms | 97.15 MiB | 71.79 MiB |
+
+The time is the same within what two runs of one trainer differ by. The peak falls by a quarter: the forward's step has ended before the
+backward's scratch is allocated.

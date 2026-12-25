@@ -27,8 +27,8 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Faults, Queue, QueueId,
-    Resource, Result, SequenceState,
+    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Faults, FreezeStep, Queue,
+    QueueId, Resource, Result, SequenceState,
     ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
     lower::{self, Captures, Lower},
 };
@@ -160,6 +160,15 @@ pub enum StepError {
         /// Tokens accepted.
         accepted: usize,
     },
+    /// A frozen step belongs to another model's states.
+    #[error("a frozen step of another sequence state")]
+    FrozenState,
+    /// A backward's sequences must be its forward's frozen steps, in that step's order.
+    #[error("a backward over a step other than its forward's")]
+    NotItsForward,
+    /// The forward was not encoded to be kept for a backward.
+    #[error("a step that froze nothing for its backward")]
+    NothingFrozen,
 }
 
 /// Shared between a sequence and its outstanding step.
@@ -274,6 +283,8 @@ pub struct Staged<S: SequenceState, B: Backend> {
     /// The step's buffers.
     ids: Vec<BufferId>,
     tokens: usize,
+    /// Where its frozen step is from, if it was [staged frozen](Step::stage_frozen).
+    frozen: Option<FrozenFrom>,
     // Declared last: the sequence is released only after the step (and its pages) has dropped.
     guard: Release<S, B>,
 }
@@ -384,6 +395,45 @@ pub struct Step<S: SequenceState, B: Backend> {
     most_ahead: usize,
     /// Whether a plan that writes states was encoded.
     writes: bool,
+    /// Each staged sequence's state as the step began and its step frozen, if the forward kept them for a backward.
+    frozen: Vec<FrozenStep<S>>,
+}
+
+/// One sequence's state as a step began, and its step frozen as the step's readers saw it ([`FreezeStep`]).
+pub struct FrozenStep<S: SequenceState> {
+    start: S::Checkpoint,
+    step: S::Pending,
+    tokens: usize,
+    from: FrozenFrom,
+}
+
+/// Where a frozen step is from: the forward step that froze it, and its place among that step's sequences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrozenFrom {
+    forward: BatchId,
+    member: usize,
+}
+
+impl<S: SequenceState> fmt::Debug for FrozenStep<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrozenStep")
+            .field("tokens", &self.tokens)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a published forward step's backward reads of its sequences: each one's state as the step began and its step as the step's
+/// readers saw it, whatever publication then did. From [`Submitted::forwarded`]; a backward step [stages](Step::stage_frozen) them.
+#[derive(Debug)]
+pub struct Forwarded<S: SequenceState> {
+    sequences: Vec<FrozenStep<S>>,
+}
+
+impl<S: SequenceState> Forwarded<S> {
+    /// Each sequence's, in staging order.
+    pub fn into_sequences(self) -> Vec<FrozenStep<S>> {
+        self.sequences
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +500,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             bound: None,
             most_ahead: MOST_AHEAD,
             writes: false,
+            frozen: Vec::new(),
         }
     }
 
@@ -473,6 +524,42 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     /// [is busy](Sequence::is_busy), and with [`Error::Contract`] once encoding has started.
     pub fn stage(&mut self, sequence: &mut Sequence<S, B>, tokens: usize) -> Result<()> {
         self.stage_as(sequence, tokens, false)
+    }
+
+    /// Stages, for `sequence`, the frozen step of a [forwarded](Submitted::forwarded) one, `frozen`, on its state as that step began:
+    /// for the step's backward, which reads it as the forward's readers did. Fails as [`stage`](Self::stage) does, and if `frozen`
+    /// is of another model's state; then `sequence` is as it was.
+    pub fn stage_frozen(
+        &mut self,
+        sequence: &mut Sequence<S, B>,
+        frozen: FrozenStep<S>,
+    ) -> Result<()> {
+        if !matches!(self.state, StepState::Staging | StepState::Rejected) {
+            return Err(Error::contract(StepError::Frozen));
+        }
+        let FrozenStep {
+            start,
+            step,
+            tokens,
+            from,
+        } = frozen;
+
+        sequence.restore(start).map_err(|refused| match refused {
+            RestoreError::Busy(_) => Error::Pinned(Resource::Sequence),
+            RestoreError::Incompatible(_) => Error::contract(StepError::FrozenState),
+        })?;
+        if sequence.inner.staged.swap(true, Ordering::AcqRel) {
+            return Err(Error::Pinned(Resource::Sequence));
+        }
+        let guard = Release(Arc::clone(&sequence.inner));
+        self.staged.push(Staged {
+            ids: S::buffers(&step),
+            step,
+            tokens,
+            frozen: Some(from),
+            guard,
+        });
+        Ok(())
     }
 
     /// The same for a step whose rows are checked, of which any first part may be [kept](SequenceState::stage_checked).
@@ -509,6 +596,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             ids: S::buffers(&step),
             step,
             tokens,
+            frozen: None,
             guard,
         });
         Ok(())
@@ -541,34 +629,69 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
-    /// Lowers a training step into the step's batch, once: the `forward` plan, then `between`, which takes the forward's bindings
-    /// and the backward's (to move what the backward reads), then the `backward` plan, each with its lowerers and bindings, both
-    /// with `captures`, what the forward's lowerers keep for the backward's. `sequences` are as for [`encode`](Self::encode). Both plans are validated and checked before anything is encoded; if either
-    /// fails, nothing is encoded and encoding may be retried. If lowering fails partway, the step is poisoned.
-    pub fn encode_training(
+    /// Lowers a training step's `forward` plan into the step's batch, once, with `captures`, what its lowerers keep for the backward's;
+    /// then, in the same batch, freezes each sequence's step as its readers saw it, and notes its state
+    /// as the step began, for the step's backward to read once it is [forwarded](Submitted::forwarded). If freezing fails, the step is
+    /// poisoned.
+    pub fn encode_kept(
         &mut self,
         (forward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
-        backward: (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
         (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
-        between: impl FnOnce(&mut Bindings<B>, &mut Bindings<B>) -> Result<()>,
-    ) -> Result<()> {
-        let (back_plan, back_lowerers, back_values) = backward;
+    ) -> Result<()>
+    where
+        S: FreezeStep<B>,
+    {
         self.preflight(forward, lowerers, sequences, &[])?;
-        self.preflight(back_plan, back_lowerers, sequences, &[])?;
+        captures.kept_by(self.id, sequences.len())?;
         self.state = StepState::Poisoned;
-        self.lower_stages(
-            forward,
-            0..forward.stages().len(),
-            lowerers,
-            values,
-            (sequences, Some(&mut *captures)),
-        )?;
-        between(values, back_values)?;
-        let all = 0..back_plan.stages().len();
-        let sequences = (sequences, Some(captures));
-        self.lower_stages(back_plan, all, back_lowerers, back_values, sequences)?;
+        let all = 0..forward.stages().len();
+        self.lower_stages(forward, all, lowerers, values, (sequences, Some(captures)))?;
+        let batch = own_batch::<B>(&mut self.batch, self.id)?;
+        let mut frozen = Vec::with_capacity(sequences.len());
+        for (member, (sequence, staged)) in sequences.iter().zip(&self.staged).enumerate() {
+            frozen.push(FrozenStep {
+                start: sequence.checkpoint(),
+                step: sequence.state.freeze(&staged.step, batch)?,
+                tokens: staged.tokens,
+                from: FrozenFrom {
+                    forward: self.id,
+                    member,
+                },
+            });
+        }
+        self.frozen = frozen;
         self.state = StepState::Encoded;
         self.writes = written(forward).next().is_some();
+        Ok(())
+    }
+
+    /// Lowers a training step's `backward` plan into the step's batch, once, with `captures`: over sequences staged with
+    /// [`stage_frozen`](Self::stage_frozen), which its stages read as the forward's did. Checked, and poisoned on failure, as
+    /// [`encode`](Self::encode); refused unless its sequences are the frozen steps of the forward that kept into `captures`, in that
+    /// step's order.
+    pub fn encode_back(
+        &mut self,
+        (backward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
+        (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
+    ) -> Result<()> {
+        // Each of its forward's frozen steps, in that step's order.
+        let ordered = captures.forward().is_some_and(|(forward, members)| {
+            self.staged.len() == members
+                && (self.staged.iter().enumerate()).all(|(member, staged)| {
+                    staged
+                        .frozen
+                        .is_some_and(|from| from.forward == forward && from.member == member)
+                })
+        });
+        if !ordered {
+            return Err(Error::contract(StepError::NotItsForward));
+        }
+        self.preflight(backward, lowerers, sequences, &[])?;
+        self.state = StepState::Poisoned;
+        let all = 0..backward.stages().len();
+        self.lower_stages(backward, all, lowerers, values, (sequences, Some(captures)))?;
+        self.state = StepState::Encoded;
+        self.writes = written(backward).next().is_some();
         Ok(())
     }
 
@@ -796,6 +919,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             writes: self.writes,
             done,
             staged: mem::take(&mut self.staged),
+            frozen: mem::take(&mut self.frozen),
         })
     }
 
@@ -1011,6 +1135,8 @@ pub struct Submitted<S: SequenceState, B: Backend> {
     writes: bool,
     done: B::Completion,
     staged: Vec<Staged<S, B>>,
+    /// What [`encode_kept`](Step::encode_kept) froze.
+    frozen: Vec<FrozenStep<S>>,
 }
 
 impl<S: SequenceState, B: Backend> fmt::Debug for Submitted<S, B> {
@@ -1049,6 +1175,19 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             }
         }
         outcome
+    }
+
+    /// [Finishes](Self::finish) a step that [`encode_kept`](Step::encode_kept) encoded, every row accepted, and gives what its backward
+    /// reads of its sequences, frozen before publication: each one's state as the step began, and its step as its readers saw it. Fails
+    /// as `finish` does, then publishing nothing, and for a step that froze nothing.
+    pub fn forwarded(mut self, sequences: &mut [&mut Sequence<S, B>]) -> Result<Forwarded<S>> {
+        if self.frozen.len() != self.staged.len() {
+            return Err(Error::contract(StepError::NothingFrozen));
+        }
+        let frozen = mem::take(&mut self.frozen);
+        let accepted: Vec<usize> = self.staged.iter().map(|s| s.tokens).collect();
+        self.finish(sequences, &accepted)?;
+        Ok(Forwarded { sequences: frozen })
     }
 
     /// The last batch's completion.

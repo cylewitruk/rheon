@@ -5,8 +5,10 @@
 //! that a crate claims a property; fixtures prove it. What depends on the actual model, hardware or
 //! configuration is checked when the engine is built.
 
+use std::ops::Range;
+
 use crate::{
-    Architecture, Backend, ExpertStore, ParamKey, Result, SequenceState,
+    Architecture, Backend, ExpertStore, FreezeStep, ParamKey, Result, SequenceState,
     ir::{Back, Block, Stage, Training},
     lower::LowerCx,
     params::Lent,
@@ -140,7 +142,7 @@ pub trait Stats<B: Backend>: Architecture<B> {
     message = "`{Self}` can't run backward passes on backend `{B}`",
     label = "an update that runs backward needs `Trains` for this model, its parts and this backend"
 )]
-pub trait Trains<B: Backend>: Stats<B> {
+pub trait Trains<B: Backend>: Stats<B, State: FreezeStep<B>> {
     /// A use's gradient in progress, of one trained record.
     type Grads: Send;
     /// A use's gradient over one step, its partial: tensors in `f32`.
@@ -149,6 +151,8 @@ pub trait Trains<B: Backend>: Stats<B> {
     type Record: Send;
     /// The gradient of what one sequence's step wrote of a state.
     type Written: Send;
+    /// A sequence's gradient of what a state keeps, by the chunks that wrote it.
+    type KeptGrad: Send;
 
     /// An empty sequence's state, of its current version.
     fn state(&self) -> Result<Self::State>;
@@ -173,6 +177,18 @@ pub trait Trains<B: Backend>: Stats<B> {
     /// `key`'s record rebuilt with new tensors `params`, in the order of [`params`](Self::params).
     fn rebuilt(&self, key: &ParamKey, params: Vec<B::Buffer>) -> Result<Self::Record>;
 
+    /// Each state's gradient of what a sequence in chunks at `chunks` (the rows each covers) keeps, empty, of those of `states`;
+    /// none for another, or one no backward reads.
+    fn kept_grads(
+        &self,
+        states: &[u16],
+        chunks: &[Range<usize>],
+    ) -> Result<Vec<Option<Self::KeptGrad>>>;
+
+    /// The part of `grad` of the chunk of rows `chunk`, which later chunks' readers gave, taken, as the place of what that chunk wrote
+    /// begins: none if none gave any.
+    fn take_kept(grad: &mut Self::KeptGrad, chunk: Range<usize>) -> Option<Self::Written>;
+
     /// Takes `records` in place of its own, all of them or, if one fails, none, and with them an identity of its own.
     fn publish(&mut self, records: Vec<(ParamKey, Self::Record)>) -> Result<()>;
 
@@ -184,7 +200,7 @@ pub trait Trains<B: Backend>: Stats<B> {
     fn lower_back(
         &self,
         stage: &Stage,
-        grads: &impl Lent<Self::Grads, Self::Written>,
+        grads: &impl Lent<Self::Grads, Self::Written, Self::KeptGrad>,
         cx: &mut LowerCx<'_, B, Self::State>,
     ) -> Result<()>;
 }

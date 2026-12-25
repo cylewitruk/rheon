@@ -147,6 +147,20 @@ pub trait SequenceState: Send {
     fn publish(&mut self, step: Self::Pending, accepted: usize) -> Commit;
 }
 
+/// A sequence state whose step a backward reads after the step is published: the step frozen, as its stages' readers see it.
+pub trait FreezeStep<B: Backend>: SequenceState {
+    /// A copy of `step`, staged on this state, encoded into `batch`: a step that reads, from this state as it is now, as `step` does,
+    /// whatever publishing `step` then does.
+    fn freeze(&self, step: &Self::Pending, batch: &mut B::Batch) -> Result<Self::Pending>;
+}
+
+/// Nothing to freeze.
+impl<B: Backend> FreezeStep<B> for () {
+    fn freeze(&self, (): &(), _: &mut B::Batch) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Stateless models and tests.
 impl SequenceState for () {
     type Checkpoint = ();
