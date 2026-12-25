@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "macos")]
 use crate::IndexArm;
-use crate::{Sizes, Stored, copies, latent, read, weighted};
+use crate::{Sizes, Stored, copies, latent, projection, read, weighted};
 #[cfg(target_os = "macos")]
 use rheon_backend_metal::Form;
 use rheon_core::DType;
@@ -99,6 +99,9 @@ pub enum CaseError {
     /// Invalid verification limit.
     #[error("{0} isn't a limit")]
     Limit(f64),
+    /// Invalid projected tensor dimensions.
+    #[error("dense projection of {0:?}")]
+    Projection(Box<projection::Case>),
     /// Invalid copy layout.
     #[error("row copies of {0:?}")]
     Copies(Box<copies::Case>),

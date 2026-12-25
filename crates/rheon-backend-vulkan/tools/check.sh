@@ -19,7 +19,7 @@ case "${1:-}" in
             -E 'binary(=forward) or binary(=operations) or binary(=routes) or test(decay_keeps)'
         ;;
     *)
-        echo "usage: bash $tools/check.sh device" >&2
+        echo "usage: bash $tools/check.sh {device|software}" >&2
         exit 2
         ;;
 esac

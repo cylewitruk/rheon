@@ -323,6 +323,38 @@ jobs:
           RHEON_DIRECT_READS: "1"
           TMPDIR: ${{ runner.temp }}
 
+  vulkan:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: ./.github/actions/vulkan-tools
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - name: Validate and reproduce all production modules
+        run: python3 crates/rheon-backend-vulkan/tools/reproduce.py
+      - name: Check the isolated diagnostic transformation
+        run: python3 crates/rheon-backend-vulkan/tools/software.py --prepare "$RUNNER_TEMP/software"
+      - name: Compile software diagnostics in a separate target directory
+        run: |
+          cd "$RUNNER_TEMP/software"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/software-target" cargo check --locked -p rheon-backend-vulkan --tests --all-features
+      - run: cargo clippy --locked -p rheon-backend-vulkan --no-default-features --all-targets -- -D warnings
+      - run: cargo clippy --locked -p rheon-backend-vulkan --all-features --all-targets -- -D warnings
+      - run: cargo test --locked -p rheon-backend-vulkan --all-features --doc
+      - name: Compile all Vulkan family fixtures and run their CPU controls
+        run: |
+          families=(-p rheon-arch-llama -p rheon-arch-qwen35 -p rheon-arch-qwen4 -p rheon-arch-glm5 -p rheon-arch-deepseek4)
+          cargo nextest run --locked "${families[@]}" --test suite --run-ignored all -E 'test(/^devices::reference::/) or test(/^devices::cpu::/)'
+      - run: cargo clippy --manifest-path bench/Cargo.toml --locked --lib --bin engine --bin parts --tests -- -D warnings
+      - run: cargo nextest run --manifest-path bench/Cargo.toml --locked --lib --bin engine -E 'test(projection) or test(parse_before_device_setup)'
+
   # The program on Linux: `run` of a made-up dense folder alone on the CPU, ranks over a routed set, and the program's other tests
   # there; and the routed links' own tests.
   linux-program:
@@ -362,7 +394,7 @@ jobs:
   # The check that `main` requires: passes only if every job above did, or all were skipped, as `changes` says.
   ci:
     if: always()
-    needs: [changes, cuda-compile, lint, build, test, portable, examples, bench, features, linux-reads, linux-program, windows]
+    needs: [changes, cuda-compile, vulkan, lint, build, test, portable, examples, bench, features, linux-reads, linux-program, windows]
     runs-on: ubuntu-latest
     steps:
       - run: |
