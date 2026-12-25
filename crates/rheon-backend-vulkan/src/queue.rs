@@ -16,6 +16,7 @@ use rheon_queue::{
 use crate::{
     Queue,
     device::{Device, VulkanError, failed},
+    dispatch::Command,
     i915::Hint,
     memory::Allocation,
     moe::Call,
@@ -333,24 +334,51 @@ impl device::Stream for Stream {
     }
 }
 
-impl device::Command<Stream> for Call {
+impl device::Command<Stream> for Command {
     type Memory = Allocation;
 
     fn uses(&self) -> impl Iterator<Item = (u64, &Arc<Allocation>, Use)> {
-        self.memory
+        self.memory()
             .iter()
             .map(|(slot, mode)| (slot.id, slot, *mode))
     }
 
     fn is_for(&self, stream: &Stream) -> bool {
-        self.memory
+        self.memory()
             .iter()
             .all(|(slot, _)| Arc::ptr_eq(slot.device(), &stream.device))
     }
 
     fn encode(&self, stream: &Stream) -> Result<()> {
         stream.append(|ticket| {
-            ticket.encode(self);
+            match self {
+                Self::Experts(call) => ticket.encode(call),
+                Self::Forward(op) => {
+                    ticket.short = Short::Skip;
+                    ticket.barrier(
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                    );
+                    let device = &ticket.device;
+                    let pipeline = device.forward(op.kernel).expect("compiled when recorded");
+                    // SAFETY: dispatch construction checks the enabled pipeline, layout, operands and grid.
+                    unsafe {
+                        device.raw.cmd_bind_pipeline(
+                            ticket.commands,
+                            vk::PipelineBindPoint::COMPUTE,
+                            pipeline,
+                        );
+                        device.raw.cmd_push_constants(
+                            ticket.commands,
+                            device.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &op.push,
+                        );
+                        device.raw.cmd_dispatch(ticket.commands, op.groups, 1, 1);
+                    }
+                }
+            }
             Ok(())
         })
     }

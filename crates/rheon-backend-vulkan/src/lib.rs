@@ -1,4 +1,4 @@
-//! Vulkan compute on a Linux expert-serving rank. Buffers live in coherent, mapped device memory.
+//! Vulkan inference and expert serving on Linux. Buffers live in coherent, mapped device memory.
 //! Each batch retains all its expert leases until completion.
 //!
 //! A lease cannot be copied into an untracked alias.
@@ -11,11 +11,18 @@
 
 #![cfg(target_os = "linux")]
 
+mod attn;
+mod base;
+mod blocks;
 mod device;
+mod dispatch;
 mod i915;
+mod matrix;
 mod memory;
 mod moe;
 mod queue;
+mod resident;
+mod route;
 
 use std::sync::Arc;
 
@@ -31,21 +38,35 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use device::Device;
 pub use device::{Adapter, VulkanError};
+use dispatch::{Check, Command};
 use memory::{Allocation, Pool};
-use moe::Call;
 
 pub use rheon_core::host::{Completion, Signal};
 
 /// Commands and leases recorded for one commit.
-pub type Batch = batches::Batch<Backend, Call>;
+pub type Batch = batches::Batch<Backend, Command, Check>;
 /// An in-order worker, sharing the device's compute queue with the other workers.
-pub type Queue = batches::Queue<Backend, Call>;
+pub type Queue = batches::Queue<Backend, Command, Check>;
+
+/// Dense projection schedule. All schedules accumulate in channel order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Projection {
+    /// Independent output elements.
+    #[default]
+    Scalar,
+    /// Reuse each weight across a pair of input rows.
+    PairRows,
+    /// Reuse each input across a pair of output channels.
+    PairColumns,
+}
 
 /// A Vulkan device and its mapped memory pool.
 #[derive(Clone, Debug)]
 pub struct Backend {
     device: Arc<Device>,
     pool: Arc<Pool>,
+    /// Schedule for ordinary dense products.
+    projection: Projection,
     /// SiLU of every BF16 input, indexed by its bits.
     silu: Arc<Allocation>,
     /// Private activation table when short-submission hints are enabled and available.
@@ -65,10 +86,31 @@ impl Backend {
         Self::with_device(Device::new(index)?)
     }
 
+    /// Open GPU `index` and check the full forward kernel set before loading weights.
+    /// Expert-only ranks can use [`Self::on`] to compile just what they serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first missing device capability or pipeline creation error.
+    pub fn inference(index: usize) -> Result<Self> {
+        let backend = Self::on(index)?;
+        for kernel in dispatch::Kernel::ALL {
+            backend.device.forward(kernel)?;
+        }
+        Ok(backend)
+    }
+
+    /// Use this dense schedule on the returned handle. Clones share device resources.
+    #[must_use]
+    pub const fn with_projection(mut self, projection: Projection) -> Self {
+        self.projection = projection;
+        self
+    }
+
     /// Initialize shared resources once after selecting a compute device.
     fn with_device(device: Arc<Device>) -> Result<Self> {
         let pool = Arc::new(Pool::default());
-        let silu = pool.allocate(&device, 4 << 16, false)?;
+        let silu = pool.permanent(&device, 4 << 16)?;
         silu.write_with(0, 4 << 16, |bytes| {
             for (bits, value) in (0..=u16::MAX).zip(bytes.as_chunks_mut::<4>().0) {
                 value.copy_from_slice(&scalar::silu(bf16::from_bits(bits).to_f32()).to_le_bytes());
@@ -79,6 +121,7 @@ impl Backend {
             device,
             pool,
             silu,
+            projection: Projection::default(),
             hint: None,
             min_picks_per_tile: None,
         })
@@ -87,6 +130,11 @@ impl Backend {
     /// The physical device and driver used by this backend.
     pub fn adapter(&self) -> &Adapter {
         &self.device.adapter
+    }
+
+    /// Bytes retained in wholly free pages.
+    pub fn kept_bytes(&self) -> usize {
+        self.pool.kept_bytes()
     }
 
     /// Keep up to `bytes` of freed memory mapped for subsequent calls.

@@ -4,18 +4,14 @@ use std::{iter, sync::Arc};
 
 use half::bf16;
 use rheon_core::{
-    Activations, DType, Error, PickId, RecordArithmetic, Records, Result, Routing, TensorDesc,
+    DType, Dense, DenseLayout, Error, PickId, RecordArithmetic, Records, Result, TensorDesc,
     WeightArithmetic,
     backend::{Batch as _, DeviceBuffer as _},
     records::COPY_BLOCK,
 };
 use rheon_layers::{
-    base::{Reads, Usage},
     ffn::{PickWeight, SwigluParams, SwigluRounding},
-    moe::{
-        ExpertRows, MoeBlock, MoeCombine, MoeExperts, PickRows, Sum, Swiglu, check_experts,
-        swiglu_record,
-    },
+    moe::{ExpertRows, MoeBlock, MoeExperts, Swiglu, check_experts, swiglu_record},
 };
 use rheon_quant_mlx::{
     Affine, AffineLayout,
@@ -29,23 +25,12 @@ use rheon_queue::access::Use;
 use crate::{
     Backend, Batch, Buffer, VulkanError,
     device::{Limits, PUSH_BYTES},
+    dispatch::Command,
+    dispatch::owns,
     i915::Hint,
     memory::Allocation,
+    resident,
 };
-
-impl Reads<AffineLayout> for Backend {
-    fn reads(&self, usage: Usage, layout: &AffineLayout) -> Result<()> {
-        if usage.arithmetic != WeightArithmetic::Fused || usage.dtype != DType::BF16 {
-            return Err(Error::capability(VulkanError::Arithmetic));
-        }
-        task::packing(layout)?;
-        Ok(())
-    }
-
-    fn key(&self) -> u32 {
-        0x564B_0001
-    }
-}
 
 /// Maximum picks in one grouped shader invocation along the row axis.
 pub const TILE_PICKS: usize = 8;
@@ -324,10 +309,22 @@ impl MoeExperts<Swiglu, Affine> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        if params.dtype != DType::BF16
-            || (0..3).any(|at| arithmetic.at(at) != WeightArithmetic::Fused)
-        {
-            return Err(Error::capability(VulkanError::Arithmetic));
+        let tiled = params.dtype == DType::BF16
+            && params.hidden.is_multiple_of(fused::BLOCK)
+            && params.intermediate.is_multiple_of(fused::BLOCK)
+            && (0..3).all(|at| arithmetic.at(at) == WeightArithmetic::Fused)
+            && records.layouts().iter().all(|r| {
+                r.matrices()
+                    .iter()
+                    .all(|m| task::packing(&m.layout).is_ok())
+            });
+        if !tiled {
+            return resident::general(self, batch, params, records, arithmetic, x, experts, out);
+        }
+        owns(self, &x.0)?;
+        owns(self, &out.0)?;
+        for expert in &experts {
+            owns(self, &expert.lease.buffer().0)?;
         }
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
         for layout in records.layouts() {
@@ -344,26 +341,28 @@ impl MoeExperts<Swiglu, Affine> for Backend {
             batch.retain(expert.lease);
         }
         if let Some(call) = call {
-            batch.launch(call);
+            batch.launch(Command::Experts(call));
         }
         Ok(())
     }
 }
 
-impl MoeCombine for Backend {
-    fn moe_combine(
+impl MoeExperts<Swiglu, Dense> for Backend {
+    fn moe_experts(
         &self,
-        _: &mut Batch,
-        _: &Activations,
-        _: &Routing,
-        _: &[PickRows<'_, Self>],
-        _: Sum<'_, Self>,
-        _: &mut Buffer,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        records: &impl Records<DenseLayout>,
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        experts: Vec<ExpertRows<Self>>,
+        out: &mut Buffer,
     ) -> Result<()> {
-        Err(Error::capability(VulkanError::Combine))
+        resident::general(self, batch, params, records, arithmetic, x, experts, out)
     }
 }
 
+impl MoeBlock<Swiglu, Dense> for Backend {}
 impl MoeBlock<Swiglu, Affine> for Backend {}
 
 #[cfg(test)]
@@ -382,7 +381,7 @@ mod tests {
     use rheon_settings::Layers;
     use rheon_testing::{device, values};
 
-    use super::{Backend, Limits, Shape, Window};
+    use super::{Backend, Command, Limits, Shape, Window};
     use crate::device::Device;
 
     /// Narrower stripes and scalar weight indices can rule out grouping without ruling out the request.
@@ -499,7 +498,7 @@ mod tests {
                 })
                 .unwrap();
             device::run(backend, |batch| {
-                batch.launch(call);
+                batch.launch(Command::Experts(call));
                 Ok(())
             })
             .unwrap();

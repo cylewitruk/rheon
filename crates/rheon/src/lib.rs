@@ -16,7 +16,7 @@
 //! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, prepared by the builder |
 //! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, prepared by the builder |
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
-//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, serving affine experts |
+//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, forward inference and affine expert serving |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |

@@ -76,12 +76,31 @@ impl Driver for Cuda {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vulkan {
     ordinal: usize,
+    /// Check forward pipelines when opening this device.
+    preflight: bool,
 }
 
 impl Vulkan {
     /// The device `ordinal`, as Vulkan counts those of a host.
     pub const fn ordinal(ordinal: usize) -> Self {
-        Self { ordinal }
+        Self {
+            ordinal,
+            preflight: false,
+        }
+    }
+
+    /// Check the complete forward pipeline set when the builder opens this GPU.
+    #[must_use]
+    pub const fn inference(self) -> Self {
+        Self {
+            preflight: true,
+            ..self
+        }
+    }
+
+    /// Whether opening the device checks the forward pipelines as well as the expert ones.
+    pub const fn preflight(&self) -> bool {
+        self.preflight
     }
 
     /// Which device it is, as Vulkan counts those of a host.
@@ -117,7 +136,7 @@ mod tests {
             .host_memory();
         tower
             .device("compute")
-            .driven_by(Vulkan::ordinal(2))
+            .driven_by(Vulkan::ordinal(2).inference())
             .host_memory();
         tower.device("other").driven_by(Metal).host_memory();
 

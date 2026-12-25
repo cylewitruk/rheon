@@ -2011,11 +2011,14 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
+ "rheon-sample",
  "rheon-settings",
  "rheon-testing",
  "serde",
+ "sha2",
  "thiserror",
 ]
 

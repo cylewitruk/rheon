@@ -25,6 +25,7 @@ quant-fp = [
     "rheon-backend-cpu?/quant-fp",
     "rheon-backend-metal?/quant-fp",
     "rheon-backend-cuda?/quant-fp",
+    "rheon-backend-vulkan?/quant-fp",
 ]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
 # model's tests declare.
