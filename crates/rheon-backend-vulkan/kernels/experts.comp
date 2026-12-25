@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -37,12 +38,7 @@ const uint row = 20;
 const uint weight = 21;
 const uint destination = 22;
 
-// Round to nearest even, preserving infinities and quieting NaNs.
-uint bf16(float x) {
-    uint bits = floatBitsToUint(x);
-    if ((bits & 0x7fffffffu) > 0x7f800000u) return (bits >> 16) | 0x40u;
-    return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
-}
+#include "bf16.glsl"
 
 float rounded(float x) {
     return uintBitsToFloat(bf16(x) << 16);

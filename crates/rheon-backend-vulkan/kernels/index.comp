@@ -1,0 +1,193 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "values.glsl"
+#include "rank.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align=1) buffer Mask { uint8_t value; };
+layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Long { uint64_t value; };
+
+uint64_t item(uint slot, uint64_t i) { return Long(pc.ptr[slot]+8*i).value; }
+uint id(uint slot, uint64_t i) { return Word(pc.ptr[slot]+4*i).value; }
+void put(uint64_t i, uint value) { Word(pc.ptr[0]+4*i).value=value; }
+
+// Cache spans store logical start, end and the first physical row.
+uint64_t locate(uint slot, uint64_t at, uint64_t row, uint width) {
+    while (row>=item(slot,at+1)) at+=3;
+    return item(slot,at+2)+(row-item(slot,at))*width*(pc.arg[0]==0 ? 4 : 2);
+}
+
+// Replay rounds the product, scaled product, weight and term. An
+// interleaved sum also rounds between additions within each lane.
+float staged(float x) { return pc.arg[9]!=0 ? roundedValue(x) : x; }
+
+void score(uint64_t i) {
+    uint heads=pc.arg[1], dim=pc.arg[2], places=pc.arg[3];
+    uint64_t r=i/places, k=i%places;
+    if (k>=item(3,r*2+1)) {
+        put(i,0xff800000u);
+        return;
+    }
+    uint64_t key=locate(3,item(3,r*2),k,dim);
+    bool weighted=(pc.present&4)!=0;
+    uint lanes=pc.arg[8]==0 ? 1 : (heads<32 ? 8 : 32);
+    precise float values[32];
+    precise float sum=weighted ? 0.0 : -0.0;
+    float scale=uintBitsToFloat(pc.arg[6]), inner=uintBitsToFloat(pc.arg[7]);
+    for (uint lane=0;lane<lanes;++lane) {
+        precise float partial=weighted ? 0.0 : -0.0;
+        for (uint64_t h=lane;h<heads;h+=lanes) {
+            precise float dotProduct=-0.0;
+            uint64_t base=((r+pc.arg[4])*heads+h)*dim;
+            for (uint c=0;c<dim;++c) dotProduct+=activation(1,base+c)*loadValue(key,c,pc.arg[0]);
+            precise float w=1.0;
+            uint64_t weightAt=weighted?(r+pc.arg[5])*heads+h:uint64_t(0);
+            if (weighted) w=activation(2,weightAt)*scale;
+            precise float scaled=staged(dotProduct)*inner;
+            scaled=staged(scaled);
+            precise float term=staged(w)*(scaled>0.0 || isnan(scaled) ? scaled : 0.0);
+            partial+=staged(term);
+            if (lanes>1) partial=staged(partial);
+        }
+        if (lanes==32) values[lane]=partial;
+        else sum=staged(sum+partial);
+    }
+    if (lanes==32) {
+        for (uint stride=1;stride<32;stride*=2)
+            for (uint j=0;j<32;j+=2*stride) values[j]+=values[j+stride];
+        sum=staged(values[0]);
+    }
+    if (!weighted) sum/=scale;
+    storeValue(pc.ptr[0],i,sum,0);
+}
+
+// Score order determines membership. Only the final list may be reordered.
+void finishPlaces(uint64_t start, uint held, uint keep) {
+    if (pc.arg[2]!=0) {
+        for (uint j=1;j<held;++j) {
+            uint p=id(0,start+j), at=j;
+            while (at>0 && p<id(0,start+at-1)) {
+                put(start+at,id(0,start+at-1));
+                --at;
+            }
+            put(start+at,p);
+        }
+    }
+    for (uint j=held;j<keep;++j) put(start+j,0xffffffffu);
+}
+
+// Each invocation writes a disjoint run of at most keep entries.
+void selectPlaces(uint64_t run) {
+    uint places=pc.arg[0], keep=pc.arg[1], runs=pc.arg[3];
+    uint64_t row=run/runs+pc.arg[5], base=row*places, start=run*keep;
+    uint64_t first=(run%runs)*pc.arg[4];
+    uint seen=uint(min(first+pc.arg[4],uint64_t(min(id(2,row),places))));
+    uint held=0;
+    for (uint p=uint(first);p<seen;++p) {
+        bool masked=(pc.present&8)!=0;
+        uint64_t offset=masked?base+p:uint64_t(0);
+        if (masked && uint(Mask(pc.ptr[3]+offset).value)==0) continue;
+        float a=loadValue(pc.ptr[1],base+p,0);
+        uint at=held;
+        while (at>0) {
+            uint other=id(0,start+at-1);
+            if (!before(a,p,loadValue(pc.ptr[1],base+other,0),other)) break;
+            --at;
+        }
+        if (at>=keep) continue;
+        for (uint k=min(held,keep-1);k>at;--k) put(start+k,id(0,start+k-1));
+        put(start+at,p);
+        if (held<keep) ++held;
+    }
+    finishPlaces(start,held,keep);
+}
+
+// Merge two sorted runs. Later entries cannot be among the best of the union.
+void mergePlaces(uint64_t run) {
+    uint places=pc.arg[0], keep=pc.arg[1], runs=pc.arg[3], width=pc.arg[4];
+    uint pairs=(runs+1)/2;
+    uint64_t row=run/pairs, base=(row+pc.arg[5])*places;
+    uint64_t pair=(run%pairs)*2;
+    uint64_t left=(row*runs+pair)*width, right=left+width;
+    uint64_t middle=right, end=right+(pair+1<runs ? width : 0);
+    uint held=0;
+    uint64_t start=(pairs==1 ? row+pc.arg[5] : run)*keep;
+    while (held<keep) {
+        uint a=id(2,left<middle ? left : uint64_t(0));
+        uint b=id(2,right<end ? right : uint64_t(0));
+        bool hasLeft=left<middle && a!=0xffffffffu;
+        bool hasRight=right<end && b!=0xffffffffu;
+        if (!hasLeft && !hasRight) break;
+        float x=loadValue(pc.ptr[1],base+(hasLeft ? a : 0u),0);
+        float y=loadValue(pc.ptr[1],base+(hasRight ? b : 0u),0);
+        if (!hasRight || (hasLeft && before(x,a,y,b))) {
+            put(start+held,a);
+            ++left;
+        } else {
+            put(start+held,b);
+            ++right;
+        }
+        ++held;
+    }
+    finishPlaces(start,held,keep);
+}
+
+void expandPlaces(uint64_t r) {
+    uint keep=pc.arg[0], block=pc.arg[1], picks=pc.arg[2];
+    uint64_t place=item(2,r*2), slot=item(2,r*2+1), seen=(place+1)/block;
+    uint64_t at=r*picks;
+    for (uint k=0;k<keep;++k) {
+        bool listed=slot!=~uint64_t(0);
+        uint64_t index=listed?slot*keep+k:uint64_t(0);
+        uint64_t b=listed?id(1,index):k;
+        if (b>=seen) break;
+        for (uint j=0;j<block;++j) put(at++,uint(b*block+j));
+    }
+    if (pc.arg[3]!=0)
+        for (uint64_t p=seen*block;p<=place;++p) put(at++,uint(p));
+    while (at<(r+1)*picks) put(at++,0xffffffffu);
+}
+
+void maximumBlock(uint64_t i) {
+    uint width=pc.arg[0], block=pc.arg[1], blocks=pc.arg[2];
+    uint64_t row=i/blocks, first=i%blocks*block;
+    uint top=0xff800000u;
+    for (uint64_t j=first;j<min(first+block,uint64_t(width));++j) {
+        uint v=id(1,row*width+j);
+        if (isnan(uintBitsToFloat(v))) { top=0x7fc00000u; break; }
+        if (uintBitsToFloat(v)>uintBitsToFloat(top) || (v==0 && top==0x80000000u)) top=v;
+    }
+    put(i,top);
+}
+
+void poolKeys(uint64_t i) {
+    uint dim=pc.arg[1], block=pc.arg[2];
+    uint64_t first=i/dim*block;
+    precise float sum=loadValue(locate(1,0,first,dim),i%dim,pc.arg[0]);
+    for (uint j=1;j<block;++j) sum+=loadValue(locate(1,0,first+j,dim),i%dim,pc.arg[0]);
+    precise float mean=sum/float(block);
+    outputValue(i+pc.arg[3],mean);
+}
+
+void main() {
+    EACH(i) {
+        switch (pc.op) {
+        case 0: score(i); break;
+        case 1: selectPlaces(i); break;
+        case 2: expandPlaces(i); break;
+        case 3: {
+            uint p=id(1,i);
+            if (p<pc.arg[2]) atomicExchange(Word(pc.ptr[0]+4*(i/pc.arg[1]*pc.arg[2]+p)).value,1u);
+            break;
+        }
+        case 4: {
+            uint64_t b=i/pc.arg[0]*pc.arg[2]+(i%pc.arg[0])/pc.arg[3];
+            Mask(pc.ptr[0]+i).value=uint8_t(id(1,b));
+            break;
+        }
+        case 5: maximumBlock(i); break;
+        case 6: poolKeys(i); break;
+        case 7: mergePlaces(i); break;
+        }
+    }
+}

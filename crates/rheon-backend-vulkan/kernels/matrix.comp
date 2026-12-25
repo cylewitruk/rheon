@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "matrix.glsl"
+
+void main() {
+    uint inputs=pc.arg[1], outputs=pc.arg[2];
+    EACH(i) {
+        if (pc.op>=4) { packBlock(i); continue; }
+        uint64_t row=i/outputs, col=i%outputs;
+        if (pc.op>=2) {
+            uint64_t record=field(pc.ptr[3],row*3)*3;
+            if (pc.op==3) {
+                float y=product(matrixAt(pc.ptr[2],record+2),row*inputs,col,inputs,outputs,false,pc.arg[5]);
+                outputValue(i,y);
+                continue;
+            }
+            uint64_t inputRow=field(pc.ptr[3],row*3+1)*inputs;
+            float gate=roundedValue(product(matrixAt(pc.ptr[2],record),inputRow,col,inputs,outputs,false,pc.arg[5]));
+            float up=roundedValue(product(matrixAt(pc.ptr[2],record+1),inputRow,col,inputs,outputs,false,pc.arg[6]));
+            if (pc.arg[7]!=0) {
+                float limit=roundedValue(uintBitsToFloat(pc.arg[8]));
+                gate=isnan(gate)||gate<limit?gate:limit;
+                up=isnan(up)||up>-limit?up:-limit;
+                up=isnan(up)||up<limit?up:limit;
+            }
+            float s=pc.arg[0]==1 ? loadValue(pc.ptr[4],floatBitsToUint(gate)>>16,0) : unaryValue(1,gate,0,0,0,0);
+            if (pc.arg[9]!=0) s=roundedValue(s);
+            precise float value=s*up;
+            if (pc.arg[10]!=0) value*=uintBitsToFloat(uint(field(pc.ptr[3],row*3+2)));
+            outputValue(i,value);
+            continue;
+        }
+        Matrix m=matrixAt(pc.ptr[2],row%pc.arg[3]);
+        if (pc.op==1) {
+            uint64_t token=Word(pc.ptr[1]+row*4).value;
+            outputValue(i,weightValue(m,token*outputs+col,true));
+        } else {
+            precise float sum=product(m,row*inputs,col,inputs,outputs,pc.arg[4]!=0,pc.arg[5]);
+            if ((pc.present&8u)!=0) sum+=optionalFloat(3,col,0.0);
+            storeValue(pc.ptr[0],i,sum,pc.arg[6]);
+        }
+    }
+}

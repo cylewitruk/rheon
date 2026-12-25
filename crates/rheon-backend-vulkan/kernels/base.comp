@@ -1,0 +1,121 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "values.glsl"
+
+// Pair rows to reuse weights or columns to reuse inputs. Clamp the second
+// address on an odd tail. The same writer finishes all three schedules.
+void finishProduct(uint64_t i,uint64_t col,float value) {
+    precise float sum=value;
+    if ((pc.present & 8u)!=0) sum+=optionalFloat(3,col,0.0);
+    storeValue(pc.ptr[0],i,sum,pc.arg[5]);
+}
+
+void project(uint64_t i) {
+    uint64_t inputs=pc.arg[1], outputs=pc.arg[2];
+    bool rows=pc.op==8, columns=pc.op==9;
+    uint64_t stride=columns?(outputs+1)/2:outputs;
+    uint64_t row=i/stride*(rows?2:1), col=i%stride*(columns?2:1);
+    uint64_t nextRow=rows && row+1<pc.arg[6]?row+1:row;
+    uint64_t nextCol=columns && col+1<outputs?col+1:col;
+    bool transposed=pc.arg[4]!=0;
+    precise float sum=0.0, other=0.0;
+    for (uint64_t k=0;k<inputs;++k) {
+        uint64_t w=transposed?k*outputs+col:col*inputs+k;
+        float x=activation(1,row*inputs+k), y=loadValue(pc.ptr[2],w,pc.arg[3]);
+        sum+=x*y;
+        if (rows) other+=activation(1,nextRow*inputs+k)*y;
+        if (columns) {
+            uint64_t adjacent=transposed?k*outputs+nextCol:nextCol*inputs+k;
+            other+=x*loadValue(pc.ptr[2],adjacent,pc.arg[3]);
+        }
+    }
+    finishProduct(row*outputs+col,col,sum);
+    if (nextRow!=row || nextCol!=col) finishProduct(nextRow*outputs+nextCol,nextCol,other);
+}
+
+void gatherRow(uint64_t i) {
+    uint width = pc.arg[1];
+    uint64_t token = Word(pc.ptr[1] + (i / width)*4).value;
+    outputValue(i, loadValue(pc.ptr[2], token*width + i%width, pc.arg[2]));
+}
+
+void normalizeRow(uint64_t row) {
+    uint width = pc.arg[1];
+    uint64_t first = row*width;
+    precise float mean = 0.0;
+    bool layer = pc.arg[4] == 2;
+    if (layer) {
+        for (uint k = 0; k < width; ++k) mean += activation(1,first+k);
+        mean /= float(width);
+    }
+    precise float sum = 0.0;
+    for (uint k = 0; k < width; ++k) {
+        precise float x = activation(1,first+k) - mean;
+        sum += x*x;
+    }
+    precise float inv = 1.0 / sqrt(sum / float(width) + uintBitsToFloat(pc.arg[2]));
+    uint64_t offset = (row%pc.arg[3])*width;
+    for (uint k = 0; k < width; ++k) {
+        precise float y = (activation(1,first+k) - mean)*inv;
+        if (pc.arg[4] == 1) y = roundedValue(y);
+        y *= optionalFloat(2,offset+k,1.0);
+        if ((pc.present & 8u) != 0) y += optionalFloat(3,k,0.0);
+        outputValue(first+k,y);
+    }
+}
+
+void swiglu(uint64_t i) {
+    float g = activation(1,i), u = activation(2,i);
+    if (pc.arg[1] != 0) {
+        float limit = roundedValue(uintBitsToFloat(pc.arg[2]));
+        g = isnan(g) || g < limit ? g : limit;
+        u = isnan(u) || u > -limit ? u : -limit;
+        u = isnan(u) || u < limit ? u : limit;
+    }
+    precise float s;
+    if (pc.arg[0] == 1) s = loadValue(pc.ptr[3],floatBitsToUint(g)>>16,0);
+    else s = g * (1.0 / (1.0 + portableExp(-g)));
+    if (pc.arg[3] != 0) s = roundedValue(s);
+    precise float result = s*u;
+    outputValue(i,result);
+}
+
+void main() {
+    EACH(i) {
+        switch (pc.op) {
+        case 0: case 8: case 9: project(i); break;
+        case 1: gatherRow(i); break;
+        case 2: normalizeRow(i); break;
+        case 3: swiglu(i); break;
+        case 5: {
+            uint width = pc.arg[1];
+            uint best = 0;
+            float top = activation(1,i*width);
+            if (isnan(top)) best = 0xffffffffu;
+            for (uint j = 1; j < width && best != 0xffffffffu; ++j) {
+                float x = activation(1,i*width+j);
+                if (isnan(x)) best = 0xffffffffu;
+                else if (x > top) { top = x; best = j; }
+            }
+            Word(pc.ptr[0]+i*4).value = best;
+            break;
+        }
+        case 6: {
+            float x = activation(1,i);
+            outputValue(i,unaryValue(pc.arg[1],x,uintBitsToFloat(pc.arg[2]),
+                roundedValue(uintBitsToFloat(pc.arg[3])),roundedValue(uintBitsToFloat(pc.arg[4])),pc.arg[5]));
+            break;
+        }
+        case 7: {
+            precise float y = activation(1,i) * activation(2,i/pc.arg[1]);
+            outputValue(i,y);
+            break;
+        }
+        case 4: {
+            precise float sum = activation(1,i) + activation(2,i);
+            outputValue(i,sum);
+            break;
+        }
+        }
+    }
+}

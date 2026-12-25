@@ -1,0 +1,209 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "values.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Long { uint64_t value; };
+uint64_t param(uint64_t i) { return Long(pc.ptr[4]+i*8).value; }
+float scalar(uint slot,uint64_t i) { return loadValue(pc.ptr[slot],i,0); }
+float gate(float x) { return unaryValue(2,x,0,0,0,0); }
+
+// The known suffix of the kept history precedes this sequence's step.
+uint history(uint64_t p) {
+    uint64_t context=pc.arg[1], real=pc.arg[2];
+    if (p<real) return Word(pc.ptr[2]+4*(context*(pc.arg[3]+uint64_t(1))-real+p)).value;
+    uint token=Word(pc.ptr[1]+4*(pc.arg[0]+p-real)).value;
+    bool mapped=(pc.present&8)!=0;
+    uint replacement=Word(pc.ptr[3]+4*uint64_t(mapped?token:0u)).value;
+    return mapped?replacement:token;
+}
+
+void hashRow(uint64_t i) {
+    uint64_t context=pc.arg[1], tables=pc.arg[6], ids=context*tables;
+    uint64_t p=pc.arg[2]+i, mixed=history(p)*param(0);
+    bool ended=false;
+    for (uint64_t shift=1;shift<=context;++shift) {
+        uint v=pc.arg[7];
+        if (!ended && shift<=p) {
+            uint prior=history(p-shift);
+            ended=pc.arg[9]!=0 && prior==pc.arg[8];
+            if (!ended) v=prior;
+        }
+        mixed^=v*param(shift);
+        for (uint t=0;t<tables;++t) {
+            uint64_t j=(shift-1)*tables+t;
+            uint64_t size=context+1+j;
+            Word(pc.ptr[0]+4*((pc.arg[0]+i)*ids+j)).value=uint(mixed%param(size)+param(size+ids));
+        }
+    }
+}
+
+void keepHistory(uint64_t i) {
+    uint64_t context=pc.arg[1];
+    uint64_t end=pc.arg[2]+(pc.arg[5]!=0?i/context+1:uint64_t(pc.arg[4]))+i%context;
+    uint token=0;
+    if (end>=context) token=history(end-context);
+    Word(pc.ptr[0]+4*i).value=token;
+}
+
+void keyed(uint64_t i,bool normalized) {
+    uint64_t n=pc.arg[1], h=pc.arg[2], r=i/n;
+    uint64_t key=(normalized?i+r:i)*h, value=normalized?(r*(n+1)+n)*h:r*h;
+    precise float dotProduct=-0.0, own=-0.0, keys=-0.0;
+    for (uint64_t j=0;j<h;++j) {
+        float s=activation(1,i*h+j), k=activation(2,key+j);
+        if (normalized) {
+            dotProduct+=s*scalar(3,i%n*h+j)*k;
+            own+=s*s;
+            keys+=k*k;
+        } else dotProduct+=s*k;
+    }
+    float by=uintBitsToFloat(pc.arg[5]), eps=uintBitsToFloat(pc.arg[3]);
+    precise float d=dotProduct/by;
+    if (normalized) {
+        precise float a=1.0/sqrt(own/float(h)+eps), b=1.0/sqrt(keys/float(h)+eps);
+        d=dotProduct*(a*b)*by;
+    }
+    float magnitude=isnan(d)?d:sqrt(max(abs(d),uintBitsToFloat(pc.arg[4])));
+    float logit=uintBitsToFloat(floatBitsToUint(magnitude)|(floatBitsToUint(d)&0x80000000u));
+    float g=gate(!normalized && d==0.0?0.0:logit);
+    for (uint64_t j=0;j<h;++j) {
+        precise float v=g*activation(normalized?2:3,value+j);
+        if (normalized) v+=activation(1,i*h+j);
+        outputValue(i*h+j,v);
+    }
+}
+
+void collapse(uint64_t i) {
+    uint64_t n=pc.arg[1], h=pc.arg[2], base=i/h*n;
+    bool mean=pc.arg[3]!=0;
+    precise float sum=0.0;
+    for (uint64_t j=0;j<n;++j) {
+        float w=mean?1.0:optionalFloat(2,base+j,j==0?1.0:0.0);
+        precise float term=w*activation(1,(base+j)*h+i%h);
+        sum=j==0?term:sum+term;
+    }
+    if (mean) sum*=1.0/float(n);
+    outputValue(i,sum);
+}
+
+// Normalize one row or column of the connection matrix.
+void normalizeLine(uint64_t base,uint64_t stride,uint64_t n,float eps) {
+    precise float sum=-0.0;
+    for (uint64_t j=0;j<n;++j) sum+=scalar(0,base+j*stride);
+    for (uint64_t j=0;j<n;++j) {
+        precise float v=scalar(0,base+j*stride)/(sum+eps);
+        storeValue(pc.ptr[0],base+j*stride,v,0);
+    }
+}
+
+void splitMix(uint64_t r) {
+    uint64_t n=pc.arg[1], width=n*pc.arg[2], base=r*n*n;
+    float eps=uintBitsToFloat(pc.arg[4]);
+    precise float sum=-0.0;
+    for (uint64_t j=0;j<width;++j) {
+        float x=activation(1,r*width+j);
+        sum+=x*x;
+    }
+    precise float inv=1.0/sqrt(sum/float(width)+uintBitsToFloat(pc.arg[3]));
+    bool raw=pc.arg[6]!=0;
+    for (uint64_t m=0;m<n*(n+2);++m) {
+        precise float dotProduct=-0.0;
+        for (uint64_t j=0;j<width;++j) {
+            precise float x=activation(1,r*width+j);
+            if (!raw) x*=inv;
+            dotProduct+=x*scalar(2,m*width+j);
+        }
+        if (raw) dotProduct*=inv;
+        precise float v=dotProduct*scalar(4,min(m/n,uint64_t(2)))+scalar(3,m);
+        if (m<2*n) {
+            precise float coef=m<n?gate(v)+eps:2.0*gate(v);
+            storeValue(pc.ptr[m<n?5:6],r*n+m%n,coef,0);
+        } else storeValue(pc.ptr[0],base+m-2*n,v,0);
+    }
+    for (uint64_t i=0;i<n;++i) {
+        uint64_t a=base+i*n;
+        float top=uintBitsToFloat(0xff800000u);
+        for (uint64_t j=0;j<n;++j) top=max(top,scalar(0,a+j));
+        precise float total=-0.0;
+        for (uint64_t j=0;j<n;++j) {
+            precise float centered=scalar(0,a+j)-top;
+            float v=portableExp(centered);
+            total+=v;
+            storeValue(pc.ptr[0],a+j,v,0);
+        }
+        for (uint64_t j=0;j<n;++j) {
+            precise float v=scalar(0,a+j)/total+eps;
+            storeValue(pc.ptr[0],a+j,v,0);
+        }
+    }
+    for (uint k=0;k<max(pc.arg[5],1u);++k) {
+        if (k>0) for (uint64_t i=0;i<n;++i) normalizeLine(base+i*n,1,n,eps);
+        for (uint64_t j=0;j<n;++j) normalizeLine(base+j,n,n,eps);
+    }
+}
+
+void expandMix(uint64_t i) {
+    uint64_t n=pc.arg[1], h=pc.arg[2], r=i/h/n, k=i/h%n;
+    bool once=pc.arg[3]!=0;
+    precise float sum=0.0;
+    for (uint64_t j=0;j<n;++j) {
+        float w=scalar(4,(r*n+j)*n+k);
+        precise float term=(once?w:roundedValue(w))*activation(1,(r*n+j)*h+i%h);
+        sum=j==0?term:sum+term;
+    }
+    float w=scalar(3,i/h);
+    precise float product=(once?w:roundedValue(w))*activation(2,r*h+i%h);
+    precise float y=once?product+sum:roundedValue(product)+roundedValue(sum);
+    outputValue(i,y);
+}
+
+void low(uint64_t i,bool inject) {
+    uint64_t n=pc.arg[1], width=n*pc.arg[2], rank=inject?n:uint64_t(pc.arg[3]);
+    precise float sum=-0.0;
+    for (uint64_t j=0;j<width;++j)
+        sum+=loadValue(pc.ptr[2],i%rank*width+j,pc.arg[4])*activation(1,i/rank*width+j);
+    precise float scaled=roundedValue(sum)/float(n);
+    float v=roundedValue(scaled);
+    precise float result=inject?2.0*roundedValue(gate(v)):v*gate(v);
+    outputValue(i,result);
+}
+
+void meanGated(uint64_t i) {
+    uint64_t n=pc.arg[1], h=pc.arg[2], rank=pc.arg[3];
+    precise float sum=-0.0;
+    for (uint64_t j=0;j<n;++j) {
+        uint64_t c=j*h+i%h;
+        precise float dotProduct=-0.0;
+        for (uint64_t k=0;k<rank;++k)
+            dotProduct+=loadValue(pc.ptr[2],c*rank+k,pc.arg[4])*activation(3,i/h*rank+k);
+        precise float v=roundedValue(gate(roundedValue(dotProduct)))*activation(1,i/h*n*h+c);
+        sum+=roundedValue(v);
+    }
+    precise float result=sum/float(n);
+    outputValue(i,result);
+}
+
+void main() {
+    EACH(i) {
+        uint64_t n=pc.arg[1], h=pc.arg[2];
+        switch (pc.op) {
+        case 0: hashRow(i); break;
+        case 1: keepHistory(i); break;
+        case 2: keyed(i,true); break;
+        case 3: keyed(i,false); break;
+        case 4: outputValue(i,activation(1,i/h/n*h+i%h)); break;
+        case 5: collapse(i); break;
+        case 6: splitMix(i); break;
+        case 7: expandMix(i); break;
+        case 8: {
+            precise float delta=activation(2,i/h/n*h+i%h)*activation(3,i/h);
+            precise float y=activation(1,i)+roundedValue(delta);
+            outputValue(i,y);
+            break;
+        }
+        case 9: low(i,false); break;
+        case 10: low(i,true); break;
+        case 11: meanGated(i); break;
+        }
+    }
+}
