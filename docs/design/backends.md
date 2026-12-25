@@ -149,7 +149,19 @@ order and grants, and its `Access` for their memory:
   may still run. Failures are reported in batch order. A queue's `Commits` send its batches to the worker, each with its share in how
   it resolves; the worker tells each part its place in the batch, which a failure of the part reports.
 - **Order.** Batches resolve in commit order, each with its own first error; an earlier batch's error isn't inherited, and an empty
-  batch never resolves before the work committed before it. A batch's leases stay held until just before it resolves.
+  batch never resolves before the work committed before it. A batch normally releases its leases just before it resolves.
+- **In-order streams.** A backend supplies commands, a stream and completion events to `rheon_queue::device`. CUDA uses
+  this path. The worker sleeps on an empty queue. Before submitting any of a part it checks each kernel and every
+  allocation against the stream's device, merging borrowed buffer uses by id. Both threads bind before the queue
+  accepts work. Each drops its startup sender immediately after reporting, so a panic cannot strand the other.
+  The worker records an event even after a command fails, since earlier commands may be running. The completer waits
+  for that event. If recording fails or encoding unwinds, the worker waits for the stream before releasing the part.
+  The worker publishes driver loss after releasing submission permission. Device loss while recording or
+  draining preserves the original operation error and reports device loss to every queue sharing the device.
+  Both waits contain panics, including during an unwind. If either fails or panics, the queue closes the device to
+  further submissions before ending access claims and waking waiters. The batch still resolves in order, but the
+  queue retains its pins, the affected commands and their allocations indefinitely. Even dropping an event or
+  stream must leave any driver resources still in use alive.
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
   the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
   per allocation for its strongest use, those of a memory at once and memories in order of their ids, so queues can't deadlock. The device's completion ends them, without the
@@ -157,7 +169,7 @@ order and grants, and its `Access` for their memory:
   256 experts, each read by a table), beginning and ending a layer's 256 took 1.6 ms when every one was, and takes 28 µs (an Apple M4
   Max (64 GB), the ignored test `uses_beside_a_large_stores_reads`).
 - **Freed memory.** Kept by size up to a limit (`keep_freed`; none by default), oldest first, and handed out by `alloc_unset`.
-- **Kept values.** What another device's driver must not reuse while the GPU may read it stays until the batch resolves.
+- **Kept values.** Values another driver must not reuse stay pinned until the batch resolves, or indefinitely if a stream wait fails.
 - **Panics** are contained (`contain`): nothing unwinds into a driver, and a panic stays with its batch.
 
 **Waits are on the host.** A part is committed only once what it waits for has succeeded, which is the gate by submission that

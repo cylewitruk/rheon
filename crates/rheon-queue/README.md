@@ -15,6 +15,7 @@ run on its worker, order and grants, and whose memory takes its `access`. It nam
 | Module | What it does |
 | ---- | ---- |
 | `worker` | Runs a batch in parts between its waits, checks and hand-overs to work elsewhere: each encoded early, committed once its waits succeed; `Commits` sends batches to it |
+| `device` | Submits parts to an in-order stream and retires them behind events |
 | `order` | Resolves a queue's batches in commit order, whatever order they finish in, each with its own first error |
 | `access`, `grant` | Who uses which bytes of a memory; a part's hold on them, from its commit until its device finishes |
 | `freed` | Memories nobody uses any more, kept by size up to a limit, oldest first |
@@ -23,27 +24,13 @@ run on its worker, order and grants, and whose memory takes its `access`. It nam
 
 ## How it is used
 
-As `rheon-backend-cuda`'s queue does (`src/queue.rs`): the backend encodes and commits parts, and the worker thread runs each
-batch.
+For an in-order stream, implement `device::Stream`, `device::Event` and `device::Command`. Share one `device::Health`
+across the device's streams and host transfers. Pass the stream and two thread names to `device::spawn`. Its
+`Commits` accepts batches with their steps and pins. See [CUDA's adapter](../rheon-backend-cuda/src/queue.rs).
 
-```rust,ignore
-use rheon_queue::worker::{Commits, Job, Parts, run_batch};
-
-impl Parts<Command> for Encoding<'_> {
-    type Prepared = Prepared;
-    fn prepare(&mut self, part: Vec<Command>) -> Result<Prepared> { … }
-    fn commit(&mut self, prepared: Prepared, at: usize) -> Result<Completion> { … }
-}
-
-// The queue commits batches; its worker thread runs each.
-let (commits, jobs) = Commits::new();
-thread::spawn(move || {
-    for Job { steps, owner, .. } in jobs {
-        run_batch(steps, &mut Encoding { owner: &owner, … }, &owner);
-    }
-});
-let done = commits.commit(batch.id, batch.steps, (batch.leases, batch.kept));
-```
+The worker submits each part and records an event. The completer waits on events and releases the corresponding
+memory. If completion becomes uncertain, the device refuses further work and the affected commands, allocations
+and batch pins stay alive indefinitely. Other queues can implement `worker::Parts` directly.
 
 ## State
 
