@@ -7,9 +7,9 @@
 
 use rheon::Error;
 use rheon::{
-    builder::{LinkedExperts, ModelError},
+    builder::{LinkedExperts, ModelError, ServedExperts},
     decoder::spec::Difference,
-    testing::{cores, rejection},
+    testing::{cores, rejection, worker},
 };
 use rheon_testing::cause;
 use std::{
@@ -188,12 +188,14 @@ fn two_ranks_reading(
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<Qwen4Moe>()
-                .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Affine>())
-                .on(&cores())
-                .with_settings(helper_settings)
-                .serving_over(server)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<Qwen4Moe>(
+                    Tensors::new(helper, &helper_tensors).stored_as::<Affine>(),
+                ),
+            )
+            .with_settings(helper_settings)
+            .run_over(server)
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(lead_folder.stored_as::<Affine>())
@@ -267,16 +269,22 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
 fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
     let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let built = || {
-        Engine::for_model::<Qwen4_35B_A3B>()
-            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
-            .on(&cores())
-            .with_settings(qwen4_settings(&[]))
-    };
+    let tensors = || Tensors::new(&made.0, &tensors).stored_as::<Affine>();
     let (requester, server) = inproc::link();
     let (routing, serving) = thread::scope(|scope| {
-        let serving = scope.spawn(|| built().serving_over(server).serve_experts().map(drop));
-        let routing = (built()
+        let serving = scope.spawn(|| {
+            worker(
+                &cores(),
+                ServedExperts::of_model::<Qwen4_35B_A3B>(tensors()),
+            )
+            .with_settings(qwen4_settings(&[]))
+            .run_over(server)
+            .map(drop)
+        });
+        let routing = (Engine::for_model::<Qwen4_35B_A3B>()
+            .with_tensors(tensors())
+            .on(&cores())
+            .with_settings(qwen4_settings(&[]))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
             .build())
         .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
@@ -352,12 +360,14 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
     );
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<Qwen4Moe>()
-                .with_tensors(Tensors::new(helper, &tensors).stored_as::<Affine>())
-                .on(&cores())
-                .with_settings(qwen4_settings(&[]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<Qwen4Moe>(
+                    Tensors::new(helper, &tensors).stored_as::<Affine>(),
+                ),
+            )
+            .with_settings(qwen4_settings(&[]))
+            .run_over(answers)
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Affine>())
@@ -492,12 +502,14 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
             .map(|((folder, link), changes)| {
                 scope.spawn(move || {
                     let tensors = Checkpoint::read(&folder.0).unwrap();
-                    Engine::for_model::<Qwen4Moe>()
-                        .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
-                        .on(&cores())
-                        .with_settings(qwen4_settings(changes))
-                        .serving_over(link)
-                        .serve_experts()
+                    worker(
+                        &cores(),
+                        ServedExperts::of_model::<Qwen4Moe>(
+                            Tensors::new(&folder.0, &tensors).stored_as::<Affine>(),
+                        ),
+                    )
+                    .with_settings(qwen4_settings(changes))
+                    .run_over(link)
                 })
             })
             .collect();

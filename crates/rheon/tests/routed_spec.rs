@@ -10,11 +10,11 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{ExpertPool, LinkedExperts, LocalExperts, parts::AgreementError},
+    builder::{ExpertPool, LinkedExperts, LocalExperts, ServedExperts, parts::AgreementError},
     cluster::{Cpu, Host},
     decoder::spec::Difference,
     records::RecordError,
-    testing::{Given as InPlace, cores, rejection},
+    testing::{Given as InPlace, cores, rejection, worker},
 };
 use std::{
     assert_matches,
@@ -73,7 +73,7 @@ use rheon::{
     testing::{
         self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
         Stays, Written,
-        given::{sourced, without_config},
+        given::{sourced, sourced_experts, without_config},
         picks, weights,
     },
     tokens::Tokens,
@@ -669,9 +669,11 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
     let (requester, server) = inproc::link();
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            built!(spec_of::<Landing, _, _, _>(&c, &described))
-                .serving_over(server)
-                .serve_experts()
+            let tensors = Tensors::of(&file).stored_as::<Dense>();
+            let spec = spec_of::<Landing, _, _, _>(&c, &described);
+            worker(&cores(), ServedExperts::of_spec(spec, tensors))
+                .with_settings(settings(every, &["placement.helper_share=1.0"]))
+                .run_over(server)
         });
         let routing = built!(spec_of::<InParts, _, _, _>(&c, &described))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
@@ -1208,12 +1210,11 @@ macro_rules! two_ranks {
         let (requester, server) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                sourced(
-                    built(helper, &helper_tensors, $helper_settings),
-                    $helper_source,
-                )
-                .serving_over(server)
-                .serve_experts()
+                let tensors = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
+                let experts = ServedExperts::of_model::<$model>(tensors);
+                worker(&cores(), sourced_experts(experts, $helper_source))
+                    .with_settings($helper_settings)
+                    .run_over(server)
             });
             let routing = sourced(built(lead, &lead_tensors, $lead_settings), $lead_source)
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
@@ -1609,9 +1610,10 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         let (requester, server) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                built!(with_records(&c), &helper)
-                    .serving_over(server)
-                    .serve_experts()
+                let tensors = Tensors::of(&helper).stored_as::<Dense>();
+                worker(&cores(), ServedExperts::of_spec(with_records(&c), tensors))
+                    .with_settings(settings(every, &[]))
+                    .run_over(server)
             });
             let routing = built!(with_records(&c), &lead)
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))

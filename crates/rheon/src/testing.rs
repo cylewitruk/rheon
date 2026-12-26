@@ -71,7 +71,7 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "backend-cpu")]
 pub use devices::cores;
-pub use devices::{Given, device_of};
+pub use devices::{Given, chosen, device_of, worker};
 
 use crate::builder::{
     BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
@@ -408,17 +408,15 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// alone serves them:
 ///
 /// ```
-/// # use rheon::{Dense, Engine, builder::{BuildResult, Opens}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
-/// # use rheon::{testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
+/// # use rheon::{Dense, builder::{BuildResult, Opens, ServedExperts, Worker}, cluster::{Device, InMemory}, family::Tensors};
+/// # use rheon::{safetensors::Checkpoint, testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
 /// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
 /// # where
 /// #     D: Opens<Backend: ExpertOps>,
 /// # {
-/// Engine::for_model::<MadeUpRouted>()
-///     .with_tensors(tensors.stored_as::<Dense>())
-///     .on(gpu)
-///     .serving_over(link)
-///     .serve_experts()?;
+/// Worker::on(&gpu.host())
+///     .serving(gpu, ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>()))
+///     .run_over(link)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -439,17 +437,16 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// A backend that doesn't run the experts themselves serves none, though it combines and reads them:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, ReadBack, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, ReadBack, builder::{Opens, ServedExperts, Worker}, cluster::{Device, InMemory}};
+/// # use rheon::{family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
 /// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
 /// # where
 /// #     D: Opens<Backend: ReadBack + MoeCombine + Reads<DenseLayout>>,
 /// # {
-/// let served = Engine::for_model::<MadeUpRouted>()
-///     .with_tensors(tensors.stored_as::<Dense>())
-///     .on(gpu)
-///     .serving_over(link)
-///     .serve_experts();
+/// let served = Worker::on(&gpu.host())
+///     .serving(gpu, ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>()))
+///     .run_over(link);
 /// # }
 /// ```
 pub trait ExpertOps<Q: QuantFormat = Stored>:

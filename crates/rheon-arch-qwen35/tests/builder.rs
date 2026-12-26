@@ -9,7 +9,7 @@ use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, Dense, Engine, ExpertKey, QuantFormat, Sequence,
-    builder::{BuildResult, LinkedExperts},
+    builder::{BuildResult, LinkedExperts, ServedExperts},
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{ConfigSource, Tensors},
@@ -27,7 +27,7 @@ use rheon::{
     testing::{
         cores,
         given::{Configs, holds_given_config, sourced, stepped},
-        picks,
+        picks, worker,
     },
     transport::inproc,
 };
@@ -213,10 +213,10 @@ fn two_qwen35_ranks_in_one_process_are_one() {
                 "placement.helper_share=0.5",
             ];
             let helper = settings(&helper);
-            built()
+            let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+            worker(&cores(), ServedExperts::of_model::<family::Qwen35>(tensors))
                 .with_settings(helper)
-                .serving_over(server)
-                .serve_experts()
+                .run_over(server)
         });
         let routing = built()
             .with_settings(settings(&["placement.helper_share=0.5"]))

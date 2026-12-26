@@ -74,6 +74,16 @@ pub struct Host<W> {
     at: PhantomData<fn() -> W>,
 }
 
+/// The same host, not another: what is said of either is said of both.
+impl<W> Clone for Host<W> {
+    fn clone(&self) -> Self {
+        Self {
+            said: self.said.clone(),
+            at: PhantomData,
+        }
+    }
+}
+
 /// What has been said of a host so far, which it shares with all that is made from it. Each is a host of its own.
 #[derive(Clone)]
 struct Said(Arc<Mutex<Of>>);
@@ -265,6 +275,11 @@ impl Host<Local> {
         }
     }
 
+    /// Whether `device` is one of its own, rather than of another host, whatever that is called.
+    pub fn has(&self, device: &DeviceId) -> bool {
+        self.said.is(&device.said)
+    }
+
     /// What it says of itself, as it is now, but for the [kinds of network](description::Host::connecting) that its program can connect.
     /// Fails if something was said wrong, twice, or not at all.
     pub fn description(&self) -> Result<description::Host> {
@@ -402,6 +417,16 @@ impl<D> Device<D, NoMemory> {
     /// It has memory of its own, of which this much may be used.
     pub fn own_memory_gib(self, size: u32) -> Device<D, InMemory> {
         self.works_in(Memory::Own(Some(size.into())))
+    }
+}
+
+impl<D, M> Device<D, M> {
+    /// The host that has it.
+    pub fn host(&self) -> Host<Local> {
+        Host {
+            said: self.said.clone(),
+            at: PhantomData,
+        }
     }
 }
 

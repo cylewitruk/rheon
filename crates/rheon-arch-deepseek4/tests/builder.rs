@@ -4,10 +4,10 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{LinkedExperts, ModelError, parts::AgreementError},
+    builder::{LinkedExperts, ModelError, ServedExperts, parts::AgreementError},
     decoder::spec::Difference,
     quant_fp::MetadataError,
-    testing::{cores, device_of, rejection},
+    testing::{cores, device_of, rejection, worker},
 };
 use rheon_arch_deepseek4::{ConfigError, SpecError};
 use rheon_testing::cause;
@@ -35,7 +35,9 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
     settings::{Layers, Settings},
-    testing::given::{Configs, holds_given_config, sourced, stepped, without_config},
+    testing::given::{
+        Configs, holds_given_config, sourced, sourced_experts, stepped, without_config,
+    },
     transport::inproc,
 };
 use rheon::{
@@ -700,14 +702,14 @@ macro_rules! two_ranks {
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let (asks, answers) = inproc::link();
-        let builder = || {
-            Engine::for_model::<DeepSeek4>()
-                .with_tensors(Tensors::new(dir, &tensors).stored_with($helper))
-                .on(&cores())
-                .with_settings(settings(&["store.slots=40"]))
-        };
         thread::scope(|scope| {
-            let serving = scope.spawn(|| builder().serving_over(answers).serve_experts().map(drop));
+            let serving = scope.spawn(|| {
+                let tensors = Tensors::new(dir, &tensors).stored_with($helper);
+                worker(&cores(), ServedExperts::of_model::<DeepSeek4>(tensors))
+                    .with_settings(settings(&["store.slots=40"]))
+                    .run_over(answers)
+                    .map(drop)
+            });
             let built = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
                 .on(&cores())
@@ -740,12 +742,14 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<DeepSeek4>()
-                .with_tensors(Tensors::new(&bare.0, &theirs).stored_as::<BlockFloat>())
-                .on(&cores())
-                .with_settings(settings(&["store.slots=40", "tables.on_disk=false"]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<DeepSeek4>(
+                    Tensors::new(&bare.0, &theirs).stored_as::<BlockFloat>(),
+                ),
+            )
+            .with_settings(settings(&["store.slots=40", "tables.on_disk=false"]))
+            .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
@@ -772,19 +776,21 @@ fn ranks_of(
     (lead, helper): (ConfigSource<Config>, ConfigSource<Config>),
 ) -> (BuildResult<Vec<u8>>, BuildResult<()>) {
     let tensors = Checkpoint::read(dir).unwrap();
-    let builder = || {
-        Engine::for_model::<DeepSeek4>()
-            .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-            .on(&cores())
-            .with_settings(settings(&["store.slots=40"]))
-    };
+    let tensors = || Tensors::new(dir, &tensors).stored_as::<BlockFloat>();
     let (asks, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let serving = sourced(builder(), helper).serving_over(answers);
-            serving.serve_experts().map(drop)
+            let experts = ServedExperts::of_model::<DeepSeek4>(tensors());
+            worker(&cores(), sourced_experts(experts, helper))
+                .with_settings(settings(&["store.slots=40"]))
+                .run_over(answers)
+                .map(drop)
         });
-        let routed = sourced(builder(), lead)
+        let builder = Engine::for_model::<DeepSeek4>()
+            .with_tensors(tensors())
+            .on(&cores())
+            .with_settings(settings(&["store.slots=40"]));
+        let routed = sourced(builder, lead)
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
@@ -892,12 +898,14 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<DeepSeek4>()
-                .with_tensors(Tensors::new(&named.0, &theirs).stored_as::<BlockFloat>())
-                .on(&cores())
-                .with_settings(settings(&["store.slots=40"]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<DeepSeek4>(
+                    Tensors::new(&named.0, &theirs).stored_as::<BlockFloat>(),
+                ),
+            )
+            .with_settings(settings(&["store.slots=40"]))
+            .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
@@ -1059,16 +1067,20 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         (with_layer(5, layer(2, 2, 4)), Some(5)),
     ] {
         // Alone, and serving, over tensors that hold nothing.
-        let builder = || {
-            Engine::for_model::<DeepSeek4>()
-                .with_tensors(Tensors::new(&made.0, &none).stored_as::<BlockFloat>())
-                .on(&cores())
-                .with_settings(settings(&["store.slots=40"]))
-                .override_config(config.clone())
-        };
-        let alone = builder().build().map(drop);
+        let tensors = Tensors::new(&made.0, &none).stored_as::<BlockFloat>();
+        let alone = Engine::for_model::<DeepSeek4>()
+            .with_tensors(tensors)
+            .on(&cores())
+            .with_settings(settings(&["store.slots=40"]))
+            .override_config(config.clone())
+            .build()
+            .map(drop);
         let (_, answers) = inproc::link();
-        let serving = builder().serving_over(answers).serve_experts().map(drop);
+        let experts = ServedExperts::of_model::<DeepSeek4>(tensors).override_config(config);
+        let serving = worker(&cores(), experts)
+            .with_settings(settings(&["store.slots=40"]))
+            .run_over(answers)
+            .map(drop);
         for got in [alone, serving] {
             let error = got.unwrap_err();
             match layer {

@@ -17,7 +17,8 @@ use std::{
 use rheon::{
     Engine, ExpertCatalog, Experts, Result,
     builder::{
-        BuildError, BuildResult, ExpertPool, LinkedExperts, ModelError, Ready, Served, TextError,
+        BuildError, BuildResult, ExpertPool, LinkedExperts, ModelError, Ready, Served,
+        ServedExperts, TextError,
         placement::{AssignExperts, CannotRun, Offer, Owners},
         provider::ProviderError,
     },
@@ -32,7 +33,7 @@ use rheon::{
     testing::{
         Seen, Watched, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
-        let_go, picks, rejection,
+        let_go, picks, rejection, worker,
     },
     transport::inproc,
 };
@@ -92,12 +93,14 @@ fn fails_after_linking(
     let tensors = Checkpoint::read(helper).unwrap();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<Glm5>()
-                .with_tensors(Tensors::new(helper, &tensors).stored_as::<Affine>())
-                .on(&cores())
-                .with_settings(settings())
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<Glm5>(
+                    Tensors::new(helper, &tensors).stored_as::<Affine>(),
+                ),
+            )
+            .with_settings(settings())
+            .run_over(answers)
         });
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<Glm5>()
@@ -216,12 +219,14 @@ fn ranks(
             .map(|(dir, link)| {
                 scope.spawn(move || {
                     let tensors = Checkpoint::read(dir).unwrap();
-                    Engine::for_model::<Glm5>()
-                        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
-                        .on(&cores())
-                        .with_settings(settings())
-                        .serving_over(link)
-                        .serve_experts()
+                    worker(
+                        &cores(),
+                        ServedExperts::of_model::<Glm5>(
+                            Tensors::new(dir, &tensors).stored_as::<Affine>(),
+                        ),
+                    )
+                    .with_settings(settings())
+                    .run_over(link)
                 })
             })
             .collect();
@@ -415,12 +420,14 @@ fn ranks_of_other_profiles_are_refused() {
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<Glm5>()
-                .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
-                .on(&cores())
-                .with_settings(given_settings(&["model.profile=replay"]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<Glm5>(
+                    Tensors::new(&glm5.0, &tensors).stored_as::<Affine>(),
+                ),
+            )
+            .with_settings(given_settings(&["model.profile=replay"]))
+            .run_over(answers)
         });
         let routing = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
@@ -536,23 +543,21 @@ fn ranks_rounding_natively_agree_on_the_configs_they_read() {
         Checkpoint::read(&glm5.0).unwrap(),
         Checkpoint::read(&bare.0).unwrap(),
     );
-    let built = |dir, tensors, source| {
-        let builder = Engine::for_model::<Glm5>()
-            .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-            .on(&cores())
-            .with_settings(given_settings(&["placement.helper_share=0.5"]));
-        sourced(builder, source)
-    };
+    let shared = || given_settings(&["placement.helper_share=0.5"]);
     let (asks, answers) = inproc::link();
     let read = read(&glm5.0);
     let (got, served) = thread::scope(|scope| {
         let served = scope.spawn(|| {
-            let source = ConfigSource::Given(read.clone());
-            built(&bare.0, &helper, source)
-                .serving_over(answers)
-                .serve_experts()
+            let tensors = Tensors::new(&bare.0, &helper).stored_as::<Affine>();
+            let experts = ServedExperts::of_model::<Glm5>(tensors).with_config(read.clone());
+            worker(&cores(), experts)
+                .with_settings(shared())
+                .run_over(answers)
         });
-        let ready = built(&glm5.0, &lead, ConfigSource::Read)
+        let ready = Engine::for_model::<Glm5>()
+            .with_tensors(Tensors::new(&glm5.0, &lead).stored_as::<Affine>())
+            .on(&cores())
+            .with_settings(shared())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build();
         let got = ready.and_then(|mut ready| {

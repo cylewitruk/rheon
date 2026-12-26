@@ -40,3 +40,5 @@ mod routed;
 mod routed_spec;
 #[cfg(all(feature = "testing", feature = "backend-cpu"))]
 mod tcp;
+#[cfg(all(unix, feature = "testing", feature = "backend-cpu"))]
+mod worker;

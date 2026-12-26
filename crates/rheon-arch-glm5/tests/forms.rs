@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fs, path::Path, thread};
 use rheon::{
     DType, Dense, Engine, Listed as _, TensorFile,
     builder::{
-        LinkedExperts,
+        LinkedExperts, ServedExperts,
         tensors::{VisitForm, find_form},
     },
     family::{Migrate as _, Tensors},
@@ -20,7 +20,7 @@ use rheon::{
     testing::{
         cores,
         forms::{copies, folder, paletted, renamed, stacked},
-        picks,
+        picks, worker,
     },
     transport::inproc,
 };
@@ -166,12 +166,14 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
         let (lead_tensors, helper_tensors) = (of(&lead.0), of(&helper.0));
         let got = thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<Glm5>()
-                    .with_tensors(Tensors::new(&helper.0, &helper_tensors).stored_as::<Dense>())
-                    .on(&cores())
-                    .with_settings(settings())
-                    .serving_over(answers)
-                    .serve_experts()
+                worker(
+                    &cores(),
+                    ServedExperts::of_model::<Glm5>(
+                        Tensors::new(&helper.0, &helper_tensors).stored_as::<Dense>(),
+                    ),
+                )
+                .with_settings(settings())
+                .run_over(answers)
             });
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&lead.0, &lead_tensors).stored_as::<Dense>())
@@ -199,12 +201,14 @@ macro_rules! two_say {
         let (asks, answers) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<Glm5>()
-                    .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<$form>())
-                    .on(&cores())
-                    .with_settings(settings())
-                    .serving_over(answers)
-                    .serve_experts()
+                worker(
+                    &cores(),
+                    ServedExperts::of_model::<Glm5>(
+                        Tensors::new(helper, &helper_tensors).stored_as::<$form>(),
+                    ),
+                )
+                .with_settings(settings())
+                .run_over(answers)
             });
             let built = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())

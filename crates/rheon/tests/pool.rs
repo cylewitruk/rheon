@@ -20,7 +20,7 @@ use std::{
 use rheon::{
     Backend, Dense, Engine, Error, ExpertKey, Experts, Resource, Result, Sequence,
     builder::{
-        BuildError, ExpertPool, LinkedExperts, LocalExperts, Ready,
+        BuildError, ExpertPool, LinkedExperts, LocalExperts, Ready, ServedExperts,
         placement::{ByUse, CannotRun, HelperShare, PlacementError},
         provider::ProviderError,
         sections::SourceSettings,
@@ -32,7 +32,7 @@ use rheon::{
     family::Tensors,
     safetensors::Checkpoint,
     settings::{Error as SettingsError, Layers, Section, Settings},
-    testing::{Config, MadeUpRouted, Written, picks, routed_settings},
+    testing::{Config, MadeUpRouted, Written, picks, routed_settings, worker},
     transport::inproc,
 };
 use rheon_devices::DevicesError;
@@ -232,12 +232,14 @@ fn a_pool_has_ranks_beside_devices() {
         let tensors = Checkpoint::read(dir).unwrap();
         let (got, answered) = thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                    .on(&far)
-                    .serving_over(answers)
-                    .with_settings(routed_settings(&[]))
-                    .serve_experts()
+                worker(
+                    &far,
+                    ServedExperts::of_model::<MadeUpRouted>(
+                        Tensors::new(dir, &tensors).stored_as::<Dense>(),
+                    ),
+                )
+                .with_settings(routed_settings(&[]))
+                .run_over(answers)
             });
             // A link is called by its target's number.
             let link = if first { "link.1" } else { "link.2" };
@@ -651,13 +653,15 @@ fn a_devices_own_memory_is_held_to_what_it_says() {
         let tensors = Checkpoint::read(dir).unwrap();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                    .on(&card)
-                    .with_experts(|experts| experts.cached_in(Sized(Arc::default())))
-                    .serving_over(answers)
-                    .with_settings(routed_settings(&[&format!("sized.bytes={bytes}")]))
-                    .serve_experts()
+                worker(
+                    &card,
+                    ServedExperts::of_model::<MadeUpRouted>(
+                        Tensors::new(dir, &tensors).stored_as::<Dense>(),
+                    )
+                    .cached_in(Sized(Arc::default())),
+                )
+                .with_settings(routed_settings(&[&format!("sized.bytes={bytes}")]))
+                .run_over(answers)
             });
             let linked = LinkedExperts::over(asks);
             let routing = built!(dir, &gpu, routed_settings(&[]), |e| e.provided_by(linked));
@@ -835,12 +839,14 @@ fn the_cpu_beside_metal_gives_its_own_bytes() {
         let tensors = Checkpoint::read(dir).unwrap();
         let want = thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                    .on(&far)
-                    .serving_over(answers)
-                    .with_settings(settings())
-                    .serve_experts()
+                worker(
+                    &far,
+                    ServedExperts::of_model::<MadeUpRouted>(
+                        Tensors::new(dir, &tensors).stored_as::<Dense>(),
+                    ),
+                )
+                .with_settings(settings())
+                .run_over(answers)
             });
             let linked = LinkedExperts::over(asks);
             let (want, _) = said!(built!(dir, &gpu, settings(), |e| e.provided_by(linked)));

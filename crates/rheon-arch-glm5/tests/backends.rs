@@ -5,11 +5,11 @@
 
 use rheon::{
     Dense, Engine,
-    builder::{BuildResult, LinkedExperts},
+    builder::{BuildResult, LinkedExperts, ServedExperts},
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::{device_of, loads_routed},
+    testing::{device_of, loads_routed, worker},
     transport::inproc,
 };
 use rheon_arch_glm5::family::{Glm5, Glm53Flash};
@@ -54,12 +54,12 @@ macro_rules! builds_on {
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
-            Engine::for_model::<Glm5>()
-                .with_tensors(folder.stored_as::<$form>())
-                .on(&device_of(backend))
-                .serving_over(answers)
-                .serve_experts()
-                .map(drop)
+            worker(
+                &device_of(backend),
+                ServedExperts::of_model::<Glm5>(folder.stored_as::<$form>()),
+            )
+            .run_over(answers)
+            .map(drop)
         };
     };
 }

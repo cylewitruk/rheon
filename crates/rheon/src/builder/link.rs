@@ -71,7 +71,7 @@ pub trait MakeRequesting<B: Backend>: MakeLink {
 /// What makes the link of a rank that serves experts on backend `B`, once the backend is prepared, whose memory requests may land in.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't make a link that a rank on the backend `{B}` serves over",
-    label = "given to `serving_over`",
+    label = "given to a worker's `run_over`",
     note = "a transport's value implements `rheon::builder::link::MakeServing` for the backends it can land requests on"
 )]
 pub trait MakeServing<B: Backend>: MakeLink {

@@ -22,7 +22,7 @@ use rheon::{
     Blocks, BufferWriter as _, DType, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore,
     Experts, Fill, Lease, Priority, Resource, Result, Slot, SlotStatus,
     builder::{
-        LinkedExperts,
+        LinkedExperts, ServedExperts,
         placement::{AssignExperts, Offer, Owners},
         sections::SourceSettings,
         store::{Disks, ExpertFiles, Made, MakeReader as _, MakeStore},
@@ -37,7 +37,7 @@ use rheon::{
     testing::{
         Config, MadeUpRouted, ROUTED, ROUTED_PRESET, device_of,
         forms::{copies, folder, said},
-        weights,
+        weights, worker,
     },
     transport::inproc,
 };
@@ -489,14 +489,16 @@ macro_rules! over_ranks {
             for ((link, room), arena) in others {
                 let tensors = &tensors;
                 scope.spawn(move || {
-                    let served = Engine::for_model::<MadeUpRouted>()
-                        .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-                        .on(&device_of($backend))
-                        .with_experts(|experts| experts.cached_in(arena.clone()))
-                        .serving_over(link)
-                        .with_settings(settings(Some(*room)))
-                        .serve_experts()
-                        .unwrap();
+                    let served = worker(
+                        &device_of($backend),
+                        ServedExperts::of_model::<MadeUpRouted>(
+                            Tensors::new(dir, tensors).stored_as::<Affine>(),
+                        )
+                        .cached_in(arena.clone()),
+                    )
+                    .with_settings(settings(Some(*room)))
+                    .run_over(link)
+                    .unwrap();
                     assert!(served.answered > 0, "{served:?}");
                     assert_eq!(served.room, [room[0], room[1] << 10]);
                 });

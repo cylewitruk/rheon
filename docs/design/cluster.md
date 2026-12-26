@@ -104,8 +104,8 @@ data:
 | Those of them that the model runs and it can't, each with why | Its backend, for every choice of weights that the model makes, and the experts' way of running |
 | Its slots, if they are a fixed number | `MakeStore::slots`: those that any expert may use, whichever it will run |
 
-- **What is unsaid isn't held to.** Ranks over links tell only what they hold. `StoredExperts::offer` makes the whole of one for a store on any
-  backend.
+- **What is unsaid isn't held to.** `StoredExperts::offer` makes the whole of one for a store on any backend. A host over a link tells what it
+  holds, and all of its offer if it is asked for that (`parallel_expert::offered`); `LinkedExperts` asks for what it holds.
 - **`HelperShare` and `ByUse` give an expert to those that can run it.** Where none can, to one that holds it, which then says why it can't.
 - **`can_run`** is one function over offers, a placement and which experts the model runs. Every target has to hold what it is given, to be
   able to run what of it the model runs, and to have the slots for all that it runs of any one layer: one step may ask for them all and hold them
@@ -404,11 +404,31 @@ knows nothing of what is told.
 - **Hosts reach each other over IP at one address each,** the one at which they met, as for joining. The first host of a routed set is reached
   where the network's second host met it, over IPv4, as `jaccl-rs` reads its address.
 
+## Workers
+
+A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices, over a link that it is given:
+
+```rust
+let served = Worker::on(&shelf)
+    .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
+    .with_settings(settings)
+    .run_over(link)?;
+```
+
+- **`ServedExperts`** runs a model's experts for the host that runs the model: a family's (`of_model`) or one composed in code (`of_spec`), its
+  store and its guesser chosen as an engine's are. It hears which experts it runs, and only then makes its store.
+- **A service is made in steps.** It reads its settings, those of its device over the host's, and gets ready with all that it knows of itself.
+  Then the link is made, so a model whose files don't open fails before anybody waits. It serves until whoever asks stops.
+- **A service that fails aborts its link first,** so that whoever asks hears it at once. The link closes, then the service lets go of what it has
+  (an expert store saves its recording), then the device is ended. The service's own failure is told before any of these.
+- **The device is one of the worker's own host,** not of another by the same name.
+- **A service of one's own** implements `Service<B>` for the backends that it runs on.
+
 ## Not built
 
 Constraints the design leaves room for, not current behaviour:
 
-- **An engine over a cluster.** Workers on other hosts that it uses, with experts placed and routes chosen by simulated time
+- **An engine over a cluster.** Workers that join it, with experts placed and routes chosen by simulated time
   ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then placement is given, and each link is made by hand.
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.

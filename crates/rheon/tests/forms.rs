@@ -4,10 +4,10 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{LinkedExperts, parts::AgreementError, tensors::FormatError},
+    builder::{LinkedExperts, ServedExperts, parts::AgreementError, tensors::FormatError},
     quant::QuantError,
     quant_mlx::MetadataError,
-    testing::{cores, device_of, rejection},
+    testing::{cores, device_of, rejection, worker},
 };
 use rheon_testing::cause;
 use std::{collections::BTreeMap, path::Path, thread};
@@ -387,13 +387,16 @@ fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>)
     );
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(affine(Tensors::new(helper, &helper_tensors)))
-                .on(&cores())
-                .with_settings(settings())
-                .serving_over(answers)
-                .serve_experts()
-                .map(drop)
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(affine(Tensors::new(
+                    helper,
+                    &helper_tensors,
+                ))),
+            )
+            .with_settings(settings())
+            .run_over(answers)
+            .map(drop)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(affine(Tensors::new(lead, &lead_tensors)))

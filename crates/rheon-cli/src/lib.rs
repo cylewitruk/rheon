@@ -24,7 +24,7 @@ use rheon::{
     Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
         DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, MakeServing, Opens,
-        RoutedBackend, RoutedEngine, RoutedModel, Slot, Unlinked,
+        RoutedBackend, RoutedEngine, RoutedModel, ServedExperts, Slot, Unlinked, Worker,
         detect::{self, Visit},
         guesser::Routers,
         placement::ByUse,
@@ -510,12 +510,11 @@ where
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
-            let served = Engine::for_model::<M>()
-                .with_tensors(opened(&run.model, &tensors).stored_as::<Affine>())
-                .on(&device)
+            let tensors = opened(&run.model, &tensors).stored_as::<Affine>();
+            let served = Worker::on(&device.host())
+                .serving(&device, ServedExperts::of_model::<M>(tensors))
                 .with_settings(settings)
-                .serving_over(link)
-                .serve_experts()?;
+                .run_over(link)?;
 
             run::helped(&served, report, head, head.adapter.get().cloned(), io)
         }
@@ -745,34 +744,33 @@ macro_rules! routed {
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                let builder = Engine::for_model::<Self>()
-                    .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
-                    .on(&device)
-                    .with_settings(settings);
+                let tensors = || opened(&run.model, tensors).stored_as::<Q>();
+                let builder = |settings| Engine::for_model::<Self>().with_tensors(tensors()).on(&device).with_settings(settings);
+                let worker = Worker::on(&device.host()).serving(&device, ServedExperts::of_model::<Self>(tensors()));
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
-                    (Role::Alone, _) => paths!(builder, run, head, io, chat),
+                    (Role::Alone, _) => paths!(builder(settings), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
                         let links = RoutedRdma::peers_by(routed, opens);
                         let provider = LinkedExperts::over(links).placed_by(ByUse);
-                        let builder = builder.with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
                         let provider = LinkedExperts::over(linked::<B>(run.role)?).placed_by(ByUse);
-                        let builder = builder.with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, opens))) => {
                         let link = serving_peer(routed, opens)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = builder.serving_over(link).serve_experts()?;
+                        let served = worker.with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
                         let link = linked::<B>(run.role)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = builder.serving_over(link).serve_experts()?;
+                        let served = worker.with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                 }
