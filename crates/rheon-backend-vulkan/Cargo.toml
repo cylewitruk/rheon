@@ -1,12 +1,16 @@
 [package]
 name = "rheon-backend-vulkan"
-description = "Vulkan backend for rheon: a rank that serves experts on a GPU that shares the host's memory."
+description = "Linux Vulkan backend for forward inference and serving experts with coherent mapped memory."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+quant-fp = ["dep:rheon-quant-fp"]
+
 [dependencies]
+rheon-quant-fp = { workspace = true, optional = true }
 thiserror.workspace = true
 ash.workspace = true
 half.workspace = true
@@ -15,6 +19,7 @@ rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-queue.workspace = true
+rheon-sample.workspace = true
 rheon-settings.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
@@ -22,6 +27,7 @@ serde = { workspace = true, features = ["derive"] }
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-quant-mlx = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

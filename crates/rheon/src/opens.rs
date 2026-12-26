@@ -63,7 +63,11 @@ mod vulkan {
         type Backend = Backend;
 
         fn open(&self) -> Result<Backend> {
-            Backend::on(self.number())
+            if self.preflight() {
+                Backend::inference(self.number())
+            } else {
+                Backend::on(self.number())
+            }
         }
     }
 }

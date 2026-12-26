@@ -298,6 +298,23 @@ impl Pool {
         self.freed.limit(bytes);
     }
 
+    /// Bytes retained in wholly free pages.
+    pub fn kept_bytes(&self) -> usize {
+        self.freed.cost()
+    }
+
+    /// Keep the permanent SiLU table out of the transient tensor slabs.
+    /// Otherwise the slab containing it can never return to the free pool.
+    pub fn permanent(&self, device: &Arc<Device>, len: usize) -> Result<Arc<Allocation>> {
+        let raw = Raw::new(device, len, self, false)?;
+        // SAFETY: the new mapping exclusively owns all len bytes. Initialize
+        // before exposing any of them through a Rust reference.
+        unsafe {
+            ptr::write_bytes(raw.host.expect("mapped table").as_ptr(), 0, len);
+        }
+        Ok(Allocation::dedicated(raw, len))
+    }
+
     /// Keep a private copy outside both page lists. A DMA-BUF must never cover unrelated data.
     pub fn export_table(&self, source: &Allocation) -> Result<Option<Arc<Hint>>> {
         let device = source.device();
@@ -326,12 +343,7 @@ impl Pool {
         let shared = unsafe {
             OwnedFd::from_raw_fd(device.export().get_memory_fd(&info).map_err(export_error)?)
         };
-        let table = Arc::new(Allocation {
-            page: Page::new(raw, len, None),
-            range: 0..len,
-            len,
-            id: access::unique_id(),
-        });
+        let table = Allocation::dedicated(raw, len);
         Ok(Hint::import(file, table, &shared))
     }
 
@@ -430,6 +442,16 @@ pub struct Allocation {
 }
 
 impl Allocation {
+    /// One initialized allocation owns this entire mapping.
+    fn dedicated(raw: Raw, len: usize) -> Arc<Self> {
+        Arc::new(Self {
+            page: Page::new(raw, len, None),
+            range: 0..len,
+            len,
+            id: access::unique_id(),
+        })
+    }
+
     pub fn device(&self) -> &Arc<Device> {
         &self.page.raw().device
     }
