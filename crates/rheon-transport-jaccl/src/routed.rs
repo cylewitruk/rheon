@@ -115,9 +115,6 @@ pub fn posted(frames: usize) -> u64 {
     (slots(frames) * frames * crate::FRAME) as u64
 }
 
-/// Receive slots of a routed link, in frames of 4 KiB: one decoded row's request or reply of the presets in one segment, and every
-/// hop still keeping 32 slots posted.
-const FRAMES: usize = 17;
 /// Tags of the messages that measure a pair, apart from the link's own, which are used only once links are handed out.
 const PROBE: u64 = u64::MAX - 2;
 const BULK: u64 = u64::MAX - 1;
@@ -126,6 +123,95 @@ const ACK: u64 = u64::MAX;
 /// A link to a logical peer over a routed set.
 pub type PeerLink<P = RdmaLink> = Link<RoutedLink, Copies, Peer<P>>;
 
+/// How one rank's end of a routed set is tuned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tuned {
+    /// Frames of 4 KiB in a receive slot.
+    frames: usize,
+    /// How its pairs are measured once it is connected, if they are.
+    measuring: Option<Measuring>,
+    /// On Linux, whether it receives into memory the driver maps, and sends staged in it.
+    mapped: [bool; 2],
+    /// On Linux, the CPU that its router runs on, if chosen.
+    router_cpu: Option<usize>,
+}
+
+impl Tuned {
+    /// In no way.
+    const NOT: Self = Self {
+        frames: Routed::FRAMES,
+        measuring: None,
+        mapped: [false; 2],
+        router_cpu: None,
+    };
+}
+
+/// Hosts of a graph of cables, all over one routed set ([`Routed`]). A message takes the fewest cables, through the hosts
+/// between, whatever their speeds; of equal ways, `jaccl-rs` takes one by its ranks' numbers, which are the order of the network's hosts.
+///
+/// Every host tunes its own end, but for whether the set is measured, which its first host says for all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JacclRouted(Tuned);
+
+impl Default for JacclRouted {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JacclRouted {
+    /// Tuned in no way.
+    pub const fn new() -> Self {
+        Self(Tuned::NOT)
+    }
+
+    /// Receives in slots of `frames` frames of 4 KiB, on this host's end of each link; 17 unless set.
+    #[must_use]
+    pub const fn frames(mut self, frames: usize) -> Self {
+        self.0.frames = frames;
+        self
+    }
+
+    /// Measures every pair of hosts that talk once the set is connected ([`Routed::measured`]), as [`Measuring::default`] says, so that
+    /// hosts have only to agree on whether.
+    #[must_use]
+    pub fn measured(mut self) -> Self {
+        self.0.measuring = Some(Measuring::default());
+        self
+    }
+
+    /// Measures nothing, as unless it is told to.
+    #[must_use]
+    pub const fn unmeasured(mut self) -> Self {
+        self.0.measuring = None;
+        self
+    }
+
+    /// On Linux, receives into memory the driver maps, and sends staged in it ([`Routed::mapped`]).
+    #[must_use]
+    pub const fn mapped(mut self, receives: bool, staging: bool) -> Self {
+        self.0.mapped = [receives, staging];
+        self
+    }
+
+    /// On Linux, runs this host's router on the CPU `cpu` alone ([`Routed::router_cpu`]).
+    #[must_use]
+    pub const fn router_cpu(mut self, cpu: usize) -> Self {
+        self.0.router_cpu = Some(cpu);
+        self
+    }
+
+    /// Frames of 4 KiB in this host's receive slots.
+    pub const fn slot_frames(&self) -> usize {
+        self.0.frames
+    }
+
+    /// Whether the set is measured, if this is its first host.
+    pub const fn is_measured(&self) -> bool {
+        self.0.measuring.is_some()
+    }
+}
+
 /// One rank's routed set, before it is connected: the graph and this rank in it (`jaccl-rs`'s config), the generation every rank
 /// of an attempt shares, and this rank's logical peers in the order the caller numbers them.
 #[derive(Clone, Debug)]
@@ -133,11 +219,8 @@ pub struct Routed {
     config: Config,
     generation: u64,
     peers: Vec<usize>,
-    frames: usize,
     setup: Duration,
-    measuring: Option<Measuring>,
-    mapped: [bool; 2],
-    router_cpu: Option<usize>,
+    tuned: Tuned,
     listener: Option<Arc<TcpListener>>,
     ends: Option<Ends>,
 }
@@ -165,6 +248,10 @@ impl Ends {
 }
 
 impl Routed {
+    /// Frames of 4 KiB in a receive slot unless [set](Self::frames): one decoded row's request or reply of the presets in one segment, and
+    /// every hop still keeping 32 slots posted.
+    pub const FRAMES: usize = 17;
+
     /// This rank's set as `config` says, of generation `generation`, with links to `peers`: `jaccl-rs` ranks, in the order the caller
     /// numbers them.
     pub fn new(config: Config, generation: u64, peers: impl IntoIterator<Item = usize>) -> Self {
@@ -172,11 +259,8 @@ impl Routed {
             config,
             generation,
             peers: peers.into_iter().collect(),
-            frames: FRAMES,
             setup: SETUP,
-            measuring: None,
-            mapped: [false; 2],
-            router_cpu: None,
+            tuned: Tuned::NOT,
             listener: None,
             ends: None,
         }
@@ -228,7 +312,7 @@ impl Routed {
     /// Receive slots of `frames` frames of 4 KiB, on this rank's end of each link; 17 unless set.
     #[must_use]
     pub const fn frames(mut self, frames: usize) -> Self {
-        self.frames = frames;
+        self.tuned.frames = frames;
         self
     }
 
@@ -242,14 +326,14 @@ impl Routed {
     /// Measures every pair of logical peers once the set is connected, as `measuring` says; every rank must ask for the same.
     #[must_use]
     pub const fn measured(mut self, measuring: Measuring) -> Self {
-        self.measuring = Some(measuring);
+        self.tuned.measuring = Some(measuring);
         self
     }
 
     /// On Linux, receives into memory the driver maps and sends staged in it (each saves a copy in the kernel); elsewhere nothing.
     #[must_use]
     pub const fn mapped(mut self, receives: bool, staging: bool) -> Self {
-        self.mapped = [receives, staging];
+        self.tuned.mapped = [receives, staging];
         self
     }
 
@@ -257,7 +341,14 @@ impl Routed {
     /// before the rank started its other threads, or not.
     #[must_use]
     pub const fn router_cpu(mut self, cpu: usize) -> Self {
-        self.router_cpu = Some(cpu);
+        self.tuned.router_cpu = Some(cpu);
+        self
+    }
+
+    /// Tuned as `kind` is, whatever it was told before.
+    #[must_use]
+    pub const fn tuned_as(mut self, kind: &JacclRouted) -> Self {
+        self.tuned = kind.0;
         self
     }
 
@@ -283,7 +374,7 @@ impl Routed {
 
     /// Connects over what `opens` its devices, with every other rank of the graph.
     pub fn connect_over<O: OpensRdma>(self, opens: &O) -> Result<Set<O::Link>> {
-        let mut backend = opens.backend(self.mapped)?;
+        let mut backend = opens.backend(self.tuned.mapped)?;
         self.connect_on(&mut backend)
     }
 
@@ -295,6 +386,12 @@ impl Routed {
     {
         let until = Instant::now() + self.setup;
         let rank = self.config.rank();
+        let Tuned {
+            frames,
+            measuring,
+            router_cpu,
+            ..
+        } = self.tuned;
         let Ends { domain, cancel } = self.ends.unwrap_or_default();
         let mut builder =
             ChannelSet::from_config(&self.config, self.generation).failure_domain(&domain);
@@ -302,12 +399,12 @@ impl Routed {
             builder = builder.listener(listener.try_clone().map_err(Error::backend)?);
         }
         for &peer in &self.peers {
-            builder = builder.peer(peer as u64, options(self.frames, slots(self.frames))?);
+            builder = builder.peer(peer as u64, options(frames, slots(frames))?);
         }
         let cx = SetupContext::new(Some(until), Some(cancel));
         // The CPUs the router runs on, as it reads them back once set.
         let router = Arc::new(Mutex::new(None));
-        let set = match self.router_cpu {
+        let set = match router_cpu {
             None => builder.connect_routed(backend, &cx),
             Some(cpu) => {
                 let read = Arc::clone(&router);
@@ -329,7 +426,7 @@ impl Routed {
             measured: None,
             router: router.lock().unwrap_or_else(PoisonError::into_inner).take(),
         };
-        if let Some(measuring) = self.measuring {
+        if let Some(measuring) = measuring {
             let measured = set.measure(measuring, until);
             set.measured = Some(measured.inspect_err(|error| set.abort(&error.to_string()))?);
         }
@@ -839,6 +936,27 @@ mod tests {
         let (ended, outcome) = mpsc::channel();
         thread::spawn(move || ended.send(set.relay()));
         outcome
+    }
+
+    /// Whatever a set was told before, it is tuned as its kind is.
+    #[test]
+    fn a_kind_replaces_all_that_a_set_was_told() {
+        let config = Config::new(0, vec![vec![Vec::new()]]).unwrap();
+        let told = Routed::new(config, 1, [])
+            .frames(3)
+            .measured(Measuring::default())
+            .mapped(true, true)
+            .router_cpu(1);
+        assert_eq!(told.clone().tuned_as(&JacclRouted::new()).tuned, Tuned::NOT);
+
+        let kind = JacclRouted::new().frames(9).measured().router_cpu(2);
+        let wanted = Tuned {
+            frames: 9,
+            measuring: Some(Measuring::default()),
+            mapped: [false; 2],
+            router_cpu: Some(2),
+        };
+        assert_eq!(told.tuned_as(&kind).tuned, wanted);
     }
 
     /// Between the first and the last of three ranks, through one that only forwards.

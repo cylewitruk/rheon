@@ -297,14 +297,12 @@ fn what_a_store_has_room_for_is_said_only_if_asked() {
 /// A link that can't be made.
 struct NoLink;
 
-impl MakeLink for NoLink {
-    type Settings = ();
-}
+impl MakeLink for NoLink {}
 
 impl MakeServing<Backend> for NoLink {
     type Link = inproc::Server;
 
-    fn serving(self, _: &Arc<Backend>, (): &()) -> rheon::Result<inproc::Server> {
+    fn serving(self, _: &Arc<Backend>) -> rheon::Result<inproc::Server> {
         Err(Error::link_lost(std::io::Error::other("no cable")))
     }
 }
@@ -322,14 +320,12 @@ fn a_service_without_a_link_still_finishes() {
 /// An end of a pair without copies on its small channel, made already.
 struct Made(Link<FakeLink, Zero<Backend, FakeLink>>);
 
-impl MakeLink for Made {
-    type Settings = ();
-}
+impl MakeLink for Made {}
 
 impl MakeRequesting<Backend> for Made {
     type Link = Link<FakeLink, Zero<Backend, FakeLink>>;
 
-    fn requesting(self, _: &Arc<Backend>, (): &()) -> rheon::Result<Self::Link> {
+    fn requesting(self, _: &Arc<Backend>) -> rheon::Result<Self::Link> {
         Ok(self.0)
     }
 }
@@ -337,7 +333,7 @@ impl MakeRequesting<Backend> for Made {
 impl MakeServing<Backend> for Made {
     type Link = Link<FakeLink, Zero<Backend, FakeLink>>;
 
-    fn serving(self, _: &Arc<Backend>, (): &()) -> rheon::Result<Self::Link> {
+    fn serving(self, _: &Arc<Backend>) -> rheon::Result<Self::Link> {
         Ok(self.0)
     }
 }

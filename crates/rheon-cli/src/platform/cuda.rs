@@ -9,7 +9,7 @@ use rheon::{
     settings::{Section as _, Settings},
 };
 use rheon_transport_jaccl::builder::CopiedRdma;
-use rheon_tuning::cuda::Tuning;
+use rheon_tuning::{cuda::Tuning, link};
 use serde_json::Value;
 
 use super::{Platform, this_host};
@@ -32,7 +32,7 @@ impl Platform for Backend {
         Some((Tuning::NAME, cuda.freed_kept(purpose)))
     }
 
-    fn link() -> Option<CopiedRdma> {
-        Some(CopiedRdma)
+    fn link(link: &link::Tuning) -> Option<CopiedRdma> {
+        Some(CopiedRdma::from_env().with_slots(link.slots()))
     }
 }

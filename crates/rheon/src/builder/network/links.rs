@@ -256,15 +256,13 @@ impl<B: Backend, L: ServingLink<B>> ServingLink<B> for Limited<L> {
     }
 }
 
-impl<L> MakeLink for Limited<L> {
-    type Settings = ();
-}
+impl<L> MakeLink for Limited<L> {}
 
 /// It is made already.
 impl<B: Backend, L: Requesting<B>> MakeRequesting<B> for Limited<L> {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         Ok(self)
     }
 }
@@ -273,7 +271,7 @@ impl<B: Backend, L: Requesting<B>> MakeRequesting<B> for Limited<L> {
 impl<B: Backend, L: ServingLink<B>> MakeServing<B> for Limited<L> {
     type Link = Self;
 
-    fn serving(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn serving(self, _: &Arc<B>) -> Result<Self> {
         Ok(self)
     }
 }

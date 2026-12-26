@@ -383,9 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn the_tuning_reads_with_a_hosts_room_and_nothing_left_over() {
+    fn the_tuning_reads_with_a_hosts_room_and_leaves_the_links() {
         let (build, unread) = read(layers(&[])).unwrap();
-        assert_eq!(unread, [""; 0]);
+        // A program tunes its links by the rest.
+        assert_eq!(unread, ["link"]);
         let tables = build.tables.unwrap();
         assert_eq!((tables.on_disk, tables.window_kb), (Some(true), 4));
         // A host's room is its own: without it, nothing is read.

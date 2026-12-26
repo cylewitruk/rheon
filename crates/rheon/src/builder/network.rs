@@ -17,7 +17,6 @@ use rheon_cluster::{
     join::Meets,
 };
 use rheon_core::{Backend, Error, Result};
-use rheon_settings::Sections;
 use serde::{Deserialize, Serialize};
 
 pub use links::{AsItsKind, Limited, LinkError, WithinLimit};
@@ -195,9 +194,6 @@ pub trait Control: Clone + Send + Sync + 'static {
     note = "a transport's kinds are, such as `rheon_transport_jaccl::JacclRouted`, and tuples of them"
 )]
 pub trait Connects: Kinds + Clone + Send + Sync + 'static {
-    /// What it reads of the settings.
-    type Settings: Sections + Clone + Send + Sync + 'static;
-
     /// What ends a network of it.
     type Control: Control;
 
@@ -206,12 +202,7 @@ pub trait Connects: Kinds + Clone + Send + Sync + 'static {
 
     /// Connects this host, which talks to nobody over the network, but passes on what others say until the network closes. It returns once
     /// the network is connected.
-    fn forward(
-        &self,
-        member: &Member,
-        settings: &Self::Settings,
-        control: &Self::Control,
-    ) -> Result<()>;
+    fn forward(&self, member: &Member, control: &Self::Control) -> Result<()>;
 }
 
 /// A kind of network whose links a device of backend `B` can use, or a tuple of them.
@@ -227,7 +218,6 @@ pub trait ConnectsOn<B: Backend>: Connects {
     fn connect(
         &self,
         member: &Member,
-        settings: &Self::Settings,
         control: &Self::Control,
         backend: &Arc<B>,
     ) -> Result<Vec<Self::Link>>;
@@ -274,15 +264,14 @@ impl<A: Control, B: Control> Control for Either<A, B> {
 
 /// One kind alone, which a longer tuple ends in.
 impl<K: Connects + NetworkKind> Connects for (K,) {
-    type Settings = K::Settings;
     type Control = K::Control;
 
     fn control(&self, member: &Member) -> K::Control {
         self.0.control(member)
     }
 
-    fn forward(&self, member: &Member, settings: &K::Settings, control: &K::Control) -> Result<()> {
-        self.0.forward(member, settings, control)
+    fn forward(&self, member: &Member, control: &K::Control) -> Result<()> {
+        self.0.forward(member, control)
     }
 }
 
@@ -292,11 +281,10 @@ impl<B: Backend, K: ConnectsOn<B> + NetworkKind> ConnectsOn<B> for (K,) {
     fn connect(
         &self,
         member: &Member,
-        settings: &K::Settings,
         control: &K::Control,
         backend: &Arc<B>,
     ) -> Result<Vec<K::Link>> {
-        self.0.connect(member, settings, control, backend)
+        self.0.connect(member, control, backend)
     }
 }
 
@@ -304,7 +292,6 @@ macro_rules! connects_of {
     ($first:ident, $($rest:ident),+) => {
         /// The first of them, or one of the rest.
         impl<$first: Connects + NetworkKind, $($rest: Connects + NetworkKind),+> Connects for ($first, $($rest),+) {
-            type Settings = ($first::Settings, <($($rest,)+) as Connects>::Settings);
             type Control = Either<$first::Control, <($($rest,)+) as Connects>::Control>;
 
             #[expect(non_snake_case, reason = "a value for each type")]
@@ -318,11 +305,11 @@ macro_rules! connects_of {
             }
 
             #[expect(non_snake_case, reason = "a value for each type")]
-            fn forward(&self, member: &Member, settings: &Self::Settings, control: &Self::Control) -> Result<()> {
+            fn forward(&self, member: &Member, control: &Self::Control) -> Result<()> {
                 let ($first, $($rest),+) = self;
                 match control {
-                    Either::First(control) => $first.forward(member, &settings.0, control),
-                    Either::Second(control) => ($($rest.clone(),)+).forward(member, &settings.1, control),
+                    Either::First(control) => $first.forward(member, control),
+                    Either::Second(control) => ($($rest.clone(),)+).forward(member, control),
                 }
             }
         }
@@ -339,18 +326,17 @@ macro_rules! connects_of {
             fn connect(
                 &self,
                 member: &Member,
-                settings: &Self::Settings,
-                control: &Self::Control,
+                        control: &Self::Control,
                 backend: &Arc<Dev>,
             ) -> Result<Vec<Self::Link>> {
                 let ($first, $($rest),+) = self;
                 Ok(match control {
                     Either::First(control) => {
-                        let links = $first.connect(member, &settings.0, control, backend)?;
+                        let links = $first.connect(member, control, backend)?;
                         links.into_iter().map(Either::First).collect()
                     }
                     Either::Second(control) => {
-                        let links = ($($rest.clone(),)+).connect(member, &settings.1, control, backend)?;
+                        let links = ($($rest.clone(),)+).connect(member, control, backend)?;
                         links.into_iter().map(Either::Second).collect()
                     }
                 })

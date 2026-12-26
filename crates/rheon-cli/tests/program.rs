@@ -240,6 +240,7 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
         &GLM5[..],
         &["--settings", at(&host), "--set", "store.readers=3"],
         &["--set", "store.typo=1", "--set", "tables.threads=1"],
+        &["--set", "link.routed_frames=9", "--set", "link.typo=1"],
     ];
     let told = reported(&made, &args.concat());
     let settings = &told["settings"];
@@ -249,7 +250,12 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     assert_eq!(settings["guesses"]["ahead"], json!([8, 6, 4, 2]));
     assert_eq!(settings["load"]["stay"], false);
     assert_eq!(settings["migrate"]["encoding"], "paletted");
-    assert_eq!(told["unread"], json!(["store.typo", "tables"]));
+    let link = json!({
+        "large_frames": 33, "small_frames": [5, 9], "routed_frames": 9, "measure": false,
+        "mapped": [false, false], "router_cpu": null,
+    });
+    assert_eq!(settings["link"], link);
+    assert_eq!(told["unread"], json!(["link.typo", "store.typo", "tables"]));
     // One whose type may have tables reads them as the builder's, its preset's said, and leaves nothing unread.
     let routed = qwen4_folder_of("moe", |_| false);
     let told = reported(&routed, &["--set", "store.gib=1"]);
@@ -1481,6 +1487,26 @@ fn check_rejected_index(args: &[&str], path: &Path) {
     }
 }
 
+/// The first CPU was kept for the router of the rank that reported `rank`, if there are two: its own threads run on the rest, and the
+/// router there, as each read them back, the router's in each of `routers`.
+#[cfg(target_os = "linux")]
+fn router_kept_its_cpu<const N: usize>(rank: &Value, routers: [&Value; N]) {
+    let cpus = rheon_transport_jaccl::affinity::allowed().unwrap();
+    let [first, rest @ ..] = &cpus[..] else {
+        panic!("no CPU");
+    };
+    if rest.is_empty() {
+        return;
+    }
+    assert_eq!(
+        rank["affinity"],
+        json!({"router_cpu": first, "rank_cpus": rest})
+    );
+    for router in routers {
+        assert_eq!(router["router_cpus"], json!([first]), "{router}");
+    }
+}
+
 /// Compare both helpers' work and generated IDs with one rank, optionally using the affine helper entry point.
 fn routed_ids(affine_helper: bool) {
     let (made, prompt) = if affine_helper {
@@ -1539,9 +1565,9 @@ fn routed_ids(affine_helper: bool) {
         if let Some(report) = report_files.get(rank / 2).filter(|_| rank % 2 == 1) {
             args.extend(["--report".to_owned(), at(report).to_owned()]);
         }
-        // On Linux, the lead keeps a CPU of its own for its router, when it has two.
+        // On Linux, the lead and the relay each keep a CPU of their own for their router, when they have two.
         #[cfg(target_os = "linux")]
-        if rank == 0 && rheon_transport_jaccl::affinity::allowed()?.len() > 1 {
+        if rank.is_multiple_of(2) && rheon_transport_jaccl::affinity::allowed()?.len() > 1 {
             let cpu = rheon_transport_jaccl::affinity::allowed()?[0];
             args.extend(["--set".to_owned(), format!("link.router_cpu={cpu}")]);
         }
@@ -1558,30 +1584,20 @@ fn routed_ids(affine_helper: bool) {
         let (outcome, stdout) = ran.unwrap();
         outcome.unwrap_or_else(|error| panic!("rank {rank}: {error}"));
         if rank == 2 {
-            assert_eq!(
-                serde_json::from_str::<Value>(&stdout).unwrap()["relayed"],
-                true
-            );
+            let said: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(said["relayed"], true);
+            #[cfg(target_os = "linux")]
+            router_kept_its_cpu(&said, [&said]);
         }
     }
     helpers_served(&reports, affine_helper);
     // Each ran the layers placed on it, and those alone.
     let lead = report(&lead_report);
     assert_eq!(asked(&lead), want);
-    // The CPU kept for the lead's router: its own threads run on the rest, and the router there, as each read them back.
     #[cfg(target_os = "linux")]
     {
-        let cpus = rheon_transport_jaccl::affinity::allowed().unwrap();
-        if cpus.len() > 1 {
-            assert_eq!(
-                lead["affinity"],
-                json!({"router_cpu": cpus[0], "rank_cpus": cpus[1..]})
-            );
-            for rank in ["1", "2"] {
-                let link = &lead["link"]["exchanges"]["ranks"][rank];
-                assert_eq!(link["router_cpus"], json!([cpus[0]]), "{link}");
-            }
-        }
+        let ranks = &lead["link"]["exchanges"]["ranks"];
+        router_kept_its_cpu(&lead, [&ranks["1"], &ranks["2"]]);
     }
     let said = tok::read(&routed).unwrap();
     assert_ne!(said.len(), 0);

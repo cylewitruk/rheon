@@ -124,7 +124,6 @@ impl std::error::Error for StartError {
 pub struct Connecting<K: Connects> {
     start: Start,
     kinds: K,
-    settings: K::Settings,
     work: Arc<NetworkWork>,
 }
 
@@ -233,13 +232,11 @@ impl<C: Control> Kept<C> {
 }
 
 impl<K: Connects> Connecting<K> {
-    /// The networks of `start`, to be connected by `kinds`, which are those that this host's description says it can connect, as `settings`
-    /// say.
-    pub fn of(start: Start, kinds: K, settings: K::Settings) -> Self {
+    /// The networks of `start`, to be connected by `kinds`, which are those that this host's description says it can connect.
+    pub fn of(start: Start, kinds: K) -> Self {
         Self {
             start,
             kinds,
-            settings,
             work: Arc::default(),
         }
     }
@@ -268,24 +265,19 @@ impl<K: Connects> Connecting<K> {
         K: ConnectsOn<B>,
     {
         let backend = Arc::clone(backend);
-        self.each(
-            own,
-            wirings,
-            until,
-            move |(kinds, settings), member, control| {
-                let partners = member.partners().len();
-                if partners == 0 {
-                    kinds.forward(member, settings, control)?;
-                    return Ok(Vec::new());
-                }
-                let connected = kinds.connect(member, settings, control, &backend)?;
-                let links = connected.len();
-                if links != partners {
-                    return Err(Error::contract(KindError::Links { links, partners }));
-                }
-                Ok(connected)
-            },
-        )
+        self.each(own, wirings, until, move |kinds, member, control| {
+            let partners = member.partners().len();
+            if partners == 0 {
+                kinds.forward(member, control)?;
+                return Ok(Vec::new());
+            }
+            let connected = kinds.connect(member, control, &backend)?;
+            let links = connected.len();
+            if links != partners {
+                return Err(Error::contract(KindError::Links { links, partners }));
+            }
+            Ok(connected)
+        })
     }
 
     /// As [`connect`](Self::connect), for a host that talks over none of them, but passes on what others say. It needs no device.
@@ -295,11 +287,11 @@ impl<K: Connects> Connecting<K> {
         wirings: impl IntoIterator<Item = Wiring>,
         until: Instant,
     ) -> Result<Networks<K::Control>, StartError> {
-        let connected = self.each(own, wirings, until, |(kinds, settings), member, control| {
+        let connected = self.each(own, wirings, until, |kinds, member, control| {
             if !member.partners().is_empty() {
                 return Err(Error::request(KindError::Talks));
             }
-            kinds.forward(member, settings, control)?;
+            kinds.forward(member, control)?;
             Ok(Vec::<Never>::new())
         })?;
         Ok(connected.networks)
@@ -311,10 +303,7 @@ impl<K: Connects> Connecting<K> {
         own: &Host,
         wirings: impl IntoIterator<Item = Wiring>,
         until: Instant,
-        connect: impl Fn((&K, &K::Settings), &Member, &K::Control) -> rheon_core::Result<Vec<L>>
-        + Send
-        + Sync
-        + 'static,
+        connect: impl Fn(&K, &Member, &K::Control) -> rheon_core::Result<Vec<L>> + Send + Sync + 'static,
     ) -> Result<Connected<L, K::Control>, StartError> {
         let (own, connect) = (Arc::new(own.clone()), Arc::new(connect));
         let mut networks = Networks::watching(self.start, self.work)?;
@@ -351,11 +340,11 @@ impl<K: Connects> Connecting<K> {
             };
             let network = networks.owned.keep(name.clone(), control);
             let connected = networks.owned.bounded(&network, until, {
-                let (kinds, settings) = (self.kinds.clone(), self.settings.clone());
-                let (member, connect) = (member.clone(), Arc::clone(&connect));
+                let (kinds, connect) = (self.kinds.clone(), Arc::clone(&connect));
+                let member = member.clone();
                 let (network, owned) = (network.clone(), Arc::downgrade(&networks.owned));
                 move || {
-                    let connected = connect((&kinds, &settings), &member, &network.control);
+                    let connected = connect(&kinds, &member, &network.control);
                     connected.map_err(|source| {
                         // Told before anything else of it goes, so that this is what others hear of first.
                         if let Some(owned) = owned.upgrade() {

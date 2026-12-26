@@ -13,10 +13,7 @@ use std::{
 use jaccl_rs::Link as JacclLink;
 use rheon::{
     Backend, Error, Result,
-    builder::{
-        MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink,
-        sections::LinkSettings,
-    },
+    builder::{MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink},
     layers::moe::MoeCombinePlaced,
     parallel_expert::{Copied, Landing},
     ranks::SHUTDOWN,
@@ -24,27 +21,22 @@ use rheon::{
 use serde_json::{Value, json};
 
 use crate::{
-    Config, Copies, Counts, Holds, Link, Measuring, Own, PeerLink, PeerTimes, RdmaBackend,
-    RdmaLink, Returned, Routed, RoutedError, Set, Slots, Traffic, Zero,
+    Config, Copies, Counts, Holds, Link, Own, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Returned,
+    Routed, RoutedError, Set, Slots, Traffic, Zero, cut_into_slots,
 };
 
 /// A link to the other host over Thunderbolt RDMA, its small channel without copies landing in backend `B`'s memory.
 pub type RdmaZero<B> = Link<RdmaLink, Zero<B, RdmaLink>>;
-
-/// The link's slots, as `settings` say.
-pub const fn slots(settings: &LinkSettings) -> Slots {
-    Slots {
-        large: settings.large_frames,
-        small: settings.small_frames,
-    }
-}
 
 /// Makes one link over Thunderbolt RDMA, at either end, its small channel without copies landing in the backend's memory.
 ///
 /// A rank reaches one other with it: each of a link's channels, two with the small one, takes a queue pair of the provider's
 /// budget for a process.
 #[derive(Clone, Debug)]
-pub struct ThunderboltRdma(Reaches);
+pub struct ThunderboltRdma {
+    reaches: Reaches,
+    slots: Slots,
+}
 
 /// How an end of a link reaches the other.
 #[derive(Clone, Debug)]
@@ -57,28 +49,30 @@ enum Reaches {
 
 impl ThunderboltRdma {
     /// The link that JACCL's environment says: `JACCL_RANK`, `JACCL_IBV_DEVICES` and `JACCL_COORDINATOR`, read when it connects.
-    pub const fn from_env() -> Self {
-        Self(Reaches::Environment)
+    pub fn from_env() -> Self {
+        Self::by(Reaches::Environment)
     }
 
     /// The link through `device`, this host's RDMA device that the other is connected to, set up over the network at `routing`, the
     /// routing end's `host:port`, and its next port.
     pub fn direct(device: impl Into<String>, routing: impl Into<String>) -> Self {
-        Self(Reaches::Direct {
+        Self::by(Reaches::Direct {
             device: device.into(),
             routing: routing.into(),
         })
     }
 
+    fn by(reaches: Reaches) -> Self {
+        Self {
+            reaches,
+            slots: Slots::default(),
+        }
+    }
+
     /// Connects the end that sends requests if `asks`, or the one that serves them.
-    fn connect<B: MoeCombinePlaced>(
-        self,
-        backend: &Arc<B>,
-        settings: &LinkSettings,
-        asks: bool,
-    ) -> Result<RdmaZero<B>> {
-        let slots = slots(settings);
-        match self.0 {
+    fn connect<B: MoeCombinePlaced>(self, backend: &Arc<B>, asks: bool) -> Result<RdmaZero<B>> {
+        let slots = self.slots;
+        match self.reaches {
             Reaches::Environment => Link::connect_zero_copy(slots, asks, backend),
             Reaches::Direct { device, routing } => {
                 let config = pair(&device, routing, asks)?;
@@ -98,23 +92,21 @@ fn pair(device: &str, routing: String, asks: bool) -> Result<Config> {
     Ok(config.with_coordinator(routing))
 }
 
-impl MakeLink for ThunderboltRdma {
-    type Settings = LinkSettings;
-}
+impl MakeLink for ThunderboltRdma {}
 
 impl<B: MoeCombinePlaced> MakeRequesting<B> for ThunderboltRdma {
     type Link = RdmaZero<B>;
 
-    fn requesting(self, backend: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
-        self.connect(backend, settings, true)
+    fn requesting(self, backend: &Arc<B>) -> Result<Self::Link> {
+        self.connect(backend, true)
     }
 }
 
 impl<B: MoeCombinePlaced> MakeServing<B> for ThunderboltRdma {
     type Link = RdmaZero<B>;
 
-    fn serving(self, backend: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
-        self.connect(backend, settings, false)
+    fn serving(self, backend: &Arc<B>) -> Result<Self::Link> {
+        self.connect(backend, false)
     }
 }
 
@@ -156,25 +148,36 @@ impl<B: MoeCombinePlaced, L: JacclLink + 'static, H: Holds<L>> ServingLink<B>
 
 /// The environment-selected RDMA channels with host copies on both channels at this end.
 #[derive(Clone, Copy, Debug)]
-pub struct CopiedRdma;
-
-impl MakeLink for CopiedRdma {
-    type Settings = LinkSettings;
+pub struct CopiedRdma {
+    slots: Slots,
 }
+
+impl CopiedRdma {
+    /// The link that JACCL's environment says, as [`ThunderboltRdma::from_env`] reads it.
+    pub fn from_env() -> Self {
+        Self {
+            slots: Slots::default(),
+        }
+    }
+}
+
+cut_into_slots!(ThunderboltRdma, CopiedRdma);
+
+impl MakeLink for CopiedRdma {}
 
 impl<B: Backend> MakeRequesting<B> for CopiedRdma {
     type Link = Link;
 
-    fn requesting(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Link> {
-        Link::connect(slots(settings), true)
+    fn requesting(self, _: &Arc<B>) -> Result<Link> {
+        Link::connect(self.slots, true)
     }
 }
 
 impl<B: Backend> MakeServing<B> for CopiedRdma {
     type Link = Link;
 
-    fn serving(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Link> {
-        Link::connect(slots(settings), false)
+    fn serving(self, _: &Arc<B>) -> Result<Link> {
+        Link::connect(self.slots, false)
     }
 }
 
@@ -269,24 +272,6 @@ impl OpensRdma for OnFabric {
     }
 }
 
-impl Routed {
-    /// Its slots, whether it is measured, and on Linux its memory and its router's CPU, as `settings` say.
-    #[must_use]
-    pub fn tuned(self, settings: &LinkSettings) -> Self {
-        let [receives, staging] = settings.mapped;
-        let mut tuned = self
-            .frames(settings.routed_frames)
-            .mapped(receives, staging);
-        if settings.measure {
-            tuned = tuned.measured(Measuring::default());
-        }
-        if let Some(cpu) = settings.router_cpu {
-            tuned = tuned.router_cpu(cpu);
-        }
-        tuned
-    }
-}
-
 /// What a rank's values share: the set, once the first of them connects it, and how many of them haven't been made or dropped.
 struct Connection<O: OpensRdma> {
     unconnected: Option<(Routed, O)>,
@@ -295,8 +280,8 @@ struct Connection<O: OpensRdma> {
 }
 
 /// Makes one of a rank's links over its routed set, at either end, on any backend: [`RoutedRdma::peers`] gives one for each of the
-/// rank's logical peers, in the order the builder numbers ranks. The first that the builder makes connects the set, with the link
-/// settings it is given; each takes its own link from it; the set's handle is closed once every one is made or dropped.
+/// rank's logical peers, in the order the builder numbers ranks. The first that the builder makes connects the set, each takes its own link
+/// from it, and the set's handle is closed once every one is made or dropped.
 pub struct RoutedRdma<O: OpensRdma = Rdma> {
     connection: Arc<Mutex<Connection<O>>>,
     peer: usize,
@@ -325,8 +310,8 @@ impl<O: OpensRdma> RoutedRdma<O> {
         each.collect()
     }
 
-    /// The link to its peer, connecting the set first if no other has, as `settings` say.
-    fn link(self, settings: &LinkSettings) -> Result<PeerLink<O::Link>> {
+    /// The link to its peer, connecting the set first if no other has.
+    fn link(self) -> Result<PeerLink<O::Link>> {
         let mut connection = self
             .connection
             .lock()
@@ -334,7 +319,7 @@ impl<O: OpensRdma> RoutedRdma<O> {
         if connection.set.is_none() {
             let (routed, opens) = (connection.unconnected.take())
                 .ok_or_else(|| Error::link_lost(RoutedError::ConnectionFailed))?;
-            connection.set = Some(routed.tuned(settings).connect_over(&opens)?);
+            connection.set = Some(routed.connect_over(&opens)?);
         }
         let set = connection
             .set
@@ -362,23 +347,21 @@ impl<O: OpensRdma> Drop for RoutedRdma<O> {
     }
 }
 
-impl<O: OpensRdma> MakeLink for RoutedRdma<O> {
-    type Settings = LinkSettings;
-}
+impl<O: OpensRdma> MakeLink for RoutedRdma<O> {}
 
 impl<B: Backend, O: OpensRdma> MakeRequesting<B> for RoutedRdma<O> {
     type Link = PeerLink<O::Link>;
 
-    fn requesting(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
-        self.link(settings)
+    fn requesting(self, _: &Arc<B>) -> Result<Self::Link> {
+        self.link()
     }
 }
 
 impl<B: Backend, O: OpensRdma> MakeServing<B> for RoutedRdma<O> {
     type Link = PeerLink<O::Link>;
 
-    fn serving(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
-        self.link(settings)
+    fn serving(self, _: &Arc<B>) -> Result<Self::Link> {
+        self.link()
     }
 }
 

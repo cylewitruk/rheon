@@ -8,7 +8,6 @@ use std::{
     fmt,
     hash::{BuildHasher as _, RandomState},
     io::{self, Read, Write},
-    marker::PhantomData,
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -24,10 +23,7 @@ use jaccl_rs::{
 };
 use rheon::{
     Backend,
-    builder::{
-        network::{Closed, Connects, ConnectsOn, Control, Member, Partner},
-        sections::LinkSettings,
-    },
+    builder::network::{Closed, Connects, ConnectsOn, Control, Member, Partner},
     layers::moe::MoeCombinePlaced,
 };
 use rheon_cluster::{Forms, NetworkKind, Paths, Wires};
@@ -36,7 +32,7 @@ use rheon_core::{Error, Result};
 use crate::{
     Config, Copies, FRAME, Holds, JacclPair, JacclPairCopied, JacclRouted, Link, PeerLink, Routed,
     SLOTS, Set, SetsUp, Slots, Which, Zero,
-    builder::{OpensRdma, Rdma, slots},
+    builder::{OpensRdma, Rdma},
     lost,
     network::device_at,
     routed::{Ends, close_whole, posted},
@@ -82,20 +78,14 @@ pub enum SetUpError {
 /// The kind `K` over what `O` opens, instead of over Thunderbolt RDMA: for tests, `jaccl-rs`'s in-process fabric.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Over<K, O = Rdma> {
+    kind: K,
     opens: O,
-    kind: PhantomData<K>,
 }
 
 impl<K, O> Over<K, O> {
     /// Of `kind`, over what `opens` its devices.
-    pub const fn new(_: K, opens: O) -> Self
-    where
-        K: Copy,
-    {
-        Self {
-            opens,
-            kind: PhantomData,
-        }
+    pub const fn new(kind: K, opens: O) -> Self {
+        Self { kind, opens }
     }
 }
 
@@ -115,7 +105,6 @@ impl<K: NetworkKind, O> NetworkKind for Over<K, O> {
 macro_rules! over_thunderbolt {
     ($kind:ident $(: $needs:ident)?) => {
         impl Connects for $kind {
-            type Settings = LinkSettings;
             type Control = <Over<Self> as Connects>::Control;
 
             fn control(&self, member: &Member) -> Self::Control {
@@ -125,10 +114,9 @@ macro_rules! over_thunderbolt {
             fn forward(
                 &self,
                 member: &Member,
-                settings: &LinkSettings,
                 control: &Self::Control,
             ) -> Result<()> {
-                Over::new(*self, Rdma).forward(member, settings, control)
+                Over::new(*self, Rdma).forward(member, control)
             }
         }
 
@@ -138,11 +126,10 @@ macro_rules! over_thunderbolt {
             fn connect(
                 &self,
                 member: &Member,
-                settings: &LinkSettings,
                 control: &Self::Control,
                 backend: &Arc<B>,
             ) -> Result<Vec<Self::Link>> {
-                Over::new(*self, Rdma).connect(member, settings, control, backend)
+                Over::new(*self, Rdma).connect(member, control, backend)
             }
         }
     };
@@ -170,14 +157,18 @@ impl<L: JacclLink + 'static> Clone for SetControl<L> {
 }
 
 impl<L: JacclLink + 'static> SetControl<L> {
-    /// Keeps `set`, which `member` connected as `settings` say. Each of its cables here, and each link to a host that it talks to, keeps slots to
-    /// receive in and to send from; those to send from are as large as the other end's, and no more than may be posted.
-    fn keep(&self, set: Set<L>, member: &Member, settings: &LinkSettings) {
+    /// Keeps `set`, which `member` connected, its links here receiving in slots of `frames` frames. Each of its cables here, and each link to a
+    /// host that it talks to, keeps slots to receive in and to send from; those to send from are as large as the other end's, and no more than
+    /// may be posted.
+    fn keep(&self, set: Set<L>, member: &Member, frames: usize) {
         let place = member.place();
         let cables = member.wiring().joints.iter();
         let cables = cables.filter(|joint| joint.hosts.contains(&place)).count() as u64;
-        let links = member.partners().len() as u64;
-        let keeps = 2 * cables * POSTED + links * (posted(settings.routed_frames) + POSTED);
+        let links = member
+            .partners()
+            .into_iter()
+            .map(|_| posted(frames) + POSTED);
+        let keeps = 2 * cables * POSTED + links.sum::<u64>();
         self.keeps.store(keeps, Ordering::Release);
         *self.lock() = Some(Box::new(set));
     }
@@ -217,7 +208,6 @@ impl<L: JacclLink + 'static> Control for SetControl<L> {
 }
 
 impl<O: OpensRdma> Connects for Over<JacclRouted, O> {
-    type Settings = LinkSettings;
     type Control = SetControl<O::Link>;
 
     fn control(&self, _: &Member) -> SetControl<O::Link> {
@@ -228,14 +218,9 @@ impl<O: OpensRdma> Connects for Over<JacclRouted, O> {
         }
     }
 
-    fn forward(
-        &self,
-        member: &Member,
-        settings: &LinkSettings,
-        control: &SetControl<O::Link>,
-    ) -> Result<()> {
-        let set = routed(member, settings, &control.ends, &self.opens)?;
-        control.keep(set, member, settings);
+    fn forward(&self, member: &Member, control: &SetControl<O::Link>) -> Result<()> {
+        let set = routed(member, &self.kind, &control.ends, &self.opens)?;
+        control.keep(set, member, self.kind.slot_frames());
         Ok(())
     }
 }
@@ -246,23 +231,22 @@ impl<B: Backend, O: OpensRdma> ConnectsOn<B> for Over<JacclRouted, O> {
     fn connect(
         &self,
         member: &Member,
-        settings: &LinkSettings,
         control: &SetControl<O::Link>,
         _: &Arc<B>,
     ) -> Result<Vec<Self::Link>> {
-        let set = routed(member, settings, &control.ends, &self.opens)?;
+        let set = routed(member, &self.kind, &control.ends, &self.opens)?;
         let links = (member.partners().iter())
             .map(|partner| set.link(partner.place))
             .collect::<Result<_>>()?;
-        control.keep(set, member, settings);
+        control.keep(set, member, self.kind.slot_frames());
         Ok(links)
     }
 }
 
-/// Connects the routed set that `member` is of, over what `opens` its devices, until `ends` end it.
+/// Connects the routed set that `member` is of, tuned as `kind` is, over what `opens` its devices, until `ends` end it.
 fn routed<O: OpensRdma>(
     member: &Member,
-    settings: &LinkSettings,
+    kind: &JacclRouted,
     ends: &Ends,
     opens: &O,
 ) -> Result<Set<O::Link>> {
@@ -286,7 +270,7 @@ fn routed<O: OpensRdma>(
 
         // A generation, which no other set has.
         let drawn = RandomState::new().hash_one(());
-        let says = [drawn, u64::from(port), u64::from(settings.measure)];
+        let says = [drawn, u64::from(port), u64::from(kind.is_measured())];
         for stream in streams {
             say(&stream, says, &cx)?;
         }
@@ -302,12 +286,12 @@ fn routed<O: OpensRdma>(
 
     let config = Config::new(member.place(), devices).map_err(Error::backend)?;
     let config = config.with_coordinator(SocketAddrV4::new(at, port).to_string());
-    let settings = LinkSettings {
-        measure: measure != 0,
-        ..settings.clone()
+    let kind = match measure {
+        0 => kind.unmeasured(),
+        _ => kind.measured(),
     };
     let mut routed = Routed::new(config, generation, partners.iter().map(|p| p.place))
-        .tuned(&settings)
+        .tuned_as(&kind)
         .setup(member.until().saturating_duration_since(Instant::now()))
         .ended_by(ends);
     if let Some(listener) = listener {
@@ -596,11 +580,12 @@ impl<O: OpensRdma> SetsUp<O::Link> for Met<'_, O> {
     }
 }
 
-/// Meets the other host of the pair that `member` is of, and settles the slots of both ends, which are the first host's. Gives what sets the
+/// Meets the other host of the pair that `member` is of, and settles the slots of both ends, which are the first host's: `slots`, if this is
+/// that. Gives what sets the
 /// link's channels up, those slots, and whether this end asks.
 fn met<'a, O: OpensRdma>(
     member: &'a Member,
-    settings: &LinkSettings,
+    slots: Slots,
     control: &'a PairControl<O::Link>,
     opens: &O,
 ) -> Result<(Met<'a, O>, Slots, bool)> {
@@ -617,7 +602,6 @@ fn met<'a, O: OpensRdma>(
     let cx = setup(member, &control.ends);
     let stream = member.stream(place, Which::Large.name())?;
     let slots = if member.place() == 0 {
-        let slots = slots(settings);
         // Without a small channel, both of its numbers are none.
         let [request, reply] = slots.small.unwrap_or_default();
         let says = [slots.large, request, reply].map(|frames| frames as u64);
@@ -652,7 +636,6 @@ fn frames(said: u64) -> Result<usize> {
 macro_rules! pair_connects {
     ($kind:ident) => {
         impl<O: OpensRdma> Connects for Over<$kind, O> {
-            type Settings = LinkSettings;
             type Control = PairControl<O::Link>;
 
             fn control(&self, _: &Member) -> PairControl<O::Link> {
@@ -666,12 +649,7 @@ macro_rules! pair_connects {
                 }
             }
 
-            fn forward(
-                &self,
-                _: &Member,
-                _: &LinkSettings,
-                _: &PairControl<O::Link>,
-            ) -> Result<()> {
+            fn forward(&self, _: &Member, _: &PairControl<O::Link>) -> Result<()> {
                 Err(Error::request(SetUpError::PassesOn))
             }
         }
@@ -687,11 +665,10 @@ impl<B: Backend + MoeCombinePlaced, O: OpensRdma> ConnectsOn<B> for Over<JacclPa
     fn connect(
         &self,
         member: &Member,
-        settings: &LinkSettings,
         control: &PairControl<O::Link>,
         backend: &Arc<B>,
     ) -> Result<Vec<Self::Link>> {
-        let (mut met, slots, asks) = met(member, settings, control, &self.opens)?;
+        let (mut met, slots, asks) = met(member, self.kind.slots(), control, &self.opens)?;
         let link = Link::set_up_zero_copy(&mut met, (slots, asks), backend)?;
         let keeps = kept(slots, asks, Some(link.pinned()));
         control.lent.keeps.store(keeps, Ordering::Release);
@@ -705,11 +682,10 @@ impl<B: Backend, O: OpensRdma> ConnectsOn<B> for Over<JacclPairCopied, O> {
     fn connect(
         &self,
         member: &Member,
-        settings: &LinkSettings,
         control: &PairControl<O::Link>,
         _: &Arc<B>,
     ) -> Result<Vec<Self::Link>> {
-        let (mut met, slots, asks) = met(member, settings, control, &self.opens)?;
+        let (mut met, slots, asks) = met(member, self.kind.slots(), control, &self.opens)?;
         let link = Link::set_up(&mut met, slots, asks)?;
         control
             .lent

@@ -991,14 +991,12 @@ impl Frail {
     }
 }
 
-impl MakeLink for Frail {
-    type Settings = ();
-}
+impl MakeLink for Frail {}
 
 impl<B: Backend> MakeRequesting<B> for Frail {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         self.used()?;
         Ok(self)
     }

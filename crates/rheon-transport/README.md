@@ -15,7 +15,7 @@ over a network rheon doesn't have.
 
 `rheon-parallel-expert` sends its exchanges over `Requests` and serves them over `Serves`. The builder takes links through its own
 traits (`rheon::builder::link`: `MakeRequesting`, `MakeServing`, `Requesting`, `ServingLink`), which it implements for `inproc`'s
-ends; [`tcp.rs`](../rheon/tests/tcp.rs) is a link over TCP written from outside, with settings of its own, that the
+ends; [`tcp.rs`](../rheon/tests/tcp.rs) is a link over TCP written from outside, tuned by values of its own, that the
 builder's ranks run over. It depends only on `rheon-core`; the facade re-exports it as `rheon::transport`.
 [Cluster](../../docs/design/cluster.md#transport) owns the subject.
 

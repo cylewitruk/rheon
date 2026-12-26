@@ -12,7 +12,7 @@ use rheon::{
     settings::{Section as _, Settings},
 };
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::metal::Tuning;
+use rheon_tuning::{link, metal::Tuning};
 use serde_json::Value;
 
 use super::{Platform, this_host};
@@ -39,8 +39,8 @@ impl Platform for Backend {
         Some((Tuning::NAME, metal.freed_kept(purpose)))
     }
 
-    fn link() -> Option<ThunderboltRdma> {
-        Some(ThunderboltRdma::from_env())
+    fn link(link: &link::Tuning) -> Option<ThunderboltRdma> {
+        Some(ThunderboltRdma::from_env().with_slots(link.slots()))
     }
 
     fn writes(metal: &Metal) -> Vec<(&'static str, PathBuf)> {
