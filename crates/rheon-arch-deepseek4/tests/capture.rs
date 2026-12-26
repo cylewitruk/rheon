@@ -14,12 +14,13 @@ use rheon::{
     family::Tensors,
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, save_new},
-    settings::Layers,
     testing::driven_by,
 };
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 use rheon_testing::{prompts, steps};
-use rheon_tuning::{guesses, metal::Tuning, presets::DEEPSEEK4_ON_METAL, store};
+use rheon_tuning::{
+    engine, guesses, metal::Tuning, presets::DEEPSEEK4_ON_METAL, settings::Layers, store, tables,
+};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -63,13 +64,14 @@ fn logits_of_each_step_are_written() {
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let cache = store::Tuning::read(&mut settings).unwrap().cache();
     let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
-    let mut ready = Engine::for_model::<DeepSeek4>()
+    let tables = settings.section::<tables::Tuning>().unwrap().tables();
+    let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<BlockFloat>())
         .on(&gpu)
-        .with_settings(settings)
-        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead))
-        .build()
-        .unwrap();
+        .with_tables(tables)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead));
+    let builder = settings.section::<engine::Tuning>().unwrap().tune(builder);
+    let mut ready = builder.build().unwrap();
 
     // The prompt, then an id a step, each step's every row scored.
     let ids = ids();

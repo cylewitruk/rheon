@@ -1,5 +1,5 @@
 //! A model composed in code through the builder on the CPU: over tensors in memory or a folder's, it gives the logits and the tokens
-//! of the same spec built and run by hand; it reads the engine's settings, ends at the spec's stops alone, and reads no more of a
+//! of the same spec built and run by hand; it runs as it is told, ends at the spec's stops alone, and reads no more of a
 //! folder than what its `config.json` says of quantization; every matrix the spec names is held against the format, and tensors it
 //! doesn't name are left alone; and so for a model with routed experts, read from the tensors given, by any name the source calls them.
 
@@ -11,7 +11,7 @@ use rheon::{
     quant::QuantError,
     quant_mlx::MetadataError,
     sched_single::SettingsError,
-    testing::{cores, settings},
+    testing::cores,
 };
 use rheon_testing::cause;
 use std::{
@@ -28,7 +28,7 @@ use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, ProductKey, Sequence,
     TensorDesc, TensorFile, TensorSource, TensorView,
     builder::{
-        sections::ComposedSettings,
+        Tables,
         store::{EqualSlots, Given},
     },
     cpu::Backend,
@@ -56,7 +56,6 @@ use rheon::{
     safetensors::Checkpoint,
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
-    settings::Settings,
     testing::{
         forms::{copies, folder, in_groups, save},
         picks,
@@ -315,13 +314,13 @@ fn weights() -> TensorFile {
     file
 }
 
-/// The model of `$spec` through the builder over `$tensors`, with `$settings`.
+/// The model of `$spec` through the builder over `$tensors`, whose steps after it are `$steps`.
 macro_rules! built {
-    ($spec:expr, $tensors:expr, $settings:expr) => {
+    ($spec:expr, $tensors:expr $(, $step:ident($($told:expr)?))*) => {
         Engine::composed($spec)
             .with_tensors($tensors)
             .on(&cores())
-            .with_settings($settings)
+            $(.$step($($told)?))*
             .build()
     };
 }
@@ -343,7 +342,7 @@ macro_rules! refused {
         refused!(spec(&[]), $tensors)
     };
     ($spec:expr, $tensors:expr) => {{
-        let got = built!($spec, $tensors, Settings::default());
+        let got = built!($spec, $tensors);
         got.err().expect("refused")
     }};
 }
@@ -391,12 +390,7 @@ macro_rules! logits {
 #[test]
 fn a_model_composed_over_tensors_in_memory_is_the_one_built_by_hand() {
     let file = weights();
-    let mut ready = built!(
-        spec(&[]),
-        Tensors::of(&file).stored_as::<Dense>(),
-        Settings::default()
-    )
-    .unwrap();
+    let mut ready = built!(spec(&[]), Tensors::of(&file).stored_as::<Dense>()).unwrap();
 
     // The model's logits, stepped by hand.
     let resolved = spec(&[]).resolve().unwrap();
@@ -411,19 +405,19 @@ fn a_model_composed_over_tensors_in_memory_is_the_one_built_by_hand() {
 }
 
 #[test]
-fn the_engine_reads_its_settings() {
+fn the_engine_runs_as_it_is_told() {
     let file = weights();
     let tensors = Tensors::of(&file).stored_as::<Dense>();
 
     // Read in chunks of three, as an engine made by hand that reads as many.
-    let mut ready = built!(spec(&[]), tensors.clone(), settings(&["engine.chunk=3"])).unwrap();
+    let mut ready = built!(spec(&[]), tensors.clone(), with_prompt_chunk(3)).unwrap();
     assert_eq!(
         picks(ready.engine(), &PROMPT, NEW),
         by_hand(spec(&[]), &file, 3)
     );
 
     // Chunks of no tokens are the engine's to refuse.
-    let got = built!(spec(&[]), tensors, settings(&["engine.chunk=0"]));
+    let got = built!(spec(&[]), tensors, with_prompt_chunk(0));
     std::assert_matches!(
         got.map(drop),
         Err(BuildError::Scheduler(SettingsError::ZeroChunk))
@@ -435,7 +429,7 @@ fn the_engine_reads_its_settings() {
 fn tensors_go_once_nothing_reads_them() {
     let tensors = Tensors::of(weights()).stored_as::<Dense>();
     let held = Arc::downgrade(&tensors.source);
-    let ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+    let ready = built!(spec(&[]), tensors).unwrap();
     assert_eq!(held.strong_count(), 0);
     ready.finish(Ok(())).unwrap();
 
@@ -464,7 +458,7 @@ fn a_reply_ends_at_the_specs_stops_alone() {
 
     for stops in [&[3, 30][..], &[]] {
         let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-        let mut ready = built!(spec(stops), folder, Settings::default()).unwrap();
+        let mut ready = built!(spec(stops), folder).unwrap();
         assert_eq!(ready.engine().ends(), stops);
     }
 }
@@ -485,7 +479,7 @@ fn a_folders_config_is_read_for_quantization_alone() {
     for made in [&absent, &other] {
         let tensors = Checkpoint::read(&made.0).unwrap();
         let folder = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-        let mut ready = built!(spec(&[]), folder, Settings::default()).unwrap();
+        let mut ready = built!(spec(&[]), folder).unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     }
 
@@ -521,7 +515,7 @@ fn tensors_it_doesnt_load_are_left_alone() {
     let file = with_words(&file, "vision.patch.weight");
     let file = with_words(&file, "model.layers.0.self_attn.extra.weight");
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    let mut ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+    let mut ready = built!(spec(&[]), tensors).unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
 }
 
@@ -556,7 +550,7 @@ fn attention_without_keys_of_its_own_holds_none_against_the_format() {
         words = with_words(&words, &later(part));
     }
     let tensors = Tensors::of(&words).stored_as::<Dense>();
-    let mut ready = built!(sharing(), tensors, Settings::default()).unwrap();
+    let mut ready = built!(sharing(), tensors).unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
 
     // A layer that makes its own holds them against it.
@@ -634,23 +628,17 @@ fn quantization_is_read_of_a_folders_config_the_files_metadata_or_the_call() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = built!(
         spec(&[]),
-        Tensors::new(&made.0, &tensors).stored_as::<Affine>(),
-        Settings::default()
+        Tensors::new(&made.0, &tensors).stored_as::<Affine>()
     )
     .unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
 
     let described = numbered(&quantized, "4");
-    let mut ready = built!(
-        spec(&[]),
-        Tensors::of(&described).stored_as::<Affine>(),
-        Settings::default()
-    )
-    .unwrap();
+    let mut ready = built!(spec(&[]), Tensors::of(&described).stored_as::<Affine>()).unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
 
     let said = Tensors::of(&quantized).stored_with(Affine::from(params()));
-    let mut ready = built!(spec(&[]), said, Settings::default()).unwrap();
+    let mut ready = built!(spec(&[]), said).unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
 
     // Metadata of other numbers than the matrices', and a call that the metadata contradicts, are refused.
@@ -729,8 +717,7 @@ fn a_matrix_is_held_against_what_the_files_say_of_it_by_any_name_the_source_call
 
     let mut ready = built!(
         spec(&[]),
-        Tensors::of(&aliased(&unsaid)).stored_as::<Affine>(),
-        Settings::default()
+        Tensors::of(&aliased(&unsaid)).stored_as::<Affine>()
     )
     .unwrap();
     picks(ready.engine(), &PROMPT, NEW);
@@ -796,7 +783,7 @@ fn a_config_exempts_plain_matrices_by_any_name_the_source_calls_them() {
             alias: |name: &str| Some(format!("alias.{name}")),
         };
         let tensors = Tensors::new(&made.0, &aliased).stored_as::<Affine>();
-        let mut ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+        let mut ready = built!(spec(&[]), tensors).unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     }
 }
@@ -1020,7 +1007,7 @@ fn a_dense_spec_with_a_layer_that_guesses_loads_through_the_builder_as_it_is_bui
     assert_eq!(want.len(), (PROMPT.len() + 2) * VOCAB);
 
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    let mut ready = built!(guessing(), tensors, Settings::default()).unwrap();
+    let mut ready = built!(guessing(), tensors).unwrap();
     let model = ready.engine().model();
     assert!(model.config().resolved().draft().is_some());
     assert_eq!(guessed(model, model.config(), model.state().unwrap()), want);
@@ -1084,32 +1071,36 @@ fn add_ngrams(file: &mut TensorFile, layer: usize) {
 }
 
 #[test]
-fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
+fn a_model_composed_with_ngrams_reads_its_tables_where_it_is_told() {
     let file = tokened_weights();
     let resolved = tokened().resolve().unwrap();
     let want = logits!(&spec::build(resolved, Arc::new(Backend::new()), &Dense, &file).unwrap());
 
     // Without a folder, its tables are read into memory; said to be on disk, it is refused.
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    let mut ready = built!(tokened(), tensors.clone(), Settings::default()).unwrap();
+    let mut ready = built!(tokened(), tensors.clone()).unwrap();
     assert_eq!(logits!(ready.engine().model()), want);
     assert_eq!(ready.table_reads().gathers, 0);
-    let refused = built!(tokened(), tensors, settings(&["tables.on_disk=true"]));
+    let refused = built!(tokened(), tensors, with_tables(Tables::on_disk()));
     std::assert_matches!(refused.map(drop), Err(BuildError::TablesWithoutFolder));
 
-    // In a folder, their rows are read from its files, of no section or a partial one; said not to be, into memory.
+    // In a folder, their rows are read from its files; said not to be, into memory.
     let made = Made::new("composed-ngrams");
     save(&made.0, &file);
     let checkpoint = Checkpoint::read(&made.0).unwrap();
     let folder = Tensors::new(&made.0, &checkpoint).stored_as::<Dense>();
-    for (changes, from_disk) in [
-        (&[][..], true),
-        (&["tables.threads=2"], true),
-        (&["tables.on_disk=false"], false),
+    let two = || Tables::on_disk().with_threads(2);
+    for (built, from_disk) in [
+        (built!(tokened(), folder.clone()), true),
+        (built!(tokened(), folder.clone(), with_tables(two())), true),
+        (
+            built!(tokened(), folder, with_tables(Tables::in_memory())),
+            false,
+        ),
     ] {
-        let mut ready = built!(tokened(), folder.clone(), settings(changes)).unwrap();
-        assert_eq!(logits!(ready.engine().model()), want, "{changes:?}");
-        assert_eq!(ready.table_reads().gathers > 0, from_disk, "{changes:?}");
+        let mut ready = built.unwrap();
+        assert_eq!(logits!(ready.engine().model()), want);
+        assert_eq!(ready.table_reads().gathers > 0, from_disk);
     }
 }
 
@@ -1212,25 +1203,6 @@ fn feeds_and_ngrams_of_two_kinds_are_what_each_is_alone() {
     let kinds: [Desc<Either<NGrams, NGrams>>; 2] = [Or::First(ngrams()), Or::Second(ngrams())];
     assert_eq!(named.len(), 1);
     assert!(kinds.iter().all(|kind| kind.tables(Some("ple")) == named));
-}
-
-#[test]
-fn the_tables_section_is_read_where_the_models_choices_may_have_tables() {
-    let given = || settings(&["tables.threads=2", "tables.window=4"]);
-
-    // Left unread for a model whose choices have no tables.
-    let mut unread = given();
-    ComposedSettings::read(&mut unread, false).unwrap();
-    assert_eq!(unread.unread(), ["tables"]);
-
-    // Read for one that may have them, a part of the section said, and what no setting is named left unread.
-    let mut read = given();
-    let tables = ComposedSettings::read(&mut read, true)
-        .unwrap()
-        .tables
-        .unwrap();
-    assert_eq!(read.unread(), ["tables.window"]);
-    assert_eq!((tables.on_disk, tables.threads), (None, 2));
 }
 
 #[test]

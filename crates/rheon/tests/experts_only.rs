@@ -31,7 +31,7 @@ use rheon::{
         store::Disks,
         worker::ServiceDevice,
     },
-    cluster::{DeviceId, Host},
+    cluster::Host,
     cpu::{self, Cpu},
     experts_ssd::contiguous::{self, Writing},
     experts_store::Ways,
@@ -43,10 +43,9 @@ use rheon::{
     },
     parallel_expert,
     safetensors::{Checkpoint, write},
-    settings::Settings,
     testing::{
         self, Config, Given, MadeUpRouted, Telling, cores, device_keeping, device_of, picks,
-        serves_experts, settings, slots, weights, worker,
+        serves_experts, slots, weights, worker,
     },
     transport::inproc,
 };
@@ -353,13 +352,12 @@ fn a_rank_says_which_experts_its_backend_cannot_run() {
     let backend = ExpertsOnly::refusing(DType::F32);
     let (asks, answers) = inproc::link();
     let offer = thread::scope(|scope| {
-        let settings = settings(&["build.validation=\"trust\""]);
-        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(EVERY));
+        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors)
+            .cached_in(slots(EVERY))
+            .without_model_agreement();
         let serving = scope.spawn(|| {
             let device = device_of(backend);
-            worker(&device, experts)
-                .with_settings(settings)
-                .run_over(answers)
+            worker(&device, experts).run_over(answers)
         });
         parallel_expert::agree(&asks, &trusting()).unwrap();
         let has = parallel_expert::offered(&asks).unwrap();
@@ -523,20 +521,15 @@ struct Leaves(Arc<AtomicBool>);
 
 impl Service<ExpertsOnly> for Leaves {
     const NAME: &'static str = "leaves";
-    type Settings = ();
     type Ready = Self;
     type Serving = ();
     type Did = ();
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn prepare(self, (): &()) -> BuildResult<Self> {
+    fn prepare(self) -> BuildResult<Self> {
         Ok(self)
     }
 
-    fn begin(ready: &Self, on: &ServiceDevice<'_, ExpertsOnly>, (): &()) -> BuildResult<()> {
+    fn begin(ready: &Self, on: &ServiceDevice<'_, ExpertsOnly>) -> BuildResult<()> {
         let (left, backend) = (Arc::clone(&ready.0), Arc::clone(on.backend));
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
@@ -551,7 +544,6 @@ impl Service<ExpertsOnly> for Leaves {
         (): &mut (),
         _: &ServiceDevice<'_, ExpertsOnly>,
         _: &L,
-        (): &(),
     ) -> BuildResult<()> {
         Ok(())
     }
@@ -611,20 +603,15 @@ struct Idles;
 
 impl<B: Backend> Service<B> for Idles {
     const NAME: &'static str = "idles";
-    type Settings = ();
     type Ready = ();
     type Serving = ();
     type Did = ();
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
+    fn prepare(self) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, (): &()) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn begin((): &(), _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
+    fn begin((): &(), _: &ServiceDevice<'_, B>) -> BuildResult<()> {
         Ok(())
     }
 
@@ -633,7 +620,6 @@ impl<B: Backend> Service<B> for Idles {
         (): &mut (),
         _: &ServiceDevice<'_, B>,
         _: &L,
-        (): &(),
     ) -> BuildResult<()> {
         Ok(())
     }

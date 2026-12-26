@@ -108,19 +108,10 @@ impl Cluster {
     where
         S: Service<Backend, Did: Send> + Send + 'static,
     {
-        self.starts_with(name, service, &[])
-    }
-
-    /// The same, with `changes` to its settings.
-    fn starts_with<S>(&self, name: &str, service: S, changes: &[&str]) -> Started<S::Did>
-    where
-        S: Service<Backend, Did: Send> + Send + 'static,
-    {
         let (hears, ended) = hears();
         let handle = Worker::on(self.host(name))
             .connecting(self.kinds())
             .serving(&self.gpu(name), service)
-            .with_settings(settings(changes))
             .on_session_ended(hears)
             .start(self.join());
         Started {
@@ -170,7 +161,7 @@ macro_rules! leads_the_tower {
     ($cluster:expr, $share:expr) => {{
         let there = of("tower");
         let pool = ExpertPool::over(OwnDevice).and(&there);
-        let built = leads!($cluster, &[], pool.placed_by(HelperShare::of($share)));
+        let built = leads!($cluster, pool.placed_by(HelperShare::of($share)));
         says_the_same!($cluster, built);
     }};
 }
@@ -244,13 +235,13 @@ fn a_worker_goes_on_after_each_way_that_a_leader_goes() {
         fabric: Arc::clone(&cluster.fabric),
         listener: cluster.listener.try_clone().unwrap(),
     };
-    assert!(leads!(other, &[], &there).is_err());
+    assert!(leads!(other, &there).is_err());
     assert!(worker.lost().contains("settings differ"));
 
     // While it runs: let go of, and failing.
-    drop(leads!(cluster, &[], &there).unwrap());
+    drop(leads!(cluster, &there).unwrap());
     assert!(worker.lost().contains("host desk failed"));
-    let ready = leads!(cluster, &[], &there).unwrap();
+    let ready = leads!(cluster, &there).unwrap();
     let failed = Err::<(), _>(rheon::Error::Abandoned);
     assert!(ready.finish(failed).is_err());
     assert!(worker.lost().contains("host desk failed"));
@@ -266,20 +257,15 @@ struct Quiet(Arc<AtomicUsize>);
 
 impl Service<Backend> for Quiet {
     const NAME: &'static str = "quiet";
-    type Settings = ();
     type Ready = Self;
     type Serving = ();
     type Did = ();
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn prepare(self, (): &()) -> BuildResult<Self> {
+    fn prepare(self) -> BuildResult<Self> {
         Ok(self)
     }
 
-    fn begin(ready: &Self, _: &ServiceDevice<'_, Backend>, (): &()) -> BuildResult<()> {
+    fn begin(ready: &Self, _: &ServiceDevice<'_, Backend>) -> BuildResult<()> {
         ready.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -289,7 +275,6 @@ impl Service<Backend> for Quiet {
         (): &mut (),
         _: &ServiceDevice<'_, Backend>,
         link: &L,
-        (): &(),
     ) -> BuildResult<()> {
         assert!(link.next(Some(soon()))?.is_none(), "it is asked something");
         Ok(())
@@ -414,8 +399,7 @@ impl Drop for GoesOn {
 fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     let cables = [("left", "desk", "tower"), ("set", "desk", "shelf")];
     let cluster = Cluster::of(&["desk", "tower"], &cables[..1]);
-    let trusts = ["build.validation=\"trust\""];
-    let tower = cluster.starts_with("tower", cluster.experts(), &trusts);
+    let tower = cluster.starts("tower", cluster.experts().without_model_agreement());
     let connected = cluster.connects("left");
     // It has answered that, and waits to be told what it runs.
     parallel::agree(&connected.links[0].link, &trusting()).unwrap();
@@ -424,7 +408,7 @@ fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     assert!(tower.lost().contains("never mind"));
     let there = of("tower");
     let pool = ExpertPool::over(OwnDevice).and(&there);
-    let built = leads!(cluster, &trusts, pool.placed_by(HelperShare::of(0.5)));
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(0.5)), .without_model_agreement());
     says_the_same!(cluster, built);
     assert!(tower.served().answered > 0);
     tower.stop().0.unwrap();
@@ -444,7 +428,7 @@ fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     let there = ["tower", "shelf"].map(of);
     let leads = || {
         let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
-        leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)))
+        leads!(cluster, pool.placed_by(HelperShare::of(1.0)))
     };
     let lost = leads().map(drop).unwrap_err().to_string();
     assert!(lost.contains("enough"), "{lost}");
@@ -474,7 +458,7 @@ fn a_worker_that_goes_and_comes_back_finds_the_others_there() {
     let there = ["tower", "shelf"].map(of);
     let leads = || {
         let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
-        leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)))
+        leads!(cluster, pool.placed_by(HelperShare::of(1.0)))
     };
     let stopped = "host tower failed: it was stopped";
 
@@ -573,26 +557,20 @@ struct Beside<S>(S, Arc<Hooks>);
 impl<S: Service<Backend>> Service<Backend> for Beside<S> {
     const NAME: &'static str = S::NAME;
     const PURPOSE: Purpose = S::PURPOSE;
-    type Settings = S::Settings;
     type Ready = (S::Ready, Arc<Hooks>);
     type Serving = (S::Serving, Arc<Hooks>);
     type Did = S::Did;
 
-    fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<S::Settings> {
-        self.0.settings(settings, device)
-    }
-
-    fn prepare(self, settings: &S::Settings) -> BuildResult<Self::Ready> {
-        Ok((self.0.prepare(settings)?, self.1))
+    fn prepare(self) -> BuildResult<Self::Ready> {
+        Ok((self.0.prepare()?, self.1))
     }
 
     fn begin(
         (ready, hooks): &Self::Ready,
         on: &ServiceDevice<'_, Backend>,
-        settings: &S::Settings,
     ) -> BuildResult<Self::Serving> {
         (hooks.begins)(on.backend);
-        Ok((S::begin(ready, on, settings)?, Arc::clone(hooks)))
+        Ok((S::begin(ready, on)?, Arc::clone(hooks)))
     }
 
     fn serve<L: ServingLink<Backend>>(
@@ -600,9 +578,8 @@ impl<S: Service<Backend>> Service<Backend> for Beside<S> {
         (serving, _): &mut Self::Serving,
         on: &ServiceDevice<'_, Backend>,
         link: &L,
-        settings: &S::Settings,
     ) -> BuildResult<()> {
-        S::serve(ready, serving, on, link, settings)
+        S::serve(ready, serving, on, link)
     }
 
     fn finish((serving, hooks): Self::Serving) -> BuildResult<S::Did> {
@@ -631,7 +608,7 @@ fn a_worker_that_is_stopped_ends_what_it_does_first() {
         stopper.stop();
     });
     let there = of("tower");
-    let refused = leads!(cluster, &[], &there).map(drop).unwrap_err();
+    let refused = leads!(cluster, &there).map(drop).unwrap_err();
     let refused = refused.to_string();
     assert!(
         refused.contains("host tower failed: it was stopped"),
@@ -672,7 +649,7 @@ fn ends_with_its_device_used(how: &str) {
     let tower = cluster.starts("tower", Beside(cluster.experts(), hooks));
     let (stopper, fabric) = (tower.handle.stopper(), Arc::clone(&cluster.fabric));
     let there = of("tower");
-    let ready = leads!(cluster, &[], &there).unwrap();
+    let ready = leads!(cluster, &there).unwrap();
     match how {
         "went well" => {
             // The leader hears it from the worker, which had yet to say that it was done.
@@ -770,12 +747,6 @@ fn what_is_wrong_on_its_own_host_fails_a_worker_as_it_starts() {
     );
     assert!(nowhere.to_string().contains("not/a/folder"), "{nowhere}");
 
-    let worker = Worker::on(tower).connecting(cluster.kinds());
-    let worker = worker.serving(&cluster.gpu("tower"), cluster.experts());
-    let worker = worker.with_settings(settings(&["cluster.connect_s=\"plenty\""]));
-    let wrong = worker.start(cluster.join()).map(drop).unwrap_err();
-    assert!(wrong.to_string().contains("cluster.connect_s"), "{wrong}");
-
     let worker = Worker::on(cluster.host("tower")).connecting(cluster.kinds());
     let worker = worker.serving(&cluster.gpu("desk"), cluster.experts());
     let refused = worker.start(cluster.join()).map(drop).unwrap_err();
@@ -809,7 +780,7 @@ fn a_worker_that_isnt_asked_goes_on_too() {
     let there = of("attic");
     for _ in 0..2 {
         let pool = ExpertPool::over(OwnDevice).and(&there);
-        let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(0.5)));
+        let built = leads!(cluster, pool.placed_by(HelperShare::of(0.5)));
         says_the_same!(cluster, built);
         assert_matches!(tower.recv_timeout(SOON), Ok(SessionEnded::Unasked));
         assert_matches!(shelf.recv_timeout(SOON), Ok(SessionEnded::Unasked));
@@ -955,7 +926,7 @@ fn a_worker_whose_network_is_held_cant_go_on() {
             .start(cluster.join())
             .unwrap();
         let there = of("tower");
-        let ready = leads!(cluster, &[], &there).unwrap();
+        let ready = leads!(cluster, &there).unwrap();
         let ends = if is_stopped {
             on_thread(move || tower.stop())
         } else {
@@ -1021,7 +992,7 @@ fn goes_at(step: &'static str) {
     });
     let there = of("tower");
     let pool = ExpertPool::over(OwnDevice).and(goes).and(&there);
-    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(1.0)));
     let error = built.map(drop).unwrap_err().to_string();
     let expected = "host tower failed: it was stopped";
     assert!(error.contains(expected), "{step}: {error}");
@@ -1047,7 +1018,7 @@ fn a_link_by_hand_that_goes_beside_hosts_that_joined_is_named_itself() {
 
     let there = of("tower");
     let pool = ExpertPool::over(linked).and(goes).and(&there);
-    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(1.0)));
     let error = built.map(drop).unwrap_err().to_string();
     assert!(error.starts_with("rank 1: send placement"), "{error}");
     // Which the host that joined hears of.

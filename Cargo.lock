@@ -1779,7 +1779,6 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-sample",
  "rheon-sched-single",
- "rheon-settings",
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
@@ -2411,6 +2410,9 @@ name = "rheon-tuning"
 version = "0.1.0"
 dependencies = [
  "rheon",
+ "rheon-arch-glm5",
+ "rheon-arch-qwen4",
+ "rheon-settings",
  "rheon-transport-jaccl",
  "serde",
 ]

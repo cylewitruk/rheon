@@ -1,13 +1,13 @@
 # rheon
 
 The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model, of a family's crate or
-composed in code, from a backend, its tensors in a format and settings. A program that runs a model depends on this crate and a
+composed in code, from a backend and its tensors in a format. A program that runs a model depends on this crate and a
 backend feature, and on the family's crate unless it composes the model in code.
 
 ## Where it fits
 
 - **Re-exports.** `rheon-core` at the root; the other crates as modules (`layers`, `decoder`, `experts_store`, `experts_ssd`,
-  `sample`, `chat`, `tokens`, `settings`, `transport`, …). A backend and a format are features.
+  `sample`, `chat`, `tokens`, `transport`, …). A backend and a format are features.
 - **The builder** (`rheon::builder`, on Unix). `Engine::for_model::<M>()` takes any `M` that implements the contracts in
   `rheon::family` (`Family`, `Model`, `LoadDense`, or `ExpertSource`, `FromFolder` and `LoadRouted`; a rank that serves experts
   asks for `Told` alone, which extends `FromFolder`, by default comparing its `config.json`; a model that is its spec, dense or routed,
@@ -19,7 +19,7 @@ backend feature, and on the family's crate unless it composes the model in code.
   read from the tensors given, with token parts and a layer that guesses or without, alone, over tensors with a folder or without one (`Tensors::of`). What makes each part of an engine
   (`builder::{store, guesser, link, placement}`) is a contract that a crate of one's own may implement.
 - **Ranks** (`rheon::ranks`, on every target): the rank that routes and the ranks that serve experts to it, which the builder
-  puts together. `rheon::migrate` (Unix) is a migration's settings and checks; `rheon::timed` times decoding.
+  puts together. `rheon::migrate` (Unix) is what a migration takes, and its checks; `rheon::timed` times decoding.
 - **Depends on** every engine crate, and on no family or transport over hardware. **Depended on by** the family crates,
   [`rheon-transport-jaccl`](../rheon-transport-jaccl) and [`rheon-cli`](../rheon-cli).
 
@@ -39,7 +39,7 @@ backend feature, and on the family's crate unless it composes the model in code.
 From `tests/made_up.rs` and `tests/made_up_routed.rs`, over the made-up family; a family's model takes the place of `MadeUp`:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, settings::Layers, testing::{MadeUp, picks}};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, testing::{MadeUp, picks}};
 
 let tensors = Checkpoint::read(&dir)?;
 let desk = Host::local("desk");
@@ -47,7 +47,7 @@ let cores = desk.device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUp>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
-    .with_settings(Layers::new().change("engine.chunk=3")?.settings()?)
+    .with_prompt_chunk(3)
     .build()?;
 let got = picks(ready.engine(), &PROMPT, NEW);
 ready.finish(Ok(()))?;
@@ -146,14 +146,14 @@ let mut ready = Engine::composed(spec)
 ## State
 
 - **Built:** the builder's steps, with choices of store, guesser, link and placement; detection; ranks of any number, of uneven
-  budgets, each holding any part of the experts, agreeing on the model they run, or trusting each other (`build.validation`); a
+  budgets, each holding any part of the experts, agreeing on the model they run, or trusting each other (`without_model_agreement`); a
   family's model given its config in code (`with_config`, `override_config`); a model composed in code, from tensors with or without a
   folder, alone, or with routed experts over ranks that compare their specs.
 - **Tested** over the made-up family on the CPU: an engine through the builder gives the bytes of one made by hand, alone and
   on two to four ranks in one process; a store, a link over TCP, a family and a format written in tests with only what another
   crate could use are taken as the builder's own; every form a folder is read in, and what is refused; a model composed in code
-  gives the logits and tokens of the same spec built by hand, its n-grams' tables in memory or read from its folder's files as the
-  `tables` settings say, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
+  gives the logits and tokens of the same spec built by hand, its n-grams' tables in memory or read from its folder's files, as it is
+  told, and Llama's spec, composed, its family's tokens up to the ends that its folder gives in place of the
   model's; a spec's router that picks by a bias gives a guesser gates that rank by it as the route does. On Metal (Apple
   silicon): the arena store on two ranks. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and JACCL's links in one
@@ -178,11 +178,10 @@ let mut ready = Engine::composed(spec)
   that contradicts itself or the call is refused, naming the matrix. A composed model's are exactly those its spec loads; other
   tensors are left alone, and of a folder only what its `config.json` says of quantization is read. It ends a reply at its spec's
   stops.
-- **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
-  reported. They say how steps run and what a family's options are. The builder reads `tables` for a model whose type may have tables (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) and hands its
-  loading what opens them: rows from the files of its folder, unless `tables.on_disk` is `false` or there is no folder.
+- **It reads no settings.** A program that is told how to run by a file reads it with [`rheon-tuning`](../rheon-tuning).
+- **Tables' rows** of a model whose type may have them (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) are read from the files of its
+  folder, or into memory if there is none, unless `with_tables` says otherwise.
 - **A routed model's store is said,** with its room: `cached_in(EqualSlots::with_room(gib(40)))`. Without one it doesn't compile. Nothing is
   guessed unless a guesser is chosen.
-- **Each part is tuned by its own methods,** in code: `Metal::new().with_keepalive(…)`, `OnDemand::new().with_readers(12)`. No settings reach
-  a backend, a link, a store, a guesser or a placement.
+- **Each part is tuned by its own methods,** in code: `Metal::new().with_keepalive(…)`, `OnDemand::new().with_readers(12)`.
 - **`testing`** brings `rheon-testing`, which isn't published; it is for tests.

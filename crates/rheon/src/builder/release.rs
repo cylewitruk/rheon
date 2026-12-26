@@ -29,7 +29,6 @@ use rheon_core::{
 use rheon_devices::VisitDevices;
 use rheon_experts_ssd::contiguous::{Manifest, Progress};
 use rheon_predict::{Gate, Order};
-use rheon_settings::{self as settings, Settings};
 use rheon_tokens::Tokens;
 use serde_json::Value;
 
@@ -107,10 +106,6 @@ impl<S: Sizes> Model for Release<S> {
                 config: size.config,
             }))
         })
-    }
-
-    fn options(settings: &mut Settings) -> settings::Result<OptionsOf<Self>> {
-        S::Model::options(settings)
     }
 
     fn migrating(config: &ConfigOf<Self>, options: &OptionsOf<Self>) -> OptionsOf<Self> {

@@ -57,13 +57,12 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 rheon-experts-ssd.workspace = true
-rheon-tuning.workspace = true
 tempfile = "3.27"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon-transport-jaccl.workspace = true
 rheon = { workspace = true, features = ["backend-metal"] }
-rheon-tuning = { workspace = true, features = ["backend-metal", "transport-jaccl"] }
+rheon-tuning = { workspace = true, features = ["arch-glm5", "backend-metal", "transport-jaccl"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx", "testing"] }
 
 [[test]]

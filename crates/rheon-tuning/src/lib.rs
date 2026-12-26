@@ -5,10 +5,17 @@
 #![forbid(unsafe_code)]
 
 use rheon::budget::bytes;
+pub use rheon_settings as settings;
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+pub mod agreement;
 #[cfg(feature = "backend-cuda")]
 pub mod cuda;
+#[cfg(unix)]
+pub mod engine;
+#[cfg(all(feature = "arch-glm5", unix))]
+pub mod glm5;
 #[cfg(unix)]
 pub mod guesses;
 #[cfg(all(feature = "transport-jaccl", unix))]
@@ -16,10 +23,16 @@ pub mod link;
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub mod metal;
 #[cfg(unix)]
+pub mod migrate;
+#[cfg(unix)]
 pub mod placement;
 pub mod presets;
+#[cfg(all(feature = "arch-qwen4", unix))]
+pub mod qwen4;
 #[cfg(unix)]
 pub mod store;
+#[cfg(unix)]
+pub mod tables;
 #[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
 pub mod vulkan;
 
@@ -57,7 +70,7 @@ impl<const UNIT: usize> From<Memory<UNIT>> for usize {
 
 #[cfg(all(test, unix))]
 mod testing {
-    use rheon::settings::{Layers, Result, Settings};
+    use rheon_settings::{Layers, Result, Settings};
 
     /// What `reads` reads of the settings that `changes` say, all of which it has to.
     #[track_caller]

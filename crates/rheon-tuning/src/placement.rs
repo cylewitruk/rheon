@@ -8,8 +8,8 @@ use std::{
 use rheon::{
     ExpertCatalog, Experts, Result,
     builder::placement::{AssignExperts, ByUse, HelperShare, Owners, Target, Who},
-    settings::Section,
 };
+use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
 /// `[placement]`, which assigns experts as it says, its lists in the order of what they are given to: the device that runs the model, as rank 0,
@@ -89,7 +89,8 @@ impl AssignExperts for Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::{cluster::Host, parallel_expert::Offer, settings::Settings};
+    use rheon::{cluster::Host, parallel_expert::Offer};
+    use rheon_settings::Settings;
 
     use super::*;
     use crate::testing::read;

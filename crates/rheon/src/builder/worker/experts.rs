@@ -2,7 +2,6 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use rheon_cluster::DeviceId;
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Listed, Result};
 use rheon_decoder::spec::{Choices, Spec};
 use rheon_devices::Purpose;
@@ -12,7 +11,6 @@ use rheon_parallel_expert::{
     self as parallel, Acknowledged, Answers, ExpertTensors, FromCatalog, Has, Marks, Quantized,
     Told,
 };
-use rheon_settings::Settings;
 use serde_json::Value;
 
 use super::{Service, ServiceDevice};
@@ -20,13 +18,13 @@ use crate::{
     builder::{
         BuildResult, ConfigSource, ExpertBackend, HasExperts, NoGuesses, OfFolder, RankFiles,
         ServingLink, StoreError,
+        choices::Validation,
         composed::SpecFiles,
         error,
         family::{self, ConfigOf, Form, Model, OptionsOf, Tensors},
         guesser::MakeGuesser,
         provider::{self, OwnExperts, Room, SharedExperts, StoredExperts},
         remote::EXPERTS,
-        sections::{BuildSettings, EngineSettings, TableSettings, Validation},
         store::{BySource, Made, MakeStore, NoStore},
     },
     ranks,
@@ -49,27 +47,32 @@ pub struct ServedExperts<O, S = NoStore, G = NoGuesses> {
     model: O,
     store: S,
     guesser: G,
+    /// How its files are held to the other host's.
+    validation: Validation,
 }
 
-/// The files of a family's model `M`, which its folder's `config.json` describes unless told otherwise.
+/// The files of a family's model `M`, which its folder's `config.json` describes unless told otherwise, run with its family's options.
 pub struct ModelFiles<M: Model, T, F> {
     config: ConfigSource<ConfigOf<M>>,
+    options: OptionsOf<M>,
     tensors: Tensors<T, F>,
 }
 
 impl<T, F> ServedExperts<Tensors<T, F>> {
     /// Of the family's model `M`, among `tensors`, which say the format they are stored in ([`Tensors::stored_as`]).
-    pub const fn of_model<M: Model>(tensors: Tensors<T, F>) -> ServedExperts<ModelFiles<M, T, F>>
+    pub fn of_model<M: Model>(tensors: Tensors<T, F>) -> ServedExperts<ModelFiles<M, T, F>>
     where
         M::Kind: HasExperts,
     {
         ServedExperts {
             model: ModelFiles {
                 config: ConfigSource::Read,
+                options: OptionsOf::<M>::default(),
                 tensors,
             },
             store: NoStore,
             guesser: NoGuesses,
+            validation: Validation::Strict,
         }
     }
 }
@@ -82,6 +85,7 @@ impl<C: Choices, T, F, D> ServedExperts<SpecFiles<C, T, F, D>> {
             model: SpecFiles::new(spec, tensors),
             store: NoStore,
             guesser: NoGuesses,
+            validation: Validation::Strict,
         }
     }
 }
@@ -101,6 +105,13 @@ impl<M: Model, T, F, S, G> ServedExperts<ModelFiles<M, T, F>, S, G> {
         self.model.config = ConfigSource::Overridden(config);
         self
     }
+
+    /// Of the model with the options of its family that `choose` gives, of those chosen so far, at first the family's defaults.
+    #[must_use]
+    pub fn with_options(mut self, choose: impl FnOnce(OptionsOf<M>) -> OptionsOf<M>) -> Self {
+        self.model.options = choose(self.model.options);
+        self
+    }
 }
 
 impl<O, S, G> ServedExperts<O, S, G> {
@@ -110,6 +121,7 @@ impl<O, S, G> ServedExperts<O, S, G> {
             model: self.model,
             store,
             guesser: self.guesser,
+            validation: self.validation,
         }
     }
 
@@ -119,7 +131,23 @@ impl<O, S, G> ServedExperts<O, S, G> {
             model: self.model,
             store: self.store,
             guesser,
+            validation: self.validation,
         }
+    }
+
+    /// Compares nothing of the model with the host that runs it: whoever runs them answers for it. That host has to be told so too
+    /// ([`Builder::without_model_agreement`](crate::builder::Builder::without_model_agreement)).
+    #[must_use]
+    pub const fn without_model_agreement(mut self) -> Self {
+        self.validation = Validation::Trust;
+        self
+    }
+
+    /// Agrees on the model with the host that runs it, as unless told otherwise.
+    #[must_use]
+    pub const fn with_model_agreement(mut self) -> Self {
+        self.validation = Validation::Strict;
+        self
     }
 }
 
@@ -129,19 +157,11 @@ impl<O, S, G> ServedExperts<O, S, G> {
     note = "a family's model has routed experts and tells ranks apart (`rheon::family::Told`); a model composed in code is of choices that are each compared (`ComparedChoices`)"
 )]
 pub trait ServedModel {
-    /// What it reads of the settings.
-    type Options;
     /// Its files, opened.
     type Files: StoredExperts + SharedExperts;
 
-    /// Whether its type may have tables.
-    fn has_tables(&self) -> bool;
-
-    /// Reads its options.
-    fn options(settings: &mut Settings) -> BuildResult<Self::Options>;
-
     /// Opens its files, which are held to those of the host that runs the model as `level` says.
-    fn open(self, options: &Self::Options, level: Validation) -> BuildResult<Self::Files>;
+    fn open(self, level: Validation) -> BuildResult<Self::Files>;
 }
 
 impl<M, T, F> ServedModel for ModelFiles<M, T, F>
@@ -150,27 +170,12 @@ where
     T: Listed,
     F: Form,
 {
-    type Options = OptionsOf<M>;
     type Files = RankFiles<M, F::Quant, T, OfFolder<M>>;
 
-    fn has_tables(&self) -> bool {
-        M::TABLES
-    }
-
-    fn options(settings: &mut Settings) -> BuildResult<OptionsOf<M>> {
-        Ok(M::options(settings)?)
-    }
-
-    fn open(self, options: &OptionsOf<M>, level: Validation) -> BuildResult<Self::Files> {
+    fn open(self, level: Validation) -> BuildResult<Self::Files> {
         self.tensors.read_by::<M>()?;
-        RankFiles::serving(&self.tensors, (self.config, options), level)
+        RankFiles::serving(&self.tensors, (self.config, &self.options), level)
     }
-}
-
-/// What served experts read of the settings: the model's options, and how its files are held to the other host's.
-pub struct ServedSettings<O> {
-    options: O,
-    validation: Validation,
 }
 
 /// Experts that are ready to be served: their files `E`, and what makes the store and the guesser, `S` and `G`, each time that they are.
@@ -251,28 +256,13 @@ where
     const NAME: &'static str = EXPERTS;
     const PURPOSE: Purpose = Purpose::Experts;
 
-    type Settings = ServedSettings<O::Options>;
     type Ready = ReadyExperts<E, S, G>;
     type Serving = ServingExperts<S::Opened, S::Store, G::Guesses, B::Queue>;
     type Did = Served;
 
-    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> BuildResult<Self::Settings> {
-        let options = O::options(settings)?;
-        // One file of settings serves every role, so those that only the host that runs the model uses are read too.
-        settings.section::<EngineSettings>()?;
-        if self.model.has_tables() {
-            settings.section::<TableSettings>()?;
-        }
-        let BuildSettings { validation } = settings.section()?;
-        Ok(ServedSettings {
-            options,
-            validation,
-        })
-    }
-
     /// Opens the model's files, and what its store will read from, to see that it can.
-    fn prepare(self, settings: &Self::Settings) -> BuildResult<Self::Ready> {
-        let files = self.model.open(&settings.options, settings.validation)?;
+    fn prepare(self) -> BuildResult<Self::Ready> {
+        let files = self.model.open(self.validation)?;
         let catalog = Arc::new(files.catalog()?);
         drop(files.open::<B, S>(&catalog, self.store.clone())?);
         Ok(ReadyExperts {
@@ -284,11 +274,7 @@ where
         })
     }
 
-    fn begin(
-        ready: &Self::Ready,
-        on: &ServiceDevice<'_, B>,
-        _: &Self::Settings,
-    ) -> BuildResult<Self::Serving> {
+    fn begin(ready: &Self::Ready, on: &ServiceDevice<'_, B>) -> BuildResult<Self::Serving> {
         let (files, catalog) = (&ready.files, &ready.catalog);
         let opened = files.open::<B, S>(catalog, ready.store.clone())?;
         Ok(ServingExperts {
@@ -307,7 +293,6 @@ where
         serving: &mut Self::Serving,
         on: &ServiceDevice<'_, B>,
         link: &L,
-        _: &Self::Settings,
     ) -> BuildResult<()> {
         let ReadyExperts {
             files,

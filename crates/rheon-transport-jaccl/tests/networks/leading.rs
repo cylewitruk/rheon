@@ -10,7 +10,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use jaccl_rs::fake::Fabric;
@@ -34,8 +34,7 @@ use rheon::{
     family::Tensors,
     parallel_expert::Placement,
     safetensors::Checkpoint,
-    settings::Settings,
-    testing::{Config, MadeUpRouted, cores, folder_of, settings, slots, worker},
+    testing::{Config, MadeUpRouted, cores, folder_of, slots, worker},
     transport::inproc,
 };
 use rheon_backend_cpu::Backend;
@@ -118,11 +117,10 @@ impl Cluster {
         Listen::on(self.listener.try_clone().unwrap())
     }
 
-    /// The host `name` as a worker that serves the model's experts from a GPU of its own, kept in `store`, with the settings that `changes` say.
-    fn serves(&self, name: &str, store: EqualSlots, changes: &[&str]) -> Ended<Option<Served>> {
+    /// The host `name` as a worker that serves the model's experts from a GPU of its own, kept in `store`.
+    fn serves(&self, name: &str, store: EqualSlots) -> Ended<Option<Served>> {
         let host = self.host(name).clone();
         let (kinds, join, made) = (self.kinds(), self.join(), Arc::clone(&self.made));
-        let settings = settings(changes);
         on_thread(move || {
             let checkpoint = Checkpoint::read(&made.0).unwrap();
             let tensors = Tensors::new(&made.0, &checkpoint).stored_as::<Dense>();
@@ -130,14 +128,13 @@ impl Cluster {
             Worker::on(&host)
                 .connecting(kinds)
                 .serving(&gpu(&host), experts)
-                .with_settings(settings)
                 .run_once(join)
         })
     }
 
     /// The same, with room for every expert.
     fn worker(&self, name: &str) -> Ended<Option<Served>> {
-        self.serves(name, slots(EVERY), &[])
+        self.serves(name, slots(EVERY))
     }
 
     /// The host `name` as a worker without a service.
@@ -171,13 +168,13 @@ fn all_on(there: &RemoteDevice) -> ExpertPool<And<OwnDevice, &RemoteDevice>> {
     pool.placed_by(HelperShare::of(1.0))
 }
 
-/// The engine that the host "desk" of `$cluster` leads, with the settings that `$changes` say, its experts provided by `$provider`, and those
-/// of its own GPU in `$store`: with room for every one, by default.
+/// The engine that the host "desk" of `$cluster` leads, its experts provided by `$provider`, and those of its own GPU in `$store`: with room for
+/// every one, by default. Its last step is `$step`, if one is given.
 macro_rules! leads {
-    ($cluster:expr, $changes:expr, $provider:expr) => {
-        leads!($cluster, $changes, slots(EVERY), $provider)
+    ($cluster:expr, $provider:expr $(, .$step:ident($($told:expr)?))?) => {
+        leads!($cluster, $provider, slots(EVERY) $(, .$step($($told)?))?)
     };
-    ($cluster:expr, $changes:expr, $store:expr, $provider:expr) => {{
+    ($cluster:expr, $provider:expr, $store:expr $(, .$step:ident($($told:expr)?))?) => {{
         let cluster: &Cluster = &$cluster;
         let desk = cluster.gpu("desk");
         let checkpoint = Checkpoint::read(cluster.dir()).unwrap();
@@ -187,7 +184,7 @@ macro_rules! leads {
             .with_experts(|experts| experts.cached_in($store).provided_by($provider))
             .connecting(cluster.kinds())
             .joined_at(cluster.listen())
-            .with_settings(settings($changes))
+            $(.$step($($told)?))?
             .build()
     }};
 }
@@ -248,7 +245,7 @@ fn an_engine_uses_devices_of_the_hosts_that_joined_it() {
         let cluster = Cluster::of(&["desk", other], &[(network, "desk", other)]);
         let worker = cluster.worker(other);
         let there = of(other);
-        let built = leads!(cluster, &[], all_on(&there));
+        let built = leads!(cluster, all_on(&there));
         let report = says_the_same!(cluster, built);
 
         let served = ended(&worker).unwrap().expect("it was asked");
@@ -270,7 +267,7 @@ fn an_engine_uses_devices_of_the_hosts_that_joined_it() {
         .and(&there[0])
         .and(&there[1])
         .and(&there[2]);
-    let built = leads!(cluster, &[], pool.placed_by(share));
+    let built = leads!(cluster, pool.placed_by(share));
     let report = says_the_same!(cluster, built);
     for (worker, (network, _, other)) in workers.iter().zip(each) {
         let served = ended(worker).unwrap().expect("it was asked");
@@ -290,7 +287,7 @@ fn a_device_elsewhere_is_a_provider_like_any_other() {
     let cluster = Cluster::of(&["desk", "tower"], &cables);
     let there = of("tower");
     let worker_there = cluster.worker("tower");
-    let built = leads!(cluster, &[], &there);
+    let built = leads!(cluster, &there);
     says_the_same!(cluster, built);
     ended(&worker_there).unwrap().expect("it was asked");
 
@@ -306,7 +303,6 @@ fn a_device_elsewhere_is_a_provider_like_any_other() {
     });
     let built = leads!(
         cluster,
-        &[],
         ExpertPool::over(LinkedExperts::over(asks)).and(&there)
     );
     says_the_same!(cluster, built);
@@ -332,7 +328,7 @@ fn hosts_between_pass_on_what_is_asked_beyond_them() {
     let passes_on = cluster.passes_on("tower");
     let (unasked, asked) = (cluster.worker("shelf"), cluster.worker("attic"));
     let there = of("attic");
-    let built = leads!(cluster, &[], all_on(&there));
+    let built = leads!(cluster, all_on(&there));
     says_the_same!(cluster, built);
 
     ended(&passes_on).unwrap();
@@ -356,14 +352,14 @@ macro_rules! refused {
 fn what_cannot_be_asked_is_refused_at_once() {
     let cluster = || Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
     let own = of("desk");
-    let built = leads!(cluster(), &[], &own);
+    let built = leads!(cluster(), &own);
     assert_eq!(
         refused!(built, JoinedError),
         JoinedError::Own("desk.gpu".into())
     );
 
     let two = ["gpu", "cores"].map(|name| Host::remote("tower").device(name));
-    let built = leads!(cluster(), &[], ExpertPool::over(&two[0]).and(&two[1]));
+    let built = leads!(cluster(), ExpertPool::over(&two[0]).and(&two[1]));
     assert_eq!(
         refused!(built, JoinedError),
         JoinedError::Several("tower".into())
@@ -387,7 +383,7 @@ fn what_the_hosts_do_not_come_to_is_named_on_each() {
         let cluster = Cluster::of(&["desk", "tower", "shelf"], &cables);
         let workers = ["tower", "shelf"].map(|name| cluster.worker(name));
         let there = Host::remote(host).device(name);
-        let built = leads!(cluster, &[], &there);
+        let built = leads!(cluster, &there);
         assert_eq!(refused!(built, JoinedError), expected);
         for worker in &workers {
             let heard = heard(ended(worker));
@@ -404,7 +400,7 @@ fn what_the_hosts_do_not_come_to_is_named_on_each() {
         worker.serving(&gpu(&host), Other).run_once(join)
     });
     let there = of("tower");
-    let built = leads!(cluster, &[], &there);
+    let built = leads!(cluster, &there);
     let expected = JoinedError::Service {
         device: "tower.gpu".into(),
         service: "experts".into(),
@@ -431,20 +427,15 @@ struct Other;
 
 impl Service<Backend> for Other {
     const NAME: &'static str = "other";
-    type Settings = ();
     type Ready = ();
     type Serving = ();
     type Did = ();
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
+    fn prepare(self) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, (): &()) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn begin((): &(), _: &ServiceDevice<'_, Backend>, (): &()) -> BuildResult<()> {
+    fn begin((): &(), _: &ServiceDevice<'_, Backend>) -> BuildResult<()> {
         unreachable!("nobody asks")
     }
 
@@ -453,7 +444,6 @@ impl Service<Backend> for Other {
         (): &mut (),
         _: &ServiceDevice<'_, Backend>,
         _: &L,
-        (): &(),
     ) -> BuildResult<()> {
         unreachable!("nobody asks")
     }
@@ -469,7 +459,7 @@ fn a_step_too_large_for_every_network_is_refused() {
     let cluster = Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
     let worker = cluster.worker("tower");
     let there = of("tower");
-    let built = leads!(cluster, &["engine.chunk=3000000"], &there);
+    let built = leads!(cluster, &there, .with_prompt_chunk(3_000_000));
     let expected = JoinedError::Largest {
         host: "tower".into(),
         network: "left".into(),
@@ -481,6 +471,39 @@ fn a_step_too_large_for_every_network_is_refused() {
     assert_eq!(heard(ended(&worker)).1, expected.to_string());
 }
 
+/// On either host, and as long as anybody likes.
+#[test]
+fn networks_are_waited_for_as_long_as_each_host_is_told() {
+    let cluster = Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
+    let there = of("tower");
+    let starts = |limit| {
+        let (checkpoint, host) = (Checkpoint::read(cluster.dir()).unwrap(), "tower");
+        let tensors = Tensors::new(cluster.dir(), checkpoint).stored_as::<Dense>();
+        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(EVERY));
+        let worker = Worker::on(cluster.host(host))
+            .connecting(cluster.kinds())
+            .serving(&cluster.gpu(host), experts)
+            .with_connect_limit(limit);
+        let join = cluster.join();
+        on_thread(move || worker.run_once(join))
+    };
+
+    for (own, other) in [
+        (Duration::ZERO, Duration::MAX),
+        (Duration::MAX, Duration::ZERO),
+    ] {
+        let worker = starts(other);
+        let built = leads!(cluster, &there, .with_connect_limit(own));
+        assert!(built.is_err(), "{own:?} {other:?}");
+        assert!(ended(&worker).is_err(), "{own:?} {other:?}");
+    }
+
+    let worker = starts(Duration::MAX);
+    let built = leads!(cluster, &there, .with_connect_limit(Duration::MAX));
+    says_the_same!(cluster, built);
+    ended(&worker).unwrap();
+}
+
 #[test]
 fn a_host_that_never_comes_is_named() {
     let cluster = Cluster::of(
@@ -489,7 +512,7 @@ fn a_host_that_never_comes_is_named() {
     );
     let there = of("shelf");
     let began = Instant::now();
-    let built = leads!(cluster, &["cluster.join_s=1"], &there);
+    let built = leads!(cluster, &there, .with_join_limit(Duration::from_secs(1)));
     let Err(BuildError::Start(ended)) = built else {
         panic!("nobody came");
     };
@@ -502,14 +525,14 @@ fn a_host_that_never_comes_is_named() {
 #[test]
 fn a_host_is_held_to_its_memory() {
     // So long a step that its rows are most of what a host has, and a store that is more than the rest.
-    let long = "engine.chunk=2000000";
+    let long = 2_000_000;
     let store = || slots(100_000);
     for small in ["desk", "tower"] {
         let cables = [("set", "desk", "tower"), ("left", "desk", "shelf")];
         let cluster = Cluster::of(&["desk", "tower", "shelf"], &cables);
         // What is said of a host is said of every value that stands for it.
         drop(cluster.host(small).clone().memory_gib(1));
-        let worker = cluster.serves("tower", store(), &[long]);
+        let worker = cluster.serves("tower", store());
         let third = cluster.worker("shelf");
         let there = ["tower", "shelf"].map(of);
         let stored = if small == "desk" {
@@ -519,7 +542,7 @@ fn a_host_is_held_to_its_memory() {
         };
         let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
         let pool = pool.placed_by(HelperShare::of(0.5));
-        let built = leads!(cluster, &[long], stored, pool);
+        let built = leads!(cluster, pool, stored, .with_prompt_chunk(long));
 
         let leader = built.err().expect("it doesn't fit");
         let worker = ended(&worker).unwrap_err();
@@ -550,7 +573,7 @@ fn a_host_that_fails_ends_every_other() {
     let other = cluster.worker("shelf");
     let there = ["tower", "shelf"].map(of);
     let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
-    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(1.0)));
     let mut ready = built.unwrap();
     assert!(runs(ready.engine(), &[short()])[0].is_ok());
 
@@ -579,7 +602,7 @@ fn a_host_that_fails_while_idle_is_heard_of_at_the_end() {
     let cluster = Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
     let (fails, by_hand) = by_hand(&cluster, "tower");
     let there = of("tower");
-    let mut ready = leads!(cluster, &[], &there).unwrap();
+    let mut ready = leads!(cluster, &there).unwrap();
     let ran = runs(ready.engine(), &[short()]).remove(0);
 
     fails.send("enough").unwrap();
@@ -593,9 +616,9 @@ fn a_host_that_fails_while_idle_is_heard_of_at_the_end() {
 #[test]
 fn a_device_elsewhere_is_given_only_what_it_can_run() {
     let cluster = Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
-    let worker = cluster.serves("tower", slots(2), &[]);
+    let worker = cluster.serves("tower", slots(2));
     let there = of("tower");
-    let built = leads!(cluster, &[], all_on(&there));
+    let built = leads!(cluster, all_on(&there));
     let ProviderError::CannotRun { target, source } = refused!(built, ProviderError) else {
         panic!("it is refused otherwise");
     };
@@ -608,14 +631,11 @@ fn a_device_elsewhere_is_given_only_what_it_can_run() {
 #[test]
 fn a_host_is_asked_over_a_network_that_carries_the_longest_step() {
     let cables = [("copied", "desk", "tower"), ("left", "desk", "tower")];
-    for (chunk, network) in [
-        ("engine.chunk=512", "copied"),
-        ("engine.chunk=1000000", "left"),
-    ] {
+    for (chunk, network) in [(512, "copied"), (1_000_000, "left")] {
         let cluster = Cluster::of(&["desk", "tower"], &cables);
         let worker = cluster.worker("tower");
         let there = of("tower");
-        let built = leads!(cluster, &[chunk], &there);
+        let built = leads!(cluster, &there, .with_prompt_chunk(chunk));
         let report = says_the_same!(cluster, built);
         assert_eq!(report["exchanges"]["tower.gpu"]["network"], network);
         ended(&worker).unwrap();
@@ -689,7 +709,7 @@ fn a_provider_made_outside_rheon_is_in_a_joined_engine_as_it_is() {
     let pool = ExpertPool::over(OwnDevice)
         .and(Nowhere("", || ()))
         .and(&there);
-    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(1.0)));
     let report = says_the_same!(cluster, built);
     let runs = report["exchanges"]["tower.gpu"]["runs_layer_experts"].as_array();
     assert_eq!(
@@ -761,7 +781,7 @@ fn a_leader_that_fails_ends_every_worker() {
     };
     let differs = other.worker("tower");
     let there = of("tower");
-    let built = leads!(cluster, &[], &there);
+    let built = leads!(cluster, &there);
     let error = built.err().expect("they run two models");
     // As the worker says it over their link, or over the start, whichever is heard first.
     let error = error.to_string();
@@ -779,7 +799,7 @@ fn a_leader_that_fails_ends_every_worker() {
 
     let cluster = Cluster::of(&["desk", "tower"], &cables);
     let served = cluster.worker("tower");
-    drop(leads!(cluster, &[], &there).unwrap());
+    drop(leads!(cluster, &there).unwrap());
     assert_eq!(heard(ended(&served)).0, "desk");
     all_let_go(&cluster.fabric);
 }
@@ -789,9 +809,9 @@ fn a_leader_that_fails_ends_every_worker() {
 fn what_a_worker_cannot_save_the_leader_hears() {
     let cluster = Cluster::of(&["desk", "tower"], &[("left", "desk", "tower")]);
     let record = cluster.dir().join("not a folder").join("recorded");
-    let served = cluster.serves("tower", slots(EVERY).with_recording(record), &[]);
+    let served = cluster.serves("tower", slots(EVERY).with_recording(record));
     let there = of("tower");
-    let mut ready = leads!(cluster, &[], &there).unwrap();
+    let mut ready = leads!(cluster, &there).unwrap();
     assert!(runs(ready.engine(), &[short()])[0].is_ok());
 
     let ended_with = ready.finish(Ok(())).unwrap_err().to_string();

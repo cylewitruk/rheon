@@ -81,11 +81,11 @@ use rheon_layers::{
 };
 use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
-use rheon_settings::Settings;
 
 use super::{
     Agreement, Build, BuildResult, EngineOn, ExpertChoices, ExpertProvider, ModelError, NoText,
     Opens, RankFiles, ReadyAlone, ReadyOn, ReadyRouted, RoutedBackend, RoutedModel, Slot, Source,
+    choices::{self, EngineChoices, Validation},
     family::{
         self, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Loading, Opened, Reads, Tensors,
         has_tables,
@@ -97,7 +97,6 @@ use super::{
     parts::ExpertError,
     parts::{self, Ending},
     routing,
-    sections::{self, ComposedRoutedSettings, ComposedSettings, Validation},
     store::{EqualSlots, Faded, Given, MakeStore},
     tensors::Dir,
     with_provider,
@@ -105,7 +104,7 @@ use super::{
 };
 
 /// A model composed in code of choices `C`, its matrices stored in format `Q`, on backend `B`, its tables' rows read from disk if the
-/// builder's `tables` settings say so.
+/// builder is told so ([`with_tables`](super::Builder::with_tables)).
 pub type ComposedModel<B, C, Q> = Decoder<Described<C, Q, DiskRows>, B>;
 
 /// Its engine, alone.
@@ -137,7 +136,7 @@ pub trait SpecKind<V, C: Choices, T, F, D, E> {
         spec: Spec<C>,
         device: DeviceRef<V>,
         tensors: Tensors<T, F, D>,
-        settings: Settings,
+        engine: EngineChoices,
         experts: E,
     ) -> BuildResult<Self::Ready>;
 }
@@ -153,11 +152,11 @@ where
         self,
         device: DeviceRef<V>,
         tensors: Tensors<T, F, D>,
-        settings: Settings,
+        engine: EngineChoices,
         NoText: NoText,
         experts: E,
     ) -> BuildResult<Self::Ready> {
-        <C::Experts as ExpertsChoice>::Kind::built(self, device, tensors, settings, experts)
+        <C::Experts as ExpertsChoice>::Kind::built(self, device, tensors, engine, experts)
     }
 }
 
@@ -184,20 +183,19 @@ where
 {
     type Ready = ReadyOn<B, DenseSpecModel<B, C, F::Quant>>;
 
-    /// Reads the engine's settings and, where its choices may have them, the tables'; resolves the spec; makes the
+    /// Resolves the spec; makes the
     /// format of the tensors' files and the call, every matrix that the spec loads held against it, its tables not; prepares the
-    /// backend; loads the model, its tables read as their settings say; makes the engine, which ends a reply at the spec's stops.
+    /// backend; loads the model, its tables read as it is told; makes the engine, which ends a reply at the spec's stops.
     /// Fails for a folder of experts of their own, which it doesn't read.
     fn built(
         spec: Spec<C>,
         device: DeviceRef<V>,
         tensors: Tensors<T, F, D>,
-        mut settings: Settings,
+        engine: EngineChoices,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let own = ComposedSettings::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(&tensors)?;
-        let tables = sections::opener(own.tables.as_ref(), tensors.dir.folder())?;
+        let tables = choices::opener(engine.tables, has_tables::<C>(), tensors.dir.folder())?;
 
         let resolved = spec.resolve()?;
         let names = (resolved.names(), resolved.tables());
@@ -218,13 +216,12 @@ where
         )?;
 
         // No folder's end tokens: the spec's alone.
-        let engine =
-            parts::engine_settings(&own.engine, Ending::Own, &[]).map_err(ModelError::from)?;
-        let on_device = own.engine.choose_on_device;
+        let settings =
+            parts::engine_settings(&engine, Ending::Own, &[]).map_err(ModelError::from)?;
         ReadyOn::new(
             (backend, devices),
             (loaded, &tables),
-            (engine, on_device),
+            (settings, engine.choices_on_device),
             (),
         )
     }
@@ -325,7 +322,7 @@ where
         G,
     >;
 
-    /// Reads the engine's settings; opens the device and starts what provides its experts; resolves the
+    /// Opens the device and starts what provides its experts; resolves the
     /// spec, and opens the tensors by the names it gives them, every matrix it loads and every record of its experts held against the
     /// format; makes the catalog of its experts, its store and its guesser; loads the model; makes the engine, which ends a reply at the
     /// spec's stops. Fails for a folder of experts of their own, which it doesn't read.
@@ -333,7 +330,7 @@ where
         spec: Spec<C>,
         device: DeviceRef<V>,
         tensors: Tensors<T, F, D>,
-        mut settings: Settings,
+        engine: EngineChoices,
         experts: ExpertChoices<S, G, P, R>,
     ) -> BuildResult<Self::Ready> {
         let ExpertChoices {
@@ -342,19 +339,18 @@ where
             provider,
             reaches,
         } = experts;
-        let provider = reaches.around(provider, &mut settings)?;
+        let provider = reaches.around(provider);
         provider.check()?;
-        let read = ComposedRoutedSettings::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(&tensors)?;
-        let tables = sections::opener(read.tables.as_ref(), tensors.dir.folder())?;
+        let tables = choices::opener(engine.tables, has_tables::<C>(), tensors.dir.folder())?;
         let made = opened(&device, Purpose::Experts)?;
-        let steps = (device.id(), read.engine.chunk);
+        let steps = (device.id(), engine.prompt_chunk);
         with_provider(steps, made, provider, |made, stage| {
-            let own = RankFiles::of_spec(spec, &tensors, read.build.validation)?;
+            let own = RankFiles::of_spec(spec, &tensors, engine.validation)?;
             let own = own.with_links(R::Links::default());
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
-            let parts = (device.id(), &read.engine, &tables);
+            let parts = (device.id(), &engine, &tables);
             let chosen = (store, guesser);
             routing::<B, Spec<C>, F::Quant, T, _, _, R::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -384,18 +380,9 @@ where
     F: Form,
     D: Dir,
 {
-    type Options = ();
     type Files = RankFiles<Spec<C>, F::Quant, T, OfSpec>;
 
-    fn has_tables(&self) -> bool {
-        has_tables::<C>()
-    }
-
-    fn options(_: &mut Settings) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn open(self, (): &(), level: Validation) -> BuildResult<Self::Files> {
+    fn open(self, level: Validation) -> BuildResult<Self::Files> {
         no_folder_of_experts(&self.tensors)?;
         RankFiles::of_spec(self.spec, &self.tensors, level)
     }

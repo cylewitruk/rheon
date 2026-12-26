@@ -16,9 +16,6 @@ pub enum BuildError {
     /// The assignment of experts to ranks was invalid.
     #[error("{0}")]
     Placement(#[from] PlacementError),
-    /// Settings could not be read.
-    #[error("{0}")]
-    Settings(#[from] rheon_settings::Error),
     /// The checkpoint could not be read.
     #[error("{0}")]
     Checkpoint(#[from] rheon_weights_safetensors::Error),
@@ -47,7 +44,7 @@ pub enum BuildError {
     #[error("`LinkedExperts::over` was given no link: a rank that runs alone has no `provided_by`")]
     NoLinks,
     /// Tables on disk need a model folder.
-    #[error("tables.on_disk is true, but these tensors have no folder to read rows from")]
+    #[error("tables on disk are read from the files of a folder, which these tensors have none of")]
     TablesWithoutFolder,
     /// A component returned an execution error during construction.
     #[error("{0}")]

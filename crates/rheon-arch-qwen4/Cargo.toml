@@ -47,11 +47,10 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 rheon-experts-ssd.workspace = true
-rheon-tuning.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
-rheon-tuning = { workspace = true, features = ["backend-metal"] }
+rheon-tuning = { workspace = true, features = ["arch-qwen4", "backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 
 [[test]]

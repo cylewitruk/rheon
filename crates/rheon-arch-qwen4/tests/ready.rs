@@ -14,12 +14,11 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
-    settings::Layers,
     testing::{driven_by, paletted},
 };
 use rheon_arch_qwen4::{
     Config, Qwen4Choices,
-    family::{DENSE, Qwen4, Qwen4Moe, TUNING},
+    family::{Options, Qwen4, Qwen4Moe},
     spec, testing as qwen4,
 };
 
@@ -63,14 +62,15 @@ fn picks<E: TokenEngine>(engine: &mut E, reset: impl Fn(&mut E) -> Result<()>) -
     bytes
 }
 
-/// What `$model` alone, of `$folder` stored as `$form`, picks with `$settings`, and with the builder's step `$step` if there is one.
+/// What `$model` alone, of `$folder` stored as `$form`, picks, guessing where it has a layer that does, chosen on the device, and with the builder's step `$step` if there is one.
 macro_rules! alone {
-    ($model:ty, $form:ty, $folder:expr, $settings:expr $(, $step:ident($choose:expr))?) => {{
+    ($model:ty, $form:ty, $folder:expr $(, $step:ident($choose:expr))?) => {{
         let tensors = Checkpoint::read(&$folder.0).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(&$folder.0, &tensors).stored_as::<$form>())
             .on(&driven_by(Metal::new()))
-            .with_settings($settings)
+            .with_options(Options::with_guessing_if_present)
+            .with_choices_on_device()
             $(.$step($choose))?
             .build()
             .unwrap();
@@ -84,14 +84,12 @@ macro_rules! alone {
 /// quantizes nothing.
 fn qwen4_alone(store: &EqualSlots, ahead: &[usize]) -> Vec<u8> {
     let folder = qwen4::folder();
-    let settings = || Layers::new().toml(TUNING).settings().unwrap();
     macro_rules! routed {
         ($form:ty) => {
             alone!(
                 Qwen4Moe,
                 $form,
                 folder,
-                settings(),
                 with_experts(|experts| {
                     let guesser = Lookahead::ahead(ahead.iter().copied());
                     experts.cached_in(store.clone()).guessed_by(guesser)
@@ -128,10 +126,9 @@ fn qwen4_alone_with_room_for_a_few() {
 #[test]
 fn qwen4_without_experts_is_one_model_in_either_form() {
     let folder = qwen4::folder_of("dense", |_| false);
-    let settings = || Layers::new().toml(DENSE).settings().unwrap();
-    let dense = alone!(Qwen4, Dense, folder, settings());
+    let dense = alone!(Qwen4, Dense, folder);
     assert!(dense.len() > 4 * 40, "{} bytes", dense.len());
-    assert_eq!(alone!(Qwen4, Affine, folder, settings()), dense);
+    assert_eq!(alone!(Qwen4, Affine, folder), dense);
 }
 
 /// Qwen4's experts run stored, as its spec says, which reads a paletted one decoded: every rank runs them.

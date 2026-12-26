@@ -1,9 +1,7 @@
 //! `[vulkan]`, which tunes [`Vulkan`].
 
-use rheon::{
-    settings::Section,
-    vulkan::{TilePicks, Vulkan},
-};
+use rheon::vulkan::{TilePicks, Vulkan};
+use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
 use crate::Mib;
@@ -55,10 +53,8 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::{
-        builder::Purpose,
-        settings::{Layers, Result},
-    };
+    use rheon::builder::Purpose;
+    use rheon_settings::{Layers, Result};
 
     use super::*;
 

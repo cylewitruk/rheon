@@ -2,8 +2,9 @@
 
 use rheon::{
     builder::{BuildError, ModelError},
-    chat, safetensors, settings, tokens,
+    chat, safetensors, tokens,
 };
+use rheon_tuning::settings;
 use serde_json::Value;
 use std::{
     io,

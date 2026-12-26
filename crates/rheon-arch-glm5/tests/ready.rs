@@ -11,11 +11,10 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Held},
-    settings::Layers,
     testing::{driven_by, slots},
 };
 use rheon_arch_glm5::{
-    family::{Glm5, REFERENCE},
+    family::{Glm5, Options},
     testing as glm5,
 };
 
@@ -90,30 +89,33 @@ fn picks<E: TokenEngine>(
     (bytes, guesses)
 }
 
-/// GLM-5 alone, with the reference's tuning, without its extra layer, and room for `room` experts: in affine that quantizes nothing, and
+/// GLM-5 alone, picked on the device, without its extra layer, and room for `room` experts: in affine that quantizes nothing, and
 /// the same unquantized.
 fn glm5_alone(room: u32) -> Vec<u8> {
-    glm5_picks(&PROMPT, room, &["model.drafts=false"], false).0
+    glm5_picks(&PROMPT, room, (Options::default(), 512), false).0
 }
 
 /// Slots for every expert.
 const EVERY: u32 = 15;
 
-/// The picks of GLM-5 alone over `prompt`, with the reference's tuning and each of `changes`, and room for `room` experts, and its guesses
-/// if `guessing`: in affine that quantizes nothing, and the same unquantized.
-fn glm5_picks(prompt: &[u32], room: u32, changes: &[&str], guessing: bool) -> (Vec<u8>, Guesses) {
+/// The picks of GLM-5 alone over `prompt`, picked on the device, with `options`, in steps of at most `chunk` tokens, and room for
+/// `room` experts, and its guesses if `guessing`: in affine that quantizes nothing, and the same unquantized.
+fn glm5_picks(
+    prompt: &[u32],
+    room: u32,
+    (options, chunk): (Options, usize),
+    guessing: bool,
+) -> (Vec<u8>, Guesses) {
     let folder = glm5::guessing_folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
-    let mut layers = Layers::new().toml(REFERENCE);
-    for change in changes {
-        layers = layers.change(change).unwrap();
-    }
     macro_rules! alone {
         ($form:ty) => {{
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<$form>())
                 .on(&driven_by(Metal::new()))
-                .with_settings(layers.clone().settings().unwrap())
+                .with_options(|_| options)
+                .with_prompt_chunk(chunk)
+                .with_picks_on_device()
                 .with_experts(|experts| {
                     (experts.cached_in(slots(room))).guessed_by(reference_guesses())
                 })
@@ -156,13 +158,12 @@ fn glm5_alone_with_room_for_a_few() {
 /// tokens, the first scoring no row, then checks of its guesses that the host decides.
 #[test]
 fn glm5_guessing() {
-    for profile in ["native", "replay"] {
-        let changes = [
-            format!("model.profile={profile}"),
-            format!("engine.chunk={CHUNK}"),
-        ];
-        let changes: Vec<&str> = changes.iter().map(String::as_str).collect();
-        let (bytes, guesses) = glm5_picks(&LONG, EVERY, &changes, true);
+    let native = Options::default().with_drafts();
+    for (profile, options) in [
+        ("native", native),
+        ("replay", native.with_replay_rounding()),
+    ] {
+        let (bytes, guesses) = glm5_picks(&LONG, EVERY, (options, CHUNK), true);
 
         // Guesses were made and checked. The made-up layer that guesses is wrong on this prompt, so every check keeps part of its
         // rows; checks that keep all are among the device tests' recordings.

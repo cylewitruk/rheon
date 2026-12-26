@@ -13,26 +13,14 @@ use rheon::{
     layers::moe::Fused,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
     testing::{cores, picks},
 };
-use rheon_arch_glm5::{
-    family::{Glm5, REFERENCE},
-    spec::Glm5Choices,
-    testing::folder,
-};
+use rheon_arch_glm5::{family::Glm5, spec::Glm5Choices, testing::folder};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
-
-/// GLM-5's reference tuning, its layer that guesses off.
-fn settings() -> Settings {
-    let layers = Layers::new().toml(REFERENCE);
-    let layers = layers.change("model.drafts=false").unwrap();
-    layers.settings().unwrap()
-}
 
 /// Room for every expert, all loaded first and held for good.
 fn held() -> EqualSlots {
@@ -49,7 +37,7 @@ macro_rules! glm5 {
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(settings())
+            .with_picks_on_device()
             .with_experts(|experts| experts.cached_in(held()))
             .build()
             .unwrap();

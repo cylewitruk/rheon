@@ -288,7 +288,6 @@ fn finish(start: Start) -> BuildResult<()> {
 /// A service on the device that `D` drives, with what it keeps.
 pub struct Works<D: Opens, S: Service<D::Backend>> {
     pub ready: S::Ready,
-    pub settings: S::Settings,
     pub device: DeviceRef<D>,
 }
 
@@ -389,7 +388,7 @@ impl<D: Opens, S: Service<D::Backend>> Works<D, S> {
                 true,
             ) => {
                 let fails = |error: &BuildError| own = Some(lose(&networks, error));
-                serve::<_, S, _>(&self.ready, &on, link, &self.settings, fails)
+                serve::<_, S, _>(&self.ready, &on, link, fails)
             }
             (link, _) => {
                 drop((link, links));

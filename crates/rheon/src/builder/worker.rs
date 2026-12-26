@@ -8,7 +8,6 @@
 //! let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()).cached_in(EqualSlots::with_room(gib(30)));
 //! let served = Worker::on(&shelf)
 //!     .serving(&gpu, experts)
-//!     .with_settings(settings)
 //!     .run_over(link)?;
 //! ```
 //!
@@ -23,7 +22,6 @@
 //! let worker = Worker::on(&shelf)
 //!     .connecting(JacclRouted::new())
 //!     .serving(&gpu, experts)
-//!     .with_settings(settings)
 //!     .on_session_ended(|ended| match ended {
 //!         SessionEnded::Served(did) => println!("{} requests", did.answered),
 //!         SessionEnded::Unasked => println!("nothing was asked of it"),
@@ -62,12 +60,14 @@ mod experts;
 mod joining;
 mod sessions;
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use rheon_cluster::{Device, DeviceId, DeviceRef, Host, InMemory, Local, join::Join};
 use rheon_core::{Backend, Error};
 use rheon_devices::{Hold as _, Opens, Purpose};
-use rheon_settings::Settings;
 
 use self::{
     joining::Part,
@@ -75,15 +75,14 @@ use self::{
 };
 use super::{
     BuildError, BuildResult,
+    joined::Waits,
     link::{MakeServing, ServingLink},
     network::{Connects, ConnectsOn},
     opened,
 };
-use crate::{migrate, ranks::SHUTDOWN};
+use crate::ranks::SHUTDOWN;
 
-pub use experts::{
-    ModelFiles, ReadyExperts, Served, ServedExperts, ServedModel, ServedSettings, ServingExperts,
-};
+pub use experts::{ModelFiles, ReadyExperts, Served, ServedExperts, ServedModel, ServingExperts};
 pub use sessions::{HearsEnds, SessionEnded, Unheard, WorkerHandle};
 
 /// What a worker does on a device for another host.
@@ -103,8 +102,6 @@ pub trait Service<B: Backend>: Sized {
     /// What the device is opened for.
     const PURPOSE: Purpose = Purpose::Model;
 
-    /// What it reads of the settings.
-    type Settings;
     /// What it keeps from one time that it is asked to the next. It holds nothing of the device.
     type Ready;
     /// What it has while it is asked: all that works on the device.
@@ -112,18 +109,11 @@ pub trait Service<B: Backend>: Sized {
     /// What it did. It holds nothing of the device: its backend ends before this is given.
     type Did;
 
-    /// Reads its settings, for its work on `device`.
-    fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<Self::Settings>;
-
     /// Reads all that it needs to know of itself. Asked once.
-    fn prepare(self, settings: &Self::Settings) -> BuildResult<Self::Ready>;
+    fn prepare(self) -> BuildResult<Self::Ready>;
 
     /// Gets ready to serve, but for what only whoever asks can tell, who waits meanwhile. If it fails, that is what they hear.
-    fn begin(
-        ready: &Self::Ready,
-        on: &ServiceDevice<'_, B>,
-        settings: &Self::Settings,
-    ) -> BuildResult<Self::Serving>;
+    fn begin(ready: &Self::Ready, on: &ServiceDevice<'_, B>) -> BuildResult<Self::Serving>;
 
     /// Serves over `link` until whoever asks stops. If it fails, the link is aborted, so that nobody waits for it.
     fn serve<L: ServingLink<B>>(
@@ -131,7 +121,6 @@ pub trait Service<B: Backend>: Sized {
         serving: &mut Self::Serving,
         on: &ServiceDevice<'_, B>,
         link: &L,
-        settings: &Self::Settings,
     ) -> BuildResult<()>;
 
     /// Lets go of what it began, once the link has closed, and says what it did. It is asked also if serving failed, which is then told rather
@@ -157,7 +146,8 @@ pub struct Worker<S = Idle, K = Unconnected, E = Unheard> {
     host: Host<Local>,
     serves: S,
     kinds: K,
-    settings: Settings,
+    /// Within which its networks have to be connected.
+    connect: Duration,
     ended: E,
 }
 
@@ -197,7 +187,7 @@ impl Worker {
             host: host.clone(),
             serves: Idle,
             kinds: Unconnected,
-            settings: Settings::default(),
+            connect: Waits::default().connect,
             ended: Unheard,
         }
     }
@@ -217,7 +207,7 @@ impl<K> Worker<Idle, K> {
                 service,
             },
             kinds: self.kinds,
-            settings: self.settings,
+            connect: self.connect,
             ended: self.ended,
         }
     }
@@ -231,26 +221,29 @@ impl<S, E> Worker<S, Unconnected, E> {
             host: self.host,
             serves: self.serves,
             kinds,
-            settings: self.settings,
+            connect: self.connect,
             ended: self.ended,
         }
     }
 }
 
-impl<S, K, E> Worker<S, K, E> {
-    /// Each part reads its own of `settings`, and has its defaults for what they don't give.
+impl<S, K: Connects, E> Worker<S, K, E> {
+    /// Loses a session unless this host's networks are connected within `limit`, once it has begun; 5 minutes unless told otherwise, and
+    /// a century at the most.
     #[must_use]
-    pub fn with_settings(mut self, settings: Settings) -> Self {
-        self.settings = settings;
+    pub const fn with_connect_limit(mut self, limit: Duration) -> Self {
+        self.connect = limit;
         self
     }
+}
 
+impl<S, K, E> Worker<S, K, E> {
     fn heard_by<F>(self, ended: F) -> Worker<S, K, F> {
         Worker {
             host: self.host,
             serves: self.serves,
             kinds: self.kinds,
-            settings: self.settings,
+            connect: self.connect,
             ended,
         }
     }
@@ -266,17 +259,15 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
         L: MakeServing<D::Backend>,
     {
         let Serves { device, service } = self.serves;
-        let (id, mut settings) = (device.id(), self.settings);
+        let id = device.id();
         check_own(&self.host, id)?;
-        migrate::check_replaced(&settings)?;
-        let own = service.settings(&mut settings, id)?;
 
         let (prepared, mut devices) = opened(&device, S::PURPOSE)?;
         // A read that a store issued may still be there when the service has gone.
         devices.outlast(id);
         // Let go of before them, also if serving panics.
         let backend = prepared;
-        let did = served::<_, S, L>(&backend, id, (service, &own), link);
+        let did = served::<_, S, L>(&backend, id, service, link);
         drop(backend);
         let ended = devices.finish();
         let did = did?;
@@ -289,7 +280,7 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
 fn served<B: Backend, S: Service<B>, L: MakeServing<B>>(
     backend: &Arc<B>,
     id: &DeviceId,
-    (service, settings): (S, &S::Settings),
+    service: S,
     link: L,
 ) -> BuildResult<S::Did> {
     let on = ServiceDevice {
@@ -298,9 +289,9 @@ fn served<B: Backend, S: Service<B>, L: MakeServing<B>>(
         rows: None,
         networks: 0,
     };
-    let ready = service.prepare(settings)?;
+    let ready = service.prepare()?;
     let link = link.serving(backend)?;
-    serve::<B, S, _>(&ready, &on, link, settings, |_| ())
+    serve::<B, S, _>(&ready, &on, link, |_| ())
 }
 
 /// What the service that is `ready` did over `link` on `on`, once it has closed that and let go. If it fails, `fails` is told first, and the link
@@ -309,17 +300,16 @@ fn serve<B: Backend, S: Service<B>, L: ServingLink<B>>(
     ready: &S::Ready,
     on: &ServiceDevice<'_, B>,
     link: L,
-    settings: &S::Settings,
     fails: impl FnOnce(&BuildError),
 ) -> BuildResult<S::Did> {
-    let (mut begun, failed) = match S::begin(ready, on, settings) {
+    let (mut begun, failed) = match S::begin(ready, on) {
         Ok(serving) => (Some(serving), None),
         Err(error) => (None, Some(error)),
     };
     // It goes before what was begun, also if serving panics, so that nobody waits while that lets go.
     let link = link;
     let served = match &mut begun {
-        Some(serving) => S::serve(ready, serving, on, &link, settings),
+        Some(serving) => S::serve(ready, serving, on, &link),
         None => failed.map_or(Ok(()), Err),
     };
     if let Err(error) = &served {
@@ -374,9 +364,8 @@ impl<K: Connects, E> Worker<Idle, K, E> {
     }
 
     /// Itself once all that is its own is read, and what hears of its sessions.
-    fn checked(mut self) -> Checked<Passes, K, E> {
-        migrate::check_replaced(&self.settings)?;
-        let part = Part::of(&self.host, self.kinds, self.settings.section()?)?;
+    fn checked(self) -> Checked<Passes, K, E> {
+        let part = Part::of(&self.host, self.kinds, self.connect)?;
         let works = Passes;
         Ok((Ready { part, works }, self.ended))
     }
@@ -413,7 +402,7 @@ impl<D: Opens, S, K, E> Worker<Serves<D, S>, K, E> {
     /// this gives, or can't go on. A session is its part in one start of a leader's engine, from when that is built until it finishes or
     /// fails, whatever number of prompts it answers.
     ///
-    /// This returns once what is wrong on this host alone is ruled out: its settings, its device, which is opened for that, and what the
+    /// This returns once what is wrong on this host alone is ruled out: its device, which is opened for that, and what the
     /// service reads of itself. Between sessions it holds no device and no network: the device is opened anew for each that asks something of
     /// it, so its driver has to open it more than once. It goes on after any that is lost, whoever's failure
     /// that was, and ends only if a network or its device can't be let go of.
@@ -433,18 +422,15 @@ impl<D: Opens, S, K, E> Worker<Serves<D, S>, K, E> {
         K: Connects,
     {
         let Serves { device, service } = self.serves;
-        let (id, mut settings) = (device.id(), self.settings);
+        let id = device.id();
         check_own(&self.host, id)?;
-        migrate::check_replaced(&settings)?;
-        let own = service.settings(&mut settings, id)?;
-        let part = Part::of(&self.host, self.kinds, settings.section()?)?;
+        let part = Part::of(&self.host, self.kinds, self.connect)?;
 
         let (backend, devices) = opened(&device, S::PURPOSE)?;
         drop(backend);
         devices.finish()?;
         let works = Works {
-            ready: service.prepare(&own)?,
-            settings: own,
+            ready: service.prepare()?,
             device,
         };
         Ok((Ready { part, works }, self.ended))

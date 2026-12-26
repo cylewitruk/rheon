@@ -122,7 +122,7 @@ seed gets one, which is reported.
 and the host reads two words in place of a row. The op family, `ChooseTokens`, must give the host chooser's pick. Metal's and
 CUDA's kernels take sampled picks with `top_k` up to 1,024 and penalized greedy ones, without limits or log probabilities; the
 host chooses the rest. Metal flushes subnormals, so where that could change the pick its kernel hands the row back to the host. It
-is faster on Qwen4 ([measured](../benchmarks/text/sampled-picks.md)); `engine.choose_on_device` turns it on.
+is faster on Qwen4 ([measured](../benchmarks/text/sampled-picks.md)); `with_choices_on_device` turns it on, or in the program's settings `engine.choose_on_device`.
 
 ## Reading a reply
 

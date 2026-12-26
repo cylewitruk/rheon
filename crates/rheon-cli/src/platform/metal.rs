@@ -9,10 +9,13 @@ use rheon::{
     builder::Purpose,
     cluster::{Device, InMemory},
     metal::{Backend, Metal},
-    settings::{Section as _, Settings},
 };
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::{link, metal::Tuning};
+use rheon_tuning::{
+    link,
+    metal::Tuning,
+    settings::{Section as _, Settings},
+};
 use serde_json::Value;
 
 use super::{Platform, this_host};

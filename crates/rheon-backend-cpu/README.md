@@ -13,18 +13,18 @@ The facade re-exports it as `rheon::cpu`, behind `rheon`'s `backend-cpu` feature
 
 ## How it is used
 
-In the builder, as `rheon/tests/ranks.rs` builds the made-up routed model (the facade's `backend-cpu` and `testing` features), its
-preset giving the store's room:
+In the builder, as `rheon/tests/ranks.rs` builds the made-up routed model (the facade's `backend-cpu` and `testing` features), with
+room for every expert:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, settings::Layers, testing::{MadeUpRouted, ROUTED_PRESET}};
+use rheon::{Dense, Engine, builder::store::EqualSlots, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
-    .with_settings(Layers::new().toml(ROUTED_PRESET).settings()?)
+    .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(12)))
     .build()?;
 ```
 

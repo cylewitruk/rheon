@@ -10,16 +10,15 @@ use rheon::{
     Engine,
     builder::store::{EqualSlots, Given, OnDemand},
     experts_store::Stacked,
-    family::{Family as _, Model as _, Tensors},
+    family::{Family as _, Tensors},
     layers::moe::OnHost,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
     testing::{cores, picks},
 };
 use rheon_arch_qwen4::{
     Config, Qwen4Choices, Route,
-    family::{Qwen4Family, Qwen4Moe, TUNING},
+    family::{Options, Qwen4Family, Qwen4Moe},
     names, spec, stacks,
     testing::folder,
 };
@@ -31,13 +30,6 @@ const NEW: usize = 12;
 
 /// Qwen4's choices, its experts run by [`Counted`] as the preset runs them.
 type Mine = Qwen4Choices<Route, Counted>;
-
-/// Qwen4's tuning, its layer that guesses on.
-fn settings() -> Settings {
-    let layers = Layers::new().toml(TUNING);
-    let layers = layers.change("model.guessing=true").unwrap();
-    layers.settings().unwrap()
-}
 
 /// Room for every expert, all loaded first, which then stay.
 fn held() -> EqualSlots {
@@ -54,7 +46,8 @@ macro_rules! built {
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(settings())
+            .with_choices_on_device()
+            .with_options(Options::with_guessing)
             .with_experts(|experts| experts.cached_in(held()))
             .build()
             .unwrap();
@@ -67,7 +60,7 @@ macro_rules! built {
 fn by_hand(dir: &Path) -> Vec<u8> {
     let read: Config =
         serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
-    let options = <Qwen4Moe<Mine>>::options(&mut settings()).unwrap();
+    let options = Options::default().with_guessing();
     let running = Qwen4Family::running(read, &options);
     let tensors = Arc::new(Checkpoint::read(dir).unwrap());
     let stacked = Stacked {
@@ -80,7 +73,7 @@ fn by_hand(dir: &Path) -> Vec<u8> {
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(dir, tensors.clone()).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(held().read_by(Given)))
         .build()
         .unwrap();

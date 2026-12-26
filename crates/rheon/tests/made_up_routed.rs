@@ -14,7 +14,6 @@ use rheon::{
         placement::{CannotRun, HelperShare, PlacementError},
     },
     records::RecordError,
-    settings::Error as SettingsError,
     testing::{cores, worker},
 };
 use rheon_testing::cause;
@@ -33,7 +32,6 @@ use rheon::{
         BuildResult, Ready, Served,
         guesser::Lookahead,
         link::MakeLink,
-        sections::RoutedSettings,
         store::{Disks, EqualSlots, Given, OnDemand},
     },
     chat::{
@@ -50,11 +48,10 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
-    settings::Settings,
     states::KeptPaired,
     testing::{
-        self, Config, Lands, MadeUpRelease, MadeUpRouted, MadeUpStaying, ROUTED, Routing, Seen,
-        Stays, Watched, let_go, picks, settings, slots,
+        self, Config, Lands, MadeUpRelease, MadeUpRouted, MadeUpStaying, Options, ROUTED, Routing,
+        Seen, Stays, Watched, let_go, picks, slots,
     },
     transport::inproc,
 };
@@ -76,14 +73,21 @@ fn preloaded(count: u32) -> EqualSlots {
     slots(count).loaded_by(OnDemand::new().with_readers(2).with_preload())
 }
 
-/// The model in `dir` through the builder alone, with `settings`, its experts in `store`, guessed `ahead`.
-fn alone_as(dir: &Path, settings: Settings, store: EqualSlots, ahead: &[usize]) -> Vec<u8> {
+/// The model in `dir` through the builder alone, with `options`, which reads at most `chunk` tokens of the prompt in a step, its experts in `store`,
+/// guessed `ahead`.
+fn alone_as(
+    dir: &Path,
+    (options, chunk): (Options, usize),
+    store: EqualSlots,
+    ahead: &[usize],
+) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let lookahead = Lookahead::ahead(ahead.iter().copied());
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings)
+        .with_options(|_| options)
+        .with_prompt_chunk(chunk)
         .with_experts(|experts| experts.cached_in(store).guessed_by(lookahead))
         .build()
         .unwrap();
@@ -93,8 +97,8 @@ fn alone_as(dir: &Path, settings: Settings, store: EqualSlots, ahead: &[usize]) 
 }
 
 /// The same, with room for every expert, guessing none.
-fn alone(dir: &Path, changes: &[&str]) -> Vec<u8> {
-    alone_as(dir, settings(changes), slots(EVERY), &[])
+fn alone(dir: &Path, options: Options) -> Vec<u8> {
+    alone_as(dir, (options, 512), slots(EVERY), &[])
 }
 
 /// The model in `dir` through the builder alone, of `tensors`, its experts read from those tensors into `store`, and not from the
@@ -189,15 +193,15 @@ fn a_model_with_experts_through_the_builder_is_the_model_made_by_hand() {
     let want = by_hand::<Lands>(&made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     // Room for every expert; for a layer's; loaded first; guessed ahead; read in small steps.
-    for (changes, store, ahead) in [
-        (&[][..], slots(EVERY), &[][..]),
-        (&[], slots(6), &[]),
-        (&[], preloaded(EVERY), &[]),
-        (&[], slots(7), &[3]),
-        (&["engine.chunk=3"], slots(6), &[]),
+    for (chunk, store, ahead) in [
+        (512, slots(EVERY), &[][..]),
+        (512, slots(6), &[]),
+        (512, preloaded(EVERY), &[]),
+        (512, slots(7), &[3]),
+        (3, slots(6), &[]),
     ] {
-        let said = format!("{changes:?} {store:?} {ahead:?}");
-        let got = alone_as(&made.0, settings(changes), store, ahead);
+        let said = format!("{chunk} {store:?} {ahead:?}");
+        let got = alone_as(&made.0, (Options::default(), chunk), store, ahead);
         assert_eq!(got, want, "{said}");
     }
 }
@@ -221,7 +225,7 @@ fn staying(dir: &Path, store: EqualSlots) -> (Vec<u8>, usize) {
 #[test]
 fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
     let made = MadeUpRouted::folder();
-    let want = alone(&made.0, &[]);
+    let want = alone(&made.0, Options::default());
     let tensors = Arc::new(Checkpoint::read(&made.0).unwrap());
 
     // The same scores, and the same rows kept, step by step, with room for a layer's experts and a half.
@@ -418,31 +422,11 @@ fn a_store_is_all_that_a_builder_has_to_be_told() {
         .unwrap();
     assert_eq!(ready.room(), [12, RECORD]);
     assert_eq!(ready.guessed(), None);
-    assert_eq!(picks(ready.engine(), &PROMPT, NEW), alone(&made.0, &[]));
-    ready.finish(Ok(())).unwrap();
-}
-
-#[test]
-fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
-    let mut given = settings(&["engine.typo=1", "model.clamp=0.5", "migrate.weights=true"]);
-    let read = RoutedSettings::<MadeUpRouted>::read(&mut given).unwrap();
-    assert_eq!(read.options.clamp, Some(0.5));
-    assert_eq!(given.unread(), ["engine.typo", "migrate"]);
-    // Every section, with the defaults of what wasn't given.
-    let told = given.as_read();
-    assert_eq!(told["build"], json!({"validation": "strict"}));
-    for section in ["engine", "model"] {
-        assert!(told[section].is_object(), "{section}: {told}");
-    }
-    let mut gone = settings(&["migrate.palette=true"]);
-    let gone = RoutedSettings::<MadeUpRouted>::read(&mut gone).map(drop);
-    std::assert_matches!(
-        gone,
-        Err(BuildError::Settings(SettingsError::Removed {
-            path: "migrate.palette",
-            ..
-        }))
+    assert_eq!(
+        picks(ready.engine(), &PROMPT, NEW),
+        alone(&made.0, Options::default())
     );
+    ready.finish(Ok(())).unwrap();
 }
 
 #[test]
@@ -456,7 +440,7 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
         .with_text()
         .build()
         .unwrap();
-    let want = alone(&made.0, &[]);
+    let want = alone(&made.0, Options::default());
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     ready.finish(Ok(())).unwrap();
     // Two sizes differ: the first is named. The model itself opens it.
@@ -483,20 +467,20 @@ fn a_release_is_its_model_and_refuses_other_sizes() {
             config: 5
         }
     );
-    alone(&other.0, &[]);
+    alone(&other.0, Options::default());
 }
 
 /// How a rank is told to run.
 struct Told {
-    settings: Settings,
+    options: Options,
     store: EqualSlots,
     guesser: Lookahead,
 }
 
-/// With room for every expert, guessing none, and the settings that `changes` say.
-fn told(changes: &[&str]) -> Told {
+/// With room for every expert, guessing none, and `options`.
+fn told(options: Options) -> Told {
     Told {
-        settings: settings(changes),
+        options,
         store: slots(EVERY),
         guesser: Lookahead::ahead([]),
     }
@@ -504,7 +488,10 @@ fn told(changes: &[&str]) -> Told {
 
 /// The same, with its experts in `store`.
 fn told_store(store: EqualSlots) -> Told {
-    Told { store, ..told(&[]) }
+    Told {
+        store,
+        ..told(Options::default())
+    }
 }
 
 /// Runs the rank that routes over `lead`'s folder and a rank that serves over `helper`'s, each as it is told, in one process, the other
@@ -527,15 +514,15 @@ fn two_ranks(
                     Tensors::new(helper, &helper_tensors).stored_as::<Dense>(),
                 )
                 .cached_in(helps.store)
-                .guessed_by(helps.guesser),
+                .guessed_by(helps.guesser)
+                .with_options(|_| helps.options),
             )
-            .with_settings(helps.settings)
             .run_over(server)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(leads.settings)
+            .with_options(|_| leads.options)
             .with_experts(|experts| {
                 let share = HelperShare::of(share);
                 (experts.cached_in(leads.store).guessed_by(leads.guesser))
@@ -553,7 +540,7 @@ fn two_ranks(
 #[test]
 fn two_ranks_in_one_process_are_one() {
     let made = MadeUpRouted::folder();
-    let want = alone(&made.0, &[]);
+    let want = alone(&made.0, Options::default());
     // Even budgets; a serving rank with room for a layer's experts only; one that runs every expert, and one that runs none.
     for (share, helper, answers) in [
         (0.5, slots(EVERY), true),
@@ -562,7 +549,10 @@ fn two_ranks_in_one_process_are_one() {
         (0.0, slots(EVERY), false),
     ] {
         let said = format!("{share} {helper:?}");
-        let (leads, helps) = ((&*made.0, told(&[])), (&*made.0, told_store(helper)));
+        let (leads, helps) = (
+            (&*made.0, told(Options::default())),
+            (&*made.0, told_store(helper)),
+        );
         let (got, served) = two_ranks(leads, helps, share);
         assert_eq!(got.unwrap(), want, "{said}");
         // It stopped once the routing rank did, having answered what it was asked.
@@ -574,19 +564,31 @@ fn two_ranks_in_one_process_are_one() {
 #[test]
 fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
     let made = MadeUpRouted::folder();
-    let want = alone(&made.0, &[]);
+    let want = alone(&made.0, Options::default());
     // Layer 0's first four experts aren't on the routing rank's disks, and it would run every one it holds.
     let lacks = |name: &str| (0..4).any(|e| name.starts_with(&format!("layers.0.experts.{e}.")));
     let part = testing::folder_of(&Config::routed(), ROUTED, lacks);
-    let (got, served) = two_ranks((&part.0, told(&[])), (&made.0, told(&[])), 0.0);
+    let (got, served) = two_ranks(
+        (&part.0, told(Options::default())),
+        (&made.0, told(Options::default())),
+        0.0,
+    );
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
     // The other way round, the serving rank runs only what it holds.
-    let (got, served) = two_ranks((&made.0, told(&[])), (&part.0, told(&[])), 0.5);
+    let (got, served) = two_ranks(
+        (&made.0, told(Options::default())),
+        (&part.0, told(Options::default())),
+        0.5,
+    );
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
     // What neither holds is named, and the routing rank lets the other go.
-    let (got, served) = two_ranks((&part.0, told(&[])), (&part.0, told(&[])), 0.5);
+    let (got, served) = two_ranks(
+        (&part.0, told(Options::default())),
+        (&part.0, told(Options::default())),
+        0.5,
+    );
     std::assert_matches!(
         cause(&got.unwrap_err()),
         RecordError::Gap { layer: 0, expert: 0, matrices }
@@ -604,22 +606,26 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
         ..Config::routed()
     };
     let other = testing::folder_of(&other, ROUTED, |_| false);
-    let (got, served) = two_ranks((&made.0, told(&[])), (&other.0, told(&[])), 0.5);
+    let (got, served) = two_ranks(
+        (&made.0, told(Options::default())),
+        (&other.0, told(Options::default())),
+        0.5,
+    );
     let local = rejection((got, served));
     std::assert_matches!(cause(&local), AgreementError::Model);
-    // The same model, run as other settings say.
+    // The same model, run with other options.
     let (got, served) = two_ranks(
-        (&made.0, told(&[])),
-        (&made.0, told(&["model.clamp=0.25"])),
+        (&made.0, told(Options::default())),
+        (&made.0, told(Options::default().with_clamp(0.25))),
         0.5,
     );
     let local = rejection((got, served));
     std::assert_matches!(cause(&local), AgreementError::Setting { key, .. } if key == "model");
     // Shared, it changes what both run, and they are one again.
-    let clamp = ["model.clamp=0.25"];
-    let want = alone(&made.0, &clamp);
-    assert_ne!(want, alone(&made.0, &[]));
-    let (got, served) = two_ranks((&made.0, told(&clamp)), (&made.0, told(&clamp)), 0.5);
+    let clamp = || Options::default().with_clamp(0.25);
+    let want = alone(&made.0, clamp());
+    assert_ne!(want, alone(&made.0, Options::default()));
+    let (got, served) = two_ranks((&made.0, told(clamp())), (&made.0, told(clamp())), 0.5);
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
 }
@@ -627,11 +633,11 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
 #[test]
 fn two_ranks_guessing_ahead_are_one() {
     let made = MadeUpRouted::folder();
-    let want = alone(&made.0, &[]);
+    let want = alone(&made.0, Options::default());
     // The serving rank runs every expert, and guesses all of the next layer's from each request's rows, as it answers it.
     let guessing = || Told {
         guesser: Lookahead::ahead([3]).with_all_from(1),
-        ..told(&[])
+        ..told(Options::default())
     };
     let (got, served) = two_ranks((&made.0, guessing()), (&made.0, guessing()), 1.0);
     assert_eq!(got.unwrap(), want);

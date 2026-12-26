@@ -16,12 +16,14 @@ use crate::{
     builder::{
         BuildError, BuildResult,
         ending::{failed, within_memory},
-        joined::told::{self, Begins, Ends, Says},
+        joined::{
+            end_of,
+            told::{self, Begins, Ends, Says},
+        },
         network::{
             Connected, Connecting, Connects, ConnectsOn, Control, Linked, NetworkWork, Networks,
             StartError, Wiring,
         },
-        sections::ClusterSettings,
     },
     ranks::SHUTDOWN,
 };
@@ -29,7 +31,8 @@ use crate::{
 /// What a host takes to each start: its kinds of network, `K`, among them.
 pub struct Part<K: Connects> {
     pub kinds: K,
-    pub cluster: ClusterSettings,
+    /// Within which its networks have to be connected.
+    pub connect: Duration,
     pub own: Described,
 }
 
@@ -46,11 +49,11 @@ pub struct Begun<K: Connects> {
 
 impl<K: Connects> Part<K> {
     /// That of `host`, as it describes itself.
-    pub fn of(host: &Host<Local>, kinds: K, cluster: ClusterSettings) -> BuildResult<Self> {
+    pub fn of(host: &Host<Local>, kinds: K, connect: Duration) -> BuildResult<Self> {
         let own = host.description().map_err(Error::request)?;
         Ok(Self {
             kinds,
-            cluster,
+            connect,
             own: own.connecting::<K>(),
         })
     }
@@ -67,7 +70,7 @@ impl<K: Connects> Part<K> {
 
     /// Its part in `start`, once it is told that.
     pub fn begun(&self, start: Start) -> Result<Begun<K>, StartError> {
-        let until = Instant::now() + Duration::from_secs(self.cluster.connect_s);
+        let until = end_of(self.connect);
         let Begins { networks, rows } = told::heard(&start, Some(until)).map_err(|error| {
             start.abort(&error.to_string());
             StartError::of(error)

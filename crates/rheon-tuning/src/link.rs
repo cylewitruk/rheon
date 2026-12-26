@@ -1,6 +1,6 @@
 //! `[link]`, which tunes the links between hosts that `jaccl-rs` connects.
 
-use rheon::settings::Section;
+use rheon_settings::Section;
 use rheon_transport_jaccl::{JacclRouted, Slots};
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +69,7 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::settings::Settings;
+    use rheon_settings::Settings;
 
     use super::*;
     use crate::testing;

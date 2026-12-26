@@ -679,31 +679,6 @@ fn migrate_then_verify_each_family_with_routed_experts() {
     );
 }
 
-/// A setting that another took the place of is refused by every command that reads its section, naming that one.
-#[test]
-fn every_command_refuses_a_setting_that_is_gone() {
-    let (to, qwen4) = (Made::new("to"), qwen4_folder_of("moe", |_| false));
-    let (copy, ids) = (to.0.join("copy"), to.0.join("in.tok"));
-    fs::write(&ids, "1 7 3").unwrap();
-    let out = to.0.join("out.tok");
-    for (command, rest) in [
-        (
-            "run",
-            ["--input-tokens", at(&ids), "--output-tokens", at(&out)].as_slice(),
-        ),
-        ("migrate", &["--to", at(&copy)]),
-        ("verify", &["--to", at(&copy)]),
-    ] {
-        let args = [
-            &[command, "--model", at(&qwen4.0), "--set", "store.gib=1"],
-            rest,
-            &["--set", "migrate.palette=true"],
-        ];
-        let refused = program(&args.concat(), "").outcome.unwrap_err().to_string();
-        assert!(refused.contains("migrate.encoding"), "{command}: {refused}");
-    }
-}
-
 /// A migration takes the experts of a layer that guesses whether or not the model is to guess, and so tells the format by them too.
 #[test]
 fn a_migration_tells_the_format_by_every_expert_it_takes() {
@@ -829,9 +804,6 @@ fn a_folders_form_is_told_by_its_tensors_or_named() {
     fs::write(none.0.join("model.safetensors"), empty).unwrap();
     let parts = ["holds no routed expert", "--stored-as", "dense, affine"];
     refused(&["--experts", at(&none.0)], &parts);
-    // The experts' numbers are the files' to say.
-    let gone = ["--set", "model.bits=4"];
-    refused(&gone, &["model.bits is gone", "the files say"]);
 }
 
 /// Reject a Vulkan index on every other backend before opening a model.

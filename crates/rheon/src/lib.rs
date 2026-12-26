@@ -2,7 +2,7 @@
 //!
 //! [`rheon_core`] is re-exported at the root, and the engine's pieces as modules: [`layers`], [`decoder`], [`mixers`], [`states`],
 //! [`elsewhere`],
-//! [`experts_store`], [`experts_ssd`], [`predict`], [`parallel_expert`], [`settings`], [`safetensors`], [`sched_single`],
+//! [`experts_store`], [`experts_ssd`], [`predict`], [`parallel_expert`], [`safetensors`], [`sched_single`],
 //! [`sample`], [`transport`], [`tokens`] and [`chat`]. [`ranks`] puts a rank together from them, alone or over links, and [`timed`]
 //! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a model, and `migrate` copies a model's
 //! folder; both on Unix. A family is a crate of its own that depends on this one and implements the builder's contracts for its
@@ -60,7 +60,6 @@ pub use rheon_quant_fp as quant_fp;
 pub use rheon_quant_mlx as quant_mlx;
 pub use rheon_sample as sample;
 pub use rheon_sched_single as sched_single;
-pub use rheon_settings as settings;
 pub use rheon_states as states;
 pub use rheon_tokens as tokens;
 pub use rheon_transport as transport;

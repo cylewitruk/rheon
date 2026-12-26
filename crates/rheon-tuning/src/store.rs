@@ -15,8 +15,8 @@ use rheon::{
     },
     cluster::gib,
     experts_store::{self as experts, Fading, SlotSize},
-    settings::{self, Section, Settings},
 };
+use rheon_settings::{self as settings, Section, Settings};
 use serde::{Deserialize, Serialize};
 
 use crate::{Kib, Memory};
@@ -411,7 +411,7 @@ impl<B: Blocks, X: Experts, T> MakeStore<B, X, T> for AnyCache {
 mod tests {
     use std::assert_matches;
 
-    use rheon::settings::Layers;
+    use rheon_settings::Layers;
 
     use super::*;
     use crate::testing::read;

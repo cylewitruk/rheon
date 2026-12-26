@@ -46,7 +46,7 @@ use rheon::{
     testing::{
         self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, cores, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
-        let_go, settings, slots, weights, worker,
+        let_go, slots, weights, worker,
     },
     transport::{Requests, inproc},
 };
@@ -80,7 +80,10 @@ const SOON: Duration = Duration::from_secs(9);
 #[derive(Clone)]
 struct Rank<'a> {
     dir: &'a Path,
-    settings: &'a [&'a str],
+    /// Tokens of the prompt that a step reads at most.
+    chunk: usize,
+    /// Whether it compares nothing of the model with the others.
+    trusts: bool,
     store: EqualSlots,
     guesser: Lookahead,
 }
@@ -89,21 +92,30 @@ struct Rank<'a> {
 fn rank(folder: &Folder) -> Rank<'_> {
     Rank {
         dir: &folder.0,
-        settings: &[],
+        chunk: 512,
+        trusts: false,
         store: slots(12),
         guesser: Lookahead::ahead([]),
     }
 }
 
-impl<'a> Rank<'a> {
+impl Rank<'_> {
     /// The same, its experts in `store`.
     fn cached_in(self, store: EqualSlots) -> Self {
         Self { store, ..self }
     }
 
-    /// The same, with `settings`.
-    fn told(self, settings: &'a [&'a str]) -> Self {
-        Self { settings, ..self }
+    /// The same, reading at most `chunk` tokens of the prompt in a step.
+    fn in_chunks(self, chunk: usize) -> Self {
+        Self { chunk, ..self }
+    }
+
+    /// The same, comparing nothing of the model with the others.
+    fn trusting(self) -> Self {
+        Self {
+            trusts: true,
+            ..self
+        }
     }
 }
 
@@ -156,21 +168,30 @@ macro_rules! over_ranks {
                         let experts = ServedExperts::of_model::<MadeUpRouted>(tensors)
                             .cached_in($choose)
                             .guessed_by(rank.guesser);
-                        worker(&cores(), experts)
-                            .with_settings(settings(rank.settings))
-                            .run_over(link)
+                        let experts = if rank.trusts {
+                            experts.without_model_agreement()
+                        } else {
+                            experts
+                        };
+                        worker(&cores(), experts).run_over(link)
                     })
                 })
                 .collect();
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(lead.dir, tensors).stored_as::<$form>())
                 .on(&cores())
+                .with_prompt_chunk(lead.chunk);
+            let routing = if lead.trusts {
+                routing.without_model_agreement()
+            } else {
+                routing
+            };
+            let routing = routing
                 .with_experts(|experts| {
                     let $store = lead.store;
                     (experts.cached_in($choose).guessed_by(lead.guesser))
                         .provided_by(LinkedExperts::over($link(asks)).placed_by($place))
                 })
-                .with_settings(settings(lead.settings))
                 .build()
                 .and_then(|mut $ready| {
                     let got = $gives;
@@ -289,7 +310,7 @@ fn each_rank_runs_what_is_placed_on_its_number() {
 fn a_report_holds_each_answer_and_how_often_each_expert_was_picked() {
     let whole = MadeUpRouted::folder();
     // The prompt of ten tokens is read four at a time.
-    let four = || rank(&whole).told(&["engine.chunk=4"]);
+    let four = || rank(&whole).in_chunks(4);
     let owners = vec![vec![2, 1, 2, 3, 2, 0], vec![2, 2, 3, 1, 3, 2]];
     let (report, served) = over_ranks!(
         Dense,
@@ -830,9 +851,8 @@ fn what_ranks_hold_must_agree_and_be_everything() {
     // Ranks that trust each other don't compare it: the first that has it describes it, held to the routing rank's format, and they
     // give one rank's bytes.
     let want = alone!(Affine, &affine_folder(&four, bits(4), [ALL, ALL]).0);
-    let trust: &[&str] = &["build.validation=trust"];
-    let helpers = [rank(&one).told(trust), rank(&other).told(trust)];
-    let (got, served) = affine_ranks(rank(&lead).told(trust), &helpers, placed());
+    let helpers = [rank(&one).trusting(), rank(&other).trusting()];
+    let (got, served) = affine_ranks(rank(&lead).trusting(), &helpers, placed());
     assert_eq!(got.unwrap(), want);
     for served in served {
         served.unwrap();
@@ -1177,7 +1197,7 @@ fn a_rank_that_fails_at_any_stage_lets_every_other_go() {
     assert_matches!(cause(&failed(unmade())), PolicyError::Fading { .. });
     assert_matches!(cause(&failed(rank(&lacks))), TensorError::Missing { name } if name == "norm.weight");
     assert_matches!(
-        failed(good().told(&["engine.chunk=0"])),
+        failed(good().in_chunks(0)),
         BuildError::Scheduler(SettingsError::ZeroChunk)
     );
     let error = refused(None, || ranks(good(), &[good(), good(), good()], Fails));

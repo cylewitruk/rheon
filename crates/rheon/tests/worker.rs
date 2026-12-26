@@ -27,14 +27,13 @@ use rheon::{
         },
         worker::{ServiceDevice, WorkerError},
     },
-    cluster::{DeviceId, Host, gib},
+    cluster::{Host, gib},
     cpu::{Backend, Cpu},
     experts_store::{Keep, OnDemand, Reader},
     family::Tensors,
     parallel_expert::{self as parallel, Offer, Placement},
     safetensors::Checkpoint,
-    settings::{Section, Settings},
-    testing::{Config, MadeUpRouted, cores, picks, settings, slots, worker},
+    testing::{Config, MadeUpRouted, cores, picks, slots, worker},
     transport::{
         Request as _, Requests as _,
         inproc::{self, Requester},
@@ -42,7 +41,6 @@ use rheon::{
 };
 use rheon_testing::cause;
 use rheon_transport_jaccl::{Link, Slots, Zero, in_process_zero_copy};
-use serde::{Deserialize, Serialize};
 
 /// How soon everything has to end.
 const SOON: Duration = Duration::from_secs(20);
@@ -69,9 +67,12 @@ fn a_worker_takes_its_own_hosts_devices_alone() {
     assert!(far.host().has(far.reference().id()));
 }
 
-/// Answers each request with its bytes, as many times as its settings say, and fails at one that is empty.
+/// Answers each request with its bytes, as many times as it says, and fails at one that is empty.
 #[derive(Clone, Default)]
-struct Echo(Log);
+struct Echo {
+    log: Log,
+    times: usize,
+}
 
 /// What the service did, in order.
 type Log = Arc<Mutex<Vec<&'static str>>>;
@@ -80,59 +81,39 @@ fn note(log: &Log, did: &'static str) {
     log.lock().unwrap().push(did);
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-struct EchoSettings {
-    times: usize,
-}
-
-impl Section for EchoSettings {
-    const NAME: &'static str = "echo";
-}
-
 /// Its log, and how many it answered.
 struct Answering(Log, usize);
 
 impl Service<Backend> for Echo {
     const NAME: &'static str = "echo";
-    type Settings = EchoSettings;
-    type Ready = Log;
+    type Ready = Self;
     type Serving = Answering;
     type Did = usize;
 
-    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> BuildResult<EchoSettings> {
-        Ok(settings.section()?)
+    fn prepare(self) -> BuildResult<Self> {
+        note(&self.log, "prepared");
+        Ok(self)
     }
 
-    fn prepare(self, _: &EchoSettings) -> BuildResult<Log> {
-        note(&self.0, "prepared");
-        Ok(self.0)
-    }
-
-    fn begin(
-        log: &Log,
-        _: &ServiceDevice<'_, Backend>,
-        settings: &EchoSettings,
-    ) -> BuildResult<Answering> {
-        if settings.times == 0 {
+    fn begin(ready: &Self, _: &ServiceDevice<'_, Backend>) -> BuildResult<Answering> {
+        if ready.times == 0 {
             return Err(Error::request(std::io::Error::other("nothing to repeat")).into());
         }
-        note(log, "begun");
-        Ok(Answering(Arc::clone(log), 0))
+        note(&ready.log, "begun");
+        Ok(Answering(Arc::clone(&ready.log), 0))
     }
 
     fn serve<L: ServingLink<Backend>>(
-        _: &Log,
+        ready: &Self,
         serving: &mut Answering,
         _: &ServiceDevice<'_, Backend>,
         link: &L,
-        settings: &EchoSettings,
     ) -> BuildResult<()> {
         while let Some(request) = link.next(Some(soon()))? {
             if request.bytes().is_empty() {
                 return Err(Error::request(std::io::Error::other("nothing to say")).into());
             }
-            let reply = request.bytes().repeat(settings.times);
+            let reply = request.bytes().repeat(ready.times);
             link.reply(request, &reply)?;
             serving.1 += 1;
         }
@@ -151,15 +132,13 @@ fn echoing<T>(
     asks: impl FnOnce(Requester) -> T,
 ) -> (BuildResult<usize>, Vec<&'static str>, T) {
     let (requester, answers) = inproc::link();
-    let settings = settings(&[&format!("echo.times={times}")]);
-    let echo = Echo::default();
-    let log = Arc::clone(&echo.0);
+    let echo = Echo {
+        times,
+        ..Echo::default()
+    };
+    let log = Arc::clone(&echo.log);
     let (served, asked) = thread::scope(|scope| {
-        let serving = scope.spawn(|| {
-            worker(&cores(), echo)
-                .with_settings(settings)
-                .run_over(answers)
-        });
+        let serving = scope.spawn(|| worker(&cores(), echo).run_over(answers));
         let asked = asks(requester);
         (serving.join().unwrap(), asked)
     });
@@ -242,24 +221,15 @@ impl Drop for LetsGo {
 
 impl Service<Backend> for Panics {
     const NAME: &'static str = "panics";
-    type Settings = ();
     type Ready = (Arc<Mutex<Receiver<()>>>, Log);
     type Serving = LetsGo;
     type Did = ();
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn prepare(self, (): &()) -> BuildResult<Self::Ready> {
+    fn prepare(self) -> BuildResult<Self::Ready> {
         Ok((Arc::new(Mutex::new(self.0)), self.1))
     }
 
-    fn begin(
-        (heard, log): &Self::Ready,
-        _: &ServiceDevice<'_, Backend>,
-        (): &(),
-    ) -> BuildResult<LetsGo> {
+    fn begin((heard, log): &Self::Ready, _: &ServiceDevice<'_, Backend>) -> BuildResult<LetsGo> {
         Ok(LetsGo(Arc::clone(heard), Arc::clone(log)))
     }
 
@@ -268,7 +238,6 @@ impl Service<Backend> for Panics {
         _: &mut LetsGo,
         _: &ServiceDevice<'_, Backend>,
         _: &L,
-        (): &(),
     ) -> BuildResult<()> {
         panic!("out of ink")
     }
@@ -303,14 +272,13 @@ fn asked<T>(
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let settings = settings(&["build.validation=\"trust\""]);
     let (requester, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).cached_in(store);
-            worker(&cores(), experts)
-                .with_settings(settings)
-                .run_over(answers)
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone())
+                .cached_in(store)
+                .without_model_agreement();
+            worker(&cores(), experts).run_over(answers)
         });
         parallel::agree(&requester, &trusting()).unwrap();
         let said = asks(&requester);
@@ -413,10 +381,10 @@ fn what_a_store_has_room_for_is_said_only_if_asked() {
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
             let uncounted = Cache::laid_out(Uncounted(Equal(Budget::Slots(12))));
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone());
-            worker(&cores(), experts.cached_in(uncounted))
-                .with_settings(settings(&["build.validation=\"trust\""]))
-                .run_over(answers)
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone())
+                .cached_in(uncounted)
+                .without_model_agreement();
+            worker(&cores(), experts).run_over(answers)
         });
         parallel::agree(&requester, &trusting()).unwrap();
         parallel::has(&requester).unwrap();
@@ -445,7 +413,7 @@ impl MakeServing<Backend> for NoLink {
 #[test]
 fn a_service_without_a_link_begins_nothing() {
     let echo = Echo::default();
-    let log = Arc::clone(&echo.0);
+    let log = Arc::clone(&echo.log);
     let error = worker(&cores(), echo).run_over(NoLink).unwrap_err();
     assert!(error.to_string().contains("no cable"), "{error}");
     assert_eq!(*log.lock().unwrap(), ["prepared"]);

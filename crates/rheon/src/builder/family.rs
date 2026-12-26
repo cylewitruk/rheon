@@ -29,7 +29,6 @@ use rheon_experts_ssd::{
 use rheon_layers::moe::{Pick, Score};
 use rheon_mixers::TokenMixer;
 use rheon_predict::{Gate, Order};
-use rheon_settings::{self as settings, Sections, Settings};
 use rheon_states::States;
 use rheon_tokens::Tokens;
 use serde::{Deserialize as _, de::DeserializeOwned};
@@ -53,8 +52,8 @@ pub trait Family {
     const NAME: &'static str;
     /// Its config, as its crate parses it.
     type Config: Clone + DeserializeOwned + PartialEq;
-    /// What a caller may choose about running a model of it, read of the settings.
-    type Options: Sections + Clone;
+    /// What a caller may choose about running a model of it, by methods of its own ([`with_options`](super::Builder::with_options)).
+    type Options: Clone + Default;
 
     /// `config.json`, `document`, read by its architecture's crate.
     fn config(document: &Value) -> Result<Self::Config, Cause> {
@@ -124,7 +123,7 @@ pub trait Model: 'static {
     const NAME: &'static str = <Self::Family as Family>::NAME;
     /// Whether it reads routed experts from a folder of their own ([`Tensors::experts_from`]).
     const OWN_EXPERTS: bool = false;
-    /// Whether its type may have parts that read tables, whose settings the builder reads then (`tables`), before any config is.
+    /// Whether its type may have parts that read tables, which the builder is told of then ([`with_tables`](super::Builder::with_tables)).
     const TABLES: bool = false;
 
     /// Whether `config.json`, `document`, carries its tags: its outer and inner `model_type`.
@@ -140,11 +139,6 @@ pub trait Model: 'static {
     fn check(config: &ConfigOf<Self>) -> Result<()> {
         let _ = config;
         Ok(())
-    }
-
-    /// Its family's options, of the settings it reads: a model that has no use for some leaves them unread.
-    fn options(settings: &mut Settings) -> settings::Result<OptionsOf<Self>> {
-        Sections::read(settings)
     }
 
     /// `options` of a model of `config` as a migration reads it: with every expert that it takes, also one that the model doesn't run as
@@ -293,9 +287,9 @@ where
 
 /// Tables read from disk, as a model opened them.
 #[derive(Clone, Default)]
-pub struct Tables(Arc<Mutex<Vec<DiskRows>>>);
+pub struct OpenedTables(Arc<Mutex<Vec<DiskRows>>>);
 
-impl Tables {
+impl OpenedTables {
     /// Keeps `rows`, which a model opened.
     pub fn keep(&self, rows: DiskRows) {
         (self.0.lock().unwrap_or_else(PoisonError::into_inner)).push(rows);
@@ -317,13 +311,13 @@ impl Tables {
     }
 }
 
-/// What opens a model's tables, as the builder's `tables` settings say: their rows read from the files of its folder, each table kept
-/// for the run's report ([`Tables`]); or none, read into memory.
+/// What opens a model's tables, as the builder is told: their rows read from the files of its folder, each table kept for the run's report
+/// ([`OpenedTables`]); or none, read into memory.
 #[derive(Clone)]
 pub struct DiskTables {
     /// The folder, and how rows are read of it, if they are.
     reading: Option<(PathBuf, Reading)>,
-    opened: Tables,
+    opened: OpenedTables,
 }
 
 impl DiskTables {
@@ -331,7 +325,7 @@ impl DiskTables {
     pub fn in_memory() -> Self {
         Self {
             reading: None,
-            opened: Tables::default(),
+            opened: OpenedTables::default(),
         }
     }
 
@@ -339,7 +333,7 @@ impl DiskTables {
     pub fn reading(dir: &Path, reading: Reading) -> Self {
         Self {
             reading: Some((dir.to_path_buf(), reading)),
-            opened: Tables::default(),
+            opened: OpenedTables::default(),
         }
     }
 
@@ -349,7 +343,7 @@ impl DiskTables {
     }
 
     /// What the tables it opened have read.
-    pub const fn tables(&self) -> &Tables {
+    pub const fn tables(&self) -> &OpenedTables {
         &self.opened
     }
 }

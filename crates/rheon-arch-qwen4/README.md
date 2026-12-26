@@ -36,15 +36,15 @@ the rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
-use rheon_arch_qwen4::family::{Qwen4Moe, TUNING};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint};
+use rheon_arch_qwen4::family::{Qwen4Moe, Options};
 
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Qwen4Moe>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&cores)
-    .with_settings(Layers::new().toml(TUNING).settings()?)
+    .with_options(Options::with_guessing_if_present)
     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .build()?;
 ```
@@ -111,10 +111,10 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 
 ## To know
 
-- **The layer that guesses** runs where the checkpoint has one (`model.guessing = "auto"`); `true` insists, `false` leaves it out.
+- **The layer that guesses** runs if told to: `Options::with_guessing_if_present` where the checkpoint has one, and `with_guessing` insists.
   Its guesses are checked only for greedy replies.
 - **The presets are for Apple hosts:** each host adds its own `store.gib` and `store.sources`. The n-gram tables' rows are read
-  from disk as the builder's `tables` section says: from the folder's files unless `on_disk` is `false`.
+  from the folder's files unless the builder is told otherwise (`with_tables`).
 - **Norms are stored less one and applied as `1 + w`,** as the authors store them. An MLX conversion that stores them as applied
   would run with no error and answer wrongly; none has been checked ([#114](https://github.com/cylewitruk/rheon/issues/114)).
 - **Arithmetic:** built `Native`; where it rounds otherwise than the authors:

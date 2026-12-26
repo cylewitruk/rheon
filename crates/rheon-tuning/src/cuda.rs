@@ -1,9 +1,7 @@
 //! `[cuda]`, which tunes [`Cuda`].
 
-use rheon::{
-    cuda::{Candidate, Cuda},
-    settings::Section,
-};
+use rheon::cuda::{Candidate, Cuda};
+use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
 use crate::Mib;
@@ -54,7 +52,7 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::settings::{Layers, Result};
+    use rheon_settings::{Layers, Result};
 
     use super::*;
 

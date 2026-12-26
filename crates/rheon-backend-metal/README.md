@@ -18,8 +18,8 @@ In the builder, as `rheon-arch-glm5/tests/ready.rs` builds GLM-5 on it, with roo
 `tests/text.rs` adds it on the CPU (the facade's `backend-metal` and `quant-mlx` features):
 
 ```rust,ignore
-use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, family::Tensors, metal::{Awake, Metal}, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
-use rheon_arch_glm5::family::{Glm5, REFERENCE};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, family::Tensors, metal::{Awake, Metal}, quant_mlx::Affine, safetensors::Checkpoint};
+use rheon_arch_glm5::family::{Glm5, Options};
 
 let tensors = Checkpoint::read(&dir)?;
 let gpu = Host::local("desk")
@@ -29,7 +29,7 @@ let gpu = Host::local("desk")
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
-    .with_settings(Layers::new().toml(REFERENCE).settings()?)
+    .with_options(Options::with_drafts)
     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .with_text()
     .build()?;

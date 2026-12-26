@@ -61,7 +61,6 @@ use rheon_mixers::{
 use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
-use rheon_settings::{self as settings, Layers, Section, Settings};
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made, values};
 use rheon_tokens::Tokens;
 use rheon_transport::{Requests, inproc};
@@ -888,18 +887,20 @@ where
 pub struct MadeUpFamily;
 
 /// How its models run.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Options {
     /// The limit on a feed's or an expert's activation's inputs, in place of the config's, if set. Ranks must share it.
     pub clamp: Option<f32>,
 }
 
-impl Section for Options {
-    const NAME: &'static str = "model";
-}
-
 impl Options {
+    /// Ranks must share it.
+    #[must_use]
+    pub const fn with_clamp(mut self, limit: f32) -> Self {
+        self.clamp = Some(limit);
+        self
+    }
+
     /// `config` as these change it.
     fn applied(&self, config: Config) -> Config {
         Config {
@@ -1016,16 +1017,6 @@ pub const ROUTED: &str = "made_up_routed";
 /// A store of [`MadeUpRouted`]'s experts with `slots` slots, read by two threads: 12 hold every expert of [`Config::routed`].
 pub fn slots(slots: u32) -> EqualSlots {
     EqualSlots::with_slots(slots).loaded_by(OnDemand::new().with_readers(2))
-}
-
-/// The settings that `changes` say.
-///
-/// # Panics
-///
-/// If a change can't be read.
-pub fn settings(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new(), |layers, change| layers.change(change));
-    layers.unwrap().settings().unwrap()
 }
 
 /// A placement written out: by layer, the rank that runs each expert.
@@ -1228,10 +1219,6 @@ impl<M: family::Model> family::Model for WithoutRouters<M> {
 
     fn check(config: &ConfigOf<M>) -> Result<()> {
         M::check(config)
-    }
-
-    fn options(settings: &mut Settings) -> settings::Result<OptionsOf<M>> {
-        M::options(settings)
     }
 
     fn migrating(config: &ConfigOf<M>, options: &OptionsOf<M>) -> OptionsOf<M> {

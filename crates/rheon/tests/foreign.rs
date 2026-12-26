@@ -30,7 +30,6 @@ use rheon::{
     predict::Gate,
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
-    settings::{self, Settings},
     testing::{
         self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, cores,
         forms::{Said, copies, folder, said},
@@ -262,16 +261,17 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
         let serving = scope.spawn(|| {
             worker(
                 &cores(),
-                ServedExperts::of_model::<NestedRouted>(tensors.clone()).cached_in(slots(12)),
+                ServedExperts::of_model::<NestedRouted>(tensors.clone())
+                    .cached_in(slots(12))
+                    .with_options(|options| options.with_clamp(2.5)),
             )
-            .with_settings(testing::settings(&["model.clamp=2.5"]))
             .run_over(answers)
             .map(drop)
         });
         let built = Engine::for_model::<NestedRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(testing::settings(&["model.clamp=1.5"]))
+            .with_options(|options| options.with_clamp(1.5))
             .with_experts(|experts| {
                 let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
                 experts.cached_in(slots(12)).provided_by(linked)
@@ -446,10 +446,6 @@ impl family::Model for Odd {
         Err(Error::request(FixtureError::Top { actual: config.top }))
     }
 
-    fn options(_: &mut Settings) -> settings::Result<Options> {
-        Ok(Options { clamp: Some(1.5) })
-    }
-
     fn migrating(config: &Config, options: &Options) -> Options {
         let more = f32::from(u8::try_from(config.layers).unwrap());
         Options {
@@ -509,7 +505,7 @@ fn answers<M: Migrate<Dense> + family::Model<Family = MadeUpFamily>>(
 ) {
     let file = TensorFile::default();
     let tensors = Tensors::new(dir, &file).stored_as::<Dense>();
-    let options = M::options(&mut Settings::default()).unwrap();
+    let options = Options::default().with_clamp(1.5);
     let settings = MigrateSettings::default();
     let invalid = (config.top != 2).then_some(FixtureError::Top { actual: config.top });
 

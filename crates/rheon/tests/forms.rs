@@ -25,7 +25,6 @@ use rheon::{
     family::{ConfigSource, StoredAs, Tensors},
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
-    settings::Settings,
     testing::{
         Config, DENSE, MadeUp, MadeUpRouted, Options, ROUTED,
         forms::{Said, apart, copies, folder, in_groups, paletted, said},
@@ -75,25 +74,25 @@ fn both(config: &Config, params: AffineParams) -> [TensorFile; 2] {
     })
 }
 
-/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them, on the CPU or `$backend`, with `$settings`, or its
-/// experts chosen as `$choose` says; or why it isn't built.
+/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them, on the CPU or `$backend`, its experts chosen as `$choose`
+/// says; or why it isn't built.
 macro_rules! says {
     ($model:ty, $dir:expr, $form:expr, |$experts:ident| $choose:expr) => {
-        says!(@$model, $dir, $form, with_experts(|$experts| $choose), Backend::new())
+        says!(@$model, $dir, $form, Backend::new(), with_experts(|$experts| $choose))
     };
-    ($model:ty, $dir:expr, $form:expr, $settings:expr) => {
-        says!($model, $dir, $form, $settings, Backend::new())
+    ($model:ty, $dir:expr, $form:expr) => {
+        says!($model, $dir, $form, Backend::new())
     };
-    ($model:ty, $dir:expr, $form:expr, $settings:expr, $backend:expr) => {
-        says!(@$model, $dir, $form, with_settings($settings), $backend)
+    ($model:ty, $dir:expr, $form:expr, $backend:expr) => {
+        says!(@$model, $dir, $form, $backend)
     };
-    (@$model:ty, $dir:expr, $form:expr, $step:ident($told:expr), $backend:expr) => {{
+    (@$model:ty, $dir:expr, $form:expr, $backend:expr $(, $step:ident($told:expr))?) => {{
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let built = Engine::for_model::<$model>()
             .with_tensors($form(Tensors::new(dir, &tensors)))
             .on(&device_of($backend))
-            .$step($told)
+            $(.$step($told))?
             .build();
         built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
@@ -115,7 +114,7 @@ fn plain(tensors: Read<'_>) -> Tensors<&Checkpoint<Vec<u8>>, StoredAs<Dense>> {
 
 /// What the dense model in `dir` says in affine.
 fn dense_affine(dir: &Path) -> BuildResult<Said> {
-    says!(MadeUp, dir, affine, Settings::default())
+    says!(MadeUp, dir, affine)
 }
 
 /// A folder of the dense model of `file`'s tensors, with `more` in its config.
@@ -133,7 +132,7 @@ fn a_quantized_folder_says_what_its_values_say_plain() {
     {
         let [quantized, values] = both(&wide(Config::dense()), params);
         let want = dense_folder(&values, &json!({}));
-        let want = says!(MadeUp, &want.0, plain, Settings::default()).unwrap();
+        let want = says!(MadeUp, &want.0, plain).unwrap();
         let (bits, group) = (params.bits(), params.group_size());
         // Its numbers by the config, by its twin too, by the files' metadata, by the call, or by its tensors' shapes alone.
         let block = json!({"bits": bits, "group_size": group});
@@ -183,8 +182,8 @@ fn a_quantized_folder_says_on_metal_what_its_values_say_plain() {
         let values = dense_folder(&values, &json!({}));
 
         let metal = || Metal::new().unwrap();
-        let got = says!(MadeUp, &quantized.0, affine, Settings::default(), metal()).unwrap();
-        let want = says!(MadeUp, &values.0, plain, Settings::default(), metal()).unwrap();
+        let got = says!(MadeUp, &quantized.0, affine, metal()).unwrap();
+        let want = says!(MadeUp, &values.0, plain, metal()).unwrap();
         let far = apart(&got, &want);
         eprintln!("{params} on Metal: {far:e} of {LIMIT:e}");
         assert!(far <= LIMIT, "{params}: {far}");
@@ -196,7 +195,7 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     let [quantized, values] = both(&wide(Config::dense()), four());
     let whole = dense_folder(&quantized, &json!({}));
     // Quantized, read as if it weren't: the first matrix by name.
-    let got = says!(MadeUp, &whole.0, plain, Settings::default());
+    let got = says!(MadeUp, &whole.0, plain);
     std::assert_matches!(
         cause(&got.unwrap_err()),
         FormatError::Matrix { name, expected: "dense", .. }
@@ -263,12 +262,7 @@ fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
     }
     // A config that describes another quantization than the tensors are in, whatever they are read as: as one left by a conversion.
     let fp8 = json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}});
-    let got = says!(
-        MadeUp,
-        &dense_folder(&values, &fp8).0,
-        plain,
-        Settings::default()
-    );
+    let got = says!(MadeUp, &dense_folder(&values, &fp8).0, plain);
     std::assert_matches!(
         cause(&got.unwrap_err()),
         FormatError::Quantization { name, section, .. }
@@ -291,7 +285,7 @@ fn a_matrix_left_plain_is_plain_unless_the_config_names_it() {
     let head = |name: &str| in_groups(&file, name) && name != "head";
     let [quantized, values] = copies(&file, four(), DType::F32, head);
     let want = dense_folder(&values, &json!({}));
-    let want = says!(MadeUp, &want.0, plain, Settings::default()).unwrap();
+    let want = says!(MadeUp, &want.0, plain).unwrap();
     let block = |more: Value| {
         let mut block = json!({"bits": 4, "group_size": 32});
         block

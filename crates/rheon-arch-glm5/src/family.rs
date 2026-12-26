@@ -21,11 +21,10 @@ use rheon::{
         Tensors, cataloged_in_part, tagged_as,
     },
     layers::moe::{Own, Swiglu},
-    settings::Section,
     tokens::Tokens,
 };
 use rheon_core::error::Cause;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
@@ -41,29 +40,27 @@ pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
 /// The model's experts, in format `Q`.
 pub type Experts<Q> = Set<Swiglu, Q, Own>;
 
-/// How a model's arithmetic rounds.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Rounding {
-    /// rheon's own: as seldom as the model's code, or less.
-    #[default]
-    Native,
-    /// As the engine that runs are replayed from.
-    Replay,
+/// GLM-5's options: how a model of it runs. Ranks share them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Options {
+    replays: bool,
+    drafts: bool,
 }
 
-/// GLM-5's options: how a model of it runs.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ModelSettings {
-    /// How its arithmetic rounds.
-    pub profile: Rounding,
-    /// Whether its extra layer guesses the token after each step's last.
-    pub drafts: bool,
-}
+impl Options {
+    /// Has its arithmetic round as the engine does that runs are replayed from, rather than as seldom as the model's code, or less.
+    #[must_use]
+    pub const fn with_replay_rounding(mut self) -> Self {
+        self.replays = true;
+        self
+    }
 
-impl Section for ModelSettings {
-    const NAME: &'static str = "model";
+    /// Has its extra layer guess the token after each step's last. A checkpoint without one is refused.
+    #[must_use]
+    pub const fn with_drafts(mut self) -> Self {
+        self.drafts = true;
+        self
+    }
 }
 
 /// GLM-5's family.
@@ -72,13 +69,13 @@ pub struct Glm5Family;
 impl Family for Glm5Family {
     const NAME: &'static str = "glm5";
     type Config = Config;
-    type Options = ModelSettings;
+    type Options = Options;
 
     /// Rounding as its options say, and guessing if they draft.
-    fn running(config: Config, options: &ModelSettings) -> Config {
+    fn running(config: Config, options: &Options) -> Config {
         Config {
             guessing: options.drafts,
-            ..rounding(config, options)
+            ..rounding(config, *options)
         }
     }
 
@@ -101,12 +98,12 @@ impl Family for Glm5Family {
     }
 
     /// Its spec's records: those of the layers that guess too, whether or not they run.
-    fn experts(config: &Config, _: &ModelSettings, home: Home) -> Result<Vec<LayerNames>> {
+    fn experts(config: &Config, _: &Options, home: Home) -> Result<Vec<LayerNames>> {
         spec::records(config, home)?.resolve()?.layer_names()
     }
 
     /// Its text model's alone, the layers that guess included, not the vision tower's.
-    fn reads(config: &Config, _: &ModelSettings) -> impl Fn(&str) -> Reads {
+    fn reads(config: &Config, _: &Options) -> impl Fn(&str) -> Reads {
         let (names, layers) = (Self::names(), config.layers.len() + config.drafts.len());
         move |name| {
             let text = names.of_text(name, 0..layers, &["embed_tokens", "norm"]);
@@ -133,10 +130,10 @@ impl<C: Alike<Glm5Choices>> family::Model for Glm5<C> {
     }
 
     /// Not guessing, which a folder without a layer that guesses can't: its family names every such layer's experts anyway.
-    fn migrating(_: &Config, options: &ModelSettings) -> ModelSettings {
-        ModelSettings {
+    fn migrating(_: &Config, options: &Options) -> Options {
+        Options {
             drafts: false,
-            ..options.clone()
+            ..*options
         }
     }
 }
@@ -146,12 +143,12 @@ impl<C: Alike<Glm5Choices>> family::Model for Glm5<C> {
 impl<C: Alike<Glm5Choices>> Specced for Glm5<C> {
     type Choices = C;
 
-    fn spec(config: &Config, _: &ModelSettings, home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
+    fn spec(config: &Config, _: &Options, home: Home, _: Option<&Tokens>) -> Result<Spec<C>> {
         Ok(spec::spec(config, home)?.chosen())
     }
 
-    /// The `model` section: how it rounds, and whether it guesses.
-    fn shared(options: &ModelSettings, _: &Value) -> Result<Map<String, Value>> {
+    /// Its options: how it rounds, and whether it guesses.
+    fn shared(options: &Options, _: &Value) -> Result<Map<String, Value>> {
         let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Map::from_iter([("model".into(), model)]))
     }
@@ -194,10 +191,11 @@ impl Sizes for Glm53FlashSizes {
 }
 
 /// `read`, a model's config, rounding as `options` say.
-fn rounding(read: Config, options: &ModelSettings) -> Config {
-    read.with_profile(match options.profile {
-        Rounding::Native => Profile::Native,
-        Rounding::Replay => Profile::Replay,
+fn rounding(read: Config, options: Options) -> Config {
+    read.with_profile(if options.replays {
+        Profile::Replay
+    } else {
+        Profile::Native
     })
 }
 
@@ -210,9 +208,9 @@ impl<Q: FromFiles, C: Alike<Glm5Choices>> Migrate<Q> for Glm5<C> {
     fn every_expert<T: TensorSource>(
         tensors: &Opened<T, Q>,
         config: Config,
-        options: &ModelSettings,
+        options: &Options,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
-        let records = spec::records(&rounding(config, options), tensors.home)?.resolve()?;
+        let records = spec::records(&rounding(config, *options), tensors.home)?.resolve()?;
         let experts = records.experts()?;
         let layers = (experts.iter()).map(|(names, params)| (names, *params));
         let held = &tensors.experts;
@@ -240,7 +238,7 @@ pub struct Stored<B: Backend, Q: FromFiles, S> {
 pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T>>(
     backend: Arc<B>,
     tensors: &Tensors<T, impl Form<Quant = Q>>,
-    options: &ModelSettings,
+    options: &Options,
     store: S,
 ) -> Result<Stored<B, Q, S::Store>> {
     let (config, _) = tensors.config::<Glm5>().map_err(Error::request)?;
@@ -285,74 +283,17 @@ impl<C: Alike<Glm5Choices>> HasText for Glm5<C> {
 mod tests {
     use std::assert_matches;
 
-    use rheon::{
-        builder::{BuildError, BuildResult, ModelError, sections::RoutedSettings},
-        family::Model as _,
-        settings::{Error as SettingsError, Layers},
-    };
-
-    use rheon_tuning::{guesses, placement, store};
+    use rheon::{builder::ModelError, family::Model as _};
 
     use super::*;
     use rheon_testing::cause;
-
-    /// What a build and a migration read of `layers`, and what they leave unread.
-    type Read = (RoutedSettings<Glm5>, MigrateSettings, Vec<String>);
-
-    fn read(layers: Layers) -> BuildResult<Read> {
-        let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings)?;
-        let migrate = settings.section()?;
-        Ok((build, migrate, settings.unread()))
-    }
-
-    #[test]
-    fn the_reference_is_read_but_for_what_a_program_tunes() {
-        let reference = || Layers::new().toml(REFERENCE);
-        // What a program tunes, with a host's room, which is its own.
-        let with_room = reference().change("store.gib=40").unwrap();
-        let mut settings = with_room.settings().unwrap();
-        store::Tuning::read(&mut settings).unwrap();
-        settings.section::<placement::Tuning>().unwrap();
-        let guesses: guesses::Tuning = settings.section().unwrap();
-        assert_eq!(guesses.ahead, [8, 6, 4, 2]);
-        assert_eq!(settings.unread(), ["engine", "link", "migrate", "model"]);
-
-        // The rest.
-        let (build, migrate, unread) = read(reference()).unwrap();
-        assert_eq!(unread, ["guesses", "link", "placement", "store"]);
-        assert_eq!(build.options.profile, Rounding::Native);
-        assert!(build.options.drafts);
-        // A rounding that doesn't exist isn't read.
-        assert!(read(reference().change("model.profile=fast").unwrap()).is_err());
-        // Copies are paletted unless the source's matrices are kept.
-        assert_eq!(migrate.encoding.as_deref(), Some("paletted"));
-        let (_, kept, _) = read(reference().change("migrate.encoding=plain").unwrap()).unwrap();
-        assert_eq!(kept.encoding.as_deref(), Some("plain"));
-        // The setting that `encoding` replaced is refused, naming it.
-        let got = read(reference().change("migrate.palette=false").unwrap()).map(drop);
-        assert_matches!(
-            &got,
-            Err(BuildError::Settings(SettingsError::Removed {
-                path: "migrate.palette",
-                ..
-            }))
-        );
-    }
-
-    #[test]
-    fn without_a_preset_it_rounds_natively_and_its_extra_layer_doesnt_guess() {
-        let (build, ..) = read(Layers::new()).unwrap();
-        assert_eq!(build.options.profile, Rounding::Native);
-        assert!(!build.options.drafts);
-    }
 
     #[test]
     fn it_reads_what_its_models_load_and_nothing_else() {
         let mut document: Value = serde_json::from_str(&crate::testing::document()).unwrap();
         document["text_config"]["num_nextn_predict_layers"] = 1.into();
         let config = Glm5Family::config(&document).unwrap();
-        let options = ModelSettings::default();
+        let options = Options::default();
         let reads = Glm5Family::reads(&config, &options);
         for (name, want) in [
             ("model.language_model.norm.weight", Reads::Matrix),

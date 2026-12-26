@@ -13,12 +13,18 @@ backend-cuda = ["rheon/backend-cuda"]
 backend-vulkan = ["rheon/backend-vulkan"]
 # The section of the links between hosts.
 transport-jaccl = ["dep:rheon-transport-jaccl"]
+# A family's options, named for its crate.
+arch-glm5 = ["dep:rheon-arch-glm5"]
+arch-qwen4 = ["dep:rheon-arch-qwen4"]
 
 [dependencies]
 rheon.workspace = true
+rheon-settings.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [target.'cfg(unix)'.dependencies]
+rheon-arch-glm5 = { workspace = true, optional = true }
+rheon-arch-qwen4 = { workspace = true, optional = true }
 rheon-transport-jaccl = { workspace = true, optional = true }
 
 [lints]
