@@ -10,7 +10,11 @@ use std::{sync::Arc, thread};
 use composed::{Shift, ShiftSpec};
 use rheon::{
     CombineOrder, DType, Dense, Engine, Sequence, TensorFile,
-    builder::{BuildResult, LinkedExperts, Served, ServedExperts, Worker},
+    builder::{
+        BuildResult, LinkedExperts, Served, ServedExperts, Worker,
+        placement::HelperShare,
+        store::{EqualSlots, Faded, Given},
+    },
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table,
@@ -28,7 +32,6 @@ use rheon::{
     },
     mixers::{Attention, Either, Grouped, NoNorms, Or, Rotary},
     sample::{Chooser, Limit, TokenEngine},
-    settings::{Layers, Settings},
     states::{self, KeptPaired, Paired, Rows},
     transport::inproc,
 };
@@ -237,17 +240,12 @@ fn renamed(file: &TensorFile, rename: impl Fn(&str) -> Option<String>) -> Tensor
     renamed
 }
 
-/// Settings of a store of `gib` and `slots`, and each of `more`.
-fn settings(gib: usize, slots: usize, more: &[&str]) -> Settings {
-    let budget = [format!("store.gib={gib}"), format!("store.slots={slots}")];
-    let changes = budget
-        .iter()
-        .map(String::as_str)
-        .chain(more.iter().copied());
-    let layers = changes.fold(Layers::new(), |layers, change| {
-        layers.change(change).unwrap()
-    });
-    layers.settings().unwrap()
+/// A store of experts read from the tensors given.
+type Store = EqualSlots<Faded, Given>;
+
+/// One with `slots` slots.
+fn store(slots: u32) -> Store {
+    EqualSlots::with_slots(slots).read_by(Given)
 }
 
 /// What `engine` says over a greedy run that reads the first [`CUT`] tokens of [`PROMPT`], then all of it, going on from the first, and
@@ -315,29 +313,24 @@ macro_rules! gave {
     }};
 }
 
-/// A rank: its spec, its tensors and its settings.
-type Rank<R> = (Spec<Routed<R>>, Arc<TensorFile>, Settings);
+/// A rank: its spec, its tensors and its store.
+type Rank<R> = (Spec<Routed<R>>, Arc<TensorFile>, Store);
 
-/// What the rank that routes, `$lead`, a [`Rank`], says over a link to each of `$helpers`, ranks of one route, and what each of them did,
-/// or why each failed.
+/// What the rank that routes, `$lead`, a [`Rank`], says over a link to each of `$helpers`, ranks of one route, which it gives half of its
+/// experts to run, and what each of them did, or why each failed.
 macro_rules! over_ranks {
     ($lead:expr, $helpers:expr) => {{
-        let ((spec, file, settings), helpers) = ($lead, $helpers);
+        let ((spec, file, store), helpers) = ($lead, $helpers);
         let (asks, answers): (Vec<_>, Vec<_>) = helpers.iter().map(|_| inproc::link()).unzip();
         thread::scope(|scope| {
             let serving: Vec<_> = (helpers.into_iter().zip(answers))
-                .map(|((spec, file, settings), link): (Rank<_>, _)| {
+                .map(|((spec, file, store), link): (Rank<_>, _)| {
                     scope.spawn(move || {
                         let shelf = cores();
+                        let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
+                        let experts = ServedExperts::of_spec(spec, tensors).cached_in(store);
                         Worker::on(&shelf.host())
-                            .serving(
-                                &shelf,
-                                ServedExperts::of_spec(
-                                    spec,
-                                    Tensors::of(Arc::clone(&file)).stored_as::<Dense>(),
-                                ),
-                            )
-                            .with_settings(settings)
+                            .serving(&shelf, experts)
                             .run_over(link)
                     })
                 })
@@ -345,8 +338,10 @@ macro_rules! over_ranks {
             let routing = Engine::composed(spec)
                 .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
                 .on(&cores())
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
-                .with_settings(settings)
+                .with_experts(|experts| {
+                    let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                    experts.cached_in(store).provided_by(linked)
+                })
                 .build()
                 .and_then(|mut ready| {
                     let got = gave!(ready);
@@ -359,16 +354,14 @@ macro_rules! over_ranks {
     }};
 }
 
-/// The rank that routes, [`SAME`]'s spec over `file`, which gives the other ranks a share of its experts to run; each holds room for
-/// fewer than it.
+/// The rank that routes, [`SAME`]'s spec over `file`, with room for every expert.
 fn lead(file: &Arc<TensorFile>) -> Rank<Softmaxed> {
-    let shared = ["placement.helper_share=0.5"];
-    (spec(SAME), Arc::clone(file), settings(2, 12, &shared))
+    (spec(SAME), Arc::clone(file), store(12))
 }
 
 /// A rank that serves, of `spec` over `file`, its budget the `n`th's.
-fn helper<R: Route>(spec: Spec<Routed<R>>, file: &TensorFile, n: usize) -> Rank<R> {
-    (spec, Arc::new(file.clone()), settings(1, 8 - 2 * n, &[]))
+fn helper<R: Route>(spec: Spec<Routed<R>>, file: &TensorFile, n: u32) -> Rank<R> {
+    (spec, Arc::new(file.clone()), store(8 - 2 * n))
 }
 
 /// Fails unless both ranks failed, the rank that routes naming each of `named`.
@@ -387,7 +380,7 @@ fn a_routed_model_composed_in_code_is_one_alone_and_over_ranks_of_uneven_budgets
     let mut ready = Engine::composed(spec::<Softmaxed>(SAME))
         .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings(1, 12, &[]))
+        .with_experts(|experts| experts.cached_in(store(12)))
         .build()
         .unwrap();
     let want = gave!(ready);

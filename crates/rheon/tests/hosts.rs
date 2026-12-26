@@ -32,7 +32,7 @@ use rheon::{
         Config, MadeUpRouted, ROUTED, Written, device_of, folder_of,
         forms::{Said, decoded},
         recording::{self, Exchanged, Recorded, Recording, Refused, RouteRecorder},
-        routed_settings as settings,
+        slots,
         steps::{Stepped, stepped},
         worker,
     },
@@ -189,7 +189,7 @@ fn alone(dir: &Path, on: On) -> Gave {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&device_of(backend))
-            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(slots(12)))
             .build()
             .unwrap();
         let gave = gave(ready.engine(), true).unwrap();
@@ -235,7 +235,7 @@ macro_rules! rank {
             let tensors = Checkpoint::read(dir)?;
             on!(on, backend => {
                 let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
-                let (device, settings) = (device_of(backend), settings(&[]));
+                let device = device_of(backend);
                 match role {
                     Role::Routes(steps) => {
                         let (links, records): (Vec<_>, Vec<_>) = RoutedRdma::peers_by(routed, connects.clone())
@@ -243,7 +243,7 @@ macro_rules! rank {
                             .map(Recording::new)
                             .unzip();
                         let (placed, recorder) = (placed(), RouteRecorder::default());
-                        let mut ready = Engine::for_model::<MadeUpRouted>().with_tensors(tensors).on(&device).with_settings(settings).with_experts(|experts| experts.guessed_by(recorder.clone()))
+                        let mut ready = Engine::for_model::<MadeUpRouted>().with_tensors(tensors).on(&device).with_experts(|experts| experts.cached_in(slots(12)).guessed_by(recorder.clone()))
                             .with_experts(|experts| experts.provided_by(LinkedExperts::over(links).placed_by(placed)))
                             .build()?;
                         let gave = gave(ready.engine(), steps);
@@ -255,8 +255,8 @@ macro_rules! rank {
                         let link = RoutedRdma::peers_by(routed, connects.clone()).remove(0);
                         let (link, record) = Recording::new(link);
                         let link = link.refusing(refusing, number);
-                        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
-                        worker(&device, experts).with_settings(settings).run_over(link)?;
+                        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(12));
+                        worker(&device, experts).run_over(link)?;
                         Ok(Came::Served(recording::exchanged(&record)))
                     }
                     Role::Forwards => unreachable!("forwarded above"),
@@ -363,7 +363,7 @@ fn replayed(dir: &Path, record: &[Exchanged], on: On) -> Vec<Exchanged> {
     let (asks, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            on!(on, backend => worker(&device_of(backend), ServedExperts::of_model::<MadeUpRouted>(Tensors::new(dir, &tensors).stored_as::<Dense>())).with_settings(settings(&[])).run_over(answers)
+            on!(on, backend => worker(&device_of(backend), ServedExperts::of_model::<MadeUpRouted>(Tensors::new(dir, &tensors).stored_as::<Dense>()).cached_in(slots(12))).run_over(answers)
                 .map(drop))
         });
         let again = recording::replay(&asks, record).unwrap();

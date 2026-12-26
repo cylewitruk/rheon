@@ -12,8 +12,8 @@ use std::{
 use rheon::{
     builder::{
         BuildResult, ExpertProvider,
-        placement::{Offer, Owners},
-        provider::{Names, OwnExperts, Reports, Start},
+        placement::{Offer, Owners, Who},
+        provider::{OwnExperts, Reports, Start, Targets},
     },
     cluster::DeviceId,
     experts_store::{OnDemand, SourceReader},
@@ -21,7 +21,6 @@ use rheon::{
         Acknowledged, Linked, Never, Placement, Provides, Share, SplitError, Underway, needed,
         serve,
     },
-    settings::{self, Settings},
     transport::inproc::{self, Requester},
 };
 use rheon_core::{
@@ -174,22 +173,17 @@ where
     E::Experts: Experts<Kind = Swiglu, Quant = Dense>,
     <E::Experts as Experts>::By: RunsExperts<B, E::Experts>,
 {
-    type Settings = ();
     type Started = Self;
     type Running = Sharing<B, E::Experts>;
 
-    fn names(&self, _: &DeviceId, _: usize) -> Names {
-        Names {
+    fn targets(&self, _: &DeviceId, _: usize) -> Targets {
+        Targets {
             own: false,
-            others: vec!["halves".into()],
+            others: vec![Who::Other("halves".into())],
         }
     }
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> settings::Result<()> {
-        Ok(())
-    }
-
-    fn start(self, _: &mut Start<'_, B>, (): &()) -> BuildResult<Self> {
+    fn start(self, _: &mut Start<'_, B>) -> BuildResult<Self> {
         Ok(self)
     }
 
@@ -198,7 +192,6 @@ where
         _: &mut Self,
         own: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
-        (): &(),
     ) -> BuildResult<Vec<Offer>> {
         Ok(vec![Offer::holding(own.catalog()?.keys())])
     }
@@ -207,7 +200,6 @@ where
         started: &mut Self,
         catalog: &ExpertCatalog<E::Experts>,
         _: &[Offer],
-        (): &(),
     ) -> Result<Owners> {
         let takes = started.takes;
         let layers = catalog.layers().map(|(layer, experts)| {
@@ -230,7 +222,6 @@ where
         backend: &Arc<B>,
         _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Placement,
-        (): &(),
     ) -> BuildResult<Self::Running> {
         let catalog = &own.catalog()?;
         let [ours, theirs] = [false, true].map(|second| Half::of(catalog, own.tensors(), second));

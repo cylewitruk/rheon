@@ -21,15 +21,14 @@ use rheon::{
     Backend, Dense, Engine, Error, Result,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, Requesting, Served,
-        ServedExperts, ServingLink, link::MakeLink,
+        ServedExperts, ServingLink, link::MakeLink, placement::HelperShare,
     },
     cpu,
     error::Cause,
     family::Tensors,
     parallel_expert::Copied,
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
-    testing::{MadeUpRouted, ROUTED_PRESET, cores, picks, worker},
+    testing::{MadeUpRouted, cores, picks, slots, worker},
     transport::{Request, Requests, Serves, TransportError, testing},
 };
 
@@ -539,18 +538,11 @@ const NEW: usize = 12;
 /// How long a rank may take to end once the other has gone: less than any waits for a message, or for a link to be let go of.
 const SOON: Duration = Duration::from_secs(9);
 
-fn settings(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
-        layers.change(change)
-    });
-    layers.unwrap().settings().unwrap()
-}
-
-/// Two ranks over the model in `dir`, each with `changes` and its end of the link tuned as `ends` says: what the
+/// Two ranks over the model in `dir`, the other running `share` of the experts, each with its end of the link tuned as `ends` says: what the
 /// routing rank picks, or why it failed, and whether it then runs again; and what the serving rank did.
 fn two_ranks(
     dir: &Path,
-    changes: &[&str],
+    share: f64,
     ends: [Tuned; 2],
 ) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -561,16 +553,19 @@ fn two_ranks(
         let serving = scope.spawn(|| {
             worker(
                 &cores(),
-                ServedExperts::of_model::<MadeUpRouted>(tensors.clone()),
+                ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).cached_in(slots(12)),
             )
-            .with_settings(settings(changes))
             .run_over(At(listener, ends[1]))
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, ends[0]))))
-            .with_settings(settings(changes))
+            .with_experts(|experts| {
+                experts.provided_by(
+                    LinkedExperts::over(To(address, ends[0])).placed_by(HelperShare::of(share)),
+                )
+            })
+            .with_experts(|experts| experts.cached_in(slots(12)))
             .build()
             .and_then(|mut ready| {
                 let engine = ready.engine();
@@ -596,7 +591,7 @@ fn alone(dir: &Path) -> Vec<u8> {
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -607,9 +602,8 @@ fn alone(dir: &Path) -> Vec<u8> {
 fn ranks_over_tcp_give_one_ranks_tokens() {
     let made = MadeUpRouted::folder();
     let want = alone(&made.0);
-    for share in ["0.5", "1.0"] {
-        let share = format!("placement.helper_share={share}");
-        let (got, served) = two_ranks(&made.0, &[&share], [Tuned::default(); 2]);
+    for share in [0.5, 1.0] {
+        let (got, served) = two_ranks(&made.0, share, [Tuned::default(); 2]);
         assert_eq!(got.unwrap(), want, "{share}");
         assert!(served.unwrap().answered > 0);
     }
@@ -618,14 +612,13 @@ fn ranks_over_tcp_give_one_ranks_tokens() {
         most: 40,
         ..Tuned::default()
     };
-    let (got, served) = two_ranks(&made.0, &[], [short; 2]);
+    let (got, served) = two_ranks(&made.0, 0.5, [short; 2]);
     assert!(got.is_err() && served.is_err());
 }
 
 #[test]
 fn an_end_that_goes_away_ends_the_other_soon() {
     let made = MadeUpRouted::folder();
-    let all = ["placement.helper_share=1.0"];
     // While the ranks agree, as the engine starts, and as it runs.
     for at in (0..12).chain([20, 30]) {
         for (dies, other) in [([Some(at), None], "serving"), ([None, Some(at)], "routing")] {
@@ -634,7 +627,7 @@ fn an_end_that_goes_away_ends_the_other_soon() {
                 dies,
                 ..Tuned::default()
             });
-            let (got, served) = two_ranks(&made.0, &all, ends);
+            let (got, served) = two_ranks(&made.0, 1.0, ends);
             let (got, served) = (got.map(drop), served.map(drop));
             let took = begun.elapsed();
             assert!(took < SOON, "{took:?}");

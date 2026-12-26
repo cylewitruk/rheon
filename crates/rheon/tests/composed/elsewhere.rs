@@ -13,7 +13,10 @@ use std::{
 use rheon::{
     Architecture, Batch as _, DeviceBuffer as _, Error, Profile, Result, Signal as _, Step,
     WeightArithmetic,
-    builder::{ExpertPool, Purpose, Ready},
+    builder::{
+        ExpertPool, LocalExperts, Purpose, Ready, placement::HelperShare, provider::OwnDevice,
+        store::OnDemand,
+    },
     cluster::{self, Device, Host, Local},
     cpu::{Batch, Buffer, Cpu},
     decoder::Work,
@@ -73,6 +76,22 @@ macro_rules! on {
     ($device:expr, $spec:expr, $file:expr) => {
         on!($device, $spec, $file, Settings::default())
     };
+}
+
+/// The same, of a model with experts, all of which its store has room for and loads first.
+macro_rules! on_routed {
+    ($device:expr, $spec:expr, $file:expr) => {
+        Engine::composed($spec)
+            .with_tensors(Tensors::of($file).stored_as::<Dense>())
+            .on($device)
+            .with_experts(|experts| experts.cached_in(preloaded().read_by(Given)))
+            .build()
+    };
+}
+
+/// Room for every expert of [`routed`]'s model, all loaded first.
+fn preloaded() -> EqualSlots {
+    EqualSlots::with_slots(8).loaded_by(OnDemand::new().with_preload())
 }
 
 /// What `model`, of `config`, says from a state that `start` makes: the bits of every row's scores, of a prompt read in pieces and tokens
@@ -405,18 +424,10 @@ fn layers_share_a_state_on_one_device() {
 fn a_device_runs_experts_and_a_mixer() {
     let [gpu, cores] = desk();
     let file = routed_weights();
-    let room = || {
-        settings(&[
-            "store.gib=1",
-            "store.slots=8",
-            "load.preload=true",
-            "placement.helper_share=0.5",
-        ])
-    };
-    let want = said!(on!(&gpu, routed(), file.clone(), room()));
+    let want = said!(on_routed!(&gpu, routed(), file.clone()));
 
     let there = || routed_of::<Elsewhere<Cpu, Attention>>(|| attention(true).on(&cores));
-    assert_eq!(said!(on!(&gpu, there(), file.clone(), room())), want);
+    assert_eq!(said!(on_routed!(&gpu, there(), file.clone())), want);
 
     // Experts on two devices are read from a folder.
     let made = Made::new("composed-elsewhere");
@@ -425,8 +436,11 @@ fn a_device_runs_experts_and_a_mixer() {
     let mut ready = Engine::composed(there())
         .with_tensors(Tensors::new(&made.0, checkpoint).stored_as::<Dense>())
         .on(&gpu)
-        .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
-        .with_settings(room())
+        .with_experts(|experts| {
+            let beside = LocalExperts::on(&cores).cached_in(preloaded());
+            let pool = ExpertPool::over(OwnDevice).and(beside);
+            (experts.cached_in(preloaded())).provided_by(pool.placed_by(HelperShare::of(0.5)))
+        })
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want.1);
@@ -506,8 +520,11 @@ fn devices_are_opened_once_for_what_they_do() {
     let ready = Engine::composed(there)
         .with_tensors(Tensors::new(&made.0, checkpoint).stored_as::<Dense>())
         .on(&gpu)
-        .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
-        .with_settings(settings(&["store.gib=1", "store.slots=8"]))
+        .with_experts(|experts| {
+            let store = || EqualSlots::with_slots(8);
+            let beside = LocalExperts::on(&cores).cached_in(store());
+            (experts.cached_in(store())).provided_by(ExpertPool::over(OwnDevice).and(beside))
+        })
         .build();
     drop(ready.unwrap());
     assert_eq!(told.map(|driver| driver.told()), [[Purpose::Experts]; 2]);

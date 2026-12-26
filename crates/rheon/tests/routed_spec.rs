@@ -12,7 +12,7 @@
 use rheon::{
     builder::{
         ExpertPool, LinkedExperts, LocalExperts, ServedExperts, Worker, parts::AgreementError,
-        worker::SessionEnded,
+        placement::HelperShare, provider::OwnDevice, worker::SessionEnded,
     },
     cluster::{
         Host,
@@ -40,7 +40,7 @@ use rheon::{
     builder::{
         BuildError, StoreError,
         composed::FromSpec,
-        guesser::Routers,
+        guesser::{Lookahead, Routers},
         parts::ExpertError,
         store::{EqualSlots, Faded, Given},
     },
@@ -77,13 +77,12 @@ use rheon::{
     mixers::{Attention, Grouped, NoNorms, NoRotation},
     safetensors::Checkpoint,
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
+    settings::Settings,
     states::{KeptPaired, Paired, Rows, States},
     testing::{
-        self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
-        Stays, Written,
+        self, Config, DTYPE, Lands, MadeUpFamily, MadeUpRouted, Options, ROUTED, Stays, Written,
         given::{sourced, sourced_experts, without_config},
-        picks, weights,
+        picks, settings, slots, weights,
     },
     tokens::Tokens,
     transport::inproc,
@@ -479,16 +478,9 @@ fn experts_numbered_out_of_order_or_with_gaps_change_nothing() {
     }
 }
 
-/// The settings of a store with room for `slots` experts, and each of `changes`.
-fn settings(slots: usize, changes: &[&str]) -> Settings {
-    let slots = format!("store.slots={slots}");
-    let changes = ["store.gib=1", &slots]
-        .into_iter()
-        .chain(changes.iter().copied());
-    let layers = changes.fold(Layers::new(), |layers, change| {
-        layers.change(change).unwrap()
-    });
-    layers.settings().unwrap()
+/// A store with `slots` slots, of experts read from the tensors given.
+fn held(slots: usize) -> EqualSlots<Faded, Given> {
+    EqualSlots::with_slots(u32::try_from(slots).unwrap()).read_by(Given)
 }
 
 /// The picks of an engine of its own over the model that `spec` describes, built by hand of `file`, its experts all held.
@@ -531,7 +523,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let mut ready = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(tensors.clone())
         .on(&cores())
-        .with_settings(settings(every, &[]))
+        .with_experts(|experts| experts.cached_in(held(every)))
         .build()
         .unwrap();
     let model = ready.engine().model();
@@ -542,7 +534,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     let mut ready = Engine::composed(spec::<Staying, _, _, _>(&c))
         .with_tensors(tensors.clone())
         .on(&cores())
-        .with_settings(settings(every, &[]))
+        .with_experts(|experts| experts.cached_in(held(every)))
         .build()
         .unwrap();
     let model = ready.engine().model();
@@ -553,11 +545,12 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     // the spec runs them, numbered out of order.
     let want = picked_by_hand(spec::<Landing, _, _, _>(&c), file);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    let picked = |spec: Spec<Landing>, slots, changes: &[&str]| {
+    let picked = |spec: Spec<Landing>, slots, ahead: &[usize]| {
+        let lookahead = Lookahead::ahead(ahead.iter().copied());
         let mut ready = Engine::composed(spec)
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings(slots, changes))
+            .with_experts(|experts| experts.cached_in(held(slots)).guessed_by(lookahead))
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, NEW);
@@ -565,8 +558,7 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
         ready.finish(Ok((got, guessed))).unwrap()
     };
     assert_eq!(picked(spec::<Landing, _, _, _>(&c), every, &[]).0, want);
-    let guessing = ["load.stay=false", "guesses.ahead=[1]"];
-    let (got, guessed) = picked(reordered(&c, [9, 2]), c.experts + 1, &guessing);
+    let (got, guessed) = picked(reordered(&c, [9, 2]), c.experts + 1, &[1]);
     assert_eq!(got, want);
     assert!(
         guessed.is_some_and(|[guessed, _]| guessed > 0),
@@ -585,11 +577,12 @@ fn experts_run_by_parts_are_carried_through_the_builder_and_its_catalog() {
     assert_eq!(want, by_hand::<Lands>(&file));
 
     // Through the builder, every expert held.
-    let built = |slots, changes: &[&str]| {
+    let built = |slots, ahead: &[usize]| {
+        let lookahead = Lookahead::ahead(ahead.iter().copied());
         Engine::composed(spec::<InParts, _, _, _>(&c))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings(slots, changes))
+            .with_experts(|experts| experts.cached_in(held(slots)).guessed_by(lookahead))
             .build()
             .unwrap()
     };
@@ -600,7 +593,7 @@ fn experts_run_by_parts_are_carried_through_the_builder_and_its_catalog() {
     ready.finish(Ok(())).unwrap();
 
     // Read as routes pick them into room for a layer's and one more, and guessed ahead.
-    let mut ready = built(c.experts + 1, &["load.stay=false", "guesses.ahead=[1]"]);
+    let mut ready = built(c.experts + 1, &[1]);
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), held);
     let guessed = ready.guessed();
     ready.finish(Ok(())).unwrap();
@@ -635,7 +628,7 @@ fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built(
         let built = Engine::composed(spec_of::<InParts, _, _, _>(&c, &described))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings(every, &[]))
+            .with_experts(|experts| experts.cached_in(held(every)))
             .build()
             .map(drop);
         assert_matches!(
@@ -665,7 +658,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
             Engine::composed($spec)
                 .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
                 .on(&cores())
-                .with_settings(settings(every, &["placement.helper_share=1.0"]))
+                .with_experts(|experts| experts.cached_in(held(every)))
         };
     }
 
@@ -682,12 +675,14 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
         let serving = scope.spawn(|| {
             let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
             let spec = spec_of::<Landing, _, _, _>(&c, &described);
-            worker(&cores(), ServedExperts::of_spec(spec, tensors))
-                .with_settings(settings(every, &["placement.helper_share=1.0"]))
-                .run_over(server)
+            let experts = ServedExperts::of_spec(spec, tensors).cached_in(held(every));
+            worker(&cores(), experts).run_over(server)
         });
         let routing = built!(spec_of::<InParts, _, _, _>(&c, &described))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+            .with_experts(|experts| {
+                let share = HelperShare::of(1.0);
+                experts.provided_by(LinkedExperts::over(requester).placed_by(share))
+            })
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -725,7 +720,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
         Engine::composed(spec::<Landing, _, _, _>(&c))
             .with_tensors(tensors())
             .on(desk)
-            .with_settings(settings(every, &["placement.helper_share=1.0"]))
+            .with_experts(|experts| experts.cached_in(held(every)))
     };
     let mut ready = engine().build().unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
@@ -735,8 +730,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
     let experts = ServedExperts::of_spec(spec::<Landing, _, _, _>(&c), tensors());
     let worker = Worker::on(shelf)
         .connecting(pair())
-        .serving(there, experts)
-        .with_settings(settings(every, &[]))
+        .serving(there, experts.cached_in(held(every)))
         .on_session_ended(move |ended| hears.send(ended).unwrap())
         .start(Join::to(at))
         .unwrap();
@@ -747,7 +741,10 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
         let mut ready = engine()
             .connecting(pair())
             .joined_at(Listen::on(listener.try_clone().unwrap()))
-            .with_experts(|experts| experts.provided_by(ExpertPool::over(desk).and(&shared)))
+            .with_experts(|experts| {
+                let pool = ExpertPool::over(OwnDevice).and(&shared);
+                experts.provided_by(pool.placed_by(HelperShare::of(1.0)))
+            })
             .build()
             .unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -770,11 +767,12 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     assert_eq!(gates.len(), 0);
 
     // Through the builder, every expert held; then read as routes pick them, guesses asked for, none made.
-    let built = |slots, changes: &[&str]| {
+    let built = |slots, ahead: &[usize]| {
+        let lookahead = Lookahead::ahead(ahead.iter().copied());
         Engine::composed(spec::<Tabled, _, _, _>(&c))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings(slots, changes))
+            .with_experts(|experts| experts.cached_in(held(slots)).guessed_by(lookahead))
             .build()
             .unwrap()
     };
@@ -783,7 +781,7 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     ready.finish(Ok(())).unwrap();
     assert_ne!(want, picked_by_hand(spec::<Landing, _, _, _>(&c), &file));
 
-    let mut ready = built(c.experts + 1, &["load.stay=false", "guesses.ahead=[1]"]);
+    let mut ready = built(c.experts + 1, &[1]);
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     let guessed = ready.guessed();
     ready.finish(Ok(())).unwrap();
@@ -809,10 +807,7 @@ fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_bu
     let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
         .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| {
-            experts.cached_in(EqualSlots::default().evicted_by(KeepAll).read_by(Given))
-        })
-        .with_settings(settings(every, &[]))
+        .with_experts(|experts| experts.cached_in(held(every).evicted_by(KeepAll)))
         .build()
         .unwrap();
     let before = counted::started();
@@ -832,17 +827,15 @@ fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
         ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
     let _alone = EARLY.lock().unwrap_or_else(PoisonError::into_inner);
     let run = |room, layers: Vec<Vec<u16>>| {
-        let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
+        let store = |slots| held(slots).evicted_by(KeepAll);
         let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&gpu)
             .with_experts(|experts| {
-                let local = LocalExperts::on(&beside).cached_in(store());
-                let pool = ExpertPool::over(&gpu).and(local.without_guesses());
-                let experts = experts.cached_in(store()).without_guesses();
-                experts.provided_by(pool.placed_by(Written(layers)))
+                let local = LocalExperts::on(&beside).cached_in(store(3));
+                let pool = ExpertPool::over(OwnDevice).and(local);
+                (experts.cached_in(store(room))).provided_by(pool.placed_by(Written(layers)))
             })
-            .with_settings(settings(room, &["devices.beside.store.slots=3"]))
             .build()
             .unwrap();
         let before = counted::started();
@@ -864,15 +857,26 @@ fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
 #[test]
 fn experts_without_a_folder_arent_read_from_disks() {
     let c = Config::routed();
-    let file = Arc::new(weights(&c));
+    let tensors = Tensors::of(Arc::new(weights(&c))).stored_as::<Dense>();
+    let refused = |error: BuildError| {
+        assert_matches!(cause(&error), StoreError::Folder);
+    };
+
     let got = Engine::composed(spec::<Landing, _, _, _>(&c))
-        .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
+        .with_tensors(tensors.clone())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(EqualSlots::default().evicted_by(Faded)))
-        .with_settings(settings(c.layers * c.experts, &[]))
-        .build()
-        .map(drop);
-    assert_matches!(got, Err(BuildError::Component(Error::Request(cause))) if cause.source().is_some_and(|err| matches!(err.downcast_ref::<StoreError>(),Some(StoreError::Folder))));
+        .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(12)))
+        .build();
+    refused(got.map(drop).unwrap_err());
+
+    // Nor on a rank that serves them.
+    let (_ask, answer) = inproc::link();
+    let shelf = cores();
+    let experts = ServedExperts::of_spec(spec::<Landing, _, _, _>(&c), tensors);
+    let got = Worker::on(&shelf.host())
+        .serving(&shelf, experts.cached_in(EqualSlots::with_slots(12)))
+        .run_over(answer);
+    refused(got.map(drop).unwrap_err());
 }
 
 /// [`spec`]'s model, but each layer's experts declared apart and numbered as `keys` say, in the order the layers run.
@@ -1222,36 +1226,27 @@ impl Sizes for SpecSizes {
     }
 }
 
-/// The made-up preset's settings, with each of `changes`.
-fn preset(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
-        layers.change(change).unwrap()
-    });
-    layers.settings().unwrap()
-}
-
 #[test]
 fn a_release_of_a_model_that_is_its_spec_guesses_in_the_order_it_runs_its_experts() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let alone = |settings| {
+    let alone = || {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings)
+            .with_experts(|experts| experts.cached_in(slots(12)))
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, NEW);
         ready.finish(Ok(got)).unwrap()
     };
-    let want = alone(preset(&[]));
+    let want = alone();
 
     // Room for a layer's experts and one more, read as routes pick them, each layer's guessed from the one before it: 2's from 9's.
-    let guessing = ["store.slots=7", "load.stay=false", "guesses.ahead=[1]"];
     let mut ready = Engine::for_model::<Release<SpecSizes>>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset(&guessing))
+        .with_experts(|experts| (experts.cached_in(slots(7))).guessed_by(Lookahead::ahead([1])))
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -1277,18 +1272,22 @@ macro_rules! two_ranks {
                 .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
                 .on(&cores())
                 .with_settings(settings)
+                .with_experts(|experts| experts.cached_in(slots(12)))
         };
         let (requester, server) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
                 let tensors = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
-                let experts = ServedExperts::of_model::<$model>(tensors);
+                let experts = ServedExperts::of_model::<$model>(tensors).cached_in(slots(12));
                 worker(&cores(), sourced_experts(experts, $helper_source))
                     .with_settings($helper_settings)
                     .run_over(server)
             });
             let routing = sourced(built(lead, &lead_tensors, $lead_settings), $lead_source)
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+                .with_experts(|experts| {
+                    let share = HelperShare::of(0.5);
+                    experts.provided_by(LinkedExperts::over(requester).placed_by(share))
+                })
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -1305,7 +1304,8 @@ fn spec_alone(dir: &Path, settings: Settings, source: ConfigSource<Config>) -> V
     let builder = Engine::for_model::<SpecOfMadeUp>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings);
+        .with_settings(settings)
+        .with_experts(|experts| experts.cached_in(slots(12)));
     let mut ready = sourced(builder, source).build().unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(got)).unwrap()
@@ -1316,7 +1316,7 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     let made = MadeUpRouted::folder();
     let bare = without_config(&made.0);
     let read = Config::routed();
-    let want = spec_alone(&made.0, preset(&[]), ConfigSource::Read);
+    let want = spec_alone(&made.0, settings(&[]), ConfigSource::Read);
 
     // Read, given or overridden as the file reads, the rank that routes without a file of its own: one rank's bytes.
     for (lead, helper) in [
@@ -1335,8 +1335,8 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     ] {
         let (got, served) = two_ranks!(
             SpecOfMadeUp,
-            (&lead.0.0, preset(&[]), lead.1),
-            (&made.0, preset(&[]), helper)
+            (&lead.0.0, settings(&[]), lead.1),
+            (&made.0, settings(&[]), helper)
         );
         assert_eq!(got.unwrap(), want);
         assert!(served.unwrap().answered > 0);
@@ -1349,19 +1349,19 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     };
     let want = spec_alone(
         &made.0,
-        preset(&[]),
+        settings(&[]),
         ConfigSource::Overridden(clamped.clone()),
     );
     let (got, served) = two_ranks!(
         SpecOfMadeUp,
         (
             &made.0,
-            preset(&[]),
+            settings(&[]),
             ConfigSource::Overridden(clamped.clone())
         ),
         (
             &made.0,
-            preset(&[]),
+            settings(&[]),
             ConfigSource::Overridden(clamped.clone())
         )
     );
@@ -1371,10 +1371,10 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     // One rank overridden in a setting the spec it serves reads: both refuse, naming the place.
     let refused = rejection(two_ranks!(
         SpecOfMadeUp,
-        (&made.0, preset(&[]), ConfigSource::Read),
+        (&made.0, settings(&[]), ConfigSource::Read),
         (
             &made.0,
-            preset(&[]),
+            settings(&[]),
             ConfigSource::Overridden(clamped.clone())
         )
     ));
@@ -1384,8 +1384,8 @@ fn ranks_of_a_model_that_is_its_spec_agree_on_the_spec_they_serve_whatever_its_c
     // name the builder's own share takes (`activations`).
     let refused = rejection(two_ranks!(
         SpecOfMadeUp,
-        (&made.0, preset(&["model.clamp=0.25"]), ConfigSource::Read),
-        (&made.0, preset(&[]), ConfigSource::Overridden(clamped))
+        (&made.0, settings(&["model.clamp=0.25"]), ConfigSource::Read),
+        (&made.0, settings(&[]), ConfigSource::Overridden(clamped))
     ));
     assert_matches!(cause(&refused), AgreementError::Setting { key, .. } if key == "settings");
 }
@@ -1400,19 +1400,19 @@ fn a_release_of_a_model_that_is_its_spec_runs_over_ranks() {
         ..Config::routed()
     };
     let overridden = || ConfigSource::Overridden(clamped.clone());
-    let want = spec_alone(&made.0, preset(&[]), overridden());
+    let want = spec_alone(&made.0, settings(&[]), overridden());
     let (got, served) = two_ranks!(
         Release<SpecSizes>,
-        (&made.0, preset(&[]), overridden()),
-        (&made.0, preset(&[]), overridden())
+        (&made.0, settings(&[]), overridden()),
+        (&made.0, settings(&[]), overridden())
     );
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
 
     let refused = rejection(two_ranks!(
         Release<SpecSizes>,
-        (&made.0, preset(&[]), ConfigSource::Read),
-        (&made.0, preset(&[]), overridden())
+        (&made.0, settings(&[]), ConfigSource::Read),
+        (&made.0, settings(&[]), overridden())
     ));
     assert_matches!(cause(&refused), Difference { path, .. } if path.rsplit('.').next() == Some("clamp"));
 }
@@ -1425,10 +1425,10 @@ fn ranks_that_trust_each_other_compare_nothing_and_still_hold_tensors_to_their_s
         clamp: Some(0.25),
         ..read.clone()
     };
-    let trust = || preset(&["build.validation=trust"]);
+    let trust = || settings(&["build.validation=trust"]);
 
     // Levels that differ are refused, either way, naming both.
-    for (lead, helper) in [(trust(), preset(&[])), (preset(&[]), trust())] {
+    for (lead, helper) in [(trust(), settings(&[])), (settings(&[]), trust())] {
         let refused = rejection(two_ranks!(
             SpecOfMadeUp,
             (&made.0, lead, ConfigSource::Read),
@@ -1474,7 +1474,7 @@ fn a_model_that_is_its_spec_reads_its_experts_by_its_specs_names_whatever_its_fa
             let mut ready = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
                 .on(&cores())
-                .with_settings(preset(&[]))
+                .with_experts(|experts| experts.cached_in(slots(12)))
                 .build()
                 .unwrap();
             let got = picks(ready.engine(), &PROMPT, NEW);
@@ -1651,7 +1651,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
             Engine::composed($spec)
                 .with_tensors(Tensors::of($file).stored_as::<Dense>())
                 .on(&cores())
-                .with_settings(settings(every, &[]))
+                .with_experts(|experts| experts.cached_in(held(every)))
         };
     }
     let alone = |spec: Spec<Landing>, file: &TensorFile| {
@@ -1682,9 +1682,8 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
                 let tensors = Tensors::of(helper.clone()).stored_as::<Dense>();
-                worker(&cores(), ServedExperts::of_spec(with_records(&c), tensors))
-                    .with_settings(settings(every, &[]))
-                    .run_over(server)
+                let experts = ServedExperts::of_spec(with_records(&c), tensors);
+                worker(&cores(), experts.cached_in(held(every))).run_over(server)
             });
             let routing = built!(with_records(&c), lead.clone())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
@@ -1727,20 +1726,18 @@ fn records_alone_need_a_device_that_holds_them_and_no_more() {
     let run = |name, layers: [Vec<u16>; 3]| {
         let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16), ());
         let narrow = desk.device(name).driven_by(driver).own_memory();
-        let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
-        let slots = format!("devices.{name}.store.slots=3");
+        let store = |slots| held(slots).evicted_by(KeepAll);
         let built = Engine::composed(with_records(&c))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&gpu)
             .with_experts(|experts| {
-                let local = LocalExperts::on(&narrow).cached_in(store());
-                let pool = ExpertPool::over(&gpu).and(local);
+                let local = LocalExperts::on(&narrow).cached_in(store(3));
+                let pool = ExpertPool::over(OwnDevice).and(local);
                 let placed = Written(layers.into());
                 experts
-                    .cached_in(store())
+                    .cached_in(store(3 * c.experts))
                     .provided_by(pool.placed_by(placed))
             })
-            .with_settings(settings(3 * c.experts, &[&slots]))
             .build();
         built.and_then(|mut ready| {
             let got = picks(ready.engine(), &PROMPT, NEW);

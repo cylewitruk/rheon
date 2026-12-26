@@ -14,14 +14,17 @@ use rheon::{
     Dense, Engine, ExpertCatalog, ExpertKey, Experts, Result, Sequence, TensorDesc,
     TensorSource as _, TensorView,
     builder::{
-        ExpertPool, Ready,
-        placement::{AssignExperts, Offer, Owners},
+        ExpertPool, LocalExperts, Ready,
+        guesser::Lookahead,
+        placement::{AssignExperts, HelperShare, Owners, Target, Who},
+        provider::OwnDevice,
+        store::EqualSlots,
     },
     cluster::Host,
     cpu::{Backend, Cpu},
     family::Tensors,
     safetensors::{Checkpoint, write},
-    testing::{Config, MadeUpRouted, cores, picks, routed_settings},
+    testing::{Config, MadeUpRouted, cores, picks},
 };
 use rheon_testing::steps::step_passed;
 
@@ -66,7 +69,10 @@ fn on_folder<R>(lacks: fn(usize, usize) -> bool, run: impl FnOnce(&Path) -> R) -
     run(&made.0)
 }
 
-/// What the model of the folder `$dir` says, its experts chosen as `$choose` says: the bits of every logit of a step that reads the prompt
+/// Room for every expert on the model's device.
+const EVERY: u32 = 12;
+
+/// What the model of the folder `$dir` says, with room for every expert, and otherwise chosen as `$choose` says: the bits of every logit of a step that reads the prompt
 /// and of one that decodes a token, and what it picks after the prompt, with log probabilities.
 macro_rules! said {
     ($dir:expr, $choose:expr) => {{
@@ -75,8 +81,8 @@ macro_rules! said {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&cores())
+            .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(EVERY)))
             .with_experts($choose)
-            .with_settings(routed_settings(&[]))
             .build()
             .unwrap();
 
@@ -113,10 +119,10 @@ fn experts_shared_by_two_devices_give_one_devices_tokens() {
                 assert_eq!(got, want);
             }
 
-            // Beside a guesser and a store of the model's device's own choosing.
+            // Beside a guesser of the model's device's own.
             let halves = Halves::beside(Backend::new()).taking(|key| key.expert < 3);
             let got = said!(dir, |experts| {
-                experts.without_guesses().provided_by(halves)
+                (experts.guessed_by(Lookahead::ahead([2]))).provided_by(halves)
             });
             assert_eq!(got, want);
         },
@@ -127,23 +133,20 @@ fn experts_shared_by_two_devices_give_one_devices_tokens() {
 struct LastWithRoom;
 
 impl AssignExperts for LastWithRoom {
-    type Settings = ();
-
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        offers: &[Offer],
-        (): &(),
+        targets: &[Target<'_>],
     ) -> Result<Owners> {
         let mut owners = Owners::new();
         for (layer, experts) in catalog.layers() {
-            let mut left: Vec<_> = offers
+            let mut left: Vec<_> = targets
                 .iter()
-                .map(|offer| offer.slots.unwrap_or(usize::MAX))
+                .map(|target| target.offer.slots.unwrap_or(usize::MAX))
                 .collect();
             for expert in experts.ids() {
-                let takes = |at: &usize| offers[*at].takes(ExpertKey { layer, expert });
-                let target = (0..offers.len())
+                let takes = |at: &usize| targets[*at].offer.takes(ExpertKey { layer, expert });
+                let target = (0..targets.len())
                     .rev()
                     .find(|at| takes(at) && left[*at] > 0);
                 let target = target.unwrap_or(0);
@@ -167,15 +170,17 @@ fn a_rule_of_ones_own_places_by_what_is_offered() {
                 ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
             let tensors = Checkpoint::read(dir).unwrap();
             // Two of a layer's six on the device beside, and the rest with the halves, which say no slots.
-            let pool = ExpertPool::over(&gpu)
+            let beside = LocalExperts::on(&beside).cached_in(EqualSlots::with_slots(2));
+            let pool = ExpertPool::over(OwnDevice)
                 .and(Halves::beside(Backend::new()))
-                .and(&beside)
+                .and(beside)
                 .placed_by(LastWithRoom);
             let mut ready = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
                 .on(&gpu)
-                .with_experts(|experts| experts.provided_by(pool))
-                .with_settings(routed_settings(&["devices.beside.store.slots=2"]))
+                .with_experts(|experts| {
+                    (experts.cached_in(EqualSlots::with_slots(EVERY))).provided_by(pool)
+                })
                 .build()
                 .unwrap();
             let got = picks(ready.engine(), &PROMPT, NEW);
@@ -202,14 +207,19 @@ fn halves_are_one_of_a_pool() {
                 ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
             let tensors = Checkpoint::read(dir).unwrap();
             let halves = Halves::beside(Backend::new());
-            let weights = "placement.weights={\"desk.beside\": 1, \"halves\": 2}";
+            // Known by the name that it gives itself.
+            let share = HelperShare::of(0.7)
+                .with_weight(&beside, 1.0)
+                .with_weight(Who::Other("halves".into()), 2.0);
+            let store = || EqualSlots::with_slots(EVERY);
+            let beside = LocalExperts::on(&beside).cached_in(store());
             let mut ready = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
                 .on(&gpu)
                 .with_experts(|experts| {
-                    experts.provided_by(ExpertPool::over(&beside).and(&gpu).and(halves))
+                    let pool = ExpertPool::over(beside).and(OwnDevice).and(halves);
+                    (experts.cached_in(store())).provided_by(pool.placed_by(share))
                 })
-                .with_settings(routed_settings(&["placement.helper_share=0.7", weights]))
                 .build()
                 .unwrap();
             assert_eq!(picks(ready.engine(), &PROMPT, NEW), want.1);
