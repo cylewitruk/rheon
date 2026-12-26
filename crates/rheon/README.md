@@ -101,7 +101,7 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&gpu)
     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
-    .connecting(JacclRouted)
+    .connecting(JacclRouted::new())
     .joined_at(Listen::tcp("0.0.0.0:7000"))
     .build()?;
 
@@ -111,7 +111,7 @@ let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
 shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
 
 Worker::on(&shelf)
-    .connecting(JacclRouted)
+    .connecting(JacclRouted::new())
     .serving(&gpu, ServedExperts::of_model::<MadeUpRouted>(experts))
     .run_once(Join::to("192.168.1.10:7000"))?;
 ```

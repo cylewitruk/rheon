@@ -25,7 +25,6 @@ use rheon::{
         network::{Connected, Connecting, FirstFailure},
         placement::{Offer, Owners},
         provider::{self, ExpertProvider, Names, OwnExperts, ProviderError},
-        sections::LinkSettings,
         worker::ServiceDevice,
     },
     cpu::Cpu,
@@ -676,9 +675,7 @@ fn by_hand(cluster: &Cluster, name: &str) -> (mpsc::Sender<&'static str>, Receiv
         });
         let start = join.start(&own, &says, Some(soon())).unwrap();
         let begins: Begins = heard_by(&start, Some(soon())).unwrap();
-        let settings = LinkSettings::default();
-        let settings = (settings.clone(), (settings.clone(), settings));
-        let connecting = Connecting::of(start, kinds, settings);
+        let connecting = Connecting::of(start, kinds);
         let backend = Arc::new(Backend::new());
         let connected = connecting.connect(&own, begins.networks, &backend, soon());
         let Connected {

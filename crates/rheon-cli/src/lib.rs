@@ -25,9 +25,7 @@ use rheon::{
         guesser::Routers,
         placement::ByUse,
         provider::LinkedTo,
-        sections::{
-            CacheSettings, DenseSettings, EveryPart, LayoutSettings, LinkSettings, RoutedSettings,
-        },
+        sections::{CacheSettings, DenseSettings, EveryPart, LayoutSettings, RoutedSettings},
         store::FromSettings,
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
@@ -56,7 +54,7 @@ use rheon_transport_jaccl::{
     PeerLink, Routed,
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
-use rheon_tuning::presets;
+use rheon_tuning::{link, presets};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -122,6 +120,12 @@ impl Linking for FromEnv {
     }
 }
 
+/// This rank's routed set and what opens its devices, as `K` finds them, tuned as `link` says; none for a rank of none.
+fn routed_by<K: Linking>(link: &link::Tuning) -> Result<Option<(Routed, K::Opens)>, Failure> {
+    let routed = K::routed()?;
+    Ok(routed.map(|(routed, opens)| (routed.tuned_as(&link.routed()), opens)))
+}
+
 /// The link a rank of the routed set `routed` serves over: its one logical peer, the rank that routes.
 fn serving_peer<O: OpensRdma>(routed: Routed, opens: O) -> Result<RoutedRdma<O>, Failure> {
     let mut peers = RoutedRdma::peers_by(routed, opens);
@@ -136,7 +140,7 @@ type RoutedOf<K> = PeerLink<<<K as Linking>::Opens as OpensRdma>::Link>;
 
 /// Keeps the routed set's router on its own CPU if `link` says so (Linux): takes it out of this thread's CPUs before any other thread
 /// starts. What it did, for the report.
-fn kept_for_router(link: &LinkSettings) -> Result<Value, Failure> {
+fn kept_for_router(link: &link::Tuning) -> Result<Value, Failure> {
     let Some(cpu) = link.router_cpu else {
         return Ok(Value::Null);
     };
@@ -163,6 +167,8 @@ pub struct Head {
     pub unread: Value,
     /// The files the settings name, beside the model's.
     pub files: Files,
+    /// How its links are tuned.
+    pub link: link::Tuning,
     /// The CPUs kept for a routed set's router and those left to the rank, if any were.
     pub affinity: Value,
     /// Physical adapter reported by the driver when the builder opens it.
@@ -220,7 +226,7 @@ impl Head {
 pub trait Configured: Listed {
     /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
     /// link's settings (their defaults for a model that has no link).
-    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure>;
+    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure>;
 }
 
 /// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
@@ -437,7 +443,7 @@ where
                 return Err(CommandError::ExpertRole.into());
             };
 
-            let (routed, opens) = K::routed()?.ok_or(CommandError::ExpertLink)?;
+            let (routed, opens) = routed_by::<K>(&head.link)?.ok_or(CommandError::ExpertLink)?;
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
@@ -511,6 +517,7 @@ where
         settings: told::<B>(&settings, device.driver(), M::OFFERED.loads.purpose()),
         unread: settings.unread().into(),
         files,
+        link,
         affinity,
         adapter,
     };
@@ -547,14 +554,10 @@ fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
 /// every rank has closed or the set fails. Reads no model.
 pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failure> {
     let mut settings = relay.apply(Layers::new())?;
-    let link = settings.section::<LinkSettings>()?;
-    let (routed, opens) = K::routed()?.ok_or(CommandError::Routed)?;
+    let link = settings.section::<link::Tuning>()?;
+    let (routed, opens) = routed_by::<K>(&link)?.ok_or(CommandError::Routed)?;
     routed.forwards_only()?;
     let affinity = kept_for_router(&link)?;
-    let mut routed = routed.mapped(link.mapped[0], link.mapped[1]);
-    if let Some(cpu) = link.router_cpu {
-        routed = routed.router_cpu(cpu);
-    }
     let set = routed.connect_over(&opens)?;
     let router_cpus = set.router_cpus().map(<[usize]>::to_vec);
     set.relay()?;
@@ -613,8 +616,8 @@ macro_rules! paths {
 }
 
 /// What makes backend `B`'s link for a rank of `role`; refused on a backend whose ranks run alone but over a routed set.
-fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
-    B::link().ok_or_else(|| CommandError::Link(role).into())
+fn linked<B: Platform>(link: &link::Tuning, role: Role) -> Result<B::Link, Failure> {
+    B::link(link).ok_or_else(|| CommandError::Link(role).into())
 }
 
 /// A model with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
@@ -633,7 +636,7 @@ macro_rules! routed {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
+            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
                 let build = RoutedSettings::<Self, EveryPart<CacheSettings<LayoutSettings>>>::read(settings, device)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
@@ -644,7 +647,7 @@ macro_rules! routed {
                     routing_reads: build.parts.placement.uses.into_iter().collect(),
                     writes: record.into_iter().collect(),
                 };
-                Ok((files, build.parts.link))
+                Ok((files, settings.section()?))
             }
         }
 
@@ -682,7 +685,7 @@ macro_rules! routed {
                     let experts = ServedExperts::of_model::<Self>(tensors).cached_in(FromSettings::default());
                     Worker::on(&device.host()).serving(&device, experts)
                 };
-                let routed = if run.role == Role::Alone { None } else { K::routed()? };
+                let routed = if run.role == Role::Alone { None } else { routed_by::<K>(&head.link)? };
                 match (run.role, routed) {
                     (Role::Alone, _) => paths!(builder(tensors, settings), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
@@ -692,7 +695,7 @@ macro_rules! routed {
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
-                        let provider = LinkedExperts::over(linked::<B>(run.role)?).placed_by(ByUse);
+                        let provider = LinkedExperts::over(linked::<B>(&head.link, run.role)?).placed_by(ByUse);
                         let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
@@ -703,7 +706,7 @@ macro_rules! routed {
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
-                        let link = linked::<B>(run.role)?;
+                        let link = linked::<B>(&head.link, run.role)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = worker(tensors).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
@@ -722,7 +725,7 @@ macro_rules! routed {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let ends = format.defaults().end_ids().to_vec();
-                let routed = if serve.role == Role::Lead { K::routed()? } else { None };
+                let routed = if serve.role == Role::Lead { routed_by::<K>(&head.link)? } else { None };
                 if let Some((routed, opens)) = routed {
                     let links = RoutedRdma::peers_by(routed, opens);
                     return serve::serve(serve, head, io, format, move || {
@@ -739,7 +742,7 @@ macro_rules! routed {
                         })
                     });
                 }
-                let link = (serve.role == Role::Lead).then(B::link).flatten();
+                let link = (serve.role == Role::Lead).then(|| B::link(&head.link)).flatten();
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
                         serve::made(&ends, &text, || {
@@ -806,9 +809,9 @@ macro_rules! dense {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings, _: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
+            fn read(settings: &mut Settings, _: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
                 DenseSettings::<Self>::read(settings)?;
-                Ok((Files::default(), LinkSettings::default()))
+                Ok((Files::default(), link::Tuning::default()))
             }
         }
 

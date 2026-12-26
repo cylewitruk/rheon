@@ -11,10 +11,15 @@ repository.workspace = true
 backend-metal = ["rheon/backend-metal"]
 backend-cuda = ["rheon/backend-cuda"]
 backend-vulkan = ["rheon/backend-vulkan"]
+# The section of the links between hosts.
+transport-jaccl = ["dep:rheon-transport-jaccl"]
 
 [dependencies]
 rheon.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+rheon-transport-jaccl = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -715,6 +715,7 @@ mod tests {
     use rheon::{Dense, builder::ReadyDense, cpu};
     use rheon_arch_llama::family::Llama;
     use rheon_testing::folder::Folder;
+    use rheon_tuning::link;
 
     use super::*;
     use crate::args::{Model, Role};
@@ -927,6 +928,7 @@ mod tests {
             settings: Value::Null,
             unread: Value::Null,
             files: Files::default(),
+            link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
         };
@@ -983,6 +985,7 @@ mod tests {
             settings: Value::Null,
             unread: Value::Null,
             files: Files::default(),
+            link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
         };

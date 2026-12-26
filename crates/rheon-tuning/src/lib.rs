@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "backend-cuda")]
 pub mod cuda;
+#[cfg(all(feature = "transport-jaccl", unix))]
+pub mod link;
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub mod metal;
 pub mod presets;

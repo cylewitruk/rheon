@@ -306,13 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_reads_with_a_hosts_room_and_nothing_left_over() {
+    fn the_reference_reads_with_a_hosts_room_and_leaves_the_links() {
         let reference = || Layers::new().toml(REFERENCE);
         let with_room = || reference().set("store.gib", 40.into()).unwrap();
         let (build, migrate, unread) = read(with_room()).unwrap();
-        assert_eq!(unread, [""; 0]);
+        // A program tunes its links by the rest.
+        assert_eq!(unread, ["link"]);
         assert_eq!(build.parts.guesses.ahead, [8, 6, 4, 2]);
-        assert_eq!(build.parts.link.small_frames, Some([5, 9]));
         assert_eq!(build.options.profile, Rounding::Native);
         assert!(build.options.drafts);
         // A host's room is its own: without it, nothing is read. A rounding that doesn't exist isn't either.

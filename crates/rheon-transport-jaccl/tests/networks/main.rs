@@ -20,12 +20,9 @@ use jaccl_rs::{
     ChannelBuilder, ChannelOptions, Ready, SetupContext,
     fake::{Fabric, FakeLink},
 };
-use rheon::builder::{
-    network::{
-        Connected, Connecting, Connects, ConnectsOn, Control, Either, FirstFailure, Linked, Member,
-        StartError, Wiring,
-    },
-    sections::LinkSettings,
+use rheon::builder::network::{
+    Connected, Connecting, Connects, ConnectsOn, Control, Either, FirstFailure, Linked, Member,
+    StartError, Wiring,
 };
 use rheon_backend_cpu::Backend;
 use rheon_cluster::{
@@ -54,17 +51,22 @@ type PairLink = Link<FakeLink, Zero<Backend, FakeLink>, Returned<FakeLink>>;
 type AnyLink = Either<PeerLink<FakeLink>, PairLink>;
 
 fn kinds(fabric: &Arc<Fabric>) -> Kinds {
+    tuned(fabric, (JacclRouted::new(), JacclPair::new()))
+}
+
+/// The same, tuned as `routed` and `pair` are.
+fn tuned(fabric: &Arc<Fabric>, (routed, pair): (JacclRouted, JacclPair)) -> Kinds {
     let on = || OnFabric(Arc::clone(fabric));
-    (Over::new(JacclRouted, on()), Over::new(JacclPair, on()))
+    (Over::new(routed, on()), Over::new(pair, on()))
 }
 
 /// A pair whose replies are copied, as a kind of its own: one that a tuple may have beside [`JacclPair`].
 #[derive(Clone)]
-struct CopiedPair(Arc<Fabric>);
+struct CopiedPair(Copied);
 
 impl CopiedPair {
-    fn pair(&self) -> Copied {
-        Over::new(JacclPairCopied, OnFabric(Arc::clone(&self.0)))
+    fn on(fabric: &Arc<Fabric>, pair: JacclPairCopied) -> Self {
+        Self(Over::new(pair, OnFabric(Arc::clone(fabric))))
     }
 }
 
@@ -82,20 +84,14 @@ impl NetworkKind for CopiedPair {
 }
 
 impl Connects for CopiedPair {
-    type Settings = LinkSettings;
     type Control = PairControl<FakeLink>;
 
     fn control(&self, member: &Member) -> PairControl<FakeLink> {
-        self.pair().control(member)
+        self.0.control(member)
     }
 
-    fn forward(
-        &self,
-        member: &Member,
-        settings: &LinkSettings,
-        control: &PairControl<FakeLink>,
-    ) -> Result<()> {
-        self.pair().forward(member, settings, control)
+    fn forward(&self, member: &Member, control: &PairControl<FakeLink>) -> Result<()> {
+        self.0.forward(member, control)
     }
 }
 
@@ -105,17 +101,11 @@ impl ConnectsOn<Backend> for CopiedPair {
     fn connect(
         &self,
         member: &Member,
-        settings: &LinkSettings,
         control: &PairControl<FakeLink>,
         backend: &Arc<Backend>,
     ) -> Result<Vec<Self::Link>> {
-        self.pair().connect(member, settings, control, backend)
+        self.0.connect(member, control, backend)
     }
-}
-
-/// The same settings for each kind.
-fn both(settings: LinkSettings) -> (LinkSettings, LinkSettings) {
-    (settings.clone(), settings)
 }
 
 /// Cables between two of `names`, each for a network of its name: `(network, from, to)`. A network whose name begins with `set` is a routed
@@ -304,9 +294,17 @@ const ASKS: [(&str, &str, &str); 4] = [
     ("right", "tower", "shelf"),
 ];
 
-/// The first host of each network says what its hosts have to have in common, so their own settings may differ.
+/// The first host of each network says what its hosts have to have in common, so they may be tuned apart.
 #[test]
 fn sets_and_pairs_are_connected_at_once_from_one_address() {
+    // The first host of every set, and the others.
+    for measures in [true, false] {
+        connected_at_once(measures);
+    }
+}
+
+/// Every set is measured if the desk, its first host, `measures`, the others being told the contrary.
+fn connected_at_once(measures: bool) {
     let fabric = Arc::new(Fabric::default());
     let on = Arc::clone(&fabric);
     let said = on_each(
@@ -319,14 +317,24 @@ fn sets_and_pairs_are_connected_at_once_from_one_address() {
                     .iter()
                     .all(|wiring| wiring.largest == Some(256 << 20))
             );
-            let settings = LinkSettings {
-                measure: own.name == "desk",
-                small_frames: (own.name != "shelf").then_some([5, 9]),
-                ..LinkSettings::default()
+            let routed = if (own.name == "desk") == measures {
+                JacclRouted::new().measured()
+            } else {
+                JacclRouted::new()
             };
-            let connecting = Connecting::of(start, kinds(&on), both(settings));
+            let pair = match own.name.as_str() {
+                "shelf" => JacclPair::new().without_small_link(),
+                _ => JacclPair::new(),
+            };
+            let connecting = Connecting::of(start, tuned(&on, (routed, pair)));
             let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
             let Connected { networks, links } = connected.unwrap();
+            for linked in &links {
+                if let Either::First(link) = linked.link.link() {
+                    assert_eq!(link.measured().is_some(), measures, "{}", own.name);
+                }
+            }
+
             let said = use_all(&own.name, links);
             networks.finish(soon()).unwrap();
             said
@@ -364,7 +372,7 @@ fn sets_and_pairs_are_connected_at_once_from_one_address() {
     all_let_go(&fabric);
 }
 
-/// Each end counts its own slots, and the other's as far as it may send into them, whatever either end's settings are.
+/// Each end counts its own slots, and the other's as far as it may send into them, however either end is tuned.
 #[test]
 fn a_host_knows_what_its_networks_keep_of_its_memory() {
     let fabric = Arc::new(Fabric::default());
@@ -375,12 +383,17 @@ fn a_host_knows_what_its_networks_keep_of_its_memory() {
         &cables,
         move |start, own, wirings| {
             let desk = own.name == "desk";
-            let settings = LinkSettings {
-                routed_frames: if desk { 17 } else { 100 },
-                small_frames: desk.then_some([5, 9]),
-                ..LinkSettings::default()
+            // The pair's are the desk's, its first host.
+            let kinds = if desk {
+                let pair = JacclPair::new()
+                    .with_large_frames(20)
+                    .with_small_frames(6, 10);
+                (JacclRouted::new(), pair)
+            } else {
+                let pair = JacclPair::new().without_small_link();
+                (JacclRouted::new().frames(100), pair)
             };
-            let connecting = Connecting::of(start, kinds(&on), both(settings));
+            let connecting = Connecting::of(start, tuned(&on, kinds));
             let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
             let Connected { networks, links } = connected.unwrap();
             let keeps = networks.keeps();
@@ -391,13 +404,13 @@ fn a_host_knows_what_its_networks_keep_of_its_memory() {
     );
 
     // Frames that a channel may have posted one way; the pair's channel for everything, both ways.
-    let (posted, large) = (1023, 2 * 31 * 33);
+    let (posted, large) = (1023, 2 * 31 * 20);
     let set = |own: u64| 2 * posted + own + posted;
     // The small channel receives in an arena of 32 slots; the end that asks has four parts of a request's length to send from too.
-    let desk = set(32 * 17) + large + 32 * 9 + 31 * 5;
-    let tower = set(10 * 100) + large + 32 * 5 + 31 * 9;
+    let desk = set(32 * 17) + large + 32 * 10 + 31 * 6;
+    let tower = set(10 * 100) + large + 32 * 6 + 31 * 10;
     let parts = keeps["desk"] - desk * 4096;
-    assert!((4 * 4 * 4096..=4 * 6 * 4096).contains(&parts), "{parts}");
+    assert!((4 * 5 * 4096..=4 * 7 * 4096).contains(&parts), "{parts}");
     assert_eq!(keeps["tower"], tower * 4096);
     all_let_go(&fabric);
 }
@@ -411,7 +424,7 @@ fn a_host_that_only_passes_on_needs_no_device() {
         cabled(&THREE, &CABLES[..2]),
         &ASKS[..1],
         move |start, own, wirings| {
-            let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+            let connecting = Connecting::of(start, kinds(&on));
             if own.name == "tower" {
                 let networks = connecting.forward(own, wirings, soon()).unwrap();
                 networks.finish(soon()).unwrap();
@@ -450,14 +463,13 @@ impl NetworkKind for OneChannel {
 type Copied = Over<JacclPairCopied, OnFabric>;
 
 impl Connects for OneChannel {
-    type Settings = LinkSettings;
     type Control = PairControl<FakeLink>;
 
     fn control(&self, member: &Member) -> PairControl<FakeLink> {
-        Copied::new(JacclPairCopied, OnFabric(Arc::clone(&self.0))).control(member)
+        Copied::new(JacclPairCopied::new(), OnFabric(Arc::clone(&self.0))).control(member)
     }
 
-    fn forward(&self, _: &Member, _: &LinkSettings, _: &PairControl<FakeLink>) -> Result<()> {
+    fn forward(&self, _: &Member, _: &PairControl<FakeLink>) -> Result<()> {
         unreachable!("both hosts of a pair talk")
     }
 }
@@ -468,7 +480,6 @@ impl ConnectsOn<Backend> for OneChannel {
     fn connect(
         &self,
         member: &Member,
-        _: &LinkSettings,
         _: &PairControl<FakeLink>,
         _: &Arc<Backend>,
     ) -> Result<Vec<()>> {
@@ -505,13 +516,13 @@ fn a_second_channel_that_fails_ends_the_first() {
         hosts,
         &[("left", "desk", "tower")],
         move |start, own, wirings| {
-            let (backend, settings) = (Arc::new(Backend::new()), LinkSettings::default());
+            let backend = Arc::new(Backend::new());
             if own.name == "tower" {
-                let connecting = Connecting::of(start, OneChannel(Arc::clone(&on)), settings);
+                let connecting = Connecting::of(start, OneChannel(Arc::clone(&on)));
                 return connecting.connect(own, wirings, &backend, soon()).err();
             }
-            let pair = Over::new(JacclPairCopied, OnFabric(Arc::clone(&on)));
-            let connecting = Connecting::of(start, pair, settings);
+            let pair = Over::new(JacclPairCopied::new(), OnFabric(Arc::clone(&on)));
+            let connecting = Connecting::of(start, pair);
             connecting.connect(own, wirings, &backend, soon()).err()
         },
     );
@@ -541,7 +552,7 @@ fn whenever_a_host_gives_up_every_host_ends() {
             cabled(&THREE, &CABLES),
             &ASKS,
             move |start, own, wirings| {
-                let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+                let connecting = Connecting::of(start, kinds(&on));
                 let handle = connecting.handle();
                 let gives_up = own.name == THREE[round % 3];
                 let giving_up = thread::spawn(move || {
@@ -579,7 +590,7 @@ fn a_link_that_is_held_is_named_by_its_network() {
     let cables = [("left", "desk", "tower"), ("set", "desk", "tower")];
     let hosts = cabled(&["desk", "tower"], &cables);
     let held = on_each(hosts, &cables, move |start, own, wirings| {
-        let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+        let connecting = Connecting::of(start, kinds(&on));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         let ended = networks.finish(Instant::now() + Duration::from_millis(200));
@@ -611,16 +622,16 @@ fn replies_land_over_a_pair_that_its_network_holds() {
             hosts,
             &[("left", "desk", "tower")],
             move |start, own, wirings| {
-                let (backend, settings) = (Arc::new(Backend::new()), LinkSettings::default());
+                let backend = Arc::new(Backend::new());
                 let opens = OnFabric(Arc::clone(&on));
                 if own.name == "tower" && copies {
-                    let kind = Over::new(JacclPairCopied, opens);
-                    let connected = Connecting::of(start, kind, settings);
+                    let kind = Over::new(JacclPairCopied::new(), opens);
+                    let connected = Connecting::of(start, kind);
                     let connected = connected.connect(own, wirings, &backend, soon()).unwrap();
                     return serve_one(connected, |_, _| false, |link| link.close(Some(soon())));
                 }
 
-                let connected = Connecting::of(start, Over::new(JacclPair, opens), settings);
+                let connected = Connecting::of(start, Over::new(JacclPair::new(), opens));
                 let connected = connected.connect(own, wirings, &backend, soon()).unwrap();
                 if own.name == "tower" {
                     let in_place =

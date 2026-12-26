@@ -122,13 +122,14 @@ mod tests {
     use super::{family::Model as _, *};
 
     #[test]
-    fn the_tuning_reads_with_nothing_left_over() {
+    fn the_tuning_reads_and_leaves_the_links() {
         use rheon::{builder::sections::RoutedSettings, settings::Layers};
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
         let read = RoutedSettings::<DeepSeek4>::read(&mut settings, cores().reference().id());
         let read = read.unwrap();
-        assert_eq!(settings.unread(), [""; 0]);
+        // A program tunes its links by the rest.
+        assert_eq!(settings.unread(), ["link"]);
         assert_eq!(read.tables.unwrap().on_disk, Some(true));
         assert_eq!(read.parts.guesses.ahead, Vec::<usize>::new());
     }

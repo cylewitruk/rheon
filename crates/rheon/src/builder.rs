@@ -70,7 +70,8 @@
 //!
 //! What an engine is made of is chosen by what makes each part: its store of experts and its guesser on any rank ([`store`],
 //! [`guesser`]), and on the rank that runs the model, what provides the experts that its own device doesn't run ([`provider`]), such as
-//! links to other ranks and who runs which expert ([`link`], [`placement`]). What isn't chosen is the builder's own; the numbers of each are its section of the settings:
+//! links to other ranks and who runs which expert ([`link`], [`placement`]). What isn't chosen is the builder's own; the numbers of each are its section of the settings, but for
+//! a link's, which it is given by its methods:
 //!
 //! ```ignore
 //! let ready = rheon::Engine::for_model::<M>()

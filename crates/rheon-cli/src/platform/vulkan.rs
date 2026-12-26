@@ -8,7 +8,7 @@ use rheon::{
     settings::{Section as _, Settings},
     vulkan::{Backend, Vulkan},
 };
-use rheon_tuning::vulkan::Tuning;
+use rheon_tuning::{link, vulkan::Tuning};
 use serde_json::{Map, Value, json};
 
 use super::{Platform, this_host};
@@ -69,7 +69,7 @@ impl Platform for Backend {
         Some((Tuning::NAME, driver.gpu.freed_kept(purpose)))
     }
 
-    fn link() -> Option<Unlinked> {
+    fn link(_: &link::Tuning) -> Option<Unlinked> {
         None
     }
 }

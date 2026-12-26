@@ -13,6 +13,7 @@ use rheon::{
     cpu::{self, Cpu},
     settings::Settings,
 };
+use rheon_tuning::link;
 use serde_json::Value;
 
 use crate::{Command, Failure, Offered};
@@ -61,8 +62,8 @@ pub trait Platform: Backend {
         None
     }
 
-    /// What makes the link; none for a backend whose ranks run alone.
-    fn link() -> Option<Self::Link>;
+    /// What makes the link, tuned as `link` says; none for a backend whose ranks run alone.
+    fn link(link: &link::Tuning) -> Option<Self::Link>;
 
     /// The files that a device of `driver` writes itself, by their settings.
     fn writes(driver: &Self::Driver) -> Vec<(&'static str, PathBuf)> {
@@ -83,7 +84,7 @@ impl Platform for cpu::Backend {
         Ok(this_host().device("cores").driven_by(Cpu).host_memory())
     }
 
-    fn link() -> Option<Unlinked> {
+    fn link(_: &link::Tuning) -> Option<Unlinked> {
         None
     }
 }

@@ -6,15 +6,11 @@ use std::{sync::Arc, time::Instant};
 
 use rheon_core::{Backend, Error, Result};
 use rheon_parallel_expert::{Copied, Exchange, Reads};
-use rheon_settings::Sections;
 use rheon_transport::{Requests, Serves, inproc};
 use serde_json::Value;
 
-/// A value that makes one link, at either end.
-pub trait MakeLink: Sized {
-    /// What it reads of the settings.
-    type Settings: Sections;
-}
+/// A value that makes one link, at either end, tuned as it was told to: what tells one from a list of them ([`MakeLinks`]).
+pub trait MakeLink: Sized {}
 
 /// What makes the links of a rank that routes: what makes one, or an array or a [`Vec`] of such, all of one type.
 #[diagnostic::on_unimplemented(
@@ -65,7 +61,7 @@ pub trait MakeRequesting<B: Backend>: MakeLink {
     type Link: Requesting<B>;
 
     /// Connects it.
-    fn requesting(self, backend: &Arc<B>, settings: &Self::Settings) -> Result<Self::Link>;
+    fn requesting(self, backend: &Arc<B>) -> Result<Self::Link>;
 }
 
 /// What makes the link of a rank that serves experts on backend `B`, once the backend is prepared, whose memory requests may land in.
@@ -79,7 +75,7 @@ pub trait MakeServing<B: Backend>: MakeLink {
     type Link: ServingLink<B>;
 
     /// Connects it.
-    fn serving(self, backend: &Arc<B>, settings: &Self::Settings) -> Result<Self::Link>;
+    fn serving(self, backend: &Arc<B>) -> Result<Self::Link>;
 }
 
 /// A link of the rank that routes, as the builder uses it.
@@ -195,14 +191,12 @@ impl<B: Backend> ServingLink<B> for Unlinked {
     }
 }
 
-impl MakeLink for Unlinked {
-    type Settings = ();
-}
+impl MakeLink for Unlinked {}
 
 impl<B: Backend> MakeRequesting<B> for Unlinked {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         match self {}
     }
 }
@@ -210,7 +204,7 @@ impl<B: Backend> MakeRequesting<B> for Unlinked {
 impl<B: Backend> MakeServing<B> for Unlinked {
     type Link = Self;
 
-    fn serving(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn serving(self, _: &Arc<B>) -> Result<Self> {
         match self {}
     }
 }
@@ -242,19 +236,15 @@ impl<B: Backend> ServingLink<B> for inproc::Server {
     }
 }
 
-impl MakeLink for inproc::Requester {
-    type Settings = ();
-}
+impl MakeLink for inproc::Requester {}
 
-impl MakeLink for inproc::Server {
-    type Settings = ();
-}
+impl MakeLink for inproc::Server {}
 
 /// It is made already.
 impl<B: Backend> MakeRequesting<B> for inproc::Requester {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         Ok(self)
     }
 }
@@ -263,7 +253,7 @@ impl<B: Backend> MakeRequesting<B> for inproc::Requester {
 impl<B: Backend> MakeServing<B> for inproc::Server {
     type Link = Self;
 
-    fn serving(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn serving(self, _: &Arc<B>) -> Result<Self> {
         Ok(self)
     }
 }

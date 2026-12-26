@@ -26,7 +26,8 @@ let metal = settings.section::<Tuning>()?.driver();
 
 ## State
 
-- **Sections:** `[metal]` (on macOS), `[cuda]` and `[vulkan]` (on Linux alone), each with the feature that is named for its backend. What a
-  section leaves out has its driver's default, which is said there alone. The rest of an engine's settings are still read by the parts
+- **Sections:** `[metal]` (on macOS), `[cuda]` and `[vulkan]` (on Linux alone), each with the feature that is named for its backend; and
+  `[link]`, for the links between hosts of `rheon-transport-jaccl`, with `transport-jaccl` (on Unix). What a section leaves out has its
+  part's default, which is said there alone. The rest of an engine's settings are still read by the parts
   themselves, from what the builder is given (`with_settings`).
 - **Presets:** what is for Metal, of GLM-5.3-Flash, Qwen4 and DeepSeek-V4.1. The rest of each is in its family's crate.
