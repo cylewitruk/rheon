@@ -24,7 +24,7 @@ use rheon::{
 use serde_json::{Value, json};
 
 use crate::{
-    Config, Counts, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed,
+    Config, Counts, Holds, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed,
     RoutedError, Set, Slots, Traffic, Zero,
 };
 
@@ -118,7 +118,10 @@ impl<B: MoeCombinePlaced> MakeServing<B> for ThunderboltRdma {
     }
 }
 
-impl<B: MoeCombinePlaced> Requesting<B> for RdmaZero<B> {
+/// Whatever opened its devices, and whatever holds it.
+impl<B: MoeCombinePlaced, L: JacclLink + 'static, H: Holds<L>> Requesting<B>
+    for Link<L, Zero<B, L>, H>
+{
     type Exchange = Landing;
     type Counts = Counts;
 
@@ -137,7 +140,9 @@ impl<B: MoeCombinePlaced> Requesting<B> for RdmaZero<B> {
     }
 }
 
-impl<B: MoeCombinePlaced> ServingLink<B> for RdmaZero<B> {
+impl<B: MoeCombinePlaced, L: JacclLink + 'static, H: Holds<L>> ServingLink<B>
+    for Link<L, Zero<B, L>, H>
+{
     type Reads = Landing;
 
     fn in_place(&self) -> u64 {

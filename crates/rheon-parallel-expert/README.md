@@ -49,7 +49,8 @@ let passes = ((), pass);
 passes.run(&mut plan)?;
 ```
 
-Through the builder, `provided_by(LinkedExperts::over(links).placed_by(…))` on the routing rank and `serving_over(link)` on each other.
+Through the builder, `provided_by(LinkedExperts::over(links).placed_by(…))` on the routing rank, and on each other a worker that serves
+`ServedExperts`.
 The rest is in [the crate's documentation](src/lib.rs).
 
 ### Its suites

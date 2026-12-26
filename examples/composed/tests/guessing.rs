@@ -7,7 +7,7 @@ use std::{sync::Arc, thread};
 
 use rheon::{
     CombineOrder, Dense, Engine, ExpertCatalog, Sequence, Set, TensorFile,
-    builder::LinkedExperts,
+    builder::{LinkedExperts, ServedExperts, Worker},
     cpu::Backend,
     decoder::{
         Gated, NGrams, Scaled, StreamJoin, Table,
@@ -448,12 +448,14 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
     let (ask, answer) = inproc::link();
     let (routing, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::composed(spec())
-                .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                .on(&cores())
-                .serving_over(answer)
+            let shelf = cores();
+            Worker::on(&shelf.host())
+                .serving(
+                    &shelf,
+                    ServedExperts::of_spec(spec(), Tensors::of(&file).stored_as::<Dense>()),
+                )
                 .with_settings(settings(8, &[]))
-                .serve_experts()
+                .run_over(answer)
         });
         let routing = Engine::composed(spec())
             .with_tensors(Tensors::of(&file).stored_as::<Dense>())

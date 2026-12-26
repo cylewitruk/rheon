@@ -16,7 +16,7 @@ use rheon_core::{
 };
 use rheon_transport::{Request as _, Requests, Serves};
 
-use crate::Placement;
+use crate::{Offer, Placement};
 
 use std::{array::TryFromSliceError, collections::TryReserveError, num::TryFromIntError};
 
@@ -141,6 +141,8 @@ const AGREE: u64 = 1;
 const ASK: u64 = 2;
 const FETCH: u64 = 3;
 const HAS: u64 = 4;
+/// What a rank asked for what it has is asked besides: all that it offers.
+const OFFER: u8 = 1;
 
 /// Bytes of an answer fetched at a time: few enough for any link's slots.
 const PIECE: usize = 16 << 10;
@@ -182,6 +184,17 @@ fn runs(ids: impl IntoIterator<Item = u16>) -> Runs {
         }
     }
     runs
+}
+
+/// The experts `keys`, in order, by layer.
+fn by_layer(keys: BTreeSet<ExpertKey>) -> BTreeMap<u16, Runs> {
+    let mut layers = BTreeMap::<_, Vec<u16>>::new();
+    for key in keys {
+        layers.entry(key.layer).or_default().push(key.expert);
+    }
+    (layers.into_iter())
+        .map(|(layer, ids)| (layer, runs(ids)))
+        .collect()
 }
 
 /// The experts of `runs`.
@@ -242,6 +255,10 @@ pub struct Has {
     described: Quantized,
     /// Those that what it reads experts from holds, by layer.
     held: BTreeMap<u16, Runs>,
+    /// Those of them that the model runs and it can't, by layer: each reason, and which. Said only by one that was asked for all it offers.
+    refused: BTreeMap<u16, Vec<(String, Runs)>>,
+    /// The slots of its store, if they are a fixed number and it was asked for all it offers.
+    slots: Option<u64>,
 }
 
 impl Has {
@@ -257,7 +274,42 @@ impl Has {
         Ok(Self {
             described: quantized(catalog)?,
             held: held.filter(|(_, runs)| !runs.is_empty()).collect(),
+            ..Self::default()
         })
+    }
+
+    /// The same, with all that `offer` says of what the rank could run.
+    #[must_use]
+    pub fn offering(mut self, offer: &Offer) -> Self {
+        self.held = by_layer(offer.holds.iter().copied().collect());
+        let mut refused = BTreeMap::<_, BTreeMap<&String, Vec<u16>>>::new();
+        for (key, why) in &offer.refused {
+            let layer = refused.entry(key.layer).or_default();
+            layer.entry(why).or_default().push(key.expert);
+        }
+        let each = |ways: BTreeMap<&String, Vec<u16>>| {
+            let ways = ways.into_iter().map(|(why, ids)| (why.clone(), runs(ids)));
+            ways.collect()
+        };
+        self.refused = (refused.into_iter())
+            .map(|(layer, ways)| (layer, each(ways)))
+            .collect();
+        self.slots = offer.slots.map(|slots| slots as u64);
+        self
+    }
+
+    /// What the rank could run, as far as it said.
+    pub fn offer(&self) -> Offer {
+        let refused = self.refused.iter().flat_map(|(&layer, ways)| {
+            ways.iter().flat_map(move |(why, runs)| {
+                ids(runs).map(move |expert| (ExpertKey { layer, expert }, why.clone()))
+            })
+        });
+        Offer {
+            refused: refused.collect(),
+            slots: (self.slots).map(|slots| usize::try_from(slots).unwrap_or(usize::MAX)),
+            ..Offer::holding(self.held())
+        }
     }
 
     /// The experts that its disks hold, by layer and number.
@@ -334,6 +386,9 @@ pub trait Answers {
     /// What it has of the model's experts.
     fn has(&self) -> Result<Has>;
 
+    /// The same, and what it could run of them ([`Has::offering`]), as far as it can tell.
+    fn offer(&self) -> Result<Has>;
+
     /// The tensors of experts `experts` of layer `layer`, in that order. Fails for an expert that it doesn't describe.
     fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>>;
 
@@ -365,6 +420,11 @@ pub fn agree<L: Requests>(link: &L, agreed: &[u8]) -> Result<()> {
 /// Asks the rank at the other end of `link` what it has of the model's experts.
 pub fn has<L: Requests>(link: &L) -> Result<Has> {
     Reader::whole(&answered(link, HAS, &[])?, Reader::has)
+}
+
+/// Asks the same, and what it could run of them: which it can't, and the slots of its store ([`Has::offer`]).
+pub fn offered<L: Requests>(link: &L) -> Result<Has> {
+    Reader::whole(&answered(link, HAS, &[OFFER])?, Reader::has)
 }
 
 /// Asks the rank at the other end of `link` for the tensors of experts `experts` of layer `layer`, in that order.
@@ -530,6 +590,11 @@ where
         Ok(self.has.clone())
     }
 
+    /// It tells no more than what it has.
+    fn offer(&self) -> Result<Has> {
+        Ok(self.has.clone())
+    }
+
     fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>> {
         experts
             .iter()
@@ -669,7 +734,11 @@ pub fn hear<V: Serves>(link: &V, answers: &mut impl Answers) -> Result<Option<To
                 agreed = true;
                 Vec::new()
             }),
-            HAS if agreed => answers.has().map(|has| long(encode_has(&has))),
+            HAS if agreed => match bytes {
+                [] => answers.has().map(|has| long(encode_has(&has))),
+                [OFFER] => answers.offer().map(|has| long(encode_has(&has))),
+                _ => Err(Error::mismatch(HandshakeError::Ask)),
+            },
             ASK if agreed => asked(answers, bytes).map(long),
             FETCH if let Some(answer) = &answer => piece(answer, bytes),
             PLACE if agreed => match told(bytes) {
@@ -771,7 +840,7 @@ fn put_runs(out: &mut Vec<u8>, runs: &Runs) {
 }
 
 /// `has` as bytes: each layer's ways that experts are quantized, each way's matrices and the runs of experts; then each layer's runs of
-/// held experts; every count and length before what it counts.
+/// held experts, and why it can't run which; then its slots, if it said them; every count and length before what it counts.
 fn encode_has(has: &Has) -> Vec<u8> {
     let mut out = Vec::new();
     count(&mut out, has.described.len());
@@ -791,6 +860,17 @@ fn encode_has(has: &Has) -> Vec<u8> {
         out.extend(layer.to_le_bytes());
         put_runs(&mut out, runs);
     }
+    count(&mut out, has.refused.len());
+    for (layer, ways) in &has.refused {
+        out.extend(layer.to_le_bytes());
+        count(&mut out, ways.len());
+        for (why, runs) in ways {
+            text(&mut out, why);
+            put_runs(&mut out, runs);
+        }
+    }
+    count(&mut out, usize::from(has.slots.is_some()));
+    out.extend(has.slots.into_iter().flat_map(u64::to_le_bytes));
     out
 }
 
@@ -854,6 +934,11 @@ impl<'a> Reader<'a> {
         Ok(u16::from_le_bytes(word))
     }
 
+    fn long(&mut self) -> Result<u64> {
+        let long = <[u8; 8]>::try_from(self.take(8)?).map_err(|_| unreadable())?;
+        Ok(u64::from_le_bytes(long))
+    }
+
     fn count(&mut self) -> Result<usize> {
         let word = <[u8; 4]>::try_from(self.take(4)?).map_err(|_| unreadable())?;
         usize::try_from(u32::from_le_bytes(word)).map_err(|_| unreadable())
@@ -896,6 +981,16 @@ impl<'a> Reader<'a> {
                 Ok((layer, ways))
             })?,
             held: self.list(|read| Ok((read.word()?, read.runs()?)))?,
+            refused: self.list(|read| {
+                let layer = read.word()?;
+                let ways = read.list(|read| Ok((read.text()?, read.runs()?)))?;
+                Ok((layer, ways))
+            })?,
+            slots: match self.count()? {
+                0 => None,
+                1 => Some(self.long()?),
+                _ => return Err(unreadable()),
+            },
         })
     }
 
@@ -987,6 +1082,7 @@ mod tests {
             ]
             .into(),
             held: [(9, vec![[1, 2]])].into(),
+            ..Has::default()
         };
         let bytes = encode_has(&has);
         assert!(bytes.len() < 200, "{} bytes", bytes.len());
@@ -994,6 +1090,26 @@ mod tests {
         assert!(Reader::whole(&bytes[..bytes.len() - 1], Reader::has).is_err());
         let held: Vec<_> = has.held().map(|key| (key.layer, key.expert)).collect();
         assert_eq!(held, [(9, 1), (9, 2)]);
+    }
+
+    /// What a rank offers comes back whole, and one that says only what it holds offers that.
+    #[test]
+    fn an_offer_reads_back_as_said() {
+        let key = |layer, expert| ExpertKey { layer, expert };
+        let offer = Offer {
+            refused: [(5, "too wide"), (6, "too wide"), (8, "no kernel")]
+                .map(|(expert, why)| (key(9, expert), why.to_owned()))
+                .into(),
+            slots: Some(3),
+            ..Offer::holding([(2, 0), (9, 5), (9, 6), (9, 7), (9, 8)].map(|(l, e)| key(l, e)))
+        };
+        let has = Has::default().offering(&offer);
+        let read = Reader::whole(&encode_has(&has), Reader::has).unwrap();
+        assert_eq!(read, has);
+        assert_eq!(read.offer(), offer);
+
+        let holds = Offer::holding([key(2, 0)]);
+        assert_eq!(Has::default().offering(&holds).offer(), holds);
     }
 
     #[test]
@@ -1019,6 +1135,10 @@ mod tests {
 
         fn has(&self) -> Result<Has> {
             Ok(Has::default())
+        }
+
+        fn offer(&self) -> Result<Has> {
+            self.has()
         }
 
         fn ask(&self, _: u16, _: &[u16]) -> Result<Vec<ExpertTensors>> {

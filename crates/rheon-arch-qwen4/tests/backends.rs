@@ -5,11 +5,11 @@
 
 use rheon::{
     Dense, Engine,
-    builder::{BuildResult, LinkedExperts},
+    builder::{BuildResult, LinkedExperts, ServedExperts},
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::{device_of, loads_dense, loads_routed, serves_experts},
+    testing::{device_of, loads_dense, loads_routed, serves_experts, worker},
     transport::inproc,
 };
 use rheon_arch_qwen4::family::{Qwen4, Qwen4_35B_A3B, Qwen4Moe};
@@ -82,12 +82,12 @@ macro_rules! routed_builds_on {
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
-            Engine::for_model::<Qwen4Moe>()
-                .with_tensors(folder.stored_as::<$form>())
-                .on(&device_of(backend))
-                .serving_over(answers)
-                .serve_experts()
-                .map(drop)
+            worker(
+                &device_of(backend),
+                ServedExperts::of_model::<Qwen4Moe>(folder.stored_as::<$form>()),
+            )
+            .run_over(answers)
+            .map(drop)
         };
     };
 }

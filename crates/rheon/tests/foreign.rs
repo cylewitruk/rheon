@@ -13,7 +13,7 @@ use rheon::{
     ExpertCatalog, ExpertKey, ExpertStore, Files, FromFiles, LayerNames, Listed, QuantFormat,
     Result, TensorDesc, TensorFile, TensorSource, Unchanged,
     builder::{
-        LinkedExperts,
+        LinkedExperts, ServedExperts,
         guesser::Routers,
         parts::AgreementError,
         tensors::{FormatError, VisitForm, find_form},
@@ -33,7 +33,7 @@ use rheon::{
     testing::{
         self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET, cores,
         forms::{Said, copies, folder, said},
-        weights,
+        weights, worker,
     },
     transport::inproc,
 };
@@ -228,16 +228,18 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
     let made = nested(&weights(&Config::routed()));
     let want = alone(&made.0);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let builder = || {
-        Engine::for_model::<NestedRouted>()
-            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .on(&cores())
-            .with_settings(settings())
-    };
+    let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
-        let serving = scope.spawn(|| builder().serving_over(answers).serve_experts());
-        let built = builder()
+        let serving = scope.spawn(|| {
+            worker(&cores(), ServedExperts::of_model::<NestedRouted>(tensors))
+                .with_settings(settings())
+                .run_over(answers)
+        });
+        let built = Engine::for_model::<NestedRouted>()
+            .with_tensors(tensors)
+            .on(&cores())
+            .with_settings(settings())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build();
         let got = built.and_then(|mut ready| {
@@ -255,20 +257,23 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
 fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
     let made = nested(&weights(&Config::routed()));
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let builder = |clamp: &str| {
+    let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+    let settings = |clamp: &str| {
         let layers = Layers::new().toml(ROUTED_PRESET).change(clamp).unwrap();
-        Engine::for_model::<NestedRouted>()
-            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .on(&cores())
-            .with_settings(layers.settings().unwrap())
+        layers.settings().unwrap()
     };
     let (asks, answers) = inproc::link();
     let (routed, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let serving = builder("model.clamp=2.5").serving_over(answers);
-            serving.serve_experts().map(drop)
+            worker(&cores(), ServedExperts::of_model::<NestedRouted>(tensors))
+                .with_settings(settings("model.clamp=2.5"))
+                .run_over(answers)
+                .map(drop)
         });
-        let built = builder("model.clamp=1.5")
+        let built = Engine::for_model::<NestedRouted>()
+            .with_tensors(tensors)
+            .on(&cores())
+            .with_settings(settings("model.clamp=1.5"))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)));
         let routed = built
             .build()

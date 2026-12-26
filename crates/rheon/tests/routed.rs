@@ -17,7 +17,7 @@ use jaccl_rs::fake::{Fabric, Stage};
 use rheon::{
     Dense, Engine, Error, Result,
     builder::{
-        BuildError, BuildResult, LinkedExperts, Ready, Served,
+        BuildError, BuildResult, LinkedExperts, Ready, Served, ServedExperts,
         placement::{CannotRun, HelperShare, PlacementError},
     },
     experts_store::PolicyError,
@@ -29,6 +29,7 @@ use rheon::{
         forms::{Said, decoded},
         routed_settings as settings,
         steps::{Stepped, stepped},
+        worker,
     },
     transport::TransportError,
 };
@@ -204,12 +205,14 @@ fn ranks(
                     let tensors = Checkpoint::read(&dir).unwrap();
                     let mut link =
                         RoutedRdma::peers_by(Routed::new(config, 1, [routing]), on.clone());
-                    let served = Engine::for_model::<MadeUpRouted>()
-                        .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
-                        .on(&cores())
-                        .serving_over(link.remove(0))
-                        .with_settings(settings(&changes))
-                        .serve_experts()?;
+                    let served = worker(
+                        &cores(),
+                        ServedExperts::of_model::<MadeUpRouted>(
+                            Tensors::new(&dir, &tensors).stored_as::<Dense>(),
+                        ),
+                    )
+                    .with_settings(settings(&changes))
+                    .run_over(link.remove(0))?;
                     Ok(Came::Served(served))
                 }
                 Role::Forwards => {

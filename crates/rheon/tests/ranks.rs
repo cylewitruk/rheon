@@ -23,7 +23,7 @@ use rheon::{
     TransportError,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, Ready, Requesting, Served,
-        StoreError,
+        ServedExperts, StoreError,
         link::MakeLink,
         parts::{AgreementError, ExpertError},
         placement::{AssignExperts, ByUse, CannotRun, HelperShare, Offer, Owners, PlacementError},
@@ -41,9 +41,9 @@ use rheon::{
     sched_single::SettingsError,
     tensor::TensorError,
     testing::{
-        self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, cores, folder_of,
+        self, Config, MadeUpRouted, ROUTED, Seen, Watched, Written, chosen, cores, folder_of,
         forms::{Said, copies, folder, in_groups, paletted, said, stacked},
-        let_go, routed_settings as settings, weights,
+        let_go, routed_settings as settings, weights, worker,
     },
     transport::{Requests, inproc},
 };
@@ -120,13 +120,11 @@ macro_rules! over_ranks {
                 .map(|(&Rank(dir, changes), link)| {
                     scope.spawn(move || {
                         let tensors = $open(dir);
-                        Engine::for_model::<MadeUpRouted>()
-                            .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
-                            .on(&cores())
-                            .with_experts($choose)
-                            .serving_over(link)
+                        let tensors = Tensors::new(dir, &tensors).stored_as::<$form>();
+                        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+                        worker(&cores(), chosen(experts, $choose))
                             .with_settings(settings(changes))
-                            .serve_experts()
+                            .run_over(link)
                     })
                 })
                 .collect();
@@ -924,12 +922,14 @@ fn an_expert_that_another_rank_describes_is_as_this_ranks_files_say() {
     thread::scope(|scope| {
         scope.spawn(|| {
             let tensors = Checkpoint::read(&helper.0).unwrap();
-            let served = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(&helper.0, &tensors).stored_as::<Affine>())
-                .on(&cores())
-                .serving_over(answers)
-                .with_settings(settings(&[]))
-                .serve_experts();
+            let served = worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(&helper.0, &tensors).stored_as::<Affine>(),
+                ),
+            )
+            .with_settings(settings(&[]))
+            .run_over(answers);
             assert!(served.is_err());
         });
         let built = Engine::for_model::<MadeUpRouted>()
@@ -1223,12 +1223,13 @@ fn a_report_holds_each_links_counts() {
         let (asks, answers): (Vec<_>, Vec<_>) = (0..others).map(|_| inproc::link()).unzip();
         let report = thread::scope(|scope| {
             for link in answers {
-                let builder = Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(Tensors::new(rank.0, &tensors).stored_as::<Dense>())
-                    .on(&cores());
+                let tensors = Tensors::new(rank.0, &tensors).stored_as::<Dense>();
+                let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
                 scope.spawn(move || {
-                    let served = builder.serving_over(link).with_settings(settings(&[]));
-                    served.serve_experts().unwrap()
+                    worker(&cores(), experts)
+                        .with_settings(settings(&[]))
+                        .run_over(link)
+                        .unwrap()
                 });
             }
             let links = asks.into_iter().zip(&seen);

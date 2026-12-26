@@ -5,17 +5,32 @@
 
 #![cfg(unix)]
 
-use std::{assert_matches, collections::BTreeMap, fs, mem, path::Path, sync::Arc, thread};
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    fs, mem,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, ExpertKey, Lease,
     QueueId, ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
     builder::{
-        BuildError, BuildResult, ExpertPool, LinkedExperts, Ready, Served, parts::ExpertError,
-        placement::CannotRun, provider::ProviderError,
+        BuildError, BuildResult, ExpertPool, LinkedExperts, Ready, Served, ServedExperts, Service,
+        ServingLink,
+        parts::{ExpertError, trusting},
+        placement::CannotRun,
+        provider::ProviderError,
+        worker::ServiceDevice,
     },
-    cluster::{Cpu, Host},
+    cluster::{Cpu, DeviceId, Host},
     cpu,
     family::Tensors,
     layers::{
@@ -23,12 +38,13 @@ use rheon::{
         ffn::SwigluParams,
         moe::{ExpertRows, MoeBlock, MoeCombine, MoeExperts, PickRows, Sum, Swiglu},
     },
+    parallel_expert,
     prepare::{BackendSettings, Hold, Prepare},
     safetensors::{Checkpoint, write},
     settings::{self, Layers, Settings},
     testing::{
         Config, Given, MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, routed_settings,
-        serves_experts, weights,
+        serves_experts, weights, worker,
     },
     transport::inproc,
 };
@@ -299,12 +315,14 @@ fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildRe
     let tensors = Checkpoint::read(dir).unwrap();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-                .on(&device_of(backend))
-                .serving_over(answers)
-                .with_settings(preset())
-                .serve_experts()
+            worker(
+                &device_of(backend),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(dir, &tensors).stored_as::<Dense>(),
+                ),
+            )
+            .with_settings(preset())
+            .run_over(answers)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -332,6 +350,37 @@ fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
     assert!(served.answered > 0, "{served:?}");
+}
+
+/// What its backend has no kernel for, a rank that is asked for all that it offers says it can't run, each expert with why.
+#[test]
+fn a_rank_says_which_experts_its_backend_cannot_run() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+    let backend = ExpertsOnly(cpu::Backend::new(), None, Some(DType::F32));
+    let (asks, answers) = inproc::link();
+    let offer = thread::scope(|scope| {
+        let settings = routed_settings(&["build.validation=\"trust\""]);
+        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+        let serving = scope.spawn(|| {
+            let device = device_of(backend);
+            worker(&device, experts)
+                .with_settings(settings)
+                .run_over(answers)
+        });
+        parallel_expert::agree(&asks, &trusting()).unwrap();
+        let has = parallel_expert::offered(&asks).unwrap();
+        // It is told nothing more, and ends as it would if the other had failed.
+        drop(asks);
+        assert!(serving.join().unwrap().is_err());
+        has.offer()
+    });
+    assert!(!offer.holds.is_empty());
+    assert_eq!(offer.refused.len(), offer.holds.len());
+    for why in offer.refused.values() {
+        assert!(why.contains("no kernel for F32"), "{why}");
+    }
 }
 
 /// Beside the model's device, a device whose backend has the experts' ops alone runs some: their bytes are the CPU's, as its kernels are.
@@ -456,4 +505,54 @@ fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
     assert_eq!(got.unwrap(), want);
     let error = served.unwrap_err();
     let _ = cause::<LaunchFailed>(&error);
+}
+
+/// A service that leaves a thread with the backend behind, which lets go of it a little later.
+struct Leaves(Arc<AtomicBool>);
+
+impl Service<ExpertsOnly> for Leaves {
+    type Settings = ();
+    type Ready = ();
+    type Did = ();
+
+    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn prepare(self, on: &ServiceDevice<'_, ExpertsOnly>, (): &()) -> BuildResult<()> {
+        let backend = Arc::clone(on.backend);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            self.0.store(true, Ordering::Release);
+            drop(backend);
+        });
+        Ok(())
+    }
+
+    fn serve<L: ServingLink<ExpertsOnly>>(
+        (): &mut (),
+        _: &ServiceDevice<'_, ExpertsOnly>,
+        _: &L,
+        (): &(),
+    ) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn finish((): ()) -> BuildResult<()> {
+        Ok(())
+    }
+}
+
+/// What a worker's device keeps ends only once nobody has its backend any more, and is still heard to fail.
+#[test]
+fn a_workers_device_outlasts_what_its_service_left_behind() {
+    let left = Arc::new(AtomicBool::new(false));
+    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed), None);
+    let (_asks, answers) = inproc::link();
+    let ran = worker(&device_of(backend), Leaves(Arc::clone(&left))).run_over(answers);
+    assert!(
+        left.load(Ordering::Acquire),
+        "it ended before the thread did"
+    );
+    cause::<LaunchFailed>(&ran.unwrap_err());
 }

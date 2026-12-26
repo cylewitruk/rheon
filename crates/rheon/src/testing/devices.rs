@@ -6,6 +6,7 @@ use rheon_cluster::{Device, Driver, Host, InMemory};
 use rheon_core::{Error, Result, prepare::Prepare};
 use rheon_devices::Opens;
 
+use crate::builder::{Worker, worker::Serves};
 #[cfg(feature = "backend-cpu")]
 use crate::cluster::Cpu;
 
@@ -25,6 +26,16 @@ pub fn device_of<B: Prepare>(backend: B) -> Device<Given<B>, InMemory> {
         .device("given")
         .driven_by(driver)
         .host_memory()
+}
+
+/// A worker with `service` on `device`, on the host that has it.
+pub fn worker<D: Opens, S>(device: &Device<D, InMemory>, service: S) -> Worker<Serves<D, S>> {
+    Worker::on(&device.host()).serving(device, service)
+}
+
+/// `experts` as `choose` has them: for a test that chooses alike for an engine's and for a worker's.
+pub fn chosen<S, N>(experts: S, choose: impl FnOnce(S) -> N) -> N {
+    choose(experts)
 }
 
 /// Opens a device once, on the backend that it was given.

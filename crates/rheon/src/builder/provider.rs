@@ -22,7 +22,7 @@ use rheon_core::{
 use rheon_devices::Devices;
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
-    self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides,
+    self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides, Quantized,
 };
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_transport::Requests;
@@ -130,6 +130,10 @@ pub trait SharedExperts: OwnExperts {
     /// The catalog of every expert, those that these files lack described by the ranks that `links` lead to, by number, and what each of
     /// them has. Each has to run the same model: what differs is named.
     fn agreed<L: Requests>(&self, links: &BTreeMap<u16, L>) -> BuildResult<Merged<Self::Experts>>;
+
+    /// Fails unless `theirs`, what the rank that runs the model says that both have to share, is what these files say too, their experts being
+    /// `quantized` so. What differs is named.
+    fn check(&self, theirs: &[u8], quantized: &Quantized) -> Result<()>;
 }
 
 /// What makes the provider of a model's experts, `E`, to backend `B`.

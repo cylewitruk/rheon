@@ -193,15 +193,6 @@ impl<P: Sections> Parts for Own<P> {
     }
 }
 
-/// What a rank that serves experts reads for its parts: its store's, `S`, its guesser's, `G`, and its link's, `L`.
-pub type ServingParts<S, G, L> = (Own<(S, G)>, L);
-
-impl<P: Sections, L: Sections> Parts for (Own<P>, L) {
-    fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self> {
-        Ok((Parts::read(settings, device)?, L::read(settings)?))
-    }
-}
-
 /// What the parts that a builder takes unless told otherwise read, whatever a rank's role: for who reads one file of settings that
 /// serves every role.
 #[derive(Clone, Debug)]

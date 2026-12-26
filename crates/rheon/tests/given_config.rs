@@ -13,7 +13,9 @@ use std::{assert_matches, fs, path::Path, thread};
 
 use rheon::{
     Dense, Engine,
-    builder::{BuildError, BuildResult, ExpertChoices, LinkedExperts, ModelError, Served},
+    builder::{
+        BuildError, BuildResult, ExpertChoices, LinkedExperts, ModelError, Served, ServedExperts,
+    },
     chat::{Format as _, testing as made},
     cpu::Backend,
     family::{ConfigSource, Tensors},
@@ -21,8 +23,8 @@ use rheon::{
     settings::{Layers, Settings},
     testing::{
         Config, MadeUp, MadeUpRelease, MadeUpRouted, ROUTED_PRESET, cores,
-        given::{Configs, holds_given_config, sourced, stepped, without_config},
-        picks,
+        given::{Configs, holds_given_config, sourced, sourced_experts, stepped, without_config},
+        picks, worker,
     },
     transport::inproc,
 };
@@ -301,13 +303,11 @@ fn two_ranks(
     );
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let builder = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-                .on(&cores())
-                .with_settings(preset());
-            sourced(builder, helper_config)
-                .serving_over(server)
-                .serve_experts()
+            let tensors = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+            worker(&cores(), sourced_experts(experts, helper_config))
+                .with_settings(preset())
+                .run_over(server)
         });
         let builder = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
