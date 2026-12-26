@@ -6,6 +6,7 @@
 //! ([`Member::stream`]), so that only the leader's address is ever given. What the hosts of a network have to agree on, its first host
 //! says to the others over such a stream.
 
+mod links;
 mod owner;
 
 use std::{net::TcpStream, sync::Arc, time::Instant};
@@ -19,6 +20,7 @@ use rheon_core::{Backend, Error, Result};
 use rheon_settings::Sections;
 use serde::{Deserialize, Serialize};
 
+pub use links::{AsItsKind, Limited, LinkError, WithinLimit};
 pub use owner::{Connected, Connecting, FirstFailure, KindError, Linked, Networks, StartError};
 
 /// One host asking another over a network, by their places in it.
@@ -43,6 +45,9 @@ pub struct Wiring {
     pub joints: Vec<Joint>,
     /// Who asks whom over it, each once, in order. A host that isn't among them only passes on what others say.
     pub talks: Vec<Talk>,
+    /// Bytes of the largest message that it carries, if there is one, which its links are held to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub largest: Option<u64>,
 }
 
 impl Wiring {
@@ -62,6 +67,9 @@ impl Wiring {
             talks.dedup();
 
             let hosts = &resolved.topology().hosts;
+            let mut pairs = resolved.pairs().iter();
+            // Its pairs' are its own.
+            let of_it = pairs.find(|pair| pair.network == at);
             Self {
                 name: network.name.clone(),
                 kind: network.kind.clone(),
@@ -70,6 +78,7 @@ impl Wiring {
                     .collect(),
                 joints: network.joints.clone(),
                 talks,
+                largest: of_it.and_then(|pair| pair.limits.largest),
             }
         });
         wired.filter(|network| !network.talks.is_empty()).collect()
@@ -217,7 +226,7 @@ pub trait ConnectsOn<B: Backend>: Connects {
     ) -> Result<Vec<Self::Link>>;
 }
 
-/// Something of one of two kinds.
+/// Something of one of two kinds. A link of either is one that an engine asks over and a worker serves over, if both kinds' are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Either<A, B> {
     /// Of the first.

@@ -54,13 +54,20 @@ link.close(None)?;
 For hosts that have joined a leader, given the networks that they need (`rheon::builder::network`):
 
 ```rust,ignore
-use rheon::builder::network::{Connected, Connecting};
+use rheon::builder::{LinkedExperts, network::{Connected, Connecting}};
 use rheon_transport_jaccl::{JacclPair, JacclRouted};
 
 let connecting = Connecting::of(start, (JacclRouted, JacclPair), settings);
 let Connected { networks, links } = connecting.connect(&own, wirings, &backend, until)?;
-// … exchanges over each of `links`, which says whom it leads to; then each is closed …
-networks.finish(until)?;
+// Each of `links` says whom it leads to. An engine asks over them, of whichever kinds they are. Replies land in memory of `backend`'s, so the
+// engine's device has to be of the same kind.
+let links: Vec<_> = links.into_iter().map(|linked| linked.link).collect();
+let mut ready = engine.with_experts(|experts| experts.provided_by(LinkedExperts::over(links))).build()?;
+// … runs, whose outcome is `ran` …
+let ran = ready.finish(ran); // which closes the links
+let ended = networks.finish(Instant::now() + SHUTDOWN);
+ran?;
+ended?;
 ```
 
 Over a routed set, on each rank of the graph, its logical peers in the order the caller numbers them:

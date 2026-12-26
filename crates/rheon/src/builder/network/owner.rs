@@ -19,7 +19,7 @@ use rheon_core::{Backend, Error, unwind::contain};
 
 use rheon_transport::once_free;
 
-use super::{Closed, Connects, ConnectsOn, Control, Member, Partner, Wiring};
+use super::{Closed, Connects, ConnectsOn, Control, Limited, Member, Partner, Wiring};
 
 /// How often a loss is looked for.
 const LOOKS: Duration = Duration::from_millis(20);
@@ -131,8 +131,8 @@ pub struct Linked<L> {
     pub host: String,
     /// Whether this host asks that one, rather than serves it.
     pub asks: bool,
-    /// The link.
-    pub link: L,
+    /// The link, held to the largest message that the network carries.
+    pub link: Limited<L>,
 }
 
 /// A start on this host, and the networks that were connected for it.
@@ -331,11 +331,12 @@ impl<K: Connects> Connecting<K> {
                 }
             };
             let to = member.partners().into_iter().zip(connected);
+            let largest = member.wiring.largest;
             links.extend(to.map(|(Partner { place, asked }, link)| Linked {
                 network: name.clone(),
                 host: member.wiring.hosts[place].clone(),
                 asks: asked,
-                link,
+                link: Limited::new(link, &name, largest),
             }));
         }
         if let Some(why) = networks.owned.lost() {
