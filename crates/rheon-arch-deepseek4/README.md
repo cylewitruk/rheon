@@ -7,8 +7,8 @@ n-gram tables are read from disk, by token ids.
 
 ## Where it fits
 
-- **For the builder** (Unix): its family and model, `family::DeepSeek4`, and its preset, `family::TUNING`
-  (`presets/deepseek4.toml`, for one 48 GB Apple host). Add this crate beside [`rheon`](../rheon), with `rheon`'s `quant-fp`.
+- **For the builder** (Unix): its family and model, `family::DeepSeek4`. The program doesn't offer it yet, so
+  its tuning for one 48 GB Apple host is its tests' (`tests/tuning.toml`). Add this crate beside [`rheon`](../rheon), with `rheon`'s `quant-fp`.
 - **Depends on** [`rheon`](../rheon) (Unix), `rheon-core`, `rheon-layers`, `rheon-mixers`, `rheon-decoder`, `rheon-experts` (where a checkpoint keeps its text
   model), `rheon-quant-fp` (its tables' planes, joined), `rheon-states` and `rheon-tokens`; on no backend.
   **Used by** the benchmark's programs (`bench`). Its tests run its candidate blocks on Metal and CUDA (`tests/devices.rs`), and so

@@ -13,11 +13,16 @@ use rheon::{
     DType, Engine, TensorDesc, TensorFile, family::Tensors, quant_mlx::Affine,
     safetensors::Checkpoint, testing::driven_by,
 };
-use rheon_arch_qwen4::family::{Qwen4_35B_A3B, TUNING};
+use rheon_arch_qwen4::family::Qwen4_35B_A3B;
 use rheon_core::Sequence;
 use rheon_testing::steps;
 use rheon_tuning::{
-    engine, guesses, metal::Tuning, presets::QWEN4_ON_METAL, qwen4, settings::Layers, store, tables,
+    engine, guesses,
+    metal::Tuning,
+    presets::{QWEN4, QWEN4_ON_METAL},
+    qwen4,
+    settings::Layers,
+    store, tables,
 };
 use rheon_weights_safetensors::save_new;
 
@@ -45,7 +50,7 @@ fn scores_of_each_step_are_written() {
 
     // The tuning, then the host's own, then the layer that guesses on and the tables on disk, whatever those say.
     let layers = Layers::new()
-        .toml(TUNING)
+        .toml(QWEN4)
         .toml(QWEN4_ON_METAL)
         .file(&host)
         .change("model.guessing=true")

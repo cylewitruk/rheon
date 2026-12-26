@@ -262,7 +262,7 @@ mod macos {
     /// Prepare the store only after checking all arguments.
     pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         let mut layers = Layers::new()
-            .toml(glm5::REFERENCE)
+            .toml(presets::GLM5_FLASH)
             .toml(presets::GLM5_FLASH_ON_METAL);
         if let Some(file) = &args.settings {
             layers = layers.file(file);

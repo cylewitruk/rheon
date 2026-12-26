@@ -7,13 +7,13 @@
 
 The top of the stack: it builds every engine with the facade's builder (`rheon::Engine::for_model`), serves through
 [`rheon-serve`](../rheon-serve), and names its models once, in a list in `src/lib.rs` that says how each loads, its text,
-whether it migrates, the formats it is read in and its preset, to which [`rheon-tuning`](../rheon-tuning) adds what is Metal's:
+whether it migrates, the formats it is read in and its preset, one of [`rheon-tuning`](../rheon-tuning)'s, which has what is Metal's beside it:
 
 | `--family` | Model | Loads | Text | Migrates | Formats | Preset |
 | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| `glm5` | [`rheon-arch-glm5`](../rheon-arch-glm5)'s `Glm5` | Routed | Chat | Yes | `dense`, `affine` | `glm5::REFERENCE` |
-| `qwen4` | [`rheon-arch-qwen4`](../rheon-arch-qwen4)'s `Qwen4Moe` | Routed | Chat | Yes | `dense`, `affine` | `qwen4::TUNING` |
-| `qwen4` | `rheon-arch-qwen4`'s `Qwen4` | Dense | Chat | No | `dense`, `affine` | `qwen4::DENSE` |
+| `glm5` | [`rheon-arch-glm5`](../rheon-arch-glm5)'s `Glm5` | Routed | Chat | Yes | `dense`, `affine` | `GLM5_FLASH` |
+| `qwen4` | [`rheon-arch-qwen4`](../rheon-arch-qwen4)'s `Qwen4Moe` | Routed | Chat | Yes | `dense`, `affine` | `QWEN4` |
+| `qwen4` | `rheon-arch-qwen4`'s `Qwen4` | Dense | Chat | No | `dense`, `affine` | `QWEN4_DENSE` |
 | `llama` | [`rheon-arch-llama`](../rheon-arch-llama)'s `Llama` | Dense | Tokenizer | No | `dense`, `affine` | None |
 
 A folder's model is detected from its `config.json`'s tags, or its family named with `--family`; its format from its tensors, or

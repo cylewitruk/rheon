@@ -1,0 +1,168 @@
+{
+  "glm5": {
+    "build": {
+      "validation": "strict"
+    },
+    "engine": {
+      "choose_on_device": false,
+      "chunk": 512,
+      "picks_on_device": true
+    },
+    "guesses": {
+      "ahead": [
+        8,
+        6,
+        4,
+        2
+      ],
+      "keep_late": true,
+      "many": 128,
+      "measure": false,
+      "rows": "each"
+    },
+    "link": {
+      "large_frames": 33,
+      "mapped": [
+        false,
+        false
+      ],
+      "measure": false,
+      "routed_frames": 17,
+      "router_cpu": null,
+      "small_frames": [
+        5,
+        9
+      ]
+    },
+    "load": {
+      "preload": false,
+      "stay": false
+    },
+    "migrate": {
+      "checksums": false,
+      "encoding": "paletted",
+      "exclude": [],
+      "experts": null,
+      "experts_of": null,
+      "shard_gib": 4,
+      "threads": null,
+      "weights": false
+    },
+    "model": {
+      "drafts": true,
+      "profile": "native"
+    },
+    "placement": {
+      "helper_share": 0.0,
+      "rooms": null,
+      "uses": null,
+      "weights": []
+    },
+    "store": {
+      "all_ready": true,
+      "fading": [
+        8.0,
+        32.0,
+        0.2
+      ],
+      "gib": 1,
+      "guess_readers": 0,
+      "layout": "equal",
+      "piece_kb": 512,
+      "readers": 12,
+      "record": null,
+      "slots": null,
+      "soonest": false,
+      "sources": [],
+      "whole_records": false
+    }
+  },
+  "qwen4": {
+    "build": {
+      "validation": "strict"
+    },
+    "engine": {
+      "choose_on_device": true,
+      "chunk": 512,
+      "picks_on_device": false
+    },
+    "guesses": {
+      "ahead": [],
+      "keep_late": true,
+      "many": 128,
+      "measure": false,
+      "rows": "each"
+    },
+    "link": {
+      "large_frames": 33,
+      "mapped": [
+        false,
+        false
+      ],
+      "measure": false,
+      "routed_frames": 17,
+      "router_cpu": null,
+      "small_frames": [
+        5,
+        9
+      ]
+    },
+    "load": {
+      "preload": true,
+      "stay": true
+    },
+    "migrate": {
+      "checksums": false,
+      "encoding": null,
+      "exclude": [],
+      "experts": null,
+      "experts_of": null,
+      "shard_gib": 4,
+      "threads": null,
+      "weights": false
+    },
+    "model": {
+      "guessing": "auto"
+    },
+    "placement": {
+      "helper_share": 0.5,
+      "rooms": null,
+      "uses": null,
+      "weights": []
+    },
+    "store": {
+      "all_ready": true,
+      "fading": [
+        8.0,
+        32.0,
+        0.2
+      ],
+      "gib": 1,
+      "guess_readers": 0,
+      "layout": "equal",
+      "piece_kb": 512,
+      "readers": 12,
+      "record": null,
+      "slots": null,
+      "soonest": false,
+      "sources": [],
+      "whole_records": false
+    },
+    "tables": {
+      "cache_mib": 512,
+      "on_disk": true,
+      "threads": 16,
+      "window_kb": 4
+    }
+  },
+  "qwen4-dense": {
+    "engine": {
+      "choose_on_device": true,
+      "chunk": 512,
+      "picks_on_device": false
+    },
+    "model": {
+      "guessing": "auto"
+    }
+  }
+}

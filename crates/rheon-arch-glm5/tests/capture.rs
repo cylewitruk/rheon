@@ -26,12 +26,14 @@ use rheon::{
     safetensors::{Checkpoint, save_new},
     testing::driven_by,
 };
-use rheon_arch_glm5::family::{Glm5, REFERENCE};
+use rheon_arch_glm5::family::Glm5;
 use rheon_testing::{prompts, steps};
 use rheon_transport_jaccl::builder::ThunderboltRdma;
 use rheon_tuning::{
-    agreement, engine, glm5, guesses, link, metal, placement, presets::GLM5_FLASH_ON_METAL,
-    settings::Layers, store,
+    agreement, engine, glm5, guesses, link, metal, placement,
+    presets::{GLM5_FLASH, GLM5_FLASH_ON_METAL},
+    settings::Layers,
+    store,
 };
 
 /// Ids read: the prompt, then each after it, one a step.
@@ -56,7 +58,7 @@ fn ids() -> Vec<u32> {
 
 /// The reference's tuning, then the host's settings and changes, if given.
 fn layers() -> Layers {
-    let mut layers = Layers::new().toml(REFERENCE).toml(GLM5_FLASH_ON_METAL);
+    let mut layers = Layers::new().toml(GLM5_FLASH).toml(GLM5_FLASH_ON_METAL);
     if let Some(host) = env::var_os("GLM5_SETTINGS") {
         layers = layers.file(Path::new(&host));
     }

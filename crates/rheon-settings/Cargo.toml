@@ -1,6 +1,6 @@
 [package]
 name = "rheon-settings"
-description = "Layered settings for rheon: files, the environment and code, read strictly into structs."
+description = "Layered settings for rheon: files, command-line changes and built-in TOML, read strictly into structs."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

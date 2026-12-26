@@ -116,7 +116,6 @@ mod tests {
         for (preset, wanted) in [
             (presets::GLM5_FLASH_ON_METAL, awake.clone()),
             (presets::QWEN4_DENSE_ON_METAL, awake.clone()),
-            (presets::DEEPSEEK4_ON_METAL, awake.clone()),
             (presets::QWEN4_ON_METAL, awake.with_escaped_decoded_from(32)),
         ] {
             assert_eq!(read(preset, &[]).unwrap(), (wanted, vec![]));

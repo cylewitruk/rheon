@@ -1,6 +1,5 @@
 //! GLM-5 for the builder: its family and its model ([`Glm5`]), whose experts are read from the model's files past the system's cache,
-//! alone or split over ranks, guessing tokens and experts ahead; and GLM-5.3-Flash ([`Glm53Flash`]), with the reference's tuning
-//! for it ([`REFERENCE`]), to which each host adds its own paths and room.
+//! alone or split over ranks, guessing tokens and experts ahead; and GLM-5.3-Flash ([`Glm53Flash`]).
 //!
 //! The routing rank's experts are those its disks hold; every other, the extra layer's included, runs on the rank that serves.
 
@@ -33,9 +32,6 @@ use crate::{
     Config, ConfigError, FeedForwardKind, chat,
     spec::{self, Glm5Choices},
 };
-
-/// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
-pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
 
 /// The model's experts, in format `Q`.
 pub type Experts<Q> = Set<Swiglu, Q, Own>;

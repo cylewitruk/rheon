@@ -42,4 +42,5 @@ let builder = settings.section::<engine::Tuning>()?.tune(builder);
 - **What is one crate's own** has a feature named for it: `[model]`, the options of GLM-5 (`arch-glm5`) and Qwen4 (`arch-qwen4`); `[metal]` (on
   macOS), `[cuda]` and `[vulkan]` (on Linux); and `[link]`, for the links between hosts of `rheon-transport-jaccl` (`transport-jaccl`).
 - **What a section leaves out** has its part's default.
-- **Presets:** what is for Metal, of GLM-5.3-Flash, Qwen4 and DeepSeek-V4.1. The rest of each is in its family's crate.
+- **Presets** (`presets`): GLM-5.3-Flash's, and Qwen4's with experts and without, each with what it says for Metal apart, and the numbers it was
+  measured by beside its values. A program layers one first, and a host adds its own room and paths.

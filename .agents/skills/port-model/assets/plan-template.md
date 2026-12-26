@@ -34,7 +34,7 @@ fits where on the hardware in scope.>
 
 ### Crates
 
-<The family's `arch-*` crate holds its model and, in its `family` module, its family and models for the builder with a preset; it
+<The family's `arch-*` crate holds its model and, in its `family` module, its family and models for the builder, its preset in `rheon-tuning`; it
 depends on `rheon`, and names no backend. The program's list of models gets an entry for each.>
 
 | Crate | What changes |

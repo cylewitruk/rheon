@@ -55,11 +55,15 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon_arch_qwen4::family::{DENSE, TUNING};
     use rheon_settings::{Layers, Settings};
 
     use super::*;
-    use crate::{engine, guesses, migrate, placement, store, tables, testing::read};
+    use crate::{
+        engine, guesses, migrate, placement,
+        presets::{QWEN4, QWEN4_DENSE},
+        store, tables,
+        testing::read,
+    };
 
     #[test]
     fn its_options_are_as_its_section_says() {
@@ -78,7 +82,7 @@ mod tests {
     #[test]
     fn its_presets_are_read_whole_with_a_hosts_room() {
         let guessing = Options::default().with_guessing_if_present();
-        let layers = Layers::new().toml(TUNING);
+        let layers = Layers::new().toml(QWEN4);
         let layers = layers.change("store.gib=24").unwrap();
         let mut settings = layers.settings().unwrap();
 
@@ -100,7 +104,7 @@ mod tests {
         // The links' section has its feature.
         assert_eq!(settings.unread(), ["link"]);
 
-        let mut dense = Layers::new().toml(DENSE).settings().unwrap();
+        let mut dense = Layers::new().toml(QWEN4_DENSE).settings().unwrap();
         assert_eq!(dense.section::<Tuning>().unwrap().options(), guessing);
         dense.section::<engine::Tuning>().unwrap();
         assert_eq!(dense.unread(), [""; 0]);

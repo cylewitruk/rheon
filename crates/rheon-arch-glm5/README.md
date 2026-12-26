@@ -9,7 +9,7 @@ on one host or split over several.
 ## Where it fits
 
 - **For the builder** (`family`, on Unix): `Glm5<C>`, a routed model of any size that is its spec (`Specced`), of choices `C` alike
-  its own, and `Glm53Flash`, a `Release` held to GLM-5.3-Flash's sizes; `REFERENCE` is the preset (`presets/glm5-flash.toml`). They
+  its own, and `Glm53Flash`, a `Release` held to GLM-5.3-Flash's sizes. Its preset is [`glm5-flash.toml`](../rheon-tuning/presets/glm5-flash.toml) in `rheon-tuning`. They
   implement the facade's [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` for what runs it, `rheon-mixers` and `rheon-layers` for its
   op families, and `rheon-chat` and `rheon-tokens` for its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and
@@ -101,7 +101,7 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
   index gate; `Replay` stores every product's weights (`Choices`). CUDA has `Native` only. Where `Native` differs from the authors'
   code: [Numbers](../../docs/design/numbers.md#differences-from-the-authors-code). The model claims exactness (`ExactOn`) where
   each of its pieces does, its attentions (`Delta`, `Latent`) among them, as the backend's families they run do.
-- **The preset is for two Apple hosts:** each host adds its own `store.gib` and `store.sources`. Its copies are paletted, so
+- **Its preset is for two Apple hosts:** each host adds its own `store.gib` and `store.sources`. Its copies are paletted, so
   migrating a folder whose experts aren't quantized needs `--set migrate.encoding=plain`.
 - **Sublayers are numbered** `2 · layer` for attention and `2 · layer + 1` for the feed-forward layer or experts.
 - **Three types are named `Glm5`:** the model built of its spec (`spec::Glm5`), the builder's (`family::Glm5`) and the chat format

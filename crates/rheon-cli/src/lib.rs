@@ -42,15 +42,15 @@ use rheon::{
     sample::Fallback,
     timed::Timing,
 };
-use rheon_arch_glm5::family::{self as glm5, Glm5};
+use rheon_arch_glm5::family::Glm5;
 use rheon_arch_llama::family::Llama;
-use rheon_arch_qwen4::family::{self as qwen4, Qwen4, Qwen4Moe};
+use rheon_arch_qwen4::family::{Qwen4, Qwen4Moe};
 use rheon_transport_jaccl::{
     PeerLink, Routed,
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
 use rheon_tuning::{
-    agreement, engine, guesses, link, migrate, placement, presets,
+    agreement, engine, glm5, guesses, link, migrate, placement, presets, qwen4,
     settings::{Layers, Settings},
     store::{self, AnyCache},
     tables,
@@ -1029,9 +1029,9 @@ macro_rules! models {
 }
 
 models! {
-    Glm5(rheon_tuning::glm5::Tuning): routed, chat, migrates, [Dense, Affine] => glm5::REFERENCE, metal presets::GLM5_FLASH_ON_METAL;
-    Qwen4Moe(rheon_tuning::qwen4::Tuning, tables): routed, chat, migrates, [Dense, Affine] => qwen4::TUNING, metal presets::QWEN4_ON_METAL;
-    Qwen4(rheon_tuning::qwen4::Tuning): dense, chat, [Dense, Affine] => qwen4::DENSE, metal presets::QWEN4_DENSE_ON_METAL;
+    Glm5(glm5::Tuning): routed, chat, migrates, [Dense, Affine] => presets::GLM5_FLASH, metal presets::GLM5_FLASH_ON_METAL;
+    Qwen4Moe(qwen4::Tuning, tables): routed, chat, migrates, [Dense, Affine] => presets::QWEN4, metal presets::QWEN4_ON_METAL;
+    Qwen4(qwen4::Tuning): dense, chat, [Dense, Affine] => presets::QWEN4_DENSE, metal presets::QWEN4_DENSE_ON_METAL;
     Llama: dense, tokenizer, [Dense, Affine];
 }
 
