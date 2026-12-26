@@ -2,10 +2,11 @@
 //! what doesn't fit, or goes, is named on every host, all of which end.
 
 use std::{
+    collections::BTreeMap,
     net::TcpListener,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver},
     },
     thread,
@@ -54,9 +55,14 @@ use super::{
 struct Cluster {
     fabric: Arc<Fabric>,
     hosts: Vec<Host<Local>>,
+    /// Each host's, by its name, once anybody needs it.
+    gpus: Arc<Mutex<BTreeMap<String, Gpu>>>,
     listener: TcpListener,
     made: Arc<Folder>,
 }
+
+/// A GPU, which is its host's cores.
+type Gpu = Arc<Device<Cpu, InMemory>>;
 
 /// What a host's thread came to.
 type Ended<T> = Receiver<BuildResult<T>>;
@@ -81,6 +87,7 @@ impl Cluster {
         Self {
             fabric: Arc::default(),
             hosts: joined_up(names, cables),
+            gpus: Arc::default(),
             listener: TcpListener::bind("127.0.0.1:0").unwrap(),
             made: Arc::new(MadeUpRouted::folder()),
         }
@@ -89,6 +96,13 @@ impl Cluster {
     fn host(&self, name: &str) -> &Host<Local> {
         let host = self.hosts.iter().find(|host| host.name() == name);
         host.expect("a host of the cluster")
+    }
+
+    /// The GPU of the host `name`.
+    fn gpu(&self, name: &str) -> Gpu {
+        let mut gpus = self.gpus.lock().unwrap();
+        let made = || Arc::new(gpu(self.host(name)));
+        Arc::clone(gpus.entry(name.to_owned()).or_insert_with(made))
     }
 
     fn kinds(&self) -> Three {
@@ -152,13 +166,13 @@ fn of(name: &str) -> RemoteDevice {
 macro_rules! leads {
     ($cluster:expr, $changes:expr, $choose:expr) => {{
         let cluster: &Cluster = &$cluster;
-        let desk = gpu(cluster.host("desk"));
+        let desk = cluster.gpu("desk");
         let checkpoint = Checkpoint::read(cluster.dir()).unwrap();
         let choose = $choose;
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(cluster.dir(), checkpoint).stored_as::<Dense>())
             .on(&desk)
-            .with_experts(|experts| experts.provided_by(choose(&desk)))
+            .with_experts(|experts| experts.provided_by(choose(&*desk)))
             .connecting(cluster.kinds())
             .joined_at(cluster.listen())
             .with_settings(routed_settings($changes))
@@ -204,6 +218,9 @@ macro_rules! says_the_same {
         report
     }};
 }
+
+// After the macros that it uses.
+mod sessions;
 
 const FOUR: [&str; 4] = ["desk", "tower", "shelf", "attic"];
 
@@ -407,17 +424,23 @@ impl Service<Backend> for Other {
     const NAME: &'static str = "other";
     type Settings = ();
     type Ready = ();
+    type Serving = ();
     type Did = ();
 
     fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, _: &ServiceDevice<'_, Backend>, (): &()) -> BuildResult<()> {
+    fn prepare(self, (): &()) -> BuildResult<()> {
         Ok(())
     }
 
+    fn begin((): &(), _: &ServiceDevice<'_, Backend>, (): &()) -> BuildResult<()> {
+        unreachable!("nobody asks")
+    }
+
     fn serve<L: ServingLink<Backend>>(
+        (): &(),
         (): &mut (),
         _: &ServiceDevice<'_, Backend>,
         _: &L,
@@ -591,12 +614,21 @@ fn a_host_is_asked_over_a_network_that_carries_the_longest_step() {
     }
 }
 
-/// A provider made outside rheon, which knows of no cluster: a place whose experts nobody has.
-struct Nowhere;
+/// A provider made outside rheon, which knows of no cluster: a place whose experts nobody has. It does something once the engine's build has
+/// come to one of its steps, if it is one.
+struct Nowhere<F>(&'static str, F);
 
-impl<B: rheon::Backend, E: OwnExperts> ExpertProvider<B, E> for Nowhere {
+impl<F: Fn()> Nowhere<F> {
+    fn come_to(&self, step: &str) {
+        if self.0 == step {
+            (self.1)();
+        }
+    }
+}
+
+impl<B: rheon::Backend, E: OwnExperts, F: Fn()> ExpertProvider<B, E> for Nowhere<F> {
     type Settings = ();
-    type Started = ();
+    type Started = Self;
     type Running = ();
 
     fn names(&self, _: &DeviceId, _: usize) -> Names {
@@ -610,35 +642,42 @@ impl<B: rheon::Backend, E: OwnExperts> ExpertProvider<B, E> for Nowhere {
         Ok(())
     }
 
-    fn start(self, _: &mut provider::Start<'_, B>, (): &()) -> BuildResult<()> {
-        Ok(())
+    fn start(self, _: &mut provider::Start<'_, B>, (): &()) -> BuildResult<Self> {
+        Ok(self)
+    }
+
+    fn describe(started: &mut Self, own: &E, (): &()) -> BuildResult<ExpertCatalog<E::Experts>> {
+        started.come_to("agree");
+        Ok(own.catalog()?)
     }
 
     fn offers(
-        (): &mut (),
+        started: &mut Self,
         _: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
         (): &(),
     ) -> BuildResult<Vec<Offer>> {
+        started.come_to("offer");
         Ok(vec![Offer::default()])
     }
 
-    fn assign((): &mut (), _: &ExpertCatalog<E::Experts>, _: &[Offer], (): &()) -> Result<Owners> {
+    fn assign(_: &mut Self, _: &ExpertCatalog<E::Experts>, _: &[Offer], (): &()) -> Result<Owners> {
         unreachable!("a pool's rule does")
     }
 
     fn run(
-        (): (),
+        started: Self,
         _: &E,
         _: &Arc<B>,
         _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Placement,
         (): &(),
     ) -> BuildResult<()> {
+        started.come_to("place");
         Ok(())
     }
 
-    fn give_up((): (), _: &str) {}
+    fn give_up(_: Self, _: &str) {}
 }
 
 #[test]
@@ -647,7 +686,7 @@ fn a_provider_made_outside_rheon_is_in_a_joined_engine_as_it_is() {
     let worker = cluster.worker("tower");
     let there = of("tower");
     let built = leads!(cluster, &["placement.helper_share=1.0"], |desk| {
-        ExpertPool::over(desk).and(Nowhere).and(&there)
+        ExpertPool::over(desk).and(Nowhere("", || ())).and(&there)
     });
     let report = says_the_same!(cluster, built);
     let runs = report["exchanges"]["tower.gpu"]["runs_layer_experts"].as_array();
@@ -663,9 +702,10 @@ fn a_provider_made_outside_rheon_is_in_a_joined_engine_as_it_is() {
 fn by_hand(cluster: &Cluster, name: &str) -> (mpsc::Sender<&'static str>, Receiver<()>) {
     let host = cluster.host(name).clone();
     let (kinds, join, made) = (cluster.kinds(), cluster.join(), Arc::clone(&cluster.made));
+    // Which its description then has.
+    drop(cluster.gpu(name));
     let (fails, why) = mpsc::channel();
     let ended = on_thread(move || {
-        drop(gpu(&host));
         let own = host.description().unwrap().connecting::<Three>();
         let service = Serves {
             device: "gpu".into(),
@@ -717,6 +757,7 @@ fn a_leader_that_fails_ends_every_worker() {
     let other = Cluster {
         made: Arc::new(folder_of(&clamped, "made-up-routed", |_| false)),
         hosts: cluster.hosts.clone(),
+        gpus: Arc::clone(&cluster.gpus),
         fabric: Arc::clone(&cluster.fabric),
         listener: cluster.listener.try_clone().unwrap(),
     };
@@ -724,9 +765,12 @@ fn a_leader_that_fails_ends_every_worker() {
     let there = of("tower");
     let built = leads!(cluster, &[], |_| &there);
     let error = built.err().expect("they run two models");
+    // As the worker says it over their link, or over the start, whichever is heard first.
     let error = error.to_string();
+    let names_it =
+        ["device tower.gpu: agree on model", "host tower failed"].map(|by| error.starts_with(by));
     assert!(
-        error.starts_with("device tower.gpu: agree on model") && error.contains("settings differ"),
+        names_it.contains(&true) && error.contains("settings differ"),
         "{error}"
     );
     let ended_with = ended(&differs).unwrap_err();

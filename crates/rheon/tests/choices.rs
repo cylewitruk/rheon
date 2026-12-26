@@ -197,6 +197,7 @@ fn a_store_keeps_by_the_rule_it_is_given() {
 }
 
 /// Keeps so many bytes of records in host memory, between the store and the disks.
+#[derive(Clone)]
 struct InMemory(usize);
 
 impl<X: Experts, T> MakeReader<X, T> for InMemory {
@@ -219,7 +220,7 @@ fn a_store_reads_with_the_reader_it_is_given() {
 }
 
 /// Loads each expert in the request that needs it, one after another: the cache as it is.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InTurn;
 
 impl<B: Backend> LoadingStrategy<B> for InTurn {
@@ -244,6 +245,7 @@ impl<B: Backend> LoadingStrategy<B> for InTurn {
 }
 
 /// Loads the experts beside those that are needed too, of those the rank runs, on two threads, and counts those that it was given.
+#[derive(Clone)]
 struct WithNeighbours(Arc<AtomicUsize>);
 
 /// The store that it makes, which holds what it loaded beside the last request.
@@ -314,7 +316,7 @@ impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
 }
 
 /// Loads every expert that the rank runs before it starts, one after another, and holds them all: `all.most` at the most.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AllFirst;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -394,6 +396,7 @@ impl<B: Backend> LoadingStrategy<B> for AllFirst {
 }
 
 /// Drops the least recently used, and notes the most rows of a step that it was told of.
+#[derive(Clone)]
 struct SeesRows(Recent, Arc<AtomicUsize>);
 
 impl Keep for SeesRows {
@@ -607,6 +610,7 @@ fn a_cache_lies_as_its_name_says() {
 }
 
 /// Holds every expert its rank runs for good: as many as `resident.most`.
+#[derive(Clone)]
 struct Every;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -730,6 +734,7 @@ fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
 }
 
 /// Makes a guesser that guesses nothing, and counts the layers that asked for their experts.
+#[derive(Clone)]
 struct Watch;
 
 /// The layers that asked.

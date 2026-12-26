@@ -575,6 +575,7 @@ fn a_pool_counts_on_what_a_cache_offers() {
 }
 
 /// Makes the store that a builder makes unless told otherwise, and says that it will take what `sized.bytes` says.
+#[derive(Clone)]
 struct Sized(Arc<AtomicBool>);
 
 #[derive(Debug, Deserialize, Serialize)]

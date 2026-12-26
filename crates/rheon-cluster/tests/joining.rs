@@ -16,7 +16,7 @@ use std::{
 
 use rheon_cluster::{
     Host, Local, Switch, description,
-    join::{Join, JoinError, Leading, Listen, Patience, Result, Start},
+    join::{Join, JoinError, Leading, Listen, Patience, Result, Start, Stopping},
     testing::Wire,
 };
 use serde_json::{Value, json};
@@ -282,6 +282,103 @@ fn a_host_waits_for_a_leader_that_isnt_there_yet() {
     let (_taken, at) = door();
     let twice = Listen::tcp(&at).gather(host("desk", &[]), NOBODY, soon());
     assert_matches!(twice.map(drop), Err(JoinError::Listen { at: tried, .. }) if tried == at);
+}
+
+/// The host "shelf" joins at `at` for as long as it isn't stopped.
+fn joins_while(at: &str, mut stopping: Stopping) -> Working<Result<Start>> {
+    let join = Join::to(at).patience(PATIENCE);
+    on_thread(move || {
+        let own = host("shelf", &[]);
+        join.start_while(&own, &Value::Null, None, &mut stopping)
+    })
+}
+
+/// It waits for a leader that isn't there, for one that waits for others, or for one that says nothing.
+#[test]
+fn a_host_that_is_stopped_waits_no_longer() {
+    let at_once = Duration::from_secs(1);
+    let stops = |shelf: Working<Result<Start>>, stopping: &dyn Fn()| {
+        thread::sleep(Duration::from_millis(250));
+        let began = Instant::now();
+        stopping();
+        let stopped = shelf.soon().map(drop);
+        assert_matches!(stopped, Err(JoinError::Stopped));
+        assert!(began.elapsed() < at_once, "{:?}", began.elapsed());
+    };
+
+    let (listener, at) = door();
+    drop(listener);
+    let stopping = Stopping::new();
+    let stopper = stopping.stopper();
+    stops(joins_while(&at, stopping), &|| stopper.stop());
+
+    let (listener, at) = door();
+    let stopping = Stopping::new();
+    let stopper = stopping.stopper();
+    let desk = on_thread(move || {
+        let until = Instant::now() + Duration::from_secs(1);
+        listens(listener).gather(host("desk", &["shelf", "tower"]), NOBODY, until)
+    });
+    stops(joins_while(&at, stopping), &|| stopper.stop());
+    // The leader waits for it again, too.
+    let missing = desk.soon().map(drop).unwrap_err();
+    assert_matches!(missing, JoinError::Missing(hosts) if hosts.len() == 2);
+
+    let (_silent, at) = door();
+    let stopping = Stopping::new();
+    let stopper = stopping.stopper();
+    stops(joins_while(&at, stopping), &|| stopper.stop());
+
+    // One that was stopped before joins nobody.
+    let mut stopping = Stopping::new();
+    stopping.stopper().stop();
+    assert!(stopping.is_stopped_within(SOON) && stopping.is_stopped());
+    let join = Join::to(&at).start_while(&host("shelf", &[]), &Value::Null, None, &mut stopping);
+    assert_matches!(join.map(drop), Err(JoinError::Stopped));
+}
+
+/// Whenever it is stopped, also as the start begins, it is in none that goes on; and the leader hears of it.
+#[test]
+fn a_host_that_is_stopped_loses_the_start_that_it_is_in() {
+    for after in 0..20 {
+        let (listener, at) = door();
+        let stopping = Stopping::new();
+        let stopper = stopping.stopper();
+        let desk = on_thread(move || {
+            let until = Instant::now() + Duration::from_millis(500);
+            listens(listener).gather(host("desk", &["shelf"]), NOBODY, until)
+        });
+        let shelf = joins_while(&at, stopping);
+        thread::sleep(Duration::from_micros(500 * after));
+        // Twice, which is as once.
+        stopper.stop();
+        stopper.stop();
+
+        let started = shelf.soon();
+        match &started {
+            Ok(start) => assert_eq!(failure(start), ("shelf".into(), "it was stopped".into())),
+            Err(error) => assert_matches!(error, JoinError::Stopped),
+        }
+        if let Ok(leading) = desk.soon() {
+            assert!(leading.start.lost_by(soon()).is_some(), "{after}");
+        }
+        // Nor does stopping one that has gone.
+        drop(started);
+        stopper.stop();
+    }
+
+    // In one that goes on, whose leader hears why.
+    let (listener, at) = door();
+    let stopping = Stopping::new();
+    let stopper = stopping.stopper();
+    let shelf = joins_while(&at, stopping);
+    let leading = listens(listener).gather(host("desk", &["shelf"]), NOBODY, soon());
+    let (leading, shelf) = (leading.unwrap(), shelf.soon().unwrap());
+    assert!(shelf.lost().is_none());
+    stopper.stop();
+    for start in [&leading.start, &shelf] {
+        assert_eq!(failure(start), ("shelf".into(), "it was stopped".into()));
+    }
 }
 
 #[test]

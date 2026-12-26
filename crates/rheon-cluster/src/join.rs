@@ -7,7 +7,8 @@
 //!
 //! Both ends of a joining connection say every second that they are there, from joining until the start has ended, whatever else a host does.
 //! One that has said nothing for ten seconds is lost ([`Patience`]). A start ends in order ([`Start::finish`]), or is
-//! [aborted](Start::abort): then every host that can be reached hears why, soon. The first failure stays.
+//! [aborted](Start::abort): then every host that can be reached hears why, soon. The first failure stays. A host that joins one leader after
+//! another is stopped from another thread by a [`Stopper`], whether it waits or is in a start.
 //!
 //! It has no encryption and asks nobody who they are: it is for networks whose hosts are trusted. It listens only where it is told: the
 //! leader at the address that it is given, and each other host at the one that it joins from, at a port that the system gives it.
@@ -54,6 +55,7 @@ mod listen;
 mod meet;
 mod start;
 mod state;
+mod stop;
 mod wire;
 
 pub use error::JoinError;
@@ -62,6 +64,7 @@ pub use listen::{Leading, Listen};
 pub use meet::Meets;
 pub use start::{Start, StartHandle};
 pub use state::Patience;
+pub use stop::{Stopper, Stopping};
 
 /// What joining comes to.
 pub type Result<T> = std::result::Result<T, JoinError>;

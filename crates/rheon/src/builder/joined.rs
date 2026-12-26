@@ -62,6 +62,7 @@ pub mod told;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    error::Error as _,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -78,8 +79,8 @@ use serde_json::{Map, Value};
 
 use self::told::{Begins, Ends, Says};
 use super::{
-    BuildResult,
-    ending::within_memory,
+    BuildError, BuildResult,
+    ending::{behind, within_memory},
     link::Requesting,
     network::{
         Connected, Connecting, Connects, ConnectsOn, Control, Limited, Linked, NetworkWork,
@@ -89,6 +90,7 @@ use super::{
     provider::{
         self, Asks, ExpertProvider, Names, Reports, Room, SharedExperts, Start, StoredExperts,
     },
+    remote::AskedError,
     sections::{ClusterSettings, EngineSettings},
 };
 use crate::ranks::{RankError, SHUTDOWN};
@@ -283,6 +285,21 @@ pub struct LeadsStarted<B, K: Connects, S> {
     networks: Option<Networks<K::Control>>,
 }
 
+/// What the start of `networks` was lost for, if `error` is that the link to a host of it was lost: that host says why.
+fn cause<C: Control>(networks: &Networks<C>, error: &Error) -> Option<StartError> {
+    let why = is_unlinked(error).then(|| error.to_string())?;
+    behind(networks, &why)
+}
+
+/// Whether `error` is that the link to a device of a host that joined was lost, as that was asked something.
+fn is_unlinked(error: &Error) -> bool {
+    let Error::Request(cause) = error else {
+        return false;
+    };
+    let asked = cause.source().and_then(|cause| cause.downcast_ref());
+    asked.is_some_and(|asked: &AskedError| asked.source.is_lost())
+}
+
 /// Fails unless each of `asks` is of another host than `own`, and of a host of its own.
 fn check_asked(asks: &[Asks], own: &Host) -> Result<()> {
     let mut hosts = BTreeSet::new();
@@ -379,6 +396,14 @@ fn largest<E: SharedExperts + StoredExperts>(own: &E, rows: usize) -> BuildResul
 }
 
 impl<B, K: Connects, S> LeadsStarted<B, K, S> {
+    /// What the engine fails with where its provider did with `error`.
+    fn failed(&self, error: BuildError) -> BuildError {
+        let (BuildError::Component(failed), Some(networks)) = (&error, &self.networks) else {
+            return error;
+        };
+        cause(networks, failed).map_or(error, Into::into)
+    }
+
     /// Waits for the other hosts, says which networks they connect, and connects this host's: its links, each with what is asked over it.
     fn joins(
         &mut self,
@@ -504,7 +529,8 @@ where
         let needs = largest(own, settings.rows)?;
         let with = (&settings.cluster, &settings.kinds, settings.rows);
         own.links().fill(started.joins(needs, with)?);
-        P::describe(&mut started.provider, own, &settings.provider)
+        let described = P::describe(&mut started.provider, own, &settings.provider);
+        described.map_err(|error| started.failed(error))
     }
 
     fn asks_own(started: &Self::Started) -> bool {
@@ -517,7 +543,8 @@ where
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
-        P::offers(&mut started.provider, own, catalog, &settings.provider)
+        let offers = P::offers(&mut started.provider, own, catalog, &settings.provider);
+        offers.map_err(|error| started.failed(error))
     }
 
     fn assign(
@@ -612,10 +639,12 @@ impl<B: Backend, R: Provides<B>, C: Control> Provides<B> for Led<R, C> {
     type Underway<'a> = R::Underway<'a>;
     type Landed = R::Landed;
 
-    /// Fails also if another host was lost while this one loaded its model, or as they were told, though nothing may be asked of it.
+    /// Fails also if another host was lost while this one loaded its model, or as they were told, though nothing may be asked of it. If a link
+    /// was lost, what the start was lost for is said instead.
     fn placed(&self, placement: &Placement) -> Result<BTreeMap<u16, Acknowledged>> {
         self.whole()?;
-        let placed = self.provider.placed(placement)?;
+        let placed = self.provider.placed(placement);
+        let placed = placed.map_err(|error| cause(&self.networks, &error).map_or(error, lost))?;
         self.whole()?;
         Ok(placed)
     }

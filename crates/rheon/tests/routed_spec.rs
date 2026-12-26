@@ -12,6 +12,7 @@
 use rheon::{
     builder::{
         ExpertPool, LinkedExperts, LocalExperts, ServedExperts, Worker, parts::AgreementError,
+        worker::SessionEnded,
     },
     cluster::{
         Cpu, Host,
@@ -26,7 +27,7 @@ use std::{
     error::Error as _,
     net::TcpListener,
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
 };
 
@@ -697,7 +698,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
     assert!(serving.unwrap().answered > 0);
 }
 
-/// A worker joins the engine, over a cable between the two hosts, and serves what its spec describes.
+/// A worker joins engines, over a cable between the two hosts, and serves what its spec describes.
 #[test]
 fn a_model_composed_in_code_uses_another_hosts_device() {
     let c = Config::routed();
@@ -729,30 +730,30 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
     let want = picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
 
-    let (got, served) = thread::scope(|scope| {
-        let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_spec(spec::<Landing, _, _, _>(&c), tensors());
-            Worker::on(shelf)
-                .connecting(pair())
-                .serving(there, experts)
-                .with_settings(settings(every, &[]))
-                .run_once(Join::to(at.as_str()))
-        });
-        let shared = Host::remote("shelf").device("gpu");
+    let (hears, ended) = mpsc::channel();
+    let experts = ServedExperts::of_spec(spec::<Landing, _, _, _>(&c), tensors());
+    let worker = Worker::on(shelf)
+        .connecting(pair())
+        .serving(there, experts)
+        .with_settings(settings(every, &[]))
+        .on_session_ended(move |ended| hears.send(ended).unwrap())
+        .start(Join::to(at))
+        .unwrap();
+    // One engine after another, which the same worker serves.
+    let shared = Host::remote("shelf").device("gpu");
+    for _ in 0..2 {
         // Joined first, as steps may come in either order.
-        let built = engine()
+        let mut ready = engine()
             .connecting(pair())
-            .joined_at(Listen::on(listener))
+            .joined_at(Listen::on(listener.try_clone().unwrap()))
             .with_experts(|experts| experts.provided_by(ExpertPool::over(desk).and(&shared)))
-            .build();
-        let got = built.and_then(|mut ready| {
-            let got = picks(ready.engine(), &PROMPT, NEW);
-            ready.finish(Ok(got)).map_err(Into::into)
-        });
-        (got, serving.join().unwrap())
-    });
-    assert_eq!(got.unwrap(), want);
-    assert!(served.unwrap().expect("it was asked").answered > 0);
+            .build()
+            .unwrap();
+        assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+        ready.finish(Ok(())).unwrap();
+        assert_matches!(ended.recv(), Ok(SessionEnded::Served(did)) if did.answered > 0);
+    }
+    worker.stop().unwrap();
 }
 
 #[test]

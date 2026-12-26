@@ -13,10 +13,11 @@ use serde_json::Value;
 use crate::description::Host;
 
 use super::{
-    JoinError, Result, Start,
+    JoinError, Result, Start, Stopping,
     connection::Connection,
     door, start,
     state::{Patience, Peer, Shared},
+    stop,
     wire::{self, Joins, Message, Starts, Within},
 };
 
@@ -62,31 +63,49 @@ impl Join {
     /// Joins as `own`, which also `says` something of itself, and waits for the start to begin, until `until` if given. A leader that isn't
     /// there yet is waited for, and so is the next if one goes or gives up before that. Fails if the leader wants nothing of this host.
     pub fn start(&self, own: &Host, says: &Value, until: Option<Instant>) -> Result<Start> {
+        self.start_while(own, says, until, &mut Stopping::new())
+    }
+
+    /// As [`start`](Self::start), until `stopping` was stopped, which fails it ([`JoinError::Stopped`]), or loses the start that it gave. An address
+    /// that is dialled, or a name that is looked up, isn't let go of before that comes to something: five seconds for each address at most.
+    pub fn start_while(
+        &self,
+        own: &Host,
+        says: &Value,
+        until: Option<Instant>,
+        stopping: &mut Stopping,
+    ) -> Result<Start> {
         loop {
-            let failed = match self.connect(until) {
-                Ok(stream) => match self.wait(stream, own, says, until)? {
-                    Ok(start) => return Ok(start),
-                    Err(error) => error,
-                },
-                Err(error) => error,
+            stop::check(stopping)?;
+            let tried = match self.connect(until, stopping) {
+                Ok(stream) => self.wait(stream, own, says, (until, stopping)),
+                Err(error) => Ok(Err(error)),
             };
+            let failed = match tried {
+                Ok(Ok(start)) => return Ok(start),
+                Ok(Err(error)) => Ok(error),
+                Err(refused) => Err(refused),
+            };
+            // Rather than what stopping made of the connection, which nothing holds from here on.
+            stop::check(stopping)?;
+            let failed = failed?;
             if until.is_some_and(|until| Instant::now() + AGAIN >= until) {
                 return Err(JoinError::Unanswered {
                     at: self.to.clone(),
                     source: Arc::new(failed),
                 });
             }
-            thread::sleep(AGAIN);
+            stopping.is_stopped_within(AGAIN);
         }
     }
 
-    /// Connects to the first of the leader's addresses that answers, by `until`, if given.
-    fn connect(&self, until: Option<Instant>) -> io::Result<TcpStream> {
+    /// Connects to the first of the leader's addresses that answers, by `until`, if given, and unless it is stopped.
+    fn connect(&self, until: Option<Instant>, stopping: &Stopping) -> io::Result<TcpStream> {
         let mut failed = io::Error::new(io::ErrorKind::NotFound, "no such address");
         for at in self.to.to_socket_addrs()? {
             let left = until.map(|until| until.saturating_duration_since(Instant::now()));
             let left = left.map_or(CONNECTS, |left| left.min(CONNECTS));
-            if left.is_zero() {
+            if left.is_zero() || stopping.is_stopped() {
                 break;
             }
             match TcpStream::connect_timeout(&at, left) {
@@ -103,8 +122,11 @@ impl Join {
         stream: TcpStream,
         own: &Host,
         says: &Value,
-        until: Option<Instant>,
+        (until, stopping): (Option<Instant>, &mut Stopping),
     ) -> Result<io::Result<Start>> {
+        if let Err(error) = stop::waits_over(stopping, &stream)? {
+            return Ok(Err(error));
+        }
         let at = match stream.peer_addr() {
             Ok(at) => at,
             Err(error) => return Ok(Err(error)),
@@ -150,6 +172,7 @@ impl Join {
             start.abort(&failed.to_string());
             return Err(failed);
         }
+        stop::is_in(stopping, &start)?;
         Ok(Ok(start))
     }
 }

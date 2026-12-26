@@ -24,6 +24,9 @@ pub enum JoinError {
     /// This host has no thread for hearing the leader.
     #[error("hearing the leader: {0}")]
     Thread(Arc<io::Error>),
+    /// This host was stopped ([`Stopper`](super::Stopper)).
+    #[error("it was stopped")]
+    Stopped,
     /// Hosts that the leader needs didn't come before the deadline.
     #[error("still waiting for {}", waited(.0))]
     Missing(Vec<MissingHost>),

@@ -431,7 +431,7 @@ the section unread.
 
 **Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and the part's numbers are its own section
 of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and of a
-worker's `run_over` or `run_once`, whose errors name the choice. A dense model has none of these steps.
+worker's `run_over`, `run_once` or `start`, whose errors name the choice. A dense model has none of these steps.
 
 ```rust
 // the rank that routes
