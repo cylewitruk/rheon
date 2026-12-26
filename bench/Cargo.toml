@@ -35,6 +35,14 @@ path = "src/bin/paletted.rs"
 name = "pool"
 path = "src/bin/pool.rs"
 
+[[bin]]
+name = "arena"
+path = "src/bin/arena.rs"
+
+[[bin]]
+name = "arena_memory"
+path = "src/bin/arena_memory.rs"
+
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 rheon-backend-cuda = { path = "../crates/rheon-backend-cuda", features = ["quant-mlx"] }

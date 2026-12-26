@@ -9,6 +9,8 @@ mod analysis;
 mod check;
 mod random;
 mod replay;
+mod resized;
+mod timed;
 
 pub use analysis::{
     Boundary, Outcome, Request, Stats, Tokens, ends, percentiles, requests, stats, tokens, wait,
@@ -16,3 +18,5 @@ pub use analysis::{
 pub use check::{CheckError, Checked, check, holds, verdict};
 pub use random::{Insufficient, Random, random};
 pub use replay::{Divergence, Pace, Replayed, replay};
+pub use resized::{Mix, Resized, WIDTHS, least_used, uses};
+pub use timed::{Calls, Timed, Took};

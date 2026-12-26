@@ -21,7 +21,7 @@ use rheon::cluster::Cuda;
 #[cfg(target_os = "macos")]
 use rheon::cluster::Metal;
 use rheon::{
-    Architecture, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
+    Architecture, Blocks, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
         DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, MakeServing, Opens,
         RoutedBackend, RoutedEngine, RoutedModel, ServedExperts, Slot, Unlinked, Worker,
@@ -29,7 +29,10 @@ use rheon::{
         guesser::Routers,
         placement::ByUse,
         provider::LinkedTo,
-        sections::{DenseSettings, LinkSettings, RoutedSettings},
+        sections::{
+            CacheSettings, DenseSettings, EveryPart, LayoutSettings, LinkSettings, RoutedSettings,
+        },
+        store::FromSettings,
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
     },
@@ -495,7 +498,7 @@ impl<B, K: Linking, M> VisitForm<Affine> for Helper<B, K, M>
 where
     M: family::Told<Affine> + Routers<Affine>,
     M::Kind: HasExperts,
-    B: Platform + ExpertBackend<M::Experts>,
+    B: Platform + Blocks + ExpertBackend<M::Experts>,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
     type Output = RunsIn<B>;
@@ -511,8 +514,9 @@ where
             let report = run::helper_report(run, &head.files)?;
 
             let tensors = opened(&run.model, &tensors).stored_as::<Affine>();
+            let experts = ServedExperts::of_model::<M>(tensors).cached_in(FromSettings::default());
             let served = Worker::on(&device.host())
-                .serving(&device, ServedExperts::of_model::<M>(tensors))
+                .serving(&device, experts)
                 .with_settings(settings)
                 .run_over(link)?;
 
@@ -707,7 +711,7 @@ macro_rules! routed {
 
         impl<B: Platform> Configured<B> for $model {
             fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
-                let build = RoutedSettings::<B, Self>::read(settings, device)?;
+                let build = RoutedSettings::<B, Self, EveryPart<CacheSettings<LayoutSettings>>>::read(settings, device)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
                 let store = build.parts.store;
@@ -724,17 +728,17 @@ macro_rules! routed {
 
         impl<B, Q, K: Linking> Commands<B, Q, K> for $model
         where
-            B: Platform + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
+            B: Platform + Blocks + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
             Q: FromFiles,
             Self: LoadRouted<B, Q> + MigrateExperts<Q>,
-            <RoutedModel<B, Self, Q, Checkpoint<Mmap>> as Architecture<B>>::State: SequenceState,
-            <<RoutedModel<B, Self, Q, Checkpoint<Mmap>> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+            <RoutedModel<B, Self, Q, Checkpoint<Mmap>, FromSettings> as Architecture<B>>::State: SequenceState,
+            <<RoutedModel<B, Self, Q, Checkpoint<Mmap>, FromSettings> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
             <<Self as ExpertSource<Q>>::Experts as Experts>::By:
                 RunsExperts<B, <Self as ExpertSource<Q>>::Experts>,
             Slot: ChoosingOn<B>,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, ()>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, <B::Link as MakeRequesting<B>>::Link>>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, RoutedOf<K>>>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, (), FromSettings>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, <B::Link as MakeRequesting<B>>::Link>, FromSettings>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, RoutedOf<K>>, FromSettings>: Timing,
         {
             fn run(
                 run: &Run,
@@ -745,8 +749,15 @@ macro_rules! routed {
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let tensors = || opened(&run.model, tensors).stored_as::<Q>();
-                let builder = |settings| Engine::for_model::<Self>().with_tensors(tensors()).on(&device).with_settings(settings);
-                let worker = Worker::on(&device.host()).serving(&device, ServedExperts::of_model::<Self>(tensors()));
+                let builder = |settings| {
+                    Engine::for_model::<Self>()
+                        .with_tensors(tensors())
+                        .on(&device)
+                        .with_settings(settings)
+                        .with_experts(|experts| experts.cached_in(FromSettings::default()))
+                };
+                let experts = ServedExperts::of_model::<Self>(tensors()).cached_in(FromSettings::default());
+                let worker = Worker::on(&device.host()).serving(&device, experts);
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
                     (Role::Alone, _) => paths!(builder(settings), run, head, io, chat),
@@ -797,7 +808,8 @@ macro_rules! routed {
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
-                                    experts.provided_by(LinkedExperts::over(links).placed_by(ByUse))
+                                    let provider = LinkedExperts::over(links).placed_by(ByUse);
+                                    experts.cached_in(FromSettings::default()).provided_by(provider)
                                 })
                                 .build()?)
                         })
@@ -812,7 +824,8 @@ macro_rules! routed {
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
-                                    experts.provided_by(LinkedExperts::over(link).placed_by(ByUse))
+                                    let provider = LinkedExperts::over(link).placed_by(ByUse);
+                                    experts.cached_in(FromSettings::default()).provided_by(provider)
                                 })
                                 .build()?)
                         })
@@ -823,6 +836,7 @@ macro_rules! routed {
                                 .with_tensors(opened(&model, tensors).stored_as::<Q>())
                                 .on(&device)
                                 .with_settings(settings)
+                                .with_experts(|experts| experts.cached_in(FromSettings::default()))
                                 .build()?)
                         })
                     }),

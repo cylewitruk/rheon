@@ -24,7 +24,7 @@ use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
     builder::BuildResult,
-    builder::store::{self, ExpertFiles, MakeStore, OnDemand},
+    builder::store::{self, EqualSlots, ExpertFiles, MakeStore},
     decoder::spec::build_shared,
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
@@ -499,9 +499,9 @@ fn stored_as(source: &impl TensorSource, name: &str, block: [usize; 2]) -> (Stri
 struct FromHere(Arc<Mutex<BTreeSet<String>>>);
 
 impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
-    type Settings = <OnDemand as MakeStore<B, X, T>>::Settings;
-    type Opened = <OnDemand as MakeStore<B, X, T>>::Opened;
-    type Store = <OnDemand as MakeStore<B, X, T>>::Store;
+    type Settings = <EqualSlots as MakeStore<B, X, T>>::Settings;
+    type Opened = <EqualSlots as MakeStore<B, X, T>>::Opened;
+    type Store = <EqualSlots as MakeStore<B, X, T>>::Store;
 
     fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
         let mut named = BTreeSet::new();
@@ -509,11 +509,11 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
             named.extend(files.catalog.tensors(key)?.iter().cloned());
         }
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = named;
-        MakeStore::<B, X, T>::open(OnDemand::default(), files, settings)
+        MakeStore::<B, X, T>::open(EqualSlots::default(), files, settings)
     }
 
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
-        <OnDemand as MakeStore<B, X, T>>::has(opened, key)
+        <EqualSlots as MakeStore<B, X, T>>::has(opened, key)
     }
 
     fn size(
@@ -521,7 +521,7 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
         owned: &[ExpertKey],
         settings: &Self::Settings,
     ) -> Result<[usize; 2]> {
-        <OnDemand as MakeStore<B, X, T>>::size(opened, owned, settings)
+        <EqualSlots as MakeStore<B, X, T>>::size(opened, owned, settings)
     }
 
     fn make(
@@ -530,11 +530,11 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
         owned: &[ExpertKey],
         settings: &Self::Settings,
     ) -> Result<store::Made<Self::Store>> {
-        <OnDemand as MakeStore<B, X, T>>::make(opened, backend, owned, settings)
+        <EqualSlots as MakeStore<B, X, T>>::make(opened, backend, owned, settings)
     }
 
     fn room(store: &Self::Store) -> [usize; 2] {
-        <OnDemand as MakeStore<B, X, T>>::room(store)
+        <EqualSlots as MakeStore<B, X, T>>::room(store)
     }
 }
 

@@ -18,7 +18,7 @@ use rheon::{
     experts_store::{Home, Stacks},
     family::{
         self, Family, Form, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Specced,
-        Tensors, cataloged, tagged_as,
+        Tensors, cataloged_in_part, tagged_as,
     },
     layers::moe::{Own, Swiglu},
     settings::Section,
@@ -236,7 +236,7 @@ pub struct Stored<B: Backend, Q: FromFiles, S> {
 }
 
 /// Builds the experts of the model of `tensors` on `backend` as the engines do, run as `options` say, in the store that `store` makes as
-/// `settings` say, for a rank that runs every one of them.
+/// `settings` say, for a rank that runs every one that they hold: all of the model's, or a rank's own.
 pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T>>(
     backend: Arc<B>,
     tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
@@ -244,7 +244,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
     (store, settings): (S, &S::Settings),
 ) -> Result<Stored<B, Q, S::Store>> {
     let (config, _) = tensors.config::<Glm5>().map_err(Error::request)?;
-    let (opened, catalog) = cataloged::<Glm5, Q, T>(tensors, options)?;
+    let (opened, catalog) = cataloged_in_part::<Glm5, Q, T>(tensors, options)?;
     let files = ExpertFiles {
         catalog: Arc::clone(&catalog),
         dir: opened.experts.dir,

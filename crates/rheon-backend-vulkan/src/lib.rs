@@ -17,11 +17,11 @@ mod memory;
 mod moe;
 mod queue;
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_core::{
-    Error, Result, TensorDesc, TensorView, backend,
+    Blocks, Error, Result, TensorDesc, TensorView, backend,
     prepare::{BackendSettings, Prepare},
 };
 use rheon_layers::ffn::scalar;
@@ -31,6 +31,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use device::Device;
 pub use device::{Adapter, VulkanError};
+pub use memory::Block;
 use memory::{Allocation, Pool};
 use moe::Call;
 
@@ -136,6 +137,23 @@ impl backend::Backend for Backend {
 
     fn host_completion(&self) -> Result<(Signal, Completion)> {
         Ok(Signal::new())
+    }
+}
+
+/// Mapped memory that its user divides.
+impl Blocks for Backend {
+    type Block = Block;
+
+    fn largest_block(&self) -> usize {
+        Block::largest(&self.device)
+    }
+
+    fn block(&self, len: usize) -> Result<Block> {
+        self.pool.block(&self.device, len)
+    }
+
+    fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
+        block.take(&range).map(|part| Buffer(Arc::new(part)))
     }
 }
 

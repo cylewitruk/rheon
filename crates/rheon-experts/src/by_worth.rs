@@ -3,12 +3,12 @@
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeSet, BinaryHeap},
-    sync::Arc,
+    ops::Range,
 };
 
 use rheon_core::{Backend, ExpertKey, Slot, SlotStatus};
 
-use crate::Keep;
+use crate::{Keep, slots::Slots};
 
 /// Slots that hold an expert, by layer, each layer's in the order its rule drops them, and the slots not seen to hold one. A layer's
 /// order is made again only when the rule says its worths may have changed, or slots joined it.
@@ -90,30 +90,57 @@ impl ByWorth {
 
     /// Slot `at` is given another expert to load.
     pub fn given(&mut self, at: usize) {
-        if let Some(key) = self.seen[at].take() {
+        if self.seen.len() <= at {
+            self.seen.resize(at + 1, None);
+        }
+        self.leaves(at);
+        self.unseen.insert(at);
+    }
+
+    /// There is no slot `at` any more.
+    pub fn gone(&mut self, at: usize) {
+        self.leaves(at);
+        self.unseen.remove(&at);
+    }
+
+    /// Slot `at` doesn't hold what it was seen to, if anything.
+    fn leaves(&mut self, at: usize) {
+        if let Some(key) = self.seen.get_mut(at).and_then(Option::take) {
             // What is left stays in order.
             let order = &mut self.layers[usize::from(key.layer)];
             order.slots.retain(|ranked| ranked.at != at);
         }
-        self.unseen.insert(at);
     }
 
-    /// Up to `count` slots that nothing uses, in the order in which a scan for each would give them, each taken before the next: those
-    /// that hold no expert, by place, then those whose experts `rule` drops, by [worth](Keep::worth), then by place.
-    pub fn free<B: Backend, K: Keep>(
+    /// The slots that will hold no expert: their loads failed or never began, or were given up, as `serves` says of an expert and place.
+    pub fn lost<B: Backend>(
+        &self,
+        slots: &Slots<B>,
+        serves: impl Fn(ExpertKey, usize) -> bool,
+    ) -> impl Iterator<Item = usize> {
+        let unseen = self.unseen.iter().copied();
+        unseen.filter(move |&at| match slots[at].status() {
+            SlotStatus::Free | SlotStatus::Failed(_) => true,
+            SlotStatus::Loading(key) => !serves(key, at),
+            SlotStatus::Resident(_) => false,
+        })
+    }
+
+    /// Up to `count` slots `among` these that nothing uses and that hold no expert, by place.
+    pub fn empty<B: Backend>(
         &mut self,
-        slots: &[Arc<Slot<B>>],
-        rule: &K,
+        slots: &Slots<B>,
+        among: Range<usize>,
         count: usize,
-    ) -> (Vec<usize>, Vec<usize>) {
-        let (mut free, mut held) = (Vec::new(), Vec::new());
+    ) -> Vec<usize> {
+        let mut free = Vec::new();
         if count == 0 {
-            return (free, held);
+            return free;
         }
 
-        // Slots not seen to hold an expert, by place, until enough are free: those that hold one now join their layer.
+        // Of those not seen to hold an expert: those that hold one now join their layer.
         let mut found = Vec::new();
-        for &at in &self.unseen {
+        for &at in self.unseen.range(among) {
             let slot = &slots[at];
             match slot.status() {
                 SlotStatus::Resident(key) => found.push((at, key)),
@@ -130,6 +157,19 @@ impl ByWorth {
         for (at, key) in found {
             self.holds(at, key);
         }
+        free
+    }
+
+    /// Up to `count` slots `among` these that nothing uses, in the order in which a scan for each would give them, each taken before the
+    /// next: those that hold no expert, by place, then those whose experts `rule` drops, by [worth](Keep::worth), then by place.
+    pub fn free<B: Backend, K: Keep>(
+        &mut self,
+        slots: &Slots<B>,
+        rule: &K,
+        among: Range<usize>,
+        count: usize,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let (free, mut held) = (self.empty(slots, among.clone(), count), Vec::new());
         let more = count - free.len();
         if more == 0 {
             return (free, held);
@@ -151,17 +191,23 @@ impl ByWorth {
             order.changes = Some(changes);
         }
 
-        // The layers' orders merged, passing over slots in use.
-        self.next.clear();
-        for (layer, order) in self.layers.iter().enumerate() {
-            if let Some(&ranked) = order.slots.first() {
-                self.next.push(Reverse(Next {
+        // The layers' orders merged, passing over others and slots in use.
+        let layers = &self.layers;
+        let next = |layer: usize, from: usize| {
+            let rest = layers[layer].slots.iter().enumerate().skip(from);
+            let mut idle =
+                rest.filter(|(_, r)| among.contains(&r.at) && !Slot::is_busy(&slots[r.at]));
+            idle.next().map(|(place, &ranked)| {
+                Reverse(Next {
                     ranked,
                     layer,
-                    place: 0,
-                }));
-            }
-        }
+                    place,
+                })
+            })
+        };
+        self.next.clear();
+        self.next
+            .extend((0..layers.len()).filter_map(|layer| next(layer, 0)));
         while held.len() < more {
             let Some(Reverse(Next {
                 ranked,
@@ -171,16 +217,8 @@ impl ByWorth {
             else {
                 break;
             };
-            if !Slot::is_busy(&slots[ranked.at]) {
-                held.push(ranked.at);
-            }
-            if let Some(&ranked) = self.layers[layer].slots.get(place + 1) {
-                self.next.push(Reverse(Next {
-                    ranked,
-                    layer,
-                    place: place + 1,
-                }));
-            }
+            held.push(ranked.at);
+            self.next.extend(next(layer, place + 1));
         }
         (free, held)
     }
