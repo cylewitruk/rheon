@@ -40,7 +40,7 @@ use rheon::{
 use rheon_testing::{cause, folder::Folder};
 use rheon_transport_jaccl::{
     PeerLink, RdmaLink, Routed,
-    builder::{Connects, OnFabric, Rdma, RoutedRdma},
+    builder::{OnFabric, Rdma, RoutedRdma},
     in_process_ranks,
 };
 use serde_json::json;
@@ -230,7 +230,7 @@ macro_rules! rank {
             if let Role::Forwards = role {
                 routed.forwards_only()?;
                 let routed = routed.mapped(mapped, mapped);
-                Connects::connect(&mut connects.clone(), routed)?.relay()?;
+                routed.connect_over(connects)?.relay()?;
                 return Ok(Came::Forwarded);
             }
             let tensors = Checkpoint::read(dir)?;

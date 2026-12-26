@@ -13,6 +13,7 @@
 #[allow(unsafe_code, reason = "a thread's CPUs, set and read through libc")]
 pub mod affinity;
 pub mod builder;
+mod connecting;
 mod network;
 mod routed;
 #[allow(
@@ -33,9 +34,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
+pub use connecting::{Over, PairControl, Returned, SetControl, SetUpError};
+use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId, ZeroCopy};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
-pub use network::{JacclPair, JacclRouted, PairError, Rdma};
+pub use network::{JacclPair, JacclPairCopied, JacclRouted, PairError, Rdma};
 use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
 pub use routed::{
@@ -58,6 +60,8 @@ const SLOTS: usize = 31;
 const LARGEST: usize = 256 << 20;
 /// Requests under way on a channel at the same time.
 const UNDER_WAY: usize = 4;
+/// How long setting a link or a set up may take, by default.
+const SETUP: Duration = Duration::from_secs(300);
 /// How long a send may wait for room.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The tag of the one-way message that says no more requests come on its channel. Requests' own tags are any.
@@ -81,8 +85,9 @@ pub trait Holds<L: JacclLink>: Send + Sync + 'static {
     /// The channel.
     fn channel(&self) -> &Channel<L>;
 
-    /// Gives the channel back, by `until` if given: closes it, or lets the set close once nothing else holds it.
-    fn close(self, until: Option<Instant>) -> Result<()>;
+    /// Gives the channel back, and the link's `small` one if it has one, by `until` if given: closes them, the small one first, or leaves
+    /// that to what the link shares them with.
+    fn close(self, small: Option<Channel<L>>, until: Option<Instant>) -> Result<()>;
 
     /// Fails the channel, and everything that shares its fate, for `why`.
     fn abort(&self, why: &str);
@@ -102,7 +107,10 @@ impl<L: JacclLink + 'static> Holds<L> for Own<L> {
         &self.0
     }
 
-    fn close(self, until: Option<Instant>) -> Result<()> {
+    fn close(self, small: Option<Channel<L>>, until: Option<Instant>) -> Result<()> {
+        if let Some(small) = small {
+            small.close(until).map_err(lost)?;
+        }
         self.0.close(until).map_err(lost)
     }
 
@@ -355,6 +363,103 @@ impl<P: Pins> Link<RdmaLink, Zero<P, RdmaLink>> {
     }
 }
 
+/// Which of a link's channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The one for everything, which is set up first.
+    Large,
+    /// The small one.
+    Small,
+}
+
+impl Which {
+    /// Its name, the same at both ends.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Large => "large",
+            Self::Small => "small",
+        }
+    }
+}
+
+/// What sets a link's channels up with the other end, one after another.
+pub trait SetsUp<L: JacclLink> {
+    /// What holds the large channel, and closes both.
+    type Holds: Holds<L>;
+
+    /// The large channel, held.
+    fn hold(&self, large: Channel<L>) -> Self::Holds;
+
+    /// The channel `which`, with this end's `options`, and without copies if `zero_copy` is given.
+    fn channel(
+        &mut self,
+        which: Which,
+        options: &ChannelOptions,
+        zero_copy: Option<&ZeroCopy>,
+    ) -> Result<Channel<L>>;
+}
+
+/// Sets them up through a coordinator: the small channel through its next port.
+struct Coordinated<'a, B> {
+    backend: &'a mut B,
+    config: Config,
+}
+
+impl<'a, B: Backend> Coordinated<'a, B> {
+    /// As `config` says, on `backend`.
+    fn new(backend: &'a mut B, config: &Config) -> Self {
+        let config = config.clone().with_setup_timeout(Some(SETUP));
+        Self { backend, config }
+    }
+}
+
+impl<B: Backend> SetsUp<B::Link> for Coordinated<'_, B>
+where
+    B::Link: 'static,
+{
+    type Holds = Own<B::Link>;
+
+    fn hold(&self, large: Channel<B::Link>) -> Own<B::Link> {
+        Own(large)
+    }
+
+    fn channel(
+        &mut self,
+        which: Which,
+        options: &ChannelOptions,
+        zero_copy: Option<&ZeroCopy>,
+    ) -> Result<Channel<B::Link>> {
+        let config = match which {
+            Which::Large => self.config.clone(),
+            Which::Small => {
+                let next = next_port(&self.config)?;
+                self.config.clone().with_coordinator(next)
+            }
+        };
+        let channel = match zero_copy {
+            None => Channel::connect(self.backend, &config, options),
+            Some(mode) => Channel::connect_zero_copy(self.backend, &config, options, mode),
+        };
+        channel.map_err(Error::backend)
+    }
+}
+
+/// The address of `config`'s coordinator, at the port after its own.
+fn next_port(config: &Config) -> Result<String> {
+    let coordinator = config
+        .coordinator()
+        .ok_or_else(|| Error::contract(ChannelError::MissingCoordinator))?;
+    let (host, port) = coordinator
+        .rsplit_once(':')
+        .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(Error::backend)?
+        .checked_add(1)
+        .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
+    Ok(format!("{host}:{port}"))
+}
+
 impl<L: JacclLink + 'static, P: Pins> Link<L, Zero<P, L>> {
     /// As [`Link::connect_zero_copy`], on `backend`, as `config` says.
     pub fn connect_zero_copy_on<B: Backend<Link = L>>(
@@ -363,21 +468,30 @@ impl<L: JacclLink + 'static, P: Pins> Link<L, Zero<P, L>> {
         (slots, asks): (Slots, bool),
         pins: &Arc<P>,
     ) -> Result<Self> {
+        Self::set_up_zero_copy(&mut Coordinated::new(backend, config), (slots, asks), pins)
+    }
+}
+
+impl<L: JacclLink + 'static, P: Pins, H: Holds<L>> Link<L, Zero<P, L>, H> {
+    /// As [`Link::connect_zero_copy`], its channels set up by `sets_up`.
+    pub fn set_up_zero_copy(
+        sets_up: &mut impl SetsUp<L, Holds = H>,
+        (slots, asks): (Slots, bool),
+        pins: &Arc<P>,
+    ) -> Result<Self> {
         // Without a small channel, every request copies.
         let alone = || Ok(Zero::none());
         Self::connect_with(
-            backend,
-            config,
+            sets_up,
             (slots, asks),
             alone,
-            |backend, config, mut own, request| {
+            |sets_up, mut own, request| {
                 own.recv_slots = ARENA_SLOTS;
                 let slot = own
                     .recv_slot_bytes
                     .ok_or_else(|| Error::contract(ChannelError::Slots(0)))?;
                 let (mode, arena) = zero::arena(&**pins, slot)?;
-                let channel = Channel::connect_zero_copy(backend, config, &own, &mode)
-                    .map_err(Error::backend)?;
+                let channel = sets_up.channel(Which::Small, &own, Some(&mode))?;
                 let zero = Zero::new(pins, &channel, arena, (asks, request))?;
                 Ok((channel, zero))
             },
@@ -398,31 +512,32 @@ impl<L: JacclLink + 'static> Link<L> {
         slots: Slots,
         asks: bool,
     ) -> Result<Self> {
-        let alone = || Ok(Copies);
-        Self::connect_with(
-            backend,
-            config,
-            (slots, asks),
-            alone,
-            |backend, config, own, _| {
-                Ok((
-                    Channel::connect(backend, config, &own).map_err(Error::backend)?,
-                    Copies,
-                ))
-            },
-        )
+        Self::set_up(&mut Coordinated::new(backend, config), slots, asks)
     }
 }
 
-impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
-    /// Both channels on `backend`, as `config` says: the small one, if there is one, with `small`, given its options and the most of
-    /// a request a slot holds; else what `alone` gives.
-    fn connect_with<B: Backend<Link = L>>(
-        backend: &mut B,
-        config: &Config,
+impl<L: JacclLink + 'static, H: Holds<L>> Link<L, Copies, H> {
+    /// As [`Link::connect`], its channels set up by `sets_up`.
+    pub fn set_up(
+        sets_up: &mut impl SetsUp<L, Holds = H>,
+        slots: Slots,
+        asks: bool,
+    ) -> Result<Self> {
+        let alone = || Ok(Copies);
+        Self::connect_with(sets_up, (slots, asks), alone, |sets_up, own, _| {
+            Ok((sets_up.channel(Which::Small, &own, None)?, Copies))
+        })
+    }
+}
+
+impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Link<L, Z, H> {
+    /// Both channels, set up by `sets_up`: the small one, if there is one, with `small`, given its options and the most of a request
+    /// that a slot holds; else what `alone` gives.
+    fn connect_with<S: SetsUp<L, Holds = H>>(
+        sets_up: &mut S,
         (slots, asks): (Slots, bool),
         alone: impl FnOnce() -> Result<Z>,
-        small: impl FnOnce(&mut B, &Config, ChannelOptions, usize) -> Result<(Channel<L>, Z)>,
+        small: impl FnOnce(&mut S, ChannelOptions, usize) -> Result<(Channel<L>, Z)>,
     ) -> Result<Self> {
         // Every size is checked before either channel is opened, so that both ends fail at once.
         let fits = |frames: usize| -> Result<usize> {
@@ -439,39 +554,24 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
                 Ok::<_, Error>((options(own, SLOTS)?, fits(request)?, fits(reply)?))
             })
             .transpose()?;
-        let config = config
-            .clone()
-            .with_setup_timeout(Some(Duration::from_secs(300)));
-        let large = Channel::connect(backend, &config, &large_options).map_err(Error::backend)?;
-        let small = small_plan.map(|(own, request, reply)| {
-            let coordinator = config
-                .coordinator()
-                .ok_or_else(|| Error::contract(ChannelError::MissingCoordinator))?;
-            let (host, port) = coordinator
-                .rsplit_once(':')
-                .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
-            let port = port
-                .parse::<u16>()
-                .map_err(Error::backend)?
-                .checked_add(1)
-                .ok_or_else(|| Error::contract(ChannelError::CoordinatorPort))?;
-            let config = config.clone().with_coordinator(format!("{host}:{port}"));
-            let (channel, mode) = small(backend, &config, own, request)?;
-            Ok::<_, Error>((
-                Small {
+
+        let large = sets_up.channel(Which::Large, &large_options, None)?;
+        let (small, mode) = match small_plan {
+            Some((own, request, reply)) => {
+                // Aborted, not drained, as nobody is going to use it.
+                let failed = |error: &Error| large.abort_handle().abort(&error.to_string());
+                let (channel, mode) = small(sets_up, own, request).inspect_err(failed)?;
+                let small = Small {
                     channel,
                     request,
                     reply,
-                },
-                mode,
-            ))
-        });
-        let (small, mode) = match small.transpose()? {
-            Some((small, mode)) => (Some(small), mode),
+                };
+                (Some(small), mode)
+            }
             None => (None, alone()?),
         };
         let channels = Channels {
-            large: Own(large),
+            large: sets_up.hold(large),
             small,
             traffic: Arc::default(),
             failed: OnceLock::new(),
@@ -510,10 +610,8 @@ impl<L: JacclLink + 'static, Z: Mode<L>, H: Holds<L>> Link<L, Z, H> {
             held.abort(&ChannelError::Held.to_string());
             Error::from(TransportError::DeadlineLost(Cause::new(ChannelError::Held)))
         })?;
-        if let Some(small) = channels.small {
-            small.channel.close(until).map_err(lost)?;
-        }
-        channels.large.close(until)
+        let small = channels.small.map(|small| small.channel);
+        channels.large.close(small, until)
     }
 
     /// Keeps the link from being stopped while it is held, as a request is posted. Fails once it is being stopped.

@@ -28,7 +28,7 @@ directory.
 | Source | License | Use |
 | ---- | ---- | ---- |
 | MLX 0.32.4 Metal kernel headers | MIT | Vendored, unmodified, in `crates/rheon-backend-metal/vendor/mlx`, with its `LICENSE`, its source commit in `README.md`, and `SHA256SUMS` checked by a test. Its license ships in every compiled shader. Patches for undefined behavior are applied when the headers load (`PATCHES` in `src/kernels.rs`) and change no answer |
-| `jaccl-rs` 0.4.0-rc.1, and `librdma-rs` 0.2.0 beneath it | MIT OR Apache-2.0 | Dependencies of `rheon-transport-jaccl`: channels over Thunderbolt RDMA and the verbs bindings |
+| `jaccl-rs` 0.4.0-rc.2, and `librdma-rs` 0.2.0 beneath it | MIT OR Apache-2.0 | Dependencies of `rheon-transport-jaccl`: channels over Thunderbolt RDMA and the verbs bindings |
 | `ironbark-experts`, `ironbark-engine` | MIT OR Apache-2.0 | Ideas only: strided expert records, whole-record uncached reads, slot states, atomic pins, in-flight dedup |
 | `turbospark-streaming` | MIT | Ideas only: chunked reads over parked threads, per-process I/O accounting, locked slots, LFU with decay |
 | `metrale-*` | MIT OR Apache-2.0 | Ideas only: crate split, expert LRU with priorities and epoch pins, speculative policies, Python golden generators |

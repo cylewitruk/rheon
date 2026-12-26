@@ -27,6 +27,8 @@ mod hosts;
 mod made_up;
 #[cfg(all(feature = "testing", feature = "backend-cpu"))]
 mod made_up_routed;
+#[cfg(all(unix, feature = "backend-cpu"))]
+mod networks;
 #[cfg(all(feature = "testing", feature = "backend-cpu"))]
 mod pool;
 mod prompts;

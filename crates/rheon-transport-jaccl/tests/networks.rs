@@ -1,0 +1,566 @@
+//! Networks that hosts connect once they have joined a leader, here on threads of one process: hosts join over loopback, given one address,
+//! and their networks go over `jaccl-rs`'s in-process fabric.
+
+#![cfg(all(unix, feature = "fake"))]
+
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    io::{self, Read as _},
+    net::TcpListener,
+    sync::{Arc, Barrier, atomic::Ordering, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use jaccl_rs::{
+    ChannelBuilder, ChannelOptions, Ready, SetupContext,
+    fake::{Fabric, FakeLink},
+};
+use rheon::builder::{
+    network::{
+        Connected, Connecting, Connects, ConnectsOn, Control, Either, FirstFailure, Linked, Member,
+        StartError, Wiring,
+    },
+    sections::LinkSettings,
+};
+use rheon_backend_cpu::Backend;
+use rheon_cluster::{
+    Forms, Host, Leg, Local, Network, NetworkKind, Paths, Profile, Resolved, Topology, Wires,
+    description,
+    join::{Join, Leading, Listen, Start},
+};
+use rheon_core::{Error, Result};
+use rheon_transport::{Lands as _, Lengths, Request as _, Requests, Serves, ServesInPlace as _};
+use rheon_transport_jaccl::{
+    JacclPair, JacclPairCopied, JacclRouted, Link, Over, PairControl, PeerLink, Rdma, Returned,
+    Zero, builder::OnFabric,
+};
+use serde_json::{Value, json};
+
+/// How soon everything has to end.
+const SOON: Duration = Duration::from_secs(20);
+
+fn soon() -> Instant {
+    Instant::now() + SOON
+}
+
+/// Every kind, on the fabric.
+type Kinds = (Over<JacclRouted, OnFabric>, Over<JacclPair, OnFabric>);
+type PairLink = Link<FakeLink, Zero<Backend, FakeLink>, Returned<FakeLink>>;
+type AnyLink = Either<PeerLink<FakeLink>, PairLink>;
+
+fn kinds(fabric: &Arc<Fabric>) -> Kinds {
+    let on = || OnFabric(Arc::clone(fabric));
+    (Over::new(JacclRouted, on()), Over::new(JacclPair, on()))
+}
+
+/// The same settings for each kind.
+fn both(settings: LinkSettings) -> (LinkSettings, LinkSettings) {
+    (settings.clone(), settings)
+}
+
+/// Cables between two of `names`, each for a network of its name: `(network, from, to)`. A network whose name begins with `set` is a routed
+/// set, any other a pair.
+fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Host> {
+    let hosts: Vec<_> = names
+        .iter()
+        .map(|name| Host::<Local>::local(*name))
+        .collect();
+    for (at, (network, from, to)) in cables.iter().enumerate() {
+        for (own, other) in [(from, to), (to, from)] {
+            let place = names.iter().position(|name| name == own).unwrap();
+            let of_its_name = Network::new().named(*network);
+            let of_its_name = if network.starts_with("set") {
+                of_its_name.of::<JacclRouted>()
+            } else {
+                of_its_name.of::<JacclPair>()
+            };
+            let port = format!("p{at}");
+            let rdma = Rdma::device(format!("rdma_{own}_{at}"));
+            let port = hosts[place]
+                .port(port.as_str())
+                .offers_for(&of_its_name, rdma);
+            port.leads_to(Host::remote(*other).port(format!("p{at}")));
+        }
+    }
+    let described = hosts.iter().map(|host| host.description().unwrap());
+    described
+        .map(description::Host::connecting::<(JacclRouted, JacclPair)>)
+        .collect()
+}
+
+/// `from` asking `to` over the network `name`.
+fn leg(resolved: &Resolved, (name, from, to): (&str, &str, &str)) -> Leg {
+    let network = resolved
+        .networks()
+        .iter()
+        .position(|network| network.name == name);
+    let [from, to] = [from, to].map(|host| resolved.host(host).unwrap());
+    let pair = resolved
+        .pairs()
+        .iter()
+        .position(|pair| Some(pair.network) == network && pair.across(from) == Some(to));
+    let pair = pair.unwrap();
+    Leg { pair, from, to }
+}
+
+/// What comes of each host's `work`, by its name, which has to be soon: `hosts` join, the first leading, and each is told the networks that
+/// `asks` need: `(network, who asks, whom)`.
+fn on_each<T: Send + 'static>(
+    hosts: Vec<description::Host>,
+    asks: &[(&str, &str, &str)],
+    work: impl Fn(Start, &description::Host, Vec<Wiring>) -> T + Send + Sync + 'static,
+) -> BTreeMap<String, T> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let names: Vec<_> = hosts.iter().map(|host| host.name.clone()).collect();
+    let (sends, answers) = mpsc::channel();
+    let work = Arc::new(work);
+    // Any of them may give up once all have heard which networks there are.
+    let ready = Arc::new(Barrier::new(hosts.len()));
+
+    let mut hosts = hosts.into_iter();
+    let desk = hosts.next().unwrap();
+    for own in hosts {
+        let (at, sends, work, leader) = (
+            at.clone(),
+            sends.clone(),
+            Arc::clone(&work),
+            desk.name.clone(),
+        );
+        let ready = Arc::clone(&ready);
+        thread::spawn(move || {
+            let start = Join::to(at)
+                .start(&own, &Value::Null, Some(soon()))
+                .unwrap();
+            let wirings = start.hear(&leader, soon()).unwrap();
+            let wirings = serde_json::from_value(wirings).unwrap();
+            ready.wait();
+            drop(sends.send((own.name.clone(), work(start, &own, wirings))));
+        });
+    }
+
+    let others = names[1..].to_vec();
+    let Leading {
+        start, topology, ..
+    } = Listen::on(listener)
+        .gather(desk.clone(), others.clone(), soon())
+        .unwrap();
+    let wirings = wired(&topology, asks);
+    for other in &others {
+        start.tell(other, json!(wirings)).unwrap();
+    }
+    thread::spawn(move || {
+        ready.wait();
+        drop(sends.send((desk.name.clone(), work(start, &desk, wirings))));
+    });
+
+    let each = names
+        .iter()
+        .map(|_| answers.recv_timeout(2 * SOON).expect("a host doesn't end"));
+    each.collect()
+}
+
+fn wired(topology: &Topology, asks: &[(&str, &str, &str)]) -> Vec<Wiring> {
+    let resolved = topology.resolve::<(JacclRouted, JacclPair)>(&Profile::default());
+    let resolved = resolved.unwrap();
+    Wiring::of(&resolved, asks.iter().map(|&asks| leg(&resolved, asks)))
+}
+
+/// One exchange over `link`, which says who asked and who answered, this host being `own`.
+fn exchange<L: Requests + Serves>(link: &L, own: &str, asks: bool) -> String {
+    if asks {
+        let ticket = link.submit(7, own.as_bytes(), 64, Some(soon())).unwrap();
+        let mut reply = [0; 64];
+        let len = link.wait(ticket, &mut reply, Some(soon())).unwrap();
+        return String::from_utf8(reply[..len].to_vec()).unwrap();
+    }
+    let request = link.next(Some(soon())).unwrap().unwrap();
+    let said = format!("{} asked {own}", String::from_utf8_lossy(request.bytes()));
+    link.reply(request, said.as_bytes()).unwrap();
+    said
+}
+
+/// Exchanges over every link at once, then closes them, the last first.
+fn use_all(own: &str, links: Vec<Linked<AnyLink>>) -> Vec<(String, String)> {
+    let said = thread::scope(|scope| {
+        let each: Vec<_> = (links.iter())
+            .map(|linked| {
+                scope.spawn(|| {
+                    let said = match &linked.link {
+                        Either::First(link) => exchange(link, own, linked.asks),
+                        Either::Second(link) => exchange(link, own, linked.asks),
+                    };
+                    (linked.network.clone(), said)
+                })
+            })
+            .collect();
+        each.into_iter().map(|each| each.join().unwrap()).collect()
+    });
+    for linked in links.into_iter().rev() {
+        match linked.link {
+            Either::First(link) => link.close(Some(soon())).unwrap(),
+            Either::Second(link) => link.close(Some(soon())).unwrap(),
+        }
+    }
+    said
+}
+
+/// Waits until nothing of `fabric` is open any more.
+fn all_let_go(fabric: &Fabric) {
+    let until = soon();
+    while fabric.live_links() > 0 {
+        assert!(
+            Instant::now() < until,
+            "{} links are open",
+            fabric.live_links()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+const THREE: [&str; 3] = ["desk", "tower", "shelf"];
+/// Two routed sets along a line of three hosts, and a pair at each of its cables.
+const CABLES: [(&str, &str, &str); 6] = [
+    ("set one", "desk", "tower"),
+    ("set one", "tower", "shelf"),
+    ("set two", "desk", "tower"),
+    ("set two", "tower", "shelf"),
+    ("left", "desk", "tower"),
+    ("right", "tower", "shelf"),
+];
+/// The tower passes on over one set what it serves itself over the other, and meets the shelf without the desk.
+const ASKS: [(&str, &str, &str); 4] = [
+    ("set one", "desk", "shelf"),
+    ("set two", "desk", "tower"),
+    ("left", "desk", "tower"),
+    ("right", "tower", "shelf"),
+];
+
+/// The first host of each network says what its hosts have to have in common, so their own settings may differ.
+#[test]
+fn sets_and_pairs_are_connected_at_once_from_one_address() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let said = on_each(
+        cabled(&THREE, &CABLES),
+        &ASKS,
+        move |start, own, wirings| {
+            let settings = LinkSettings {
+                measure: own.name == "desk",
+                small_frames: (own.name != "shelf").then_some([5, 9]),
+                ..LinkSettings::default()
+            };
+            let connecting = Connecting::of(start, kinds(&on), both(settings));
+            let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+            let Connected { networks, links } = connected.unwrap();
+            let said = use_all(&own.name, links);
+            networks.finish(soon()).unwrap();
+            said
+        },
+    );
+
+    let said = |host: &str| -> Vec<_> {
+        let said = said[host].iter();
+        said.map(|(network, said)| (network.as_str(), said.as_str()))
+            .collect()
+    };
+    assert_eq!(
+        said("desk"),
+        [
+            ("set one", "desk asked shelf"),
+            ("set two", "desk asked tower"),
+            ("left", "desk asked tower"),
+        ]
+    );
+    assert_eq!(
+        said("tower"),
+        [
+            ("set two", "desk asked tower"),
+            ("left", "desk asked tower"),
+            ("right", "tower asked shelf"),
+        ]
+    );
+    assert_eq!(
+        said("shelf"),
+        [
+            ("set one", "desk asked shelf"),
+            ("right", "tower asked shelf")
+        ]
+    );
+    all_let_go(&fabric);
+}
+
+/// A host in the middle of a set, which has no device.
+#[test]
+fn a_host_that_only_passes_on_needs_no_device() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let said = on_each(
+        cabled(&THREE, &CABLES[..2]),
+        &ASKS[..1],
+        move |start, own, wirings| {
+            let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+            if own.name == "tower" {
+                let networks = connecting.forward(own, wirings, soon()).unwrap();
+                networks.finish(soon()).unwrap();
+                return Vec::new();
+            }
+            let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+            let Connected { networks, links } = connected.unwrap();
+            let said = use_all(&own.name, links);
+            networks.finish(soon()).unwrap();
+            said
+        },
+    );
+    assert_eq!(
+        said["desk"],
+        [("set one".into(), "desk asked shelf".into())]
+    );
+    assert_eq!(said["shelf"], said["desk"]);
+    all_let_go(&fabric);
+}
+
+/// A pair whose end here sets up one channel, and then fails.
+#[derive(Clone)]
+struct OneChannel(Arc<Fabric>);
+
+impl NetworkKind for OneChannel {
+    const NAME: &'static str = JacclPair::NAME;
+    const FORMS: Forms = JacclPair::FORMS;
+    type Interface = Rdma;
+
+    fn paths(wires: &Wires<'_>) -> rheon_cluster::Result<Paths> {
+        JacclPair::paths(wires)
+    }
+}
+
+/// The kind whose place it takes.
+type Copied = Over<JacclPairCopied, OnFabric>;
+
+impl Connects for OneChannel {
+    type Settings = LinkSettings;
+    type Control = PairControl<FakeLink>;
+
+    fn control(&self, member: &Member) -> PairControl<FakeLink> {
+        Copied::new(JacclPairCopied, OnFabric(Arc::clone(&self.0))).control(member)
+    }
+
+    fn forward(&self, _: &Member, _: &LinkSettings, _: &PairControl<FakeLink>) -> Result<()> {
+        unreachable!("both hosts of a pair talk")
+    }
+}
+
+impl ConnectsOn<Backend> for OneChannel {
+    type Link = ();
+
+    fn connect(
+        &self,
+        member: &Member,
+        _: &LinkSettings,
+        _: &PairControl<FakeLink>,
+        _: &Arc<Backend>,
+    ) -> Result<Vec<()>> {
+        let mut stream = member.stream(0, "large")?;
+        // The slots, which it doesn't look at.
+        stream.read_exact(&mut [0; 24]).map_err(Error::link_lost)?;
+        let options = ChannelOptions {
+            max_recv_payload: 1 << 20,
+            recv_slot_bytes: Some(4096),
+            ..ChannelOptions::default()
+        };
+        let channel = ChannelBuilder::new("rdma", options)
+            .local_id(1)
+            .expect_peer(0)
+            .connect(
+                &mut self.0.backend(),
+                Ready(stream),
+                &SetupContext::new(Some(member.until()), None),
+            )
+            .map_err(Error::link_lost)?;
+        // As a kind has to, before the first one goes.
+        channel.abort_handle().abort("no second channel");
+        Err(Error::link_lost(io::Error::other("no second channel")))
+    }
+}
+
+/// The other end lets go of the first channel too, soon, and hears which host failed and why.
+#[test]
+fn a_second_channel_that_fails_ends_the_first() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let hosts = cabled(&["desk", "tower"], &[("left", "desk", "tower")]);
+    let ended = on_each(
+        hosts,
+        &[("left", "desk", "tower")],
+        move |start, own, wirings| {
+            let (backend, settings) = (Arc::new(Backend::new()), LinkSettings::default());
+            if own.name == "tower" {
+                let connecting = Connecting::of(start, OneChannel(Arc::clone(&on)), settings);
+                return connecting.connect(own, wirings, &backend, soon()).err();
+            }
+            let pair = Over::new(JacclPairCopied, OnFabric(Arc::clone(&on)));
+            let connecting = Connecting::of(start, pair, settings);
+            connecting.connect(own, wirings, &backend, soon()).err()
+        },
+    );
+
+    let ended = |host: &str| ended[host].as_ref().expect("it fails");
+    assert_matches!(&ended("tower").why, FirstFailure::Network { network, source }
+        if network == "left" && source.to_string().contains("no second channel"));
+    let desk = ended("desk");
+    assert!(
+        desk.why.to_string().contains("no second channel"),
+        "{desk:?}"
+    );
+    assert!(
+        desk.held.is_empty() && ended("tower").held.is_empty(),
+        "{desk:?}"
+    );
+    all_let_go(&fabric);
+}
+
+/// One host gives up after longer and longer, so at every point of connecting two sets and two pairs, and once they are connected.
+#[test]
+fn whenever_a_host_gives_up_every_host_ends() {
+    for round in 0..24 {
+        let fabric = Arc::new(Fabric::default());
+        let on = Arc::clone(&fabric);
+        let ended = on_each(
+            cabled(&THREE, &CABLES),
+            &ASKS,
+            move |start, own, wirings| {
+                let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+                let handle = connecting.handle();
+                let gives_up = own.name == THREE[round % 3];
+                let giving_up = thread::spawn(move || {
+                    if gives_up {
+                        thread::sleep(Duration::from_millis(2 * round as u64));
+                        handle.abort("enough");
+                    }
+                });
+                let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+                // One that was connected before hears of it then.
+                let ended = connected.and_then(|Connected { networks, links }| {
+                    assert!(networks.start().lost_by(soon()).is_some());
+                    drop(links);
+                    networks.finish(soon())
+                });
+                giving_up.join().unwrap();
+                ended.expect_err("somebody gave up")
+            },
+        );
+        for (host, StartError { why, held }) in &ended {
+            assert!(held.is_empty(), "round {round}: {host} holds {held:?}");
+            if host == THREE[round % 3] {
+                assert!(why.to_string().contains("enough"), "round {round}: {why}");
+            }
+        }
+        all_let_go(&fabric);
+    }
+}
+
+/// A link that is still held keeps its network, whose name the host is told, until it goes.
+#[test]
+fn a_link_that_is_held_is_named_by_its_network() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let cables = [("left", "desk", "tower"), ("set", "desk", "tower")];
+    let hosts = cabled(&["desk", "tower"], &cables);
+    let held = on_each(hosts, &cables, move |start, own, wirings| {
+        let connecting = Connecting::of(start, kinds(&on), both(LinkSettings::default()));
+        let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+        let Connected { networks, links } = connected.unwrap();
+        let ended = networks.finish(Instant::now() + Duration::from_millis(200));
+        drop(links);
+        ended.expect_err("its links are held").held
+    });
+    // The order of the networks is that of the first one's ports.
+    assert_eq!(held["desk"], ["left", "set"]);
+    assert_eq!(held["tower"], held["desk"]);
+    all_let_go(&fabric);
+}
+
+/// A request of 16 bytes, and its reply.
+const LENGTHS: Lengths = Lengths {
+    request: 16,
+    reply: 32,
+    value: 4,
+};
+
+/// Replies land in the asking host's memory, and requests are read where they landed, over a pair that its network holds; also if the other
+/// end copies both.
+#[test]
+fn replies_land_over_a_pair_that_its_network_holds() {
+    for copies in [false, true] {
+        let fabric = Arc::new(Fabric::default());
+        let on = Arc::clone(&fabric);
+        let hosts = cabled(&["desk", "tower"], &[("left", "desk", "tower")]);
+        let in_place = on_each(
+            hosts,
+            &[("left", "desk", "tower")],
+            move |start, own, wirings| {
+                let (backend, settings) = (Arc::new(Backend::new()), LinkSettings::default());
+                let opens = OnFabric(Arc::clone(&on));
+                if own.name == "tower" && copies {
+                    let kind = Over::new(JacclPairCopied, opens);
+                    let connected = Connecting::of(start, kind, settings);
+                    let connected = connected.connect(own, wirings, &backend, soon()).unwrap();
+                    return serve_one(connected, |_, _| false, |link| link.close(Some(soon())));
+                }
+
+                let connected = Connecting::of(start, Over::new(JacclPair, opens), settings);
+                let connected = connected.connect(own, wirings, &backend, soon()).unwrap();
+                if own.name == "tower" {
+                    let in_place =
+                        |link: &PairLink, request: &_| link.in_place(request, 0..16).is_some();
+                    return serve_one(connected, in_place, |link| link.close(Some(soon())));
+                }
+
+                let Connected {
+                    networks,
+                    mut links,
+                } = connected;
+                let link = links.remove(0).link;
+                let pack = |into: &mut [u8]| {
+                    into.fill(3);
+                    Ok(())
+                };
+                let sent = link.submit_landing(7, LENGTHS, pack, Some(soon())).unwrap();
+                let (landing, placed) = sent.expect("there is room");
+                link.wait_landed(landing, Some(soon()), || {}, |error| error)
+                    .unwrap();
+                let landed = link.counts().unwrap().landed.load(Ordering::Relaxed) == 1;
+                drop(placed);
+                link.close(Some(soon())).unwrap();
+                networks.finish(soon()).unwrap();
+                landed
+            },
+        );
+        assert!(in_place["desk"], "its reply landed");
+        assert_eq!(in_place["tower"], !copies);
+        all_let_go(&fabric);
+    }
+}
+
+/// Answers one request over the one link of `connected`, then closes that and ends the start; whether `in_place` says that it was read where
+/// it landed.
+fn serve_one<L: Serves, C: Control>(
+    connected: Connected<L, C>,
+    in_place: impl FnOnce(&L, &L::Request) -> bool,
+    close: impl FnOnce(L) -> Result<()>,
+) -> bool {
+    let Connected {
+        networks,
+        mut links,
+    } = connected;
+    let link = links.remove(0).link;
+    let request = link.next(Some(soon())).unwrap().unwrap();
+    assert_eq!(request.bytes(), [3; 16]);
+    let in_place = in_place(&link, &request);
+    link.reply(request, &[4; 32]).unwrap();
+    close(link).unwrap();
+    networks.finish(soon()).unwrap();
+    in_place
+}
