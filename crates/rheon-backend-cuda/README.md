@@ -20,7 +20,7 @@ In the builder, as `rheon-arch-glm5/tests/backends.rs` builds GLM-5 on it (compi
 `backend-cuda` and `quant-mlx` features and room for its store:
 
 ```rust,ignore
-use rheon::{Engine, cluster::{Cuda, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::Host, cuda::Cuda, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;
@@ -126,9 +126,16 @@ warp synchronization and GPU arithmetic.
 
 ## Compare projections, reductions and latent attention
 
-Select one candidate through the builder’s normal settings. The Linux CLI needs CUDA support.
-For example, the following host settings request packed projections with 32 MiB of
-temporary F32 scratch per call.
+Select one candidate on the driver, here packed projections with 32 MiB of temporary F32
+scratch per call:
+
+```rust,ignore
+Cuda::ordinal(0)
+    .with_candidate(Candidate::Projections)
+    .with_packed_scratch(32 << 20)
+```
+
+The Linux CLI, which needs CUDA support, reads the same from its settings:
 
 ```toml
 [cuda]
@@ -138,7 +145,7 @@ packed_scratch_bytes = 33554432
 
 The equivalent command-line overrides are `--set cuda.candidate=projections` and
 `--set cuda.packed_scratch_bytes=33554432`. Use the lowercase table names, one at a time,
-or `control` for the default. An omitted field preserves a selection made in Rust.
+or `control` for the default.
 The scratch limit only applies to packed operations with `quant-mlx`.
 The expert runner is selected separately by the expert set or the benchmark arm.
 

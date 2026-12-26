@@ -22,15 +22,15 @@ use rheon::{
     DType, Drive as _, Engine, Sequence, TensorDesc, TensorFile,
     builder::LinkedExperts,
     family::Tensors,
-    metal,
     quant_mlx::Affine,
     safetensors::{Checkpoint, save_new},
     settings::Layers,
-    testing::device_of,
+    testing::driven_by,
 };
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 use rheon_testing::{prompts, steps};
 use rheon_transport_jaccl::builder::ThunderboltRdma;
+use rheon_tuning::{metal::Tuning, presets::GLM5_FLASH_ON_METAL};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -54,7 +54,7 @@ fn ids() -> Vec<u32> {
 
 /// The reference's tuning, then the host's settings and changes, if given.
 fn layers() -> Layers {
-    let mut layers = Layers::new().toml(REFERENCE);
+    let mut layers = Layers::new().toml(REFERENCE).toml(GLM5_FLASH_ON_METAL);
     if let Some(host) = env::var_os("GLM5_SETTINGS") {
         layers = layers.file(Path::new(&host));
     }
@@ -76,11 +76,12 @@ fn logits_of_each_step_are_written() {
     // SAFETY: nothing changes the checkpoint's files while the test runs; it writes only `out`, as a new file.
     let tensors = unsafe { Checkpoint::map(&folder) }.unwrap();
 
-    let backend = metal::Backend::new().unwrap();
+    let mut settings = layers().settings().unwrap();
+    let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
-        .on(&device_of(backend.clone()))
-        .with_settings(layers().settings().unwrap())
+        .on(&gpu)
+        .with_settings(settings)
         .with_experts(|experts| {
             experts.provided_by(LinkedExperts::over(ThunderboltRdma::from_env()))
         })
@@ -91,14 +92,14 @@ fn logits_of_each_step_are_written() {
     // model that guesses is given the id after each step's.
     let ids = ids();
     let engine = ready.engine();
-    let (model, passes) = (engine.model(), engine.passes());
+    let (backend, model, passes) = (engine.backend(), engine.model(), engine.passes());
     let guesses = model.config().resolved().draft().is_some();
     let mut sequence = Sequence::new(model.state().unwrap());
     let steps_read = iter::once(0..PROMPT).chain((PROMPT..IDS).map(|at| at..at + 1));
     let scored: Vec<Vec<f32>> = (steps_read.map(|read| {
         let next = guesses.then(|| ids[read.end]);
         steps::step_passed_before(
-            &backend,
+            backend,
             (model, model.config()),
             passes,
             &mut sequence,

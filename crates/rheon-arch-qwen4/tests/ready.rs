@@ -8,14 +8,14 @@ use rheon::{
     builder::parts::reads,
     experts_store::Home,
     family::Tensors,
-    metal,
+    metal::{self, Metal},
     parallel_expert::Placement,
     quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
     settings::Layers,
-    testing::{device_of, paletted},
+    testing::{driven_by, paletted},
 };
 use rheon_arch_qwen4::{
     Config, Qwen4Choices,
@@ -29,8 +29,6 @@ const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 const NEW: usize = 24;
 /// The most likely tokens reported with each pick.
 const TOP: u8 = 4;
-/// A GPU kept awake gives the same bytes, and slows a virtual one.
-const ASLEEP: &str = "host.awake=false";
 
 /// The picks of a greedy run of `engine` over [`PROMPT`], then, after a reset, those of a run reporting log probabilities: each pick's
 /// token, then the second run's log probabilities, as bytes.
@@ -69,7 +67,7 @@ macro_rules! alone {
         let tensors = Checkpoint::read(&$folder.0).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(&$folder.0, &tensors).stored_as::<$form>())
-            .on(&device_of(metal::Backend::new().unwrap()))
+            .on(&driven_by(Metal::new()))
             .with_settings($settings)
             .build()
             .unwrap();
@@ -88,8 +86,6 @@ fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
         .change("store.gib=1")
         .unwrap()
         .change("store.slots=40")
-        .unwrap()
-        .change(ASLEEP)
         .unwrap();
     for change in changes {
         layers = layers.change(change).unwrap();
@@ -125,14 +121,7 @@ fn qwen4_alone_with_room_for_a_few() {
 #[test]
 fn qwen4_without_experts_is_one_model_in_either_form() {
     let folder = qwen4::folder_of("dense", |_| false);
-    let settings = || {
-        Layers::new()
-            .toml(DENSE)
-            .change(ASLEEP)
-            .unwrap()
-            .settings()
-            .unwrap()
-    };
+    let settings = || Layers::new().toml(DENSE).settings().unwrap();
     let dense = alone!(Qwen4, Dense, folder, settings());
     assert!(dense.len() > 4 * 40, "{} bytes", dense.len());
     assert_eq!(alone!(Qwen4, Affine, folder, settings()), dense);

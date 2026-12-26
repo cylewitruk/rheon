@@ -27,6 +27,7 @@ mod blocks;
 mod choose;
 mod conv;
 mod dispatch;
+mod driver;
 mod elementwise;
 mod embed;
 mod escaped;
@@ -44,7 +45,6 @@ mod kernels;
 mod memory;
 mod moe;
 mod noted;
-mod prepare;
 mod products;
 mod queue;
 mod ready;
@@ -79,6 +79,7 @@ pub use base::{Format, Matrix, MatrixError, ProductError, SizeError, Stored, til
 pub use blocks::BlockError;
 pub use choose::ChoiceError;
 pub use dispatch::{Grid, LaunchError, ValidationError};
+pub use driver::Metal;
 pub use escaped::EscapeError;
 pub use ffn::FeedForwardError;
 #[cfg(feature = "quant-fp")]

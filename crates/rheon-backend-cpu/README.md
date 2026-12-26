@@ -17,10 +17,7 @@ In the builder, as `rheon/tests/ranks.rs` builds the made-up routed model (the f
 preset giving the store's room:
 
 ```rust,ignore
-use rheon::{
-    Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers,
-    testing::{MadeUpRouted, ROUTED_PRESET},
-};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, settings::Layers, testing::{MadeUpRouted, ROUTED_PRESET}};
 
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();

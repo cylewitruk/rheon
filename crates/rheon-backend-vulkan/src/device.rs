@@ -303,7 +303,7 @@ impl Device {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
-        // Prepare reads the opt-in later. Enabling these extensions alone exports no memory.
+        // `Backend::with_i915_wait` opts in later. Enabling these extensions alone exports no memory.
         let mut render = Node::probe(instance, gpu, &extensions);
         let extensions = [
             ShaderFma::NAME.as_ptr(),

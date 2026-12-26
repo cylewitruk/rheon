@@ -32,9 +32,7 @@ n-gram tables are read from disk, by token ids.
 From `tests/builder.rs`, with `rheon`'s features `backend-cpu` and `quant-fp`:
 
 ```rust,ignore
-use rheon::{
-    Engine, cluster::{Cpu, Host}, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers,
-};
+use rheon::{Engine, cluster::Host, cpu::Cpu, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;

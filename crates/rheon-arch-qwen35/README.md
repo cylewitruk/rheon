@@ -54,7 +54,7 @@ let model = load(backend, &config, &Dense, &source, catalog, store)?;
 From `tests/builder.rs`, through the builder from a checkpoint's folder, its experts read from disk as routes pick them:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_qwen35::family::Qwen35;
 
 let tensors = Checkpoint::read(&dir)?;

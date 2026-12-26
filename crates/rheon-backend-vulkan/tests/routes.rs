@@ -10,12 +10,13 @@ use std::{
 };
 
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_backend_vulkan::Backend as Gpu;
+use rheon_backend_vulkan::{Backend as Gpu, TilePicks};
 use rheon_core::{
     Batch as _, Blocks, BufferWriter as _, Completion as _, DType, DeviceBuffer as _, Error,
     ExpertKey, PickId, Queue as _, RecordArithmetic, Signal as _, Slot, TensorDesc,
-    WeightArithmetic, prepare::Prepare as _, records::COPY_BLOCK,
+    WeightArithmetic, records::COPY_BLOCK,
 };
+use rheon_devices::Purpose;
 use rheon_layers::{
     ffn::{SwigluArithmetic, SwigluParams},
     moe::{ExpertRows, MoeExperts, Swiglu},
@@ -24,7 +25,6 @@ use rheon_quant_mlx::{
     Affine,
     testing::experts::{Experts, record},
 };
-use rheon_settings::Layers;
 use rheon_testing::{device::upload, values::pattern};
 
 const fn params() -> SwigluParams {
@@ -155,16 +155,10 @@ fn mixed_records_on_two_queues() {
     assert_eq!(changing(&gpu, alone), expected);
     assert_eq!(within_a_block(&gpu, COPY_BLOCK), expected);
 
-    let mut settings = Layers::new()
-        .change("vulkan.min_picks_per_tile=1")
-        .unwrap()
-        .settings()
-        .unwrap();
-    let tuning = Gpu::settings(&mut settings, true).unwrap();
-    assert_eq!(settings.unread(), [] as [String; 0]);
-    let (grouped, ()) = gpu.prepare(&tuning).unwrap();
-    assert_eq!(changing(&*grouped, alone), expected);
-    assert_eq!(within_a_block(&*grouped, COPY_BLOCK), expected);
+    gpu.keep_freed(Purpose::Experts.freed_kept());
+    let grouped = gpu.with_min_picks_per_tile(TilePicks::new(1).unwrap());
+    assert_eq!(changing(&grouped, alone), expected);
+    assert_eq!(within_a_block(&grouped, COPY_BLOCK), expected);
 }
 
 /// Past 4 GiB of a block, where the device has one so large.

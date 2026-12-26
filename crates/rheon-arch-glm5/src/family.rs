@@ -287,7 +287,6 @@ mod tests {
 
     use rheon::{
         builder::{BuildError, BuildResult, ModelError, sections::RoutedSettings},
-        cpu,
         family::Model as _,
         settings::{Error as SettingsError, Layers},
         testing::cores,
@@ -297,11 +296,7 @@ mod tests {
     use rheon_testing::cause;
 
     /// What a build and a migration read of `layers`, and what they leave unread.
-    type Read = (
-        RoutedSettings<cpu::Backend, Glm5>,
-        MigrateSettings,
-        Vec<String>,
-    );
+    type Read = (RoutedSettings<Glm5>, MigrateSettings, Vec<String>);
 
     fn read(layers: Layers) -> BuildResult<Read> {
         let mut settings = layers.settings()?;
@@ -336,11 +331,6 @@ mod tests {
                 ..
             }))
         );
-        // GPU times are written only where a host says.
-        assert_eq!(build.backend.host.gpu_times, None);
-        let timed = with_room().set("host.gpu_times", "/a/file".into()).unwrap();
-        let (timed, ..) = read(timed).unwrap();
-        assert_eq!(timed.backend.host.gpu_times, Some("/a/file".into()));
     }
 
     #[test]
