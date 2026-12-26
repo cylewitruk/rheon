@@ -6,12 +6,12 @@
 
 use rheon::{
     builder::{
-        BuildError, LinkedExperts,
+        BuildError, LinkedExperts, ServedExperts,
         placement::{CannotRun, PlacementError},
     },
     parallel_expert::ObservationError,
     settings::Error as SettingsError,
-    testing::cores,
+    testing::{chosen, cores, worker},
 };
 use rheon_testing::cause;
 use std::{
@@ -114,13 +114,9 @@ macro_rules! two_ranks {
         );
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<$model>()
-                    .with_tensors(Tensors::new(helper, &theirs).stored_as::<Dense>())
-                    .on(&cores())
-                    .with_experts($choose)
-                    .serving_over(answers)
-                    .with_settings($settings)
-                    .serve_experts()
+                let tensors = Tensors::new(helper, &theirs).stored_as::<Dense>();
+                let experts = chosen(ServedExperts::of_model::<$model>(tensors), $choose);
+                worker(&cores(), experts).with_settings($settings).run_over(answers)
             });
             let routing = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(lead, &tensors).stored_as::<Dense>())
@@ -553,13 +549,12 @@ macro_rules! guessed_on_two {
         let folder = || Tensors::new(&made.0, &tensors).stored_as::<Dense>();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(folder())
-                    .on(&cores())
-                    .with_experts(|experts| experts.guessed_by($helper))
-                    .serving_over(answers)
-                    .with_settings(settings(&[]))
-                    .serve_experts()
+                worker(
+                    &cores(),
+                    ServedExperts::of_model::<MadeUpRouted>(folder()).guessed_by($helper),
+                )
+                .with_settings(settings(&[]))
+                .run_over(answers)
             });
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder())

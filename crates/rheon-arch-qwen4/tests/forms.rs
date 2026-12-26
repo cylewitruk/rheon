@@ -6,11 +6,11 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{LinkedExperts, parts::AgreementError},
+    builder::{LinkedExperts, ServedExperts, parts::AgreementError},
     experts_ssd::contiguous::CopyError,
     quant_mlx::MetadataError,
     records::RecordError,
-    testing::{cores, rejection},
+    testing::{cores, rejection, worker},
 };
 use rheon_testing::cause;
 use std::{assert_matches, error::Error as _, fs, path::Path, sync::Arc, thread};
@@ -446,17 +446,20 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, Bu
     let (tensors, lead_experts, helper_experts) = (read(model), read(lead), read(helper));
     let of = |dir, experts| {
         let tensors = Tensors::new(model, &tensors).experts_from(dir, experts);
-        Engine::for_model::<Qwen4Moe>()
-            .with_tensors(tensors.stored_as::<Affine>())
-            .on(&cores())
-            .with_settings(settings())
+        tensors.stored_as::<Affine>()
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let serving = of(helper, &helper_experts).serving_over(answers);
-            serving.serve_experts().map(drop)
+            let experts = ServedExperts::of_model::<Qwen4Moe>(of(helper, &helper_experts));
+            worker(&cores(), experts)
+                .with_settings(settings())
+                .run_over(answers)
+                .map(drop)
         });
-        let routing = of(lead, &lead_experts)
+        let routing = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(of(lead, &lead_experts))
+            .on(&cores())
+            .with_settings(settings())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
             .build()
             .and_then(|mut ready| {
@@ -614,12 +617,14 @@ macro_rules! two_folders {
         let (asks, answers) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                Engine::for_model::<Qwen4Moe>()
-                    .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<$form>())
-                    .on(&cores())
-                    .with_settings(settings())
-                    .serving_over(answers)
-                    .serve_experts()
+                worker(
+                    &cores(),
+                    ServedExperts::of_model::<Qwen4Moe>(
+                        Tensors::new(helper, &helper_tensors).stored_as::<$form>(),
+                    ),
+                )
+                .with_settings(settings())
+                .run_over(answers)
             });
             let built = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())

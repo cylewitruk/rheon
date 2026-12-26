@@ -11,19 +11,32 @@ use rheon_testing::{
 };
 
 use crate::builder::{
-    Builder, OfFamily,
+    Builder, OfFamily, ServedExperts,
     family::{ConfigOf, ConfigSource, Model},
+    worker::ModelFiles,
 };
 
 /// `builder` with its config taken as `source` says: read, or given by `with_config` or `override_config`.
-pub fn sourced<M: Model, T, Bk, R, X, E>(
-    builder: Builder<OfFamily<M>, T, Bk, R, X, E>,
+pub fn sourced<M: Model, T, Bk, X, E>(
+    builder: Builder<OfFamily<M>, T, Bk, X, E>,
     source: ConfigSource<ConfigOf<M>>,
-) -> Builder<OfFamily<M>, T, Bk, R, X, E> {
+) -> Builder<OfFamily<M>, T, Bk, X, E> {
     match source {
         ConfigSource::Read => builder,
         ConfigSource::Given(config) => builder.with_config(config),
         ConfigSource::Overridden(config) => builder.override_config(config),
+    }
+}
+
+/// `experts`, their model's config taken as `source` says, as [`sourced`] takes it.
+pub fn sourced_experts<M: Model, T, F, S, G>(
+    experts: ServedExperts<ModelFiles<'_, M, T, F>, S, G>,
+    source: ConfigSource<ConfigOf<M>>,
+) -> ServedExperts<ModelFiles<'_, M, T, F>, S, G> {
+    match source {
+        ConfigSource::Read => experts,
+        ConfigSource::Given(config) => experts.with_config(config),
+        ConfigSource::Overridden(config) => experts.override_config(config),
     }
 }
 

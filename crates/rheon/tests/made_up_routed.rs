@@ -9,13 +9,13 @@
 use rheon::testing::rejection;
 use rheon::{
     builder::{
-        BuildError, LinkedExperts, ModelError, TextError,
+        BuildError, LinkedExperts, ModelError, ServedExperts, TextError,
         parts::AgreementError,
         placement::{CannotRun, PlacementError},
     },
     records::RecordError,
     settings::Error as SettingsError,
-    testing::cores,
+    testing::{cores, worker},
 };
 use rheon_testing::cause;
 use std::{
@@ -497,12 +497,14 @@ fn two_ranks(
     );
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-                .on(&cores())
-                .with_settings(helper_settings)
-                .serving_over(server)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(helper, &helper_tensors).stored_as::<Dense>(),
+                ),
+            )
+            .with_settings(helper_settings)
+            .run_over(server)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
@@ -623,12 +625,14 @@ fn fails_after_linking(
     let tensors = Checkpoint::read(helper).unwrap();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(helper, &tensors).stored_as::<Dense>())
-                .on(&cores())
-                .with_settings(settings(&[]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(helper, &tensors).stored_as::<Dense>(),
+                ),
+            )
+            .with_settings(settings(&[]))
+            .run_over(answers)
         });
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<MadeUpRouted>()
@@ -667,12 +671,14 @@ fn a_fault_releases_the_peer_before_closing_the_link() {
     let seen = Arc::new(Seen::default());
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-                .on(&cores())
-                .with_settings(settings(&[]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(&made.0, &tensors).stored_as::<Dense>(),
+                ),
+            )
+            .with_settings(settings(&[]))
+            .run_over(answers)
         });
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
@@ -870,12 +876,14 @@ fn ranks_take_text_on_the_rank_that_routes() {
     let (asks, answers) = inproc::link();
     let (reply, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-                .on(&cores())
-                .with_settings(settings(&[]))
-                .serving_over(answers)
-                .serve_experts()
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(
+                    Tensors::new(&made.0, &tensors).stored_as::<Dense>(),
+                ),
+            )
+            .with_settings(settings(&[]))
+            .run_over(answers)
         });
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())

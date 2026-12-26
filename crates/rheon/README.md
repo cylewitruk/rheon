@@ -45,7 +45,8 @@ use rheon::{
 };
 
 let tensors = Checkpoint::read(&dir)?;
-let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+let desk = Host::local("desk");
+let cores = desk.device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUp>()
     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
     .on(&cores)
@@ -55,17 +56,16 @@ let got = picks(ready.engine(), &PROMPT, NEW);
 ready.finish(Ok(()))?;
 ```
 
-Two ranks over a link in one process: one serves experts, the other routes to it.
+Two ranks over a link in one process: a worker serves experts, and an engine routes to it.
 
 ```rust,ignore
 let (requester, server) = inproc::link();
 // On a thread of its own:
-Engine::for_model::<MadeUpRouted>()
-    .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
-    .on(&cores)
+let experts = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
+Worker::on(&desk)
+    .serving(&cores, ServedExperts::of_model::<MadeUpRouted>(experts))
     .with_settings(helper_settings)
-    .serving_over(server)
-    .serve_experts()?;
+    .run_over(server)?;
 // Here:
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
@@ -133,8 +133,7 @@ let mut ready = Engine::composed(spec)
 
 - **Unix only:** `builder`, `Engine`, `family`, `migrate` and `testing`. CI checks that the rest builds on Windows.
 - **No feature turns a family on,** and a family turns on no format: add the family's crate, and the format the folder is in.
-- **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model or one
-  composed in code, a chat format for a model with only a tokenizer, text on a rank that serves, a family's model over tensors
+- **What can't work doesn't compile:** a builder without tensors or a backend, experts or ranks for a dense model, a chat format for a model with only a tokenizer, a worker's experts of a dense model, a family's model over tensors
   without a folder. The doctests hold each as a compile-fail check.
 - **Every matrix is held against the format before a value is read** (`stored_as::<Dense>()`, `Affine`, `BlockFloat`); a folder
   that contradicts itself or the call is refused, naming the matrix. A composed model's are exactly those its spec loads; other

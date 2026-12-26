@@ -21,7 +21,7 @@ use rheon::{
     Backend, Dense, Engine, Error, Result,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, Requesting, Served,
-        ServingLink, link::MakeLink,
+        ServedExperts, ServingLink, link::MakeLink,
     },
     cpu,
     error::Cause,
@@ -29,7 +29,7 @@ use rheon::{
     parallel_expert::Copied,
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
-    testing::{MadeUpRouted, ROUTED_PRESET, cores, picks},
+    testing::{MadeUpRouted, ROUTED_PRESET, cores, picks, worker},
     transport::{Request, Requests, Serves, TransportError, testing},
 };
 use serde::{Deserialize, Serialize};
@@ -557,19 +557,16 @@ fn two_ranks(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let tensors = Checkpoint::read(dir).unwrap();
-    let builder = || {
-        Engine::for_model::<MadeUpRouted>()
-            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
-            .on(&cores())
-    };
+    let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            builder()
-                .serving_over(At(listener, dies[1]))
+            worker(&cores(), ServedExperts::of_model::<MadeUpRouted>(tensors))
                 .with_settings(settings(changes))
-                .serve_experts()
+                .run_over(At(listener, dies[1]))
         });
-        let routing = builder()
+        let routing = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(tensors)
+            .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, dies[0]))))
             .with_settings(settings(changes))
             .build()

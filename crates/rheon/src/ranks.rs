@@ -308,6 +308,10 @@ impl<A: Answers, F: FnOnce(&Told) -> Result<(T, Acknowledged)>, T> Answers for M
         self.answers.has()
     }
 
+    fn offer(&self) -> Result<Has> {
+        self.answers.offer()
+    }
+
     fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>> {
         self.answers.ask(layer, experts)
     }

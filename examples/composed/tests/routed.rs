@@ -10,7 +10,7 @@ use std::{sync::Arc, thread};
 use composed::{Shift, ShiftSpec};
 use rheon::{
     CombineOrder, DType, Dense, Engine, Sequence, TensorFile,
-    builder::{BuildResult, LinkedExperts, Served},
+    builder::{BuildResult, LinkedExperts, Served, ServedExperts, Worker},
     cpu::Backend,
     decoder::{
         Gated, NoDraft, NoTokens, Table,
@@ -328,12 +328,17 @@ macro_rules! over_ranks {
             let serving: Vec<_> = (helpers.into_iter().zip(answers))
                 .map(|((spec, file, settings), link): (Rank<_>, _)| {
                     scope.spawn(move || {
-                        Engine::composed(spec)
-                            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
-                            .on(&cores())
-                            .serving_over(link)
+                        let shelf = cores();
+                        Worker::on(&shelf.host())
+                            .serving(
+                                &shelf,
+                                ServedExperts::of_spec(
+                                    spec,
+                                    Tensors::of(&file).stored_as::<Dense>(),
+                                ),
+                            )
                             .with_settings(settings)
-                            .serve_experts()
+                            .run_over(link)
                     })
                 })
                 .collect();

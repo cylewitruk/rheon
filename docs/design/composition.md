@@ -287,11 +287,10 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 ## Builder
 
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
-format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), a rank's
-role if it only serves experts (`serving_over` a link), its text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither,
-and the engine takes ids), its config if not its folder's (`with_config`, `override_config`) and settings (`with_settings`), in any order
-that no step's bound forbids; `build` (or `serve_experts`) does
-the work, in order:
+format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), its
+text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids), its config if not its folder's
+(`with_config`, `override_config`) and settings (`with_settings`), in any order that no step's bound forbids. A host that serves a model's
+experts to another builds no engine: it is a [worker](cluster.md#workers). `build` does the work, in order:
 
 ```rust
 let desk = Host::local("desk");
@@ -367,8 +366,8 @@ own is (GLM-5's spec of other pieces, `spec_of`), beside a runner of its own tha
 
 **A model composed in code** (`rheon::builder::composed`). `Engine::composed(spec)` starts a builder for the model a spec describes
 ([above](#models-composed-in-code)), token parts and a layer that guesses among them: the slot that holds the model is a value, `OfFamily<M>` for a family's or the `Spec`, dispatched by
-its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts` and `serving_over`
-are a routed spec's too (by its kind, `Kinded`). Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
+its experts' kind (`SpecKind`), and text, which needs a family, is a family's alone; `with_experts`
+is a routed spec's too (by its kind, `Kinded`), and so are served experts (`ServedExperts::of_spec`). Its tensors need no folder (`Tensors::of`), which a family's model can't be built without. A
 folder's `config.json`, if it has one, is read only for what it says of quantization. The matrices that are held against the format are
 exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
 source holds them (`Opened::described`); its tables aren't (`Reads::Table`, of `Resolved::tables`), whole or in shards; a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their
@@ -424,8 +423,8 @@ folder, it is refused; `false` is memory. A family may ask for disk, as DeepSeek
 the section unread.
 
 **Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and the part's numbers are its own section
-of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and
-`serve_experts`, whose errors name the choice. A dense model has none of these steps.
+of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and of a
+worker's `run_over`, whose errors name the choice. A dense model has none of these steps.
 
 ```rust
 // the rank that routes
@@ -434,7 +433,9 @@ of the settings. Nothing in a choice fails, and whether the backend and the mode
         .guessed_by(Lookahead)
         .provided_by(LinkedExperts::over(ThunderboltRdma::from_env()).placed_by(HelperShare)))
 // the rank that serves
-    .serving_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
+Worker::on(&shelf)
+    .serving(&gpu, ServedExperts::of_model::<M>(tensors).cached_in(OnDemand::keeping(Faded)))
+    .run_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
 ```
 
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
@@ -487,7 +488,7 @@ its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store, provider and link, and the builder over
 them.
 What preparing a backend keeps while it runs (`Prepare::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the
-GPU awake) is finished where the engine ends, by its `finish` or by `serve_experts` once it has served, after the engine and its store
+GPU awake) is finished where the engine ends, by its `finish`, or by a worker once it has served, after the engine and its store
 are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure. Every backend here
 reads the same settings (`BackendSettings`: the `host` section, and freed memory kept beside a store), so one file serves each.
 

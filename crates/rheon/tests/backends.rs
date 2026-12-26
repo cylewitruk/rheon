@@ -13,11 +13,11 @@
 use rheon::{
     Dense, Engine,
     builder::store::OnDemand,
-    builder::{BuildResult, LinkedExperts},
+    builder::{BuildResult, LinkedExperts, ServedExperts},
     experts_store::Recent,
     family::Tensors,
     safetensors::Checkpoint,
-    testing::{MadeUp, MadeUpRouted, device_of, loads_dense, loads_routed},
+    testing::{MadeUp, MadeUpRouted, device_of, loads_dense, loads_routed, worker},
     transport::inproc,
 };
 
@@ -64,17 +64,14 @@ macro_rules! builds_on {
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
-            Engine::for_model::<MadeUpRouted>()
-                .with_tensors(folder.stored_as::<$form>())
-                .on(&device_of(backend))
-                .with_experts(|experts| {
-                    experts
-                        .cached_in(OnDemand::keeping(Recent::default()))
-                        .without_guesses()
-                })
-                .serving_over(answers)
-                .serve_experts()
-                .map(drop)
+            worker(
+                &device_of(backend),
+                ServedExperts::of_model::<MadeUpRouted>(folder.stored_as::<$form>())
+                    .cached_in(OnDemand::keeping(Recent::default()))
+                    .without_guesses(),
+            )
+            .run_over(answers)
+            .map(drop)
         };
     };
 }
