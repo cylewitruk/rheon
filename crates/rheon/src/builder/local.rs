@@ -37,7 +37,7 @@ use super::{
         self, ExpertProvider, Names, ProviderError, Reports, Room, Start, StoredExperts, called,
     },
     sections::PlacementSettings,
-    store::{MakeStore, OnDemand},
+    store::{EqualSlots, MakeStore},
 };
 use crate::ranks::acknowledged;
 
@@ -46,7 +46,7 @@ const BESIDE: u16 = 1;
 
 /// Experts that a device of the host runs, over the store that `S` makes there and guessed by what `G` makes. Of the device that the model
 /// runs on, they are the model's own part, for a [pool](super::ExpertPool) that has it: nothing more is made for them.
-pub struct LocalExperts<D, S = OnDemand, G = Lookahead> {
+pub struct LocalExperts<D, S = EqualSlots, G = Lookahead> {
     device: DeviceRef<D>,
     store: S,
     guesser: G,
@@ -59,7 +59,7 @@ impl<D: Opens> LocalExperts<D> {
     pub fn on(device: &Device<D, InMemory>) -> Self {
         Self {
             device: device.reference(),
-            store: OnDemand::default(),
+            store: EqualSlots::default(),
             guesser: Lookahead,
             chosen: false,
         }
@@ -75,6 +75,11 @@ impl<D, S, G> LocalExperts<D, S, G> {
             guesser: self.guesser,
             chosen: true,
         }
+    }
+
+    /// Holds them [in](Self::cached_in) the store that the default `N` makes.
+    pub fn cached_using<N: Default>(self) -> LocalExperts<D, N, G> {
+        self.cached_in(N::default())
     }
 
     /// Guesses which of them later layers will ask for with what `guesser` makes ([`MakeGuesser`]).

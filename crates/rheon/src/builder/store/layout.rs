@@ -1,0 +1,168 @@
+//! Where the slots of a [`Cache`](super::Cache) lie in memory: what its layout is made of, and what makes one.
+
+use std::sync::Arc;
+
+use rheon_core::{Backend, Blocks, Error, Result, prepare::bytes, records::COPY_BLOCK};
+use rheon_experts::{self as experts, Clearing, Keep, Ranked, Reader, SlotSize};
+use rheon_settings::Sections;
+
+use crate::builder::{StoreError, sections::RoomSettings};
+
+/// A layout whose slots a rule `K` can evict from: any rule from slots that are all alike, and one that is [`Ranked`] from others.
+pub trait EvictedBy<K: Keep> {}
+
+/// What makes slots on backend `B` that rule `K` evicts from.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no slots on the backend `{B}` that `{K}` evicts from",
+    note = "an arena divides blocks of memory, which a backend gives out as `rheon::Blocks`"
+)]
+pub trait MakeLayout<B: Backend, K: Keep>: EvictedBy<K> {
+    /// What it reads of the settings.
+    type Settings: Sections;
+    /// Where they lie.
+    type Room: experts::Room<B> + 'static;
+
+    /// The room that a store will take for records of at most `largest` bytes, as it says it then.
+    fn size(&self, settings: &Self::Settings, largest: usize) -> Result<[usize; 2]>;
+
+    /// Its slots that any expert may use, for records of at most `largest` bytes, if they are a fixed number whichever experts it holds
+    /// ([`MakeStore::slots`](super::MakeStore::slots)). By default it doesn't say.
+    fn slots(&self, settings: &Self::Settings, largest: usize) -> Result<Option<usize>> {
+        let _ = (settings, largest);
+        Ok(None)
+    }
+
+    /// A store on `backend` with `room`, that size, of what `reader` reads, that evicts by `rule`.
+    fn store<R: Reader>(
+        self,
+        backend: &Arc<B>,
+        room: [usize; 2],
+        reader: R,
+        rule: K,
+    ) -> Result<experts::OnDemand<B, R, K, Self::Room>>;
+}
+
+/// As many slots as `store.gib` holds, or `store.slots`, each as large as the largest record.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Equal;
+
+impl<K: Keep> EvictedBy<K> for Equal {}
+
+impl<B: Backend, K: Keep> MakeLayout<B, K> for Equal {
+    type Settings = RoomSettings;
+    type Room = experts::EqualSlots;
+
+    fn size(&self, settings: &RoomSettings, largest: usize) -> Result<[usize; 2]> {
+        Ok([slots(settings, largest)?, largest])
+    }
+
+    /// As many as `store.gib` holds, or `store.slots`.
+    fn slots(&self, settings: &RoomSettings, largest: usize) -> Result<Option<usize>> {
+        slots(settings, largest).map(Some)
+    }
+
+    fn store<R: Reader>(
+        self,
+        backend: &Arc<B>,
+        [slots, _]: [usize; 2],
+        reader: R,
+        rule: K,
+    ) -> Result<experts::OnDemand<B, R, K>> {
+        let slots = u32::try_from(slots).map_err(Error::request)?;
+        experts::OnDemand::with_rule(Arc::clone(backend), slots, reader, rule)
+    }
+}
+
+/// Slots as large as their records, in an arena of `store.gib`, or of the whole pages of `store.slots` slots of the largest record. That
+/// says how many bytes it has, and not how many of the largest fit at once: that depends on the backend's blocks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arena {
+    /// Which experts leave for one that fits nowhere.
+    pub clearing: Clearing,
+}
+
+impl<K: Ranked> EvictedBy<K> for Arena {}
+
+impl<B: Blocks, K: Ranked> MakeLayout<B, K> for Arena {
+    type Settings = RoomSettings;
+    type Room = experts::ArenaSlots<B>;
+
+    fn size(&self, settings: &RoomSettings, largest: usize) -> Result<[usize; 2]> {
+        let all = match settings.slots {
+            Some(_) => {
+                let pages = bytes(largest.div_ceil(COPY_BLOCK), COPY_BLOCK)?;
+                bytes(slots(settings, largest)?, pages)?
+            }
+            None => bytes(settings.gib, 1 << 30)?,
+        };
+        Ok(one(all, largest))
+    }
+
+    fn store<R: Reader>(
+        self,
+        backend: &Arc<B>,
+        [rooms, all]: [usize; 2],
+        reader: R,
+        rule: K,
+    ) -> Result<experts::OnDemand<B, R, K, Self::Room>> {
+        let room = experts::ArenaSlots::new(&**backend, rooms * all, self.clearing)?;
+        Ok(experts::OnDemand::in_arena(
+            Arc::clone(backend),
+            room,
+            reader,
+            rule,
+        ))
+    }
+}
+
+/// So many slots of each of a few sizes, for which it reads no settings.
+#[derive(Clone, Debug)]
+pub struct Sized(pub Vec<SlotSize>);
+
+impl<K: Ranked> EvictedBy<K> for Sized {}
+
+impl<B: Backend, K: Ranked> MakeLayout<B, K> for Sized {
+    type Settings = ();
+    type Room = experts::SizedSlots;
+
+    /// Fails for none at all, which could hold nothing that is asked for.
+    fn size(&self, (): &(), largest: usize) -> Result<[usize; 2]> {
+        let none = || Error::request(StoreError::SlotSizes);
+        let all = self.0.iter().try_fold(0_usize, |all, size| {
+            all.checked_add(bytes(size.slots, size.bytes)?)
+                .ok_or_else(none)
+        })?;
+        if all == 0 {
+            return Err(none());
+        }
+        Ok(one(all, largest))
+    }
+
+    fn store<R: Reader>(
+        self,
+        backend: &Arc<B>,
+        [rooms, _]: [usize; 2],
+        reader: R,
+        rule: K,
+    ) -> Result<experts::OnDemand<B, R, K, Self::Room>> {
+        // None for a rank that runs no experts.
+        let sizes = if rooms == 0 { Vec::new() } else { self.0 };
+        experts::OnDemand::in_sizes(Arc::clone(backend), sizes, reader, rule)
+    }
+}
+
+/// One room of `all` bytes, or none, where the largest record takes `largest`.
+const fn one(all: usize, largest: usize) -> [usize; 2] {
+    match all {
+        0 => [0, largest],
+        all => [1, all],
+    }
+}
+
+/// The slots of `size` bytes that `settings.gib` holds, or `settings.slots`; none of no size, as of a reader that has no experts.
+fn slots(settings: &RoomSettings, size: usize) -> Result<usize> {
+    match settings.slots {
+        Some(slots) => usize::try_from(slots).map_err(Error::request),
+        None => Ok(bytes(settings.gib, 1 << 30)?.checked_div(size).unwrap_or(0)),
+    }
+}

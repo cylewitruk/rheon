@@ -1,6 +1,10 @@
 //! Loading experts when they are asked for.
 
+mod in_arena;
+mod sized;
+
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, VecDeque},
     fmt, io, mem,
     ops::Range,
@@ -16,15 +20,19 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, BufferWriter as _, DType, Error, ExpertKey, ExpertStore, Fill, Lease, Priority,
-    Resource, Result, Slot, SlotStatus, TensorDesc,
+    Backend, Blocks, BufferWriter as _, DType, Error, ExpertKey, ExpertStore, Fill, Lease,
+    Priority, Resource, Result, Slot, SlotStatus, TensorDesc,
 };
 
 use crate::{
-    Keep, Reader, Recent,
+    Keep, Ranked, Reader, Recent,
     by_worth::ByWorth,
     recording::{Call, End, Leased, Recording},
+    slots::Slots,
 };
+
+pub use in_arena::{ArenaSlots, Clearing};
+pub use sized::{SizedSlots, SlotSize};
 
 /// The requested experts cannot be placed in the store.
 #[derive(Debug, thiserror::Error)]
@@ -51,9 +59,16 @@ pub enum PlacementError {
         /// Number of rows.
         rows: usize,
     },
+    /// No slot holds the largest record.
+    #[error("no slots of {largest} bytes, the largest record's")]
+    Sizes {
+        /// Bytes of the largest record.
+        largest: usize,
+    },
 }
 
-/// A store over a fixed number of slots that loads an expert when it is asked for, in the request that needs it.
+/// A store that loads an expert into a slot when it is asked for, in the request that needs it: over a fixed number of slots, each large
+/// enough for any expert ([`EqualSlots`]), slots of a few sizes ([`SizedSlots`]), or slots as large as their experts' records ([`ArenaSlots`]).
 ///
 /// A request pins every expert that is resident or loading, then reserves a slot for each other one: one that holds nothing, or the
 /// one that the rule `K` names among those that nothing uses. It reads them after letting go of the store, so a read holds up no other
@@ -62,8 +77,8 @@ pub enum PlacementError {
 ///
 /// A failed read fails its load, not the request: whoever reads the lease sees the failure. The slot then serves no one,
 /// and can be loaded again once nothing uses it.
-pub struct OnDemand<B: Backend, R, K = Recent> {
-    shared: Arc<Shared<B, R, K>>,
+pub struct OnDemand<B: Backend, R, K = Recent, P = EqualSlots> {
+    shared: Arc<Shared<B, R, K, P>>,
     workers: Option<Workers<B>>,
 }
 
@@ -71,15 +86,15 @@ pub struct OnDemand<B: Backend, R, K = Recent> {
 type Checker<B> = Mutex<Option<Sender<(u64, Lease<B>)>>>;
 
 /// What requests and workers share.
-struct Shared<B: Backend, R, K> {
+struct Shared<B: Backend, R, K, P> {
     backend: Arc<B>,
     reader: R,
-    slots: Mutex<Pool<B, K>>,
+    slots: Mutex<Pool<B, K, P>>,
     /// The most bytes that a thread reads before it takes the most urgent piece: [`OnDemand::with_pieces`].
     piece: AtomicUsize,
     /// How threads pick guesses.
     order: Order,
-    /// Bytes of a slot.
+    /// Bytes of the largest record.
     slot: usize,
     /// Whether the experts it holds stay: [`OnDemand::with_stay`].
     stay: AtomicBool,
@@ -228,10 +243,7 @@ impl<B: Backend> Waiting<B> {
     }
 
     /// Guesses that nobody holds and nobody has begun, which nobody will. Those that are asked for now stay.
-    fn unheld<K>(&self, slots: &mut Pool<B, K>, layer: u16, ids: &[u16]) -> Vec<Queued<B>>
-    where
-        K: Keep,
-    {
+    fn unheld<K, P>(&self, slots: &mut Pool<B, K, P>, layer: u16, ids: &[u16]) -> Vec<Queued<B>> {
         let mut loads = self.lock();
         if loads.guessed.is_empty() {
             return Vec::new();
@@ -294,8 +306,107 @@ impl<B: Backend> Drop for Workers<B> {
     }
 }
 
-struct Pool<B: Backend, K> {
-    slots: Vec<Arc<Slot<B>>>,
+/// Where a store's slots lie in memory, and which of them its loads go to: [`EqualSlots`], [`SizedSlots`] or [`ArenaSlots`]. It works on the store's own books, so
+/// nothing else can implement it.
+pub trait Room<B: Backend>: Send + Sized {
+    /// Whether every slot has room for any expert, so that as many can be loaded as slots are idle.
+    const EVEN: bool;
+    /// What it keeps while it finds the slots of one request.
+    type Picks;
+
+    /// For `count` loads of a request.
+    fn picks<K: Keep>(pool: &mut Pool<B, K, Self>, count: usize) -> Self::Picks;
+
+    /// Puts a request's misses, each with where its record's runs go, in the order in which to find their slots. By default as they are.
+    fn order(misses: &mut [(ExpertKey, Vec<Range<usize>>)]) {
+        let _ = misses;
+    }
+
+    /// The number of a slot that nothing uses, for a record of so many bytes, with so many loads still to place, this one among them; none
+    /// if there is no room.
+    fn next<K: Keep>(
+        picks: &mut Self::Picks,
+        pool: &mut Pool<B, K, Self>,
+        load: (usize, usize),
+    ) -> Result<Option<usize>>;
+
+    /// Slot `at` was given a record of so many bytes to load.
+    fn given<K>(pool: &mut Pool<B, K, Self>, at: usize, bytes: usize) {
+        let _ = (pool, at, bytes);
+    }
+
+    /// Asks for the memory of every slot, those to come too, to be [kept ready](Backend::keep_ready). By default of each there is, where
+    /// there are never more.
+    fn keep_all_ready<K>(pool: &Pool<B, K, Self>, backend: &B) {
+        let changes: Vec<_> = pool.slots.iter().map(|(_, slot)| (slot, true)).collect();
+        Slot::keep_ready(backend, &changes);
+    }
+
+    /// Makes more room for the experts `wanted`, for which there was none `tried` times before now: whether it did. By default it can't.
+    fn clear<K: Keep>(
+        pool: &mut Pool<B, K, Self>,
+        wanted: &BTreeMap<ExpertKey, Vec<Range<usize>>>,
+        tried: usize,
+    ) -> bool {
+        let _ = (pool, wanted, tried);
+        false
+    }
+
+    /// Its rooms and bytes of each, where the largest record takes `largest`.
+    fn size<K>(pool: &Pool<B, K, Self>, largest: usize) -> [usize; 2];
+
+    /// How many of `count` records, from the first on, it has room for at once, whatever the order they come in: the one at each place is
+    /// of `bytes` bytes.
+    fn fits<K>(
+        pool: &Pool<B, K, Self>,
+        count: usize,
+        bytes: impl Fn(usize) -> Result<usize>,
+    ) -> Result<usize>;
+
+    /// Whether what it holds can stay, if it has room for all it will be asked for: whatever is still to come fits beside it. By default
+    /// it always does.
+    fn may_stay<K: Keep>(pool: &mut Pool<B, K, Self>) -> bool {
+        let _ = pool;
+        true
+    }
+}
+
+/// So many slots, each as large as the largest record.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EqualSlots;
+
+impl<B: Backend> Room<B> for EqualSlots {
+    const EVEN: bool = true;
+    type Picks = Free;
+
+    fn picks<K: Keep>(pool: &mut Pool<B, K, Self>, count: usize) -> Free {
+        Free::of(pool, count)
+    }
+
+    fn next<K: Keep>(
+        free: &mut Free,
+        pool: &mut Pool<B, K, Self>,
+        (_, left): (usize, usize),
+    ) -> Result<Option<usize>> {
+        Ok(free.next(pool, left))
+    }
+
+    fn size<K>(pool: &Pool<B, K, Self>, largest: usize) -> [usize; 2] {
+        [pool.slots.numbers(), largest]
+    }
+
+    fn fits<K>(
+        pool: &Pool<B, K, Self>,
+        count: usize,
+        _: impl Fn(usize) -> Result<usize>,
+    ) -> Result<usize> {
+        Ok(pool.slots.numbers().min(count))
+    }
+}
+
+/// A store's slots, what they hold, and what stays.
+pub struct Pool<B: Backend, K, P> {
+    slots: Slots<B>,
     /// The number of each slot's last load, if recorded.
     loads: Vec<u64>,
     /// The slot that each expert was last given.
@@ -307,6 +418,17 @@ struct Pool<B: Backend, K> {
     rule: K,
     /// Its slots by worth, for a rule that drops [by worth](Keep::by_worth).
     by_worth: Option<ByWorth>,
+    room: P,
+}
+
+/// The bytes of a record whose runs go to `runs`.
+fn bytes_of(runs: &[Range<usize>]) -> usize {
+    runs.iter().map(|run| run.end).max().unwrap_or(0)
+}
+
+/// Orders a request's misses for slots of unlike sizes: the largest records first.
+fn largest_first(misses: &mut [(ExpertKey, Vec<Range<usize>>)]) {
+    misses.sort_by_key(|(_, runs)| Reverse(bytes_of(runs)));
 }
 
 /// A load that a request has to do: its fill, and where each run of the record goes.
@@ -509,7 +631,7 @@ const fn ending(outcome: &Result<()>) -> End {
     }
 }
 
-impl<B: Backend, R: fmt::Debug, K> fmt::Debug for OnDemand<B, R, K> {
+impl<B: Backend, R: fmt::Debug, K, P> fmt::Debug for OnDemand<B, R, K, P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OnDemand")
             .field("reader", &self.shared.reader)
@@ -526,24 +648,75 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
 
 impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     /// The same, with a rule for what is kept.
-    pub fn with_rule(backend: Arc<B>, slots: u32, reader: R, mut rule: K) -> Result<Self> {
-        let slot = reader.size();
-        let desc = TensorDesc::new(DType::U8, [slot]);
-        let slots: Vec<_> = (0..slots)
+    pub fn with_rule(backend: Arc<B>, slots: u32, reader: R, rule: K) -> Result<Self> {
+        let desc = TensorDesc::new(DType::U8, [reader.size()]);
+        let slots: Slots<B> = (0..slots)
             .map(|i| Slot::new(&*backend, i, &desc))
             .collect::<Result<_>>()?;
-        rule.begin(slots.len(), slot);
+        let rooms = slots.numbers();
+        Ok(Self::over(
+            backend,
+            (slots, rooms),
+            reader,
+            rule,
+            EqualSlots,
+        ))
+    }
+
+    /// How many slots it has.
+    pub fn slots(&self) -> usize {
+        self.shared.lock().slots.numbers()
+    }
+
+    /// Bytes of each slot: its reader's largest record.
+    pub fn slot_bytes(&self) -> usize {
+        self.shared.slot
+    }
+}
+
+impl<B: Blocks, R: Reader, K: Ranked> OnDemand<B, R, K, ArenaSlots<B>> {
+    /// A store of slots as large as their experts' records, packed into `room`, which drops what `rule` says is worth least.
+    pub fn in_arena(backend: Arc<B>, room: ArenaSlots<B>, reader: R, rule: K) -> Self {
+        let rooms = (room.bytes()).checked_div(reader.size()).unwrap_or(0);
+        Self::over(backend, (Slots::from_iter([]), rooms), reader, rule, room)
+    }
+}
+
+impl<B: Backend, R: Reader, K: Ranked> OnDemand<B, R, K, SizedSlots> {
+    /// A store of the slots that `sizes` say, which drops what `rule` says is worth least. Fails if there are any and none holds `reader`'s
+    /// largest record.
+    pub fn in_sizes(backend: Arc<B>, sizes: Vec<SlotSize>, reader: R, rule: K) -> Result<Self> {
+        let (slots, room) = SizedSlots::make(&*backend, sizes, reader.size())?;
+        let rooms = room.bytes().checked_div(reader.size()).unwrap_or(0);
+        Ok(Self::over(backend, (slots, rooms), reader, rule, room))
+    }
+}
+
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> OnDemand<B, R, K, P> {
+    /// A store of the slots `slots`, with room for about `rooms` experts, that lie as `room` has it.
+    fn over(
+        backend: Arc<B>,
+        (slots, rooms): (Slots<B>, usize),
+        reader: R,
+        mut rule: K,
+        room: P,
+    ) -> Self {
+        let slot = reader.size();
+        rule.begin(rooms, slot);
+        // Slots of unlike sizes go by worth: their rule is `Ranked`.
+        let by_worth = !P::EVEN || rule.by_worth();
         let shared = Shared {
             backend,
             reader,
             slots: Mutex::new(Pool {
-                ready: vec![false; slots.len()],
+                ready: vec![false; slots.numbers()],
                 all_ready: false,
                 places: BTreeMap::new(),
-                loads: vec![0; slots.len()],
-                by_worth: rule.by_worth().then(|| ByWorth::new(slots.len())),
+                loads: vec![0; slots.numbers()],
+                by_worth: by_worth.then(|| ByWorth::new(slots.numbers())),
                 slots,
                 rule,
+                room,
             }),
             piece: AtomicUsize::new(0),
             order: Order::default(),
@@ -553,21 +726,28 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             checker: Mutex::new(None),
             checking: AtomicBool::new(false),
         };
-        Ok(Self {
+        Self {
             shared: Arc::new(shared),
             workers: None,
-        })
+        }
     }
 
     /// The same, whose slots' memory is all [kept ready](Backend::keep_ready), whatever the rule says.
     #[must_use]
     pub fn with_all_ready(self) -> Self {
         {
-            let mut slots = self.shared.lock();
-            let changes: Vec<_> = slots.slots.iter().map(|slot| (slot, true)).collect();
-            Slot::keep_ready(&*self.shared.backend, &changes);
-            slots.ready.fill(true);
-            slots.all_ready = true;
+            let mut pool = self.shared.lock();
+            P::keep_all_ready(&pool, &self.shared.backend);
+            let Pool {
+                slots,
+                ready,
+                all_ready,
+                ..
+            } = &mut *pool;
+            for (at, _) in slots.iter() {
+                ready[at] = true;
+            }
+            *all_ready = true;
         }
         self
     }
@@ -623,6 +803,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     where
         R: 'static,
         K: 'static,
+        P: 'static,
     {
         if let Some(workers) = self.workers.take() {
             workers.finish();
@@ -667,14 +848,15 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         &self.shared.reader
     }
 
-    /// How many slots it has.
-    pub fn slots(&self) -> usize {
-        self.shared.lock().slots.len()
+    /// Its room: how many slots, and bytes of each; or one of all its bytes, if its slots are in an [arena](ArenaSlots) or of a few [sizes](SizedSlots).
+    pub fn room(&self) -> [usize; 2] {
+        P::size(&self.shared.lock(), self.shared.slot)
     }
 
-    /// Bytes of each slot: its reader's largest record.
-    pub fn slot_bytes(&self) -> usize {
-        self.shared.slot
+    /// How many of `experts`, from the first on, it has room for at once, so that while no others are asked for, none of them is dropped.
+    pub fn room_for(&self, experts: &[ExpertKey]) -> Result<usize> {
+        let bytes = |at: usize| Ok(bytes_of(&self.shared.reader.runs(experts[at])?));
+        P::fits(&self.shared.lock(), experts.len(), bytes)
     }
 
     /// The same, noting its calls and loads in `recording` from now on, as [`record`](Self::record) does.
@@ -748,8 +930,8 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     }
 }
 
-impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
-    fn lock(&self) -> MutexGuard<'_, Pool<B, K>> {
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> Shared<B, R, K, P> {
+    fn lock(&self) -> MutexGuard<'_, Pool<B, K, P>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -763,20 +945,7 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             ..
         } = asked;
         // What can fail for an expert that doesn't exist fails before anything is reserved.
-        let mut wanted = BTreeMap::new();
-        let size = self.slot;
-        for &expert in ids {
-            let key = ExpertKey { layer, expert };
-            let runs = self.reader.runs(key)?;
-            if let Some(range) = runs.iter().find(|r| r.start > r.end || r.end > size) {
-                return Err(Error::mismatch(PlacementError::Run {
-                    key,
-                    range: range.clone(),
-                    size,
-                }));
-            }
-            wanted.insert(key, runs);
-        }
+        let wanted = self.wanted(layer, ids)?;
         if let (Some(waiting), Priority::Demand) = (waiting, priority) {
             let gone = waiting.unheld(&mut self.lock(), layer, ids);
             let reclaimed = !gone.is_empty();
@@ -818,11 +987,56 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         reserved
     }
 
+    /// Where the runs of the records of `layer`'s experts `ids` go.
+    fn wanted(&self, layer: u16, ids: &[u16]) -> Result<BTreeMap<ExpertKey, Vec<Range<usize>>>> {
+        let mut wanted = BTreeMap::new();
+        let size = self.slot;
+        for &expert in ids {
+            let key = ExpertKey { layer, expert };
+            let runs = self.reader.runs(key)?;
+            if let Some(range) = runs.iter().find(|r| r.start > r.end || r.end > size) {
+                return Err(Error::mismatch(PlacementError::Run {
+                    key,
+                    range: range.clone(),
+                    size,
+                }));
+            }
+            wanted.insert(key, runs);
+        }
+        Ok(wanted)
+    }
+
     /// The same in locked slots. Loads it issues are added to `issued`, with when, if the store records. On failure, the loads that
     /// were started are abandoned here, and their ends go to `ends`, to be noted once the lock is let go of.
     fn place(
         &self,
-        slots: &mut Pool<B, K>,
+        slots: &mut Pool<B, K, P>,
+        asked: Asked<'_>,
+        wanted: BTreeMap<ExpertKey, Vec<Range<usize>>>,
+        (issued, ends): (&mut Vec<Issued>, &mut Vec<Noted>),
+    ) -> Result<Reserved<B>> {
+        let mut placed = self.place_once(slots, asked, wanted, (&mut *issued, &mut *ends));
+        if P::EVEN || asked.priority == Priority::Prefetch {
+            return placed;
+        }
+
+        // Slots of unlike sizes may have no room for all of it only because of where others are.
+        let mut tried = 0;
+        while let Err(Error::Pinned(_)) = placed {
+            let wanted = self.wanted(asked.layer, asked.ids)?;
+            if !P::clear(slots, &wanted, tried) {
+                break;
+            }
+            placed = self.place_once(slots, asked, wanted, (&mut *issued, &mut *ends));
+            tried += 1;
+        }
+        placed
+    }
+
+    /// The same, tried once: fails if there is no room for a needed expert while the others that it asks for are held.
+    fn place_once(
+        &self,
+        slots: &mut Pool<B, K, P>,
         asked: Asked<'_>,
         wanted: BTreeMap<ExpertKey, Vec<Range<usize>>>,
         (issued, ends): (&mut Vec<Issued>, &mut Vec<Noted>),
@@ -843,32 +1057,45 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             }
         }
         let mut loads: Vec<Load<B>> = Vec::new();
-        // Every key placed so far is wanted: the rest are misses.
-        let mut left = wanted.len() - placed.len();
-        let mut free = Free::of(slots, left);
-        for (key, runs) in wanted {
-            if placed.contains_key(&key) {
-                continue;
-            }
-            let next = free.next(slots, left);
+        let misses = wanted
+            .into_iter()
+            .filter(|(key, _)| !placed.contains_key(key));
+        let mut misses: Vec<_> = misses.collect();
+        P::order(&mut misses);
+        let mut left = misses.len();
+        let mut picks = P::picks(slots, left);
+        for (key, runs) in misses {
+            let next = P::next(&mut picks, slots, (bytes_of(&runs), left));
             left -= 1;
+            // Those that were started end here, if it fails.
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    abandon(&mut loads, ends);
+                    return Err(error);
+                }
+            };
             let Some(at) = next else {
                 match priority {
                     Priority::Demand => {
-                        let at = Instant::now();
-                        for load in &mut loads {
-                            ends.extend(load.noted.take().map(|noted| noted.at(at)));
-                        }
+                        abandon(&mut loads, ends);
                         return Err(Error::Pinned(Resource::ExpertStore));
                     }
                     Priority::Prefetch => break,
                 }
             };
-            let dropped = slots.slots[at].key();
-            let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
+            let (dropped, bytes) = (slots.slots[at].key(), bytes_of(&runs));
+            let fill = match Slot::assign(&mut slots.slots[at], key, &self.backend) {
+                Ok(fill) => fill,
+                Err(error) => {
+                    abandon(&mut loads, ends);
+                    return Err(error);
+                }
+            };
             if let Some(by_worth) = &mut slots.by_worth {
                 by_worth.given(at);
             }
+            P::given(slots, at, bytes);
             if let Some(dropped) = dropped.filter(|dropped| slots.places.get(dropped) == Some(&at))
             {
                 slots.places.remove(&dropped);
@@ -911,7 +1138,7 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     }
 }
 
-impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> Shared<B, R, K, P> {
     /// Does loads, one after another.
     fn load(&self, loads: Vec<Load<B>>) {
         let mut loading = Loading {
@@ -960,7 +1187,7 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     }
 
     /// The number of slot `at`'s load, and whether it had ended, if the store records.
-    fn bound(&self, slots: &Pool<B, K>, at: usize) -> (u64, bool) {
+    fn bound(&self, slots: &Pool<B, K, P>, at: usize) -> (u64, bool) {
         if self.recording.get().is_none() {
             return (0, false);
         }
@@ -1018,6 +1245,14 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     }
 }
 
+/// Takes from `loads`, which nobody will do, where their ends are noted: now.
+fn abandon<B: Backend>(loads: &mut [Load<B>], ends: &mut Vec<Noted>) {
+    let at = Instant::now();
+    for load in loads {
+        ends.extend(load.noted.take().map(|noted| noted.at(at)));
+    }
+}
+
 /// Reads every run of a record into its slot. `runs` says where each goes.
 pub fn fill<B: Backend>(reader: &impl Reader, fill: &Fill<B>, runs: &[Range<usize>]) -> Result<()> {
     let mut runs = runs.iter().enumerate();
@@ -1037,7 +1272,7 @@ fn fill_run<B: Backend>(
     })
 }
 
-impl<B: Backend, K: Keep> Pool<B, K> {
+impl<B: Backend, K, P> Pool<B, K, P> {
     /// The slot that holds `key`, or is loading it.
     fn serving(&self, key: ExpertKey) -> Option<usize> {
         let at = *self.places.get(&key)?;
@@ -1061,7 +1296,33 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         }
         decided
     }
+}
 
+impl<B: Backend, K: Keep, P> Pool<B, K, P> {
+    /// Asks for slots to be kept ready, or no longer, as the rule says of what they hold or load.
+    fn update_ready(&mut self, backend: &B) {
+        if self.all_ready {
+            return;
+        }
+        let mut changes = Vec::new();
+        for (at, slot) in self.slots.iter() {
+            let ready = &mut self.ready[at];
+            let wanted = match slot.status() {
+                SlotStatus::Loading(key) | SlotStatus::Resident(key) => self.rule.is_ready(key),
+                SlotStatus::Free | SlotStatus::Failed(_) => false,
+            };
+            if wanted != *ready {
+                *ready = wanted;
+                changes.push((slot, wanted));
+            }
+        }
+        if !changes.is_empty() {
+            Slot::keep_ready(backend, &changes);
+        }
+    }
+}
+
+impl<B: Backend, K: Keep> Pool<B, K, EqualSlots> {
     /// Up to `count` slots that nothing uses, in the order in which as many calls of [`next_free`](Self::next_free) would give them,
     /// each slot taken before the next call: those that hold nothing, then those whose experts the rule [drops](Keep::drops). None if
     /// the rule names them only one at a time, or names other than it was asked for.
@@ -1109,8 +1370,7 @@ impl<B: Backend, K: Keep> Pool<B, K> {
             places: Vec::new(),
             held: Vec::new(),
         };
-        let slots = self.slots.iter().enumerate();
-        for (at, slot) in slots.filter(|(_, s)| !Slot::is_busy(s)) {
+        for (at, slot) in self.slots.iter().filter(|(_, s)| !Slot::is_busy(s)) {
             match slot.status() {
                 SlotStatus::Resident(key) => {
                     idle.places.push(at);
@@ -1126,27 +1386,6 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         }
         idle
     }
-
-    /// Asks for slots to be kept ready, or no longer, as the rule says of what they hold or load.
-    fn update_ready(&mut self, backend: &B) {
-        if self.all_ready {
-            return;
-        }
-        let mut changes = Vec::new();
-        for (slot, ready) in self.slots.iter().zip(&mut self.ready) {
-            let wanted = match slot.status() {
-                SlotStatus::Loading(key) | SlotStatus::Resident(key) => self.rule.is_ready(key),
-                SlotStatus::Free | SlotStatus::Failed(_) => false,
-            };
-            if wanted != *ready {
-                *ready = wanted;
-                changes.push((slot, wanted));
-            }
-        }
-        if !changes.is_empty() {
-            Slot::keep_ready(backend, &changes);
-        }
-    }
 }
 
 /// Slots that nothing uses: those that hold no expert, and those that do, with theirs.
@@ -1158,7 +1397,7 @@ struct Idle {
 
 /// A slot chosen for a load, and whether it held an expert then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Pick {
+pub struct Pick {
     at: usize,
     held: bool,
 }
@@ -1166,17 +1405,18 @@ struct Pick {
 /// The slots that a request's loads go to, chosen together: from the slots kept in order for a rule that drops by worth, else by one
 /// scan where the rule can name several at once. Otherwise one at a time, by a scan for each: always for a single slot of such a rule,
 /// as that scan is all there is to do; for more, once more than for each, to find that the rule can't name them together.
-enum Free {
+pub enum Free {
     Chosen(vec::IntoIter<Pick>),
     OneByOne,
 }
 
 impl Free {
     /// For `count` loads in `slots`.
-    fn of<B: Backend, K: Keep>(slots: &mut Pool<B, K>, count: usize) -> Self {
+    fn of<B: Backend, K: Keep>(slots: &mut Pool<B, K, EqualSlots>, count: usize) -> Self {
         // A rule that drops by worth: its slots are kept in order.
         if let Some(by_worth) = &mut slots.by_worth {
-            let (free, held) = by_worth.free(&slots.slots, &slots.rule, count);
+            let (free, held) =
+                by_worth.free(&slots.slots, &slots.rule, 0..slots.slots.numbers(), count);
             let free = free.into_iter().map(|at| Pick { at, held: false });
             let held = held.into_iter().map(|at| Pick { at, held: true });
             return Self::Chosen(free.chain(held).collect::<Vec<_>>().into_iter());
@@ -1193,7 +1433,11 @@ impl Free {
     /// The next slot, of `left` still needed, as [`Pool::next_free`] would give it. A chosen slot that something has used since, or
     /// whose load has made it resident, is passed over and the rest are chosen again from the slots as they are now. A slot let go of since
     /// is found then, or by the next request.
-    fn next<B: Backend, K: Keep>(&mut self, slots: &mut Pool<B, K>, left: usize) -> Option<usize> {
+    fn next<B: Backend, K: Keep>(
+        &mut self,
+        slots: &mut Pool<B, K, EqualSlots>,
+        left: usize,
+    ) -> Option<usize> {
         loop {
             let Self::Chosen(picks) = self else {
                 return slots.next_free();
@@ -1210,12 +1454,12 @@ impl Free {
 }
 
 /// Loads of a request. If one fails, or a reader panics, slots that hold nothing for it aren't kept ready any more.
-struct Loading<'a, B: Backend, R: Reader, K: Keep> {
-    store: &'a Shared<B, R, K>,
+struct Loading<'a, B: Backend, R: Reader, K: Keep, P: Room<B>> {
+    store: &'a Shared<B, R, K, P>,
     failed: bool,
 }
 
-impl<B: Backend, R: Reader, K: Keep> Drop for Loading<'_, B, R, K> {
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> Drop for Loading<'_, B, R, K, P> {
     fn drop(&mut self) {
         if self.failed {
             self.store.lock().update_ready(&self.store.backend);
@@ -1223,7 +1467,7 @@ impl<B: Backend, R: Reader, K: Keep> Drop for Loading<'_, B, R, K> {
     }
 }
 
-impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> ExpertStore<B> for OnDemand<B, R, K, P> {
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
         self.request_for(layer, ids, 1, &vec![1; ids.len()], prio)
     }
@@ -1264,7 +1508,7 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
 /// Leases, each with the number of the load it waits on and whether that load had ended.
 type Bound<B> = Vec<(Lease<B>, (u64, bool))>;
 
-impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
+impl<B: Backend, R: Reader, K: Keep, P: Room<B>> OnDemand<B, R, K, P> {
     /// `bound`, the outcome of a call made at `at` (taken only if the store records): noted with the call, its leases tagged.
     fn recorded(
         &self,
@@ -1340,7 +1584,10 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         if !self.shared.stay.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
-        let slots = self.shared.lock();
+        let mut slots = self.shared.lock();
+        if !P::may_stay(&mut slots) {
+            return Ok(Vec::new());
+        }
         let key = |expert| ExpertKey { layer, expert };
         let held = slots.places.range(key(0)..=key(u16::MAX));
         let held =
@@ -1355,6 +1602,10 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     }
 
     fn kept_bound(&self, layer: u16, need: usize) -> Result<Bound<B>> {
+        // Idle slots of unlike sizes don't say what there is room for.
+        if !P::EVEN {
+            return Ok(Vec::new());
+        }
         let slots = self.shared.lock();
         let key = |expert| ExpertKey { layer, expert };
         let mut meant = Vec::new();
@@ -1369,7 +1620,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         let mut left = slots
             .slots
             .iter()
-            .filter(|slot| idle(slot))
+            .filter(|(_, slot)| idle(slot))
             .take(most)
             .count();
         let mut kept = Vec::new();
@@ -1397,7 +1648,7 @@ mod tests {
     use rheon_backend_cpu::Backend;
     use rheon_core::{Error, ExpertKey, ExpertStore as _, Priority, Result, Slot, SlotStatus};
 
-    use super::{Free, Keep, OnDemand, Pick, Pool, Reader};
+    use super::{EqualSlots, Free, Keep, OnDemand, Pick, Pool, Reader};
     use crate::{AccessError, Faded, Fading};
 
     /// Every expert, of 8 bytes, all zeros; those from 100 on fail to read.
@@ -1422,10 +1673,9 @@ mod tests {
     }
 
     /// A slot as the store found one before it chose several at once: a scan of all slots for each.
-    fn one_scan<K: Keep>(slots: &mut Pool<Backend, K>) -> Option<usize> {
+    fn one_scan<K: Keep>(slots: &mut Pool<Backend, K, EqualSlots>) -> Option<usize> {
         let (mut places, mut held) = (Vec::new(), Vec::new());
-        let idle = slots.slots.iter().enumerate();
-        for (at, slot) in idle.filter(|(_, s)| !Slot::is_busy(s)) {
+        for (at, slot) in slots.slots.iter().filter(|(_, s)| !Slot::is_busy(s)) {
             let SlotStatus::Resident(key) = slot.status() else {
                 return Some(at);
             };
@@ -1484,7 +1734,7 @@ mod tests {
 
     /// Every slot the pool has for loads, as many as there are: by the choice it makes now, and by a scan for each; each slot held, as
     /// its load would hold it, before the next. Both the same.
-    fn chosen_as_by_scans(slots: &mut Pool<Backend, Faded>) {
+    fn chosen_as_by_scans(slots: &mut Pool<Backend, Faded, EqualSlots>) {
         let (mut by_scan, mut held) = (Vec::new(), Vec::new());
         while let Some(at) = one_scan(slots) {
             by_scan.push(at);

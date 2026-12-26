@@ -78,7 +78,7 @@
 //!     .on(gpu)
 //!     .with_experts(|experts| {
 //!         experts
-//!             .cached_in(OnDemand::keeping(Faded))
+//!             .cached_in(EqualSlots::default().evicted_by(Faded))
 //!             .without_guesses()
 //!             .provided_by(LinkedExperts::over(link).placed_by(HelperShare))
 //!     })
@@ -221,7 +221,7 @@ use provider::{
 pub use provider::{ExpertProvider, LinkedExperts};
 use sections::{DenseSettings, EngineSettings, Own, RoutedSettings, Validation};
 pub use store::Store;
-use store::{ExpertFiles, Faded, Made, MakeStore, OnDemand, Saved};
+use store::{EqualSlots, ExpertFiles, Made, MakeStore, Saved};
 use tensors::{Chosen, ConfigSource, Dir};
 use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 pub use worker::{Served, ServedExperts, Service, Worker};
@@ -232,7 +232,7 @@ pub struct Engine;
 impl Engine {
     /// A builder of an engine for the model `M`, with no step taken: its config is its folder's unless given.
     pub fn for_model<M: Model>() -> Builder<OfFamily<M>, Unset, Unset> {
-        Self::building(OfFamily(ConfigSource::Read), OnDemand::default())
+        Self::building(OfFamily(ConfigSource::Read), EqualSlots::default())
     }
 
     /// A builder of an engine for the model that `spec` describes, with no step taken. Its experts, if it has them, are read from the
@@ -240,7 +240,7 @@ impl Engine {
     pub fn composed<C: Choices>(
         spec: Spec<C>,
     ) -> Builder<Spec<C>, Unset, Unset, NoText, ComposedChoices> {
-        Self::building(spec, OnDemand::keeping(Faded).reading(store::Given))
+        Self::building(spec, EqualSlots::default().read_by(store::Given))
     }
 
     fn building<M, S>(model: M, store: S) -> Builder<M, Unset, Unset, NoText, ExpertChoices<S>> {
@@ -278,7 +278,7 @@ pub struct Builder<M, T, V, X = NoText, E = ExpertChoices> {
 /// that runs the model `P` provides those that its own device doesn't run: by default there are none.
 ///
 /// `C` says how other hosts are reached: not at all unless the builder is told ([`Builder::joined_at`]).
-pub struct ExpertChoices<S = OnDemand, G = Lookahead, P = OwnDevice, C = Alone> {
+pub struct ExpertChoices<S = EqualSlots, G = Lookahead, P = OwnDevice, C = Alone> {
     store: S,
     guesser: G,
     provider: P,
@@ -294,6 +294,11 @@ impl<S, G, P, C> ExpertChoices<S, G, P, C> {
             provider: self.provider,
             reaches: self.reaches,
         }
+    }
+
+    /// Holds them [in](Self::cached_in) the store that the default `N` makes.
+    pub fn cached_using<N: Default>(self) -> ExpertChoices<N, G, P, C> {
+        self.cached_in(N::default())
     }
 
     /// Guesses which experts later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
@@ -826,12 +831,12 @@ type GuesserOf<B, M, Q, T, S, G> =
     Option<Arc<<G as MakeGuesser<B, StoreOf<B, M, Q, T, S>, M, Q>>::Guesses>>;
 
 /// A model with routed experts, its matrices stored in format `Q` among tensors `T`, on its backend, over the store that `S` makes.
-pub type RoutedModel<B, M, Q, T, S = OnDemand> =
+pub type RoutedModel<B, M, Q, T, S = EqualSlots> =
     <M as LoadRouted<B, Q>>::Model<StoreOf<B, M, Q, T, S>>;
 
 /// The engine of the rank that runs the model, of tensors `T`, the experts that aren't its own provided by `R`, its store made by `S` and its
 /// guesser by `G`.
-pub type RoutedEngine<B, M, Q, T, R, S = OnDemand, G = Lookahead> = Split<
+pub type RoutedEngine<B, M, Q, T, R, S = EqualSlots, G = Lookahead> = Split<
     B,
     RoutedModel<B, M, Q, T, S>,
     R,
@@ -860,7 +865,7 @@ struct Host<B: Backend, X: Experts, S> {
 
 /// The rank that runs the model, of tensors `T`, ready, the experts that aren't its own provided by `R` (none, alone), its store made by
 /// `S` and its guesser by `G`, with what it read of its text files.
-pub struct ReadyRouted<B, M, Q, T, R, X = (), S = OnDemand, G = Lookahead>
+pub struct ReadyRouted<B, M, Q, T, R, X = (), S = EqualSlots, G = Lookahead>
 where
     B: Prepare,
     M: LoadRouted<B, Q>,
@@ -879,7 +884,7 @@ where
 }
 
 /// A rank alone, ready.
-pub type ReadyAlone<B, M, Q, T, X = (), S = OnDemand, G = Lookahead> =
+pub type ReadyAlone<B, M, Q, T, X = (), S = EqualSlots, G = Lookahead> =
     ReadyRouted<B, M, Q, T, (), X, S, G>;
 
 impl<B, M, Q, T, R, X, S, G> ReadyRouted<B, M, Q, T, R, X, S, G>
