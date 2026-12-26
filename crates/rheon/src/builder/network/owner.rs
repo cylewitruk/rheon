@@ -3,7 +3,7 @@
 use std::{
     fmt,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -16,6 +16,7 @@ use rheon_cluster::{
     join::{JoinError, Start, StartHandle},
 };
 use rheon_core::{Backend, Error, unwind::contain};
+use rheon_devices::Works;
 
 use rheon_transport::once_free;
 
@@ -25,6 +26,8 @@ use super::{Closed, Connects, ConnectsOn, Control, Limited, Member, Partner, Wir
 const LOOKS: Duration = Duration::from_millis(20);
 /// How long a call into a transport that can't be interrupted is waited for once it should have ended.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a host waits to hear why the start is lost, once one of its networks is.
+const HEARS: Duration = Duration::from_secs(1);
 /// The least that each network has to let go in, whatever the others took of that.
 const LEAST: Duration = Duration::from_millis(500);
 
@@ -91,6 +94,16 @@ pub struct StartError {
     pub held: Vec<String>,
 }
 
+impl StartError {
+    /// Of a start that was lost while no network was held.
+    pub fn of(why: impl Into<FirstFailure>) -> Self {
+        Self {
+            why: why.into(),
+            held: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.why)?;
@@ -112,6 +125,23 @@ pub struct Connecting<K: Connects> {
     start: Start,
     kinds: K,
     settings: K::Settings,
+    work: Arc<NetworkWork>,
+}
+
+/// What threads do on a host's networks, for the host's [`Devices`](rheon_devices::Devices::ends): none of the devices ends before the last of
+/// these threads has, also one that was left behind.
+#[derive(Debug, Default)]
+pub struct NetworkWork(());
+
+impl Works for NetworkWork {
+    /// Whoever is at it has it.
+    fn is_idle(&self) -> bool {
+        true
+    }
+
+    fn end(self) -> rheon_core::Result<()> {
+        Ok(())
+    }
 }
 
 /// The networks of a start, connected, and this host's links over them.
@@ -144,12 +174,16 @@ pub struct Networks<C: Control> {
     owned: Arc<Owned<C>>,
     /// Watches for a loss until the end.
     watcher: Option<JoinHandle<()>>,
+    keeps: u64,
 }
 
 struct Owned<C> {
     start: Start,
+    work: Arc<NetworkWork>,
     /// What the start was lost for, if that was this host's own failure, which it knows more of than it told.
     first: Mutex<Option<FirstFailure>>,
+    /// The first network that failed, while it is waited for what else the start may have been lost for. Nothing comes too late before it.
+    failing: OnceLock<FirstFailure>,
     networks: Mutex<Vec<Kept<C>>>,
     /// Nothing is left to watch for.
     over: AtomicBool,
@@ -167,12 +201,15 @@ struct Kept<C> {
 }
 
 /// A thread's work on a network, until it is dropped.
-struct AtWork(Arc<AtomicUsize>);
+struct AtWork(
+    Arc<AtomicUsize>,
+    #[expect(dead_code, reason = "held")] Arc<NetworkWork>,
+);
 
 impl AtWork {
-    fn on<C>(network: &Kept<C>) -> Self {
+    fn on<C>(network: &Kept<C>, work: &Arc<NetworkWork>) -> Self {
         network.at_work.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(&network.at_work))
+        Self(Arc::clone(&network.at_work), Arc::clone(work))
     }
 }
 
@@ -203,7 +240,14 @@ impl<K: Connects> Connecting<K> {
             start,
             kinds,
             settings,
+            work: Arc::default(),
         }
+    }
+
+    /// Has each of its threads hold `work`, which the host's devices end after.
+    #[must_use]
+    pub fn as_work(self, work: Arc<NetworkWork>) -> Self {
+        Self { work, ..self }
     }
 
     /// What ends the start from another thread, while they are connected and after.
@@ -273,7 +317,7 @@ impl<K: Connects> Connecting<K> {
         + 'static,
     ) -> Result<Connected<L, K::Control>, StartError> {
         let (own, connect) = (Arc::new(own.clone()), Arc::new(connect));
-        let networks = Networks::watching(self.start)?;
+        let mut networks = Networks::watching(self.start, self.work)?;
         let mut links = Vec::new();
         for wiring in wirings {
             let Some(place) = wiring.hosts.iter().position(|host| *host == own.name) else {
@@ -339,6 +383,9 @@ impl<K: Connects> Connecting<K> {
                 link: Limited::new(link, &name, largest),
             }));
         }
+        if let Err(why) = networks.ask_keeps() {
+            return Err(networks.give_up(why, links));
+        }
         if let Some(why) = networks.owned.lost() {
             return Err(networks.give_up(why, links));
         }
@@ -353,10 +400,12 @@ enum Never {}
 
 impl<C: Control> Networks<C> {
     /// None yet, for `start`, which is watched from now on.
-    fn watching(start: Start) -> Result<Self, StartError> {
+    fn watching(start: Start, work: Arc<NetworkWork>) -> Result<Self, StartError> {
         let owned = Arc::new(Owned {
             start,
+            work,
             first: Mutex::default(),
+            failing: OnceLock::new(),
             networks: Mutex::default(),
             over: AtomicBool::new(false),
         });
@@ -369,6 +418,7 @@ impl<C: Control> Networks<C> {
             Ok(watcher) => Ok(Self {
                 owned,
                 watcher: Some(watcher),
+                keeps: 0,
             }),
             Err(error) => {
                 let why = owned.lose(FirstFailure::Thread(error.to_string()));
@@ -388,10 +438,57 @@ impl<C: Control> Networks<C> {
         self.owned.start.handle()
     }
 
-    /// Ends the start in order, by `until`: closes its networks one after another, in the order in which they were connected, then says that
-    /// this host is done. This host's links have to have been closed before, or are about to be: a network waits for its own. If the
-    /// start is lost before that, or something fails, all of it is aborted.
-    pub fn finish(mut self, until: Instant) -> Result<(), StartError> {
+    /// Bytes of this host's memory that they keep, as their kinds said once all were connected.
+    pub const fn keeps(&self) -> u64 {
+        self.keeps
+    }
+
+    /// Asks each network's kind what it keeps. Fails if one panics.
+    fn ask_keeps(&mut self) -> Result<(), FirstFailure> {
+        let networks = self.owned.lock().clone();
+        for network in networks {
+            let keeps = contain(|| network.control.keeps());
+            let keeps = keeps.ok_or(FirstFailure::Panicked(network.name))?;
+            self.keeps = self.keeps.saturating_add(keeps);
+        }
+        Ok(())
+    }
+
+    /// Loses the start for `why`, on every host, unless it was lost before, and says whether this is what it was lost for. Asked before this host
+    /// lets go of anything, it is what the others hear first. If what failed is a link that is lost, `of_link`, the start's own loss is waited
+    /// for a moment: that is what the link was lost for.
+    pub fn lose(&self, why: &str, of_link: bool) -> bool {
+        // Longer than whoever watches the link's network waits, which knows its name.
+        let heard = of_link.then(|| Instant::now() + 2 * HEARS);
+        if heard.is_some_and(|until| self.start().lost_by(until).is_some()) {
+            return false;
+        }
+        self.start().abort(why)
+    }
+
+    /// What the start was lost for, if it is: the first that this host saw or heard of.
+    pub fn lost(&self) -> Option<FirstFailure> {
+        self.owned.lost()
+    }
+
+    /// Loses the start for `why`, on every host, unless it was lost before, and lets go of every network, whose links have to have been closed
+    /// or dropped: what it was lost for, and what couldn't be let go of.
+    pub fn fail(self, why: &str) -> StartError {
+        let host = self.start().own();
+        let why = why.to_owned();
+        self.give_up(JoinError::Failed { host, why }.into(), Vec::<Never>::new())
+    }
+
+    /// Ends the start in order, by `until`: [closes](Self::close) its networks, then says that this host is done.
+    pub fn finish(self, until: Instant) -> Result<(), StartError> {
+        let start = self.close(until)?;
+        start.finish(until).map_err(StartError::of)
+    }
+
+    /// Closes the start's networks by `until`, one after another, in the order in which they were connected, and gives the start back, which
+    /// is still to be [finished](Start::finish). This host's links have to have been closed before, or are about to be: a network waits for
+    /// its own. If the start is lost before that, or something fails, all of it is aborted.
+    pub fn close(mut self, until: Instant) -> Result<Start, StartError> {
         let networks = self.owned.lock().clone();
         for network in networks {
             self.owned.leave(&network.name);
@@ -415,10 +512,7 @@ impl<C: Control> Networks<C> {
         // Nothing else has it for longer than a moment: every thread of this has ended, but for one that is about to.
         let owned = once_free(owned, None).unwrap_or_else(|_| unreachable!("waited for"));
         let Owned { start, .. } = owned;
-        start.finish(until).map_err(|why| StartError {
-            why: why.into(),
-            held: Vec::new(),
-        })
+        Ok(start)
     }
 
     /// Loses the start for `why`, on every host, and lets go of this host's part: `links`, then every network.
@@ -514,6 +608,11 @@ impl<C: Control> Owned<C> {
 
     /// Loses the start for `why`, on every host, unless it was lost before, and gives what it was lost for.
     fn lose(&self, why: FirstFailure) -> FirstFailure {
+        let failing = self
+            .failing
+            .get()
+            .filter(|_| matches!(why, FirstFailure::Late(_)));
+        let why = failing.cloned().unwrap_or(why);
         // Held until it is kept, so that whoever sees that the start is lost sees this too.
         let mut first = self.first();
         if self.start.abort(&why.to_string()) {
@@ -550,8 +649,13 @@ impl<C: Control> Owned<C> {
             }
             let networks = self.lock().clone();
             for network in networks.iter().filter(|network| network.watched) {
-                if let Some(source) = network.lost() {
-                    self.lose(network.failed(source));
+                let Some(source) = network.lost() else {
+                    continue;
+                };
+                // Another host that ended it has said why the start is lost, or is about to.
+                let failed = self.failing.get_or_init(|| network.failed(source));
+                if self.start.lost_by(Instant::now() + HEARS).is_none() {
+                    self.lose(failed.clone());
                 }
             }
         }
@@ -567,7 +671,7 @@ impl<C: Control> Owned<C> {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         let (sends, answer) = mpsc::sync_channel(1);
-        let at_work = AtWork::on(network);
+        let at_work = AtWork::on(network, &self.work);
         let worker = thread::Builder::new().name("rheon-network".into());
         let started = worker.spawn(move || {
             drop(sends.send(contain(work)));

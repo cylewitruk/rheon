@@ -14,15 +14,19 @@ use std::{
     },
 };
 
-use rheon_cluster::{DeviceId, Gib, description::Memory};
+use rheon_cluster::{
+    DeviceId, Gib, RemoteDevice,
+    description::{Host, Memory},
+};
 use rheon_core::{
-    Backend, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, FromFiles, ReadBack, Result,
-    TensorSource,
+    Backend, Error, Expert as _, ExpertCatalog, ExpertKey, ExpertStore, Experts, FromFiles,
+    ReadBack, RecordArithmetic, Result, TensorSource, WeightArithmetic,
 };
 use rheon_devices::Devices;
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
     self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides, Quantized,
+    packed_len,
 };
 use rheon_settings::{self as settings, Sections, Settings};
 use rheon_transport::Requests;
@@ -33,6 +37,7 @@ use super::{
     family::ExpertSource,
     guesser::MakeGuesser,
     link::{MakeLink, MakeLinks, MakeRequesting, Requesting},
+    network::Limited,
     placement::{AssignExperts, HelperShare, Owners, PlacementError},
     store::{Made, MakeStore},
 };
@@ -127,6 +132,9 @@ pub trait StoredExperts: OwnExperts {
     note = "a family's model implements `rheon::family::Told`; a model composed in code is of choices that are each compared (`ComparedChoices`)"
 )]
 pub trait SharedExperts: OwnExperts {
+    /// What the rank that runs the model tells the others that both have to share.
+    fn agreement(&self) -> BuildResult<Vec<u8>>;
+
     /// The catalog of every expert, those that these files lack described by the ranks that `links` lead to, by number, and what each of
     /// them has. Each has to run the same model: what differs is named.
     fn agreed<L: Requests>(&self, links: &BTreeMap<u16, L>) -> BuildResult<Merged<Self::Experts>>;
@@ -134,6 +142,28 @@ pub trait SharedExperts: OwnExperts {
     /// Fails unless `theirs`, what the rank that runs the model says that both have to share, is what these files say too, their experts being
     /// `quantized` so. What differs is named.
     fn check(&self, theirs: &[u8], quantized: &Quantized) -> Result<()>;
+}
+
+/// What a provider asks of another host: a service, by its [name](super::Service::NAME), on one of that host's devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asks {
+    /// The device.
+    pub device: RemoteDevice,
+    /// The service.
+    pub service: &'static str,
+}
+
+/// Experts of an engine that other hosts have joined, with a link to each device that its provider [asks](ExpertProvider::asks).
+#[diagnostic::on_unimplemented(
+    message = "another host's device is asked over a network, and this engine is connected to none",
+    note = "the builder needs `connecting(…)`, the kinds of network that this host connects, and `joined_at(…)`, where other hosts join it"
+)]
+pub trait JoinedExperts<B: Backend>: SharedExperts + StoredExperts {
+    /// A link to another host.
+    type Link: Requesting<B>;
+
+    /// The link to who does what is `asked`, once.
+    fn link(&self, asked: &Asks) -> Result<Limited<Self::Link>>;
 }
 
 /// What makes the provider of a model's experts, `E`, to backend `B`.
@@ -157,6 +187,11 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
     /// Fails if it can't work whatever the model and the settings are: asked before anything is read or made. By default it can.
     fn check(&self) -> BuildResult<()> {
         Ok(())
+    }
+
+    /// What it asks of other hosts, which have to have joined the engine with it. By default nothing.
+    fn asks(&self) -> Vec<Asks> {
+        Vec::new()
     }
 
     /// What its targets are called where settings name them, the model running on `device`, and the first of its others being target `first`
@@ -232,6 +267,12 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
     ) -> Result<Vec<Room>> {
         let _ = (started, own, catalog, placement, settings, rows);
         Ok(Vec::new())
+    }
+
+    /// Bytes of the host's memory that it keeps beside its targets' [rooms](Self::rooms), such as networks'. By default none that it knows of.
+    fn keeps(started: &Self::Started) -> u64 {
+        let _ = started;
+        0
     }
 
     /// Sets it to work for `backend`, each expert of `catalog` run where `placement` says, `own` being what this rank's files say of them. It
@@ -317,9 +358,12 @@ pub fn called(device: &DeviceId) -> String {
     format!("{}.{}", device.host(), device.name())
 }
 
-/// What a device takes for experts, at most, in steps as long as the engine's chunks.
+/// What a device takes for experts, at most, in steps as long as the engine's chunks. Of what another host's device runs, it is what this
+/// host takes, and the model's device.
 #[derive(Clone, Debug)]
 pub struct Room {
+    /// What settings call the device that runs them.
+    pub called: String,
     /// The device.
     pub device: DeviceId,
     /// Bytes of its store, in the memory that the device works in.
@@ -338,6 +382,7 @@ impl Room {
     /// Of `device`, whose store has `slots` slots of `size` bytes, and which is sent nothing.
     pub fn of_store(device: &DeviceId, [slots, size]: [usize; 2], records: Option<&Path>) -> Self {
         Self {
+            called: called(device),
             device: device.clone(),
             store: slots.saturating_mul(size),
             rows: 0,
@@ -348,10 +393,59 @@ impl Room {
     }
 }
 
-/// Fails if `rooms`, of devices of one host, the model's first, can't be together: if two record in one file, or if they are more than a
-/// memory's size as it is said: the host's, of what is in it and what is copied through it, or a device's own, of what is in that. One
-/// that isn't said holds them to nothing.
-pub fn fit(rooms: &[Room]) -> Result<()> {
+/// What a step asks of a device at most, in bytes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Exchanged {
+    /// A request, of a layer's picks and its rows.
+    pub request: usize,
+    /// Its reply.
+    pub reply: usize,
+    /// Both together.
+    pub both: usize,
+    /// The rows that the device is sent and those that it makes.
+    pub rows: usize,
+}
+
+/// What a step of `rows` rows asks at most of a device that runs `keys` of `catalog`, in order, of the model that `own` is of: every pick
+/// of every row one of its experts, and a choice said for each product's weights.
+pub fn exchanged<E: StoredExperts>(
+    own: &E,
+    catalog: &ExpertCatalog<E::Experts>,
+    keys: impl IntoIterator<Item = ExpertKey>,
+    rows: usize,
+) -> Result<Exchanged> {
+    let mut most = Exchanged::default();
+    let runs: Vec<ExpertKey> = keys.into_iter().filter(|&key| own.runs(key)).collect();
+    for asked in runs.chunk_by(|a, b| a.layer == b.layer) {
+        let params = catalog.layer(asked[0].layer)?.params();
+        let activations = <E::Experts as Experts>::Kind::activations(params);
+        let products = <E::Experts as Experts>::Kind::shapes(params).len();
+        let arithmetic = RecordArithmetic::from(vec![WeightArithmetic::Rounded; products]);
+
+        // A row may pick an expert twice.
+        let picks = rows.saturating_mul(own.top());
+        let there = activations.rows(rows).try_byte_len()?;
+        let reply = activations.rows(picks).try_byte_len()?;
+        let request = packed_len(&arithmetic, picks, there).unwrap_or(usize::MAX);
+        most = Exchanged {
+            request: most.request.max(request),
+            reply: most.reply.max(reply),
+            both: most.both.max(request.saturating_add(reply)),
+            rows: most.rows.max(there.saturating_add(reply)),
+        };
+    }
+    Ok(most)
+}
+
+/// Fails if `networks` bytes, which a host's networks keep, are more than `host` says that may be used of its memory.
+pub fn fit_networks(host: &Host, networks: u64) -> Result<()> {
+    Taken(Vec::new()).in_host(host, networks)
+}
+
+/// Fails if `rooms`, of devices of one host, the model's first, can't be together with the `networks` bytes that the host's networks keep: if
+/// two record in one file, or if they are more than a memory's size as it is said: the host's, of what is in it and what is copied through
+/// it, or a device's own, of what is in that. One that isn't said holds them to nothing.
+pub fn fit(rooms: &[Room], networks: u64) -> Result<()> {
     let Some(first) = rooms.first() else {
         return Ok(());
     };
@@ -365,28 +459,18 @@ pub fn fit(rooms: &[Room]) -> Result<()> {
         {
             return Err(Error::request(ProviderError::Recorded {
                 path: path.clone(),
-                one: called(&other.device),
-                other: called(&room.device),
+                one: other.called.clone(),
+                other: room.called.clone(),
             }));
         }
     }
 
     let host = first.device.described().map_err(Error::request)?;
-    if let Some(has) = host.memory_gib.map(Gib::bytes) {
-        let within = |device: &DeviceId| {
-            let device = host.devices.get(&device.name());
-            device.is_some_and(|device| device.memory == Memory::Host)
-        };
-        let taken = taken(rooms, within, |room| room.copies);
-        taken.within(has).map_err(|(needs, of)| {
-            Error::request(ProviderError::Memory {
-                host: host.name.clone(),
-                has,
-                needs,
-                of,
-            })
-        })?;
-    }
+    let within = |device: &DeviceId| {
+        let device = host.devices.get(&device.name());
+        device.is_some_and(|device| device.memory == Memory::Host)
+    };
+    taken(rooms, within, |room| room.copies).in_host(&host, networks)?;
     fit_own(rooms)
 }
 
@@ -426,12 +510,28 @@ fn taken(
         let own = [room.store, room.rows].map(|bytes| if within(&room.device) { bytes } else { 0 });
         let there = [copies(room), if results { room.results } else { 0 }];
         let bytes = own.into_iter().chain(there).fold(0, usize::saturating_add);
-        (called(&room.device), bytes as u64)
+        (room.called.clone(), bytes as u64)
     });
     Taken(taken.collect())
 }
 
 impl Taken {
+    /// Fails if it and the `networks` bytes that networks keep are more than `host` says that may be used of its memory.
+    fn in_host(mut self, host: &Host, networks: u64) -> Result<()> {
+        let Some(has) = host.memory_gib.map(Gib::bytes) else {
+            return Ok(());
+        };
+        self.0.push(("networks".into(), networks));
+        self.within(has).map_err(|(needs, of)| {
+            Error::request(ProviderError::Memory {
+                host: host.name.clone(),
+                has,
+                needs,
+                of,
+            })
+        })
+    }
+
     /// Fails if it is more than `has` in all: with how much it is, and what takes how much.
     fn within(&self, has: u64) -> Result<(), (u64, String)> {
         let bytes = self.0.iter().map(|(_, bytes)| *bytes);
@@ -507,7 +607,7 @@ pub enum ProviderError {
         of: String,
     },
     /// What devices take together is more than their host may use.
-    #[error("host {host} may use {has} bytes, and its devices take {needs} for experts: {of}")]
+    #[error("host {host} may use {has} bytes, and {needs} are taken for experts: {of}")]
     Memory {
         /// The host.
         host: String,
@@ -847,7 +947,7 @@ mod tests {
                 room(&host, "cores", false, [GIB, 1000, 1000]),
                 room(&host, "card", true, [8 * GIB, 1000, GIB - 3500 + more]),
             ];
-            let fitted = fit(&rooms);
+            let fitted = fit(&rooms, 0);
             assert_eq!(fitted.is_ok(), fits);
             if let Err(error) = fitted {
                 let ProviderError::Memory { has, needs, of, .. } = cause(&error) else {
@@ -857,6 +957,25 @@ mod tests {
                 assert!(of.starts_with("desk.gpu 1073742324, desk.cores "), "{of}");
             }
         }
+    }
+
+    /// What networks keep is in the host's memory, beside what devices take, and alone.
+    #[test]
+    fn networks_count_in_their_hosts_memory() {
+        let host = Host::local("desk").memory_gib(2);
+        let rooms = [room(&host, "gpu", false, [GIB, 0, 500])];
+        let left = (GIB - 1000) as u64;
+        fit(&rooms, left).unwrap();
+        let error = fit(&rooms, left + 1).unwrap_err();
+        let ProviderError::Memory { needs, of, .. } = cause(&error) else {
+            panic!("{error}");
+        };
+        assert_eq!(*needs, (2 << 30) + 1);
+        assert!(of.ends_with(&format!("networks {}", left + 1)), "{of}");
+
+        let host = host.description().unwrap();
+        fit_networks(&host, 2 << 30).unwrap();
+        fit_networks(&host, (2 << 30) + 1).unwrap_err();
     }
 
     /// A device's own memory has its store and its rows, and for the model's, what the others make for it. What is copied through the host's
@@ -877,7 +996,7 @@ mod tests {
                 of(&gpu, [GIB - 1000, 0]),
                 of(&card, [GIB - 100 + more, 100]),
             ];
-            let error = match fit(&rooms) {
+            let error = match fit(&rooms, 0) {
                 Ok(()) => {
                     assert!(fits);
                     continue;
@@ -896,7 +1015,7 @@ mod tests {
             assert!(!fits);
         }
 
-        let error = fit(&[of(&gpu, [GIB - 999, 0]), of(&card, [1, 1])]).unwrap_err();
+        let error = fit(&[of(&gpu, [GIB - 999, 0]), of(&card, [1, 1])], 0).unwrap_err();
         assert_matches!(
             cause(&error),
             ProviderError::OwnMemory { device, of, .. }
@@ -912,8 +1031,8 @@ mod tests {
             records: Some(path.into()),
             ..room(&host, name, false, [1; 3])
         };
-        fit(&[recording("gpu", "a"), recording("cores", "b")]).unwrap();
-        let error = fit(&[recording("arc", "a"), recording("card", "a")]).unwrap_err();
+        fit(&[recording("gpu", "a"), recording("cores", "b")], 0).unwrap();
+        let error = fit(&[recording("arc", "a"), recording("card", "a")], 0).unwrap_err();
         assert_matches!(
             cause(&error),
             ProviderError::Recorded { one, other, .. } if one == "desk.arc" && other == "desk.card"
@@ -924,7 +1043,7 @@ mod tests {
     #[test]
     fn a_host_may_leave_its_memory_unsaid() {
         let host = Host::local("desk");
-        fit(&[room(&host, "gpu", false, [usize::MAX, 1, 1])]).unwrap();
-        fit(&[]).unwrap();
+        fit(&[room(&host, "gpu", false, [usize::MAX, 1, 1])], 0).unwrap();
+        fit(&[], 0).unwrap();
     }
 }

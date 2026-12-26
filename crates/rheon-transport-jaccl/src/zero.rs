@@ -130,6 +130,14 @@ impl<B: Pins, L: JacclLink + 'static> Zero<B, L> {
         Self(None)
     }
 
+    /// Bytes of its arena and of the memory that requests are sent from.
+    pub fn pinned(&self) -> usize {
+        self.0.as_ref().map_or(0, |on| {
+            let sends = on.sends_memory.as_ref();
+            on.len + sends.map_or(0, |memory| B::bytes(memory).1)
+        })
+    }
+
     /// How its exchanges went, as they go on and once the link has ended; none without a small channel.
     pub fn counts(&self) -> Option<Arc<Counts>> {
         self.0.as_ref().map(|on| Arc::clone(&on.counts))
@@ -174,7 +182,7 @@ pub struct On<B: Pins, L: JacclLink> {
     /// How exchanges went.
     counts: Arc<Counts>,
     /// The registered memory parts are cut from, kept while the link lives.
-    _sends_memory: Option<B::Pinned>,
+    sends_memory: Option<B::Pinned>,
     /// What places and completions of replies that land are made of.
     backend: Arc<B>,
 }
@@ -237,7 +245,7 @@ impl<B: Pins, L: JacclLink + 'static> On<B, L> {
             credits: Arc::default(),
             asks,
             counts: Arc::default(),
-            _sends_memory: memory,
+            sends_memory: memory,
             backend: Arc::clone(backend),
         })
     }

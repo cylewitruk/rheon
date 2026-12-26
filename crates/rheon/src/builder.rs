@@ -143,10 +143,12 @@
 
 pub mod composed;
 pub mod detect;
+mod ending;
 mod error;
 pub use error::{BuildError, BuildResult, ModelError, StoreError, TextError};
 pub mod family;
 pub mod guesser;
+pub mod joined;
 pub mod link;
 pub mod local;
 pub mod network;
@@ -155,6 +157,7 @@ pub mod placement;
 pub mod pool;
 pub mod provider;
 pub mod release;
+pub mod remote;
 pub mod sections;
 pub mod store;
 pub mod tensors;
@@ -170,7 +173,7 @@ use std::{
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
-use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory};
+use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory, join::Listen};
 use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
     Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
@@ -205,13 +208,17 @@ use family::{
     Model, Opened, OptionsOf, Tables, Tensors,
 };
 use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
+use joined::{Alone, ConnectedBy, HasLinks, Joined, LinksTo, NoLinks, Reaches};
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
 pub use local::LocalExperts;
+use network::{Connects, Limited};
 use parts::{Ending, ExpertError};
 use placement::{Offer, PlacementError};
 pub use pool::ExpertPool;
+use provider::{
+    Asks, JoinedExperts, OwnDevice, OwnExperts, Reports, Room, SharedExperts, Start, StoredExperts,
+};
 pub use provider::{ExpertProvider, LinkedExperts};
-use provider::{OwnDevice, OwnExperts, Reports, Room, SharedExperts, Start, StoredExperts};
 use sections::{DenseSettings, EngineSettings, Own, RoutedSettings, Validation};
 pub use store::Store;
 use store::{ExpertFiles, Faded, Made, MakeStore, OnDemand, Saved};
@@ -246,6 +253,7 @@ impl Engine {
                 store,
                 guesser: Lookahead,
                 provider: OwnDevice,
+                reaches: Alone,
             },
             settings: Settings::default(),
         }
@@ -268,43 +276,49 @@ pub struct Builder<M, T, V, X = NoText, E = ExpertChoices> {
 
 /// What is chosen about a model's experts, on any rank ([`Builder::with_experts`]): `S` makes their store, and `G` the guesser. On the rank
 /// that runs the model `P` provides those that its own device doesn't run: by default there are none.
-pub struct ExpertChoices<S = OnDemand, G = Lookahead, P = OwnDevice> {
+///
+/// `C` says how other hosts are reached: not at all unless the builder is told ([`Builder::joined_at`]).
+pub struct ExpertChoices<S = OnDemand, G = Lookahead, P = OwnDevice, C = Alone> {
     store: S,
     guesser: G,
     provider: P,
+    reaches: C,
 }
 
-impl<S, G, P> ExpertChoices<S, G, P> {
+impl<S, G, P, C> ExpertChoices<S, G, P, C> {
     /// Holds the rank's experts in the store that `store` makes ([`MakeStore`]).
-    pub fn cached_in<N>(self, store: N) -> ExpertChoices<N, G, P> {
+    pub fn cached_in<N>(self, store: N) -> ExpertChoices<N, G, P, C> {
         ExpertChoices {
             store,
             guesser: self.guesser,
             provider: self.provider,
+            reaches: self.reaches,
         }
     }
 
     /// Guesses which experts later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
-    pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<S, N, P> {
+    pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<S, N, P, C> {
         ExpertChoices {
             store: self.store,
             guesser,
             provider: self.provider,
+            reaches: self.reaches,
         }
     }
 
     /// Guesses no experts.
-    pub fn without_guesses(self) -> ExpertChoices<S, NoGuesses, P> {
+    pub fn without_guesses(self) -> ExpertChoices<S, NoGuesses, P, C> {
         self.guessed_by(NoGuesses)
     }
 
     /// Has the experts provided by `provider` ([`ExpertProvider`]), such as [`LinkedExperts`](provider::LinkedExperts), but for the part
     /// that it leaves to the model's own device.
-    pub fn provided_by<N>(self, provider: N) -> ExpertChoices<S, G, N> {
+    pub fn provided_by<N>(self, provider: N) -> ExpertChoices<S, G, N, C> {
         ExpertChoices {
             store: self.store,
             guesser: self.guesser,
             provider,
+            reaches: self.reaches,
         }
     }
 }
@@ -450,13 +464,13 @@ impl<M: Model, T, V, X, E> Builder<OfFamily<M>, T, V, X, E> {
     }
 }
 
-impl<M: Kinded, T, V, X, S, G, P> Builder<M, T, V, X, ExpertChoices<S, G, P>> {
+impl<M: Kinded, T, V, X, S, G, P, C> Builder<M, T, V, X, ExpertChoices<S, G, P, C>> {
     /// Chooses what holds the model's experts on this rank, what guesses them, and on the rank that runs the model what provides the others:
     /// `choose` is given what is chosen so far, at first the builder's own choices.
     pub fn with_experts<S2, G2, P2>(
         self,
-        choose: impl FnOnce(ExpertChoices<S, G, P>) -> ExpertChoices<S2, G2, P2>,
-    ) -> Builder<M, T, V, X, ExpertChoices<S2, G2, P2>>
+        choose: impl FnOnce(ExpertChoices<S, G, P, C>) -> ExpertChoices<S2, G2, P2, C>,
+    ) -> Builder<M, T, V, X, ExpertChoices<S2, G2, P2, C>>
     where
         M::Kind: HasExperts,
     {
@@ -466,6 +480,50 @@ impl<M: Kinded, T, V, X, S, G, P> Builder<M, T, V, X, ExpertChoices<S, G, P>> {
             device: self.device,
             text: self.text,
             experts: choose(self.experts),
+            settings: self.settings,
+        }
+    }
+}
+
+/// A [`Builder`] whose engine reaches other hosts as `C` says, whatever else is chosen about its experts.
+pub type BuilderReaching<M, T, V, X, S, G, P, C> = Builder<M, T, V, X, ExpertChoices<S, G, P, C>>;
+
+impl<M: Kinded, T, V, X, S, G, P> Builder<M, T, V, X, ExpertChoices<S, G, P>> {
+    /// Connects networks of the kinds `kinds` to other hosts, the preferred first: a transport's, such as `JacclRouted`, or a tuple of them
+    /// ([`Connects`](network::Connects)). Where those hosts join comes next ([`joined_at`](Builder::joined_at)).
+    pub fn connecting<K: Connects>(
+        self,
+        kinds: K,
+    ) -> BuilderReaching<M, T, V, X, S, G, P, ConnectedBy<K>>
+    where
+        M::Kind: HasExperts,
+    {
+        self.reaching(|_| ConnectedBy(kinds))
+    }
+}
+
+impl<M, T, V, X, S, G, P, K> Builder<M, T, V, X, ExpertChoices<S, G, P, ConnectedBy<K>>> {
+    /// Has other hosts join this one as the engine is built, `listen` saying where: those that its ports lead to, and those whose devices are
+    /// asked for experts, each running a [`Worker`]. See [`joined`].
+    pub fn joined_at(self, listen: Listen) -> BuilderReaching<M, T, V, X, S, G, P, Joined<K>> {
+        self.reaching(|ConnectedBy(kinds)| Joined { kinds, listen })
+    }
+}
+
+impl<M, T, V, X, S, G, P, C> Builder<M, T, V, X, ExpertChoices<S, G, P, C>> {
+    fn reaching<N>(self, reaches: impl FnOnce(C) -> N) -> BuilderReaching<M, T, V, X, S, G, P, N> {
+        let experts = self.experts;
+        Builder {
+            model: self.model,
+            tensors: self.tensors,
+            device: self.device,
+            text: self.text,
+            experts: ExpertChoices {
+                store: experts.store,
+                guesser: experts.guesser,
+                provider: experts.provider,
+                reaches: reaches(experts.reaches),
+            },
             settings: self.settings,
         }
     }
@@ -945,14 +1003,15 @@ where
     }
 }
 
-impl<'a, D, B, M, T, F, X, S, G, P> Kind<'a, D, M, T, F, X, ExpertChoices<S, G, P>> for Routed
+impl<'a, D, B, M, T, F, X, S, G, P, C> Kind<'a, D, M, T, F, X, ExpertChoices<S, G, P, C>> for Routed
 where
     D: Opens<Backend = B>,
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, F::Quant> + FromFolder<F::Quant>,
     T: Listed + 'a,
     F: Form,
-    P: ExpertProvider<B, RankFiles<'a, M, F::Quant, T, OfFolder<M>>>,
+    C: Reaches<B>,
+    C::Provider<P>: ExpertProvider<B, RankFiles<'a, M, F::Quant, T, OfFolder<M>, C::Links>>,
     X: TextFiles<M>,
     S: MakeStore<B, M::Experts, T>,
     G: MakeGuesser<B, S::Store, M, F::Quant>,
@@ -962,7 +1021,19 @@ where
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyRouted<B, M, F::Quant, T, P::Running, X::Text, S, G>;
+    type Ready = ReadyRouted<
+        B,
+        M,
+        F::Quant,
+        T,
+        <C::Provider<P> as ExpertProvider<
+            B,
+            RankFiles<'a, M, F::Quant, T, OfFolder<M>, C::Links>,
+        >>::Running,
+        X::Text,
+        S,
+        G,
+    >;
 
     fn built(
         config: ConfigSource<ConfigOf<M>>,
@@ -970,13 +1041,15 @@ where
         tensors: Tensors<'a, T, F>,
         mut settings: Settings,
         text: X,
-        experts: ExpertChoices<S, G, P>,
+        experts: ExpertChoices<S, G, P, C>,
     ) -> BuildResult<Self::Ready> {
         let ExpertChoices {
             store,
             guesser,
             provider,
+            reaches,
         } = experts;
+        let provider = reaches.around(provider);
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
         let read = RoutedSettings::<B, M, Own<(S::Settings, G::Settings)>>::read(
@@ -989,6 +1062,7 @@ where
             tensors.read_by::<M>()?;
             let level = read.build.validation;
             let own = RankFiles::of(&tensors, (config, &read.options), level)?;
+            let own = own.with_links(C::Links::default());
             let chosen = &own.said.chosen;
             let text = text.read(tensors.dir, chosen)?;
             let text = (
@@ -999,7 +1073,9 @@ where
             let parts = (device.id(), &read.parts, &providing);
             let parts = (parts, (&read.engine, &tables, &mut settings));
             let chosen = (store, guesser);
-            routing::<B, M, F::Quant, T, _, P, _, S, G>(&own, parts, made, stage, text, chosen)
+            routing::<B, M, F::Quant, T, _, _, C::Provider<P>, _, S, G>(
+                &own, parts, made, stage, text, chosen,
+            )
         })
     }
 }
@@ -1073,14 +1149,61 @@ where
 }
 
 /// The files of a rank of a model with routed experts, read once: `W` is what they, or code, say of the model beside its tensors.
-pub struct RankFiles<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a, W> {
+///
+/// `N` is what it has of links to other hosts, which join only once the files are read.
+pub struct RankFiles<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a, W, N = NoLinks> {
     source: Source<'a, M, Q, T>,
     said: W,
+    links: N,
     /// How this rank is held to the others, if there are any.
     validation: Validation,
 }
 
-impl<'a, M, Q, T, W> OwnExperts for RankFiles<'a, M, Q, T, W>
+impl<'a, M, Q, T, W> RankFiles<'a, M, Q, T, W>
+where
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+    T: TensorSource + 'a,
+{
+    /// The same, with `links`.
+    fn with_links<N>(self, links: N) -> RankFiles<'a, M, Q, T, W, N> {
+        RankFiles {
+            source: self.source,
+            said: self.said,
+            links,
+            validation: self.validation,
+        }
+    }
+}
+
+impl<'a, M, Q, T, W, L> HasLinks<L> for RankFiles<'a, M, Q, T, W, LinksTo<L>>
+where
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+    T: TensorSource + 'a,
+{
+    fn links(&self) -> &LinksTo<L> {
+        &self.links
+    }
+}
+
+impl<'a, B, M, Q, T, W, L> JoinedExperts<B> for RankFiles<'a, M, Q, T, W, LinksTo<L>>
+where
+    B: Backend,
+    M: ExpertSource<Q>,
+    Q: FromFiles,
+    T: TensorSource + 'a,
+    L: Requesting<B>,
+    Self: Agreement,
+{
+    type Link = L;
+
+    fn link(&self, asked: &Asks) -> Result<Limited<L>> {
+        self.links.take(asked)
+    }
+}
+
+impl<'a, M, Q, T, W, N> OwnExperts for RankFiles<'a, M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
@@ -1102,7 +1225,7 @@ where
     }
 }
 
-impl<'a, M, Q, T, W> StoredExperts for RankFiles<'a, M, Q, T, W>
+impl<'a, M, Q, T, W, N> StoredExperts for RankFiles<'a, M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
@@ -1184,15 +1307,27 @@ where
     }
 }
 
-impl<'a, M, Q, T, W> SharedExperts for RankFiles<'a, M, Q, T, W>
+impl<'a, M, Q, T, W, N> SharedExperts for RankFiles<'a, M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
     T: TensorSource + 'a,
     Self: Agreement,
 {
+    fn agreement(&self) -> BuildResult<Vec<u8>> {
+        Ok(match self.validation {
+            Validation::Strict => {
+                let quantized = parallel::quantized(&self.source.own()?)?;
+                let (shared, arithmetic) = (self.shared(), self.source.arithmetic());
+                parts::agreement(&self.told()?, &shared, &arithmetic, &quantized)
+            }
+            Validation::Trust => parts::trusting(),
+        })
+    }
+
     fn agreed<L: Requests>(&self, links: &BTreeMap<u16, L>) -> BuildResult<Merged<M::Experts>> {
-        self.source.merged((self, self.validation), links)
+        let agreement = self.agreement()?;
+        self.source.merged((&agreement, self.validation), links)
     }
 
     fn check(&self, theirs: &[u8], quantized: &Quantized) -> Result<()> {
@@ -1250,25 +1385,18 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
     }
 
     /// The catalog of every expert, for the rank that routes: it agrees with the ranks that `links` lead to that they run the same
-    /// model, as `agreement` tells them at the level `validation` says, hears what each has, and takes from them the descriptions of those
+    /// model, by what is `agreed` at the level `validation` says, hears what each has, and takes from them the descriptions of those
     /// it lacks, one rank after another, the first that fails ending it. And what each of them has.
     fn merged<L: Requests>(
         &self,
-        (agreement, validation): (&impl Agreement, Validation),
+        (agreed, validation): (&[u8], Validation),
         links: &BTreeMap<u16, L>,
     ) -> BuildResult<Merged<M::Experts>> {
         let own = self.own()?;
         let quantized = parallel::quantized(&own)?;
-        let agreed = match validation {
-            Validation::Strict => {
-                let (shared, arithmetic) = (agreement.shared(), self.arithmetic());
-                parts::agreement(&agreement.told()?, &shared, &arithmetic, &quantized)
-            }
-            Validation::Trust => parts::trusting(),
-        };
         let mut others = BTreeMap::new();
         for (&rank, link) in links {
-            parallel::agree(link, &agreed)
+            parallel::agree(link, agreed)
                 .map_err(|error| parallel::of_rank(usize::from(rank), "agree on model", error))?;
             let has = parallel::has(link)
                 .map_err(|error| parallel::of_rank(usize::from(rank), "list experts", error))?;
@@ -1426,13 +1554,14 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> RankFiles<'a, M, Q, T, 
                 chosen,
                 options: options.clone(),
             },
+            links: NoLinks,
             validation: level,
         })
     }
 }
 
 /// The model, as its family tells it, and what it shares beside it, its options among it.
-impl<'a, M, Q, T> Agreement for RankFiles<'a, M, Q, T, OfFolder<M>>
+impl<'a, M, Q, T, N> Agreement for RankFiles<'a, M, Q, T, OfFolder<M>, N>
 where
     M: family::Told<Q>,
     Q: FromFiles,
@@ -1459,8 +1588,8 @@ where
     clippy::type_complexity,
     reason = "the rank that runs the model, as its parts make it"
 )]
-fn routing<'a, B, M, Q, T, W, P, X, S, G>(
-    own: &RankFiles<'a, M, Q, T, W>,
+fn routing<'a, B, M, Q, T, W, N, P, X, S, G>(
+    own: &RankFiles<'a, M, Q, T, W, N>,
     ((device, Own((stored, guessing)), providing), (settings, tables, others)): (
         (&DeviceId, &Own<(S::Settings, G::Settings)>, &P::Settings),
         (&EngineSettings, &DiskTables, &mut Settings),
@@ -1475,7 +1604,7 @@ where
     M: LoadRouted<B, Q>,
     Q: FromFiles,
     T: TensorSource + 'a,
-    P: ExpertProvider<B, RankFiles<'a, M, Q, T, W>>,
+    P: ExpertProvider<B, RankFiles<'a, M, Q, T, W, N>>,
     S: MakeStore<B, M::Experts, T>,
     G: MakeGuesser<B, S::Store, M, Q>,
     <RoutedModel<B, M, Q, T, S> as Architecture<B>>::State: SequenceState,
@@ -1522,7 +1651,7 @@ where
         (providing, rows),
     )?;
     rooms.extend(others);
-    provider::fit(&rooms)?;
+    provider::fit(&rooms, P::keeps(stage.started()?))?;
 
     let runs = (&placement, 0);
     let made = source.store::<B, S>((&backend, &catalog), opened, runs, stored)?;

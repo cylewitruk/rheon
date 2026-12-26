@@ -110,6 +110,11 @@ fn slots(frames: usize) -> usize {
     (MAX_POSTED_FRAMES / frames.max(1)).clamp(1, MAX_RECV_WR as usize)
 }
 
+/// Bytes of the slots, of `frames` frames, that a routed link's end keeps posted.
+pub fn posted(frames: usize) -> u64 {
+    (slots(frames) * frames * crate::FRAME) as u64
+}
+
 /// Receive slots of a routed link, in frames of 4 KiB: one decoded row's request or reply of the presets in one segment, and every
 /// hop still keeping 32 slots posted.
 const FRAMES: usize = 17;

@@ -80,6 +80,8 @@ struct Ends {
     waits: Arc<AtomicBool>,
     /// Whatever is asked of it panics.
     panics: Arc<AtomicBool>,
+    /// Somebody was told that it is lost.
+    seen: Arc<AtomicBool>,
 }
 
 impl Ends {
@@ -111,6 +113,7 @@ impl Control for Ends {
     fn lost(&self) -> Option<Error> {
         self.may_panic();
         let why = self.why.get()?.clone();
+        self.seen.store(true, Ordering::Release);
         Some(Error::link_lost(std::io::Error::other(why)))
     }
 
@@ -435,6 +438,32 @@ fn a_loss_elsewhere_interrupts_a_close() {
             });
         }
         networks.finish(soon()).unwrap_err()
+    });
+    for StartError { why, held } in ended {
+        assert!(why.to_string().contains("network three"), "{why}");
+        assert!(held.is_empty(), "{held:?}");
+    }
+}
+
+/// It is known that a network is lost before the close of another comes too late, though that is sooner than the reason is waited for.
+#[test]
+fn a_loss_that_is_known_comes_before_a_close_that_is_late() {
+    let ended = on_both(&NETWORKS, |start, own, wirings| {
+        let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+        let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+        let Connected { networks, links } = connected.unwrap();
+        let ends = ends(&links);
+        ends[0].waits.store(true, Ordering::Release);
+        drop(links);
+        ends[2].abort("the cable was pulled");
+        let until = soon();
+        while !ends[2].seen.load(Ordering::Acquire) {
+            assert!(Instant::now() < until, "nobody looks");
+            thread::sleep(Duration::from_millis(1));
+        }
+        networks
+            .finish(Instant::now() + Duration::from_millis(300))
+            .unwrap_err()
     });
     for StartError { why, held } in ended {
         assert!(why.to_string().contains("network three"), "{why}");

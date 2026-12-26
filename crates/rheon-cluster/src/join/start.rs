@@ -45,6 +45,11 @@ impl Start {
         hosts.map(|place| place.name.clone()).collect()
     }
 
+    /// This host's name.
+    pub fn own(&self) -> String {
+        self.shared.own.clone()
+    }
+
     /// The name of the host that leads it.
     pub fn leader(&self) -> String {
         self.hosts().into_iter().next().unwrap_or_default()
@@ -78,8 +83,9 @@ impl Start {
         })
     }
 
-    /// What `host` told this one next, waited for until `until`. Fails once the start is lost, or `host` is done with it.
-    pub fn hear(&self, host: &str, until: Instant) -> Result<Value> {
+    /// What `host` told this one next, waited for until `until`, if given. Fails once the start is lost, or `host` is done with it.
+    pub fn hear(&self, host: &str, until: impl Into<Option<Instant>>) -> Result<Value> {
+        let until = until.into();
         let mut state = self.shared.lock();
         loop {
             check(&state)?;
@@ -92,7 +98,7 @@ impl Start {
             if peer.ended {
                 return Err(JoinError::Done(host.to_owned()));
             }
-            state = self.shared.wait(state, Some(until)).ok_or_else(late)?;
+            state = self.shared.wait(state, until).ok_or_else(late)?;
         }
     }
 
@@ -173,11 +179,9 @@ impl Start {
 pub struct StartHandle(Weak<Shared>);
 
 impl StartHandle {
-    /// Loses the start for `why`, on every host, as [`Start::abort`] does. Does nothing to one that has ended.
-    pub fn abort(&self, why: &str) {
-        if let Some(shared) = self.0.upgrade() {
-            aborted(&shared, why);
-        }
+    /// Loses the start for `why`, on every host, as [`Start::abort`] does, and says the same. Does nothing to one that has ended.
+    pub fn abort(&self, why: &str) -> bool {
+        (self.0.upgrade()).is_some_and(|shared| aborted(&shared, why))
     }
 
     /// Why the start is lost, if it is, and hasn't been let go of.

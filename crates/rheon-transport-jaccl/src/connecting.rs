@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -20,6 +20,7 @@ use std::{
 
 use jaccl_rs::{
     Channel, ChannelBuilder, ChannelOptions, Link as JacclLink, Ready, SetupContext, ZeroCopy,
+    wire::MAX_POSTED_FRAMES,
 };
 use rheon::{
     Backend,
@@ -33,13 +34,30 @@ use rheon_cluster::{Forms, NetworkKind, Paths, Wires};
 use rheon_core::{Error, Result};
 
 use crate::{
-    Config, Copies, Holds, JacclPair, JacclPairCopied, JacclRouted, Link, PeerLink, Routed, Set,
-    SetsUp, Slots, Which, Zero,
+    Config, Copies, FRAME, Holds, JacclPair, JacclPairCopied, JacclRouted, Link, PeerLink, Routed,
+    SLOTS, Set, SetsUp, Slots, Which, Zero,
     builder::{OpensRdma, Rdma, slots},
     lost,
     network::device_at,
-    routed::{Ends, close_whole},
+    routed::{Ends, close_whole, posted},
 };
+
+/// Bytes of a pair's slots at one end, cut as `slots` say, of the end that `asks` or serves: those that it receives in, and those that it sends
+/// from, which are as large as the other's. The small channel receives in `pinned` bytes, if replies land there.
+fn kept(slots: Slots, asks: bool, pinned: Option<usize>) -> u64 {
+    let small = slots.small.map_or(0, |[request, reply]| {
+        let (own, theirs) = if asks {
+            (reply, request)
+        } else {
+            (request, reply)
+        };
+        pinned.unwrap_or(SLOTS * own * FRAME) + SLOTS * theirs * FRAME
+    });
+    (2 * SLOTS * slots.large * FRAME + small) as u64
+}
+
+/// Bytes of the frames that a channel may have posted, one way.
+const POSTED: u64 = (MAX_POSTED_FRAMES * FRAME) as u64;
 
 /// A network that can't be connected as it was asked for.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -138,6 +156,7 @@ over_thunderbolt!(JacclPairCopied);
 pub struct SetControl<L: JacclLink + 'static> {
     ends: Ends,
     set: Arc<Mutex<Option<Box<Set<L>>>>>,
+    keeps: Arc<AtomicU64>,
 }
 
 impl<L: JacclLink + 'static> Clone for SetControl<L> {
@@ -145,11 +164,24 @@ impl<L: JacclLink + 'static> Clone for SetControl<L> {
         Self {
             ends: self.ends.clone(),
             set: Arc::clone(&self.set),
+            keeps: Arc::clone(&self.keeps),
         }
     }
 }
 
 impl<L: JacclLink + 'static> SetControl<L> {
+    /// Keeps `set`, which `member` connected as `settings` say. Each of its cables here, and each link to a host that it talks to, keeps slots to
+    /// receive in and to send from; those to send from are as large as the other end's, and no more than may be posted.
+    fn keep(&self, set: Set<L>, member: &Member, settings: &LinkSettings) {
+        let place = member.place();
+        let cables = member.wiring().joints.iter();
+        let cables = cables.filter(|joint| joint.hosts.contains(&place)).count() as u64;
+        let links = member.partners().len() as u64;
+        let keeps = 2 * cables * POSTED + links * (posted(settings.routed_frames) + POSTED);
+        self.keeps.store(keeps, Ordering::Release);
+        *self.lock() = Some(Box::new(set));
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<Box<Set<L>>>> {
         self.set.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -162,6 +194,10 @@ impl<L: JacclLink + 'static> Control for SetControl<L> {
 
     fn lost(&self) -> Option<Error> {
         self.ends.lost()
+    }
+
+    fn keeps(&self) -> u64 {
+        self.keeps.load(Ordering::Acquire)
     }
 
     fn close(&self, until: Instant) -> Closed {
@@ -188,6 +224,7 @@ impl<O: OpensRdma> Connects for Over<JacclRouted, O> {
         SetControl {
             ends: Ends::default(),
             set: Arc::default(),
+            keeps: Arc::default(),
         }
     }
 
@@ -198,7 +235,7 @@ impl<O: OpensRdma> Connects for Over<JacclRouted, O> {
         control: &SetControl<O::Link>,
     ) -> Result<()> {
         let set = routed(member, settings, &control.ends, &self.opens)?;
-        *control.lock() = Some(Box::new(set));
+        control.keep(set, member, settings);
         Ok(())
     }
 }
@@ -217,7 +254,7 @@ impl<B: Backend, O: OpensRdma> ConnectsOn<B> for Over<JacclRouted, O> {
         let links = (member.partners().iter())
             .map(|partner| set.link(partner.place))
             .collect::<Result<_>>()?;
-        *control.lock() = Some(Box::new(set));
+        control.keep(set, member, settings);
         Ok(links)
     }
 }
@@ -421,6 +458,8 @@ struct Lent<L: JacclLink + 'static> {
     back: Mutex<Vec<Channel<L>>>,
     /// How many links have some.
     out: AtomicUsize,
+    /// Bytes of their slots.
+    keeps: AtomicU64,
 }
 
 impl<L: JacclLink + 'static> Lent<L> {
@@ -436,6 +475,10 @@ impl<L: JacclLink + 'static> Control for PairControl<L> {
 
     fn lost(&self) -> Option<Error> {
         self.ends.lost()
+    }
+
+    fn keeps(&self) -> u64 {
+        self.lent.keeps.load(Ordering::Acquire)
     }
 
     fn close(&self, until: Instant) -> Closed {
@@ -618,6 +661,7 @@ macro_rules! pair_connects {
                     lent: Arc::new(Lent {
                         back: Mutex::default(),
                         out: AtomicUsize::new(0),
+                        keeps: AtomicU64::new(0),
                     }),
                 }
             }
@@ -648,11 +692,10 @@ impl<B: Backend + MoeCombinePlaced, O: OpensRdma> ConnectsOn<B> for Over<JacclPa
         backend: &Arc<B>,
     ) -> Result<Vec<Self::Link>> {
         let (mut met, slots, asks) = met(member, settings, control, &self.opens)?;
-        Ok(vec![Link::set_up_zero_copy(
-            &mut met,
-            (slots, asks),
-            backend,
-        )?])
+        let link = Link::set_up_zero_copy(&mut met, (slots, asks), backend)?;
+        let keeps = kept(slots, asks, Some(link.pinned()));
+        control.lent.keeps.store(keeps, Ordering::Release);
+        Ok(vec![link])
     }
 }
 
@@ -667,6 +710,11 @@ impl<B: Backend, O: OpensRdma> ConnectsOn<B> for Over<JacclPairCopied, O> {
         _: &Arc<B>,
     ) -> Result<Vec<Self::Link>> {
         let (mut met, slots, asks) = met(member, settings, control, &self.opens)?;
-        Ok(vec![Link::set_up(&mut met, slots, asks)?])
+        let link = Link::set_up(&mut met, slots, asks)?;
+        control
+            .lent
+            .keeps
+            .store(kept(slots, asks, None), Ordering::Release);
+        Ok(vec![link])
     }
 }

@@ -539,6 +539,29 @@ impl Section for LinkSettings {
     const NAME: &'static str = "link";
 }
 
+/// How long hosts are waited for as an engine starts over several.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClusterSettings {
+    /// Seconds within which every host has to have joined the one that leads.
+    pub join_s: u64,
+    /// Seconds within which this host's networks have to be connected, once it knows them.
+    pub connect_s: u64,
+}
+
+impl Default for ClusterSettings {
+    fn default() -> Self {
+        Self {
+            join_s: 300,
+            connect_s: 300,
+        }
+    }
+}
+
+impl Section for ClusterSettings {
+    const NAME: &'static str = "cluster";
+}
+
 /// Who runs which expert: the routing rank those its disks hold, but for a share of them that the serving ranks run instead, spread
 /// evenly over every layer's experts; the serving ranks the rest, each those that its disks hold.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

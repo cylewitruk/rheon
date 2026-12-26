@@ -26,8 +26,8 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 - **`join`** brings hosts together over plain TCP ([an example](src/join.rs)): a leader `Listen`s, and each other host `Join`s it with its
   description. Each gets a `Start`, by which the leader and another host tell each other plain data, hear when one is lost, and get a
   `TcpStream` between any two of them (`Meets`), such as for setting up another network.
-- It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. Nothing builds an engine over several hosts
-  yet ([#498](https://github.com/cylewitruk/rheon/issues/498)). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the
+- It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. The facade's builder has an engine
+  [use the devices of hosts that joined it](../../docs/design/cluster.md#an-engine-over-several-hosts). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the
   subject.
 
 ## How it is used

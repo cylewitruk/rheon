@@ -13,14 +13,14 @@ use std::{
 
 use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_core::{
-    Backend, Error, Expert as _, ExpertCatalog, ExpertKey, Experts, ReadBack, RecordArithmetic,
-    Result, WeightArithmetic, error::Cause, prepare::Prepare,
+    Backend, Error, ExpertCatalog, ExpertKey, Experts, ReadBack, Result, error::Cause,
+    prepare::Prepare,
 };
 use rheon_devices::Opens;
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
     self as parallel, Acknowledged, Linked, Marks, Never, Offer, Placement, Provides, Share,
-    SplitError, StillUsed, Told, packed_len,
+    SplitError, StillUsed, Told,
 };
 use rheon_settings::{self as settings, Sections as _, Settings};
 use rheon_transport::{
@@ -33,7 +33,9 @@ use super::{
     BuildResult, ExpertBackend,
     guesser::{Lookahead, MakeGuesser, NoGuesses},
     placement::{AssignExperts as _, HelperShare, Owners},
-    provider::{ExpertProvider, Names, ProviderError, Reports, Room, Start, StoredExperts, called},
+    provider::{
+        self, ExpertProvider, Names, ProviderError, Reports, Room, Start, StoredExperts, called,
+    },
     sections::PlacementSettings,
     store::{MakeStore, OnDemand},
 };
@@ -236,9 +238,8 @@ where
         HelperShare.assign(catalog, offers, &settings.placement)
     }
 
-    /// Its store, and the rows of the step that asks the most of it, of the experts that the model runs: every pick of every row one of
-    /// its experts, and a choice said for each product's weights. A request and its reply are each in the host's memory twice for a
-    /// moment, as they are written and sent.
+    /// Its store, and the rows of the step that asks the most of it. A request and its reply are each in the host's memory twice for a moment,
+    /// as they are written and sent.
     fn rooms(
         started: &Self::Started,
         own: &E,
@@ -251,24 +252,13 @@ where
         };
         let owned: Vec<ExpertKey> = placement.keys_of(BESIDE).collect();
         let size = S::size(beside.opened()?, &owned, stored)?;
-        let mut room = Room::of_store(&beside.device, size, S::records(stored));
-        let runs: Vec<ExpertKey> = owned.into_iter().filter(|&key| own.runs(key)).collect();
-        for asked in runs.chunk_by(|a, b| a.layer == b.layer) {
-            let params = catalog.layer(asked[0].layer)?.params();
-            let activations = <E::Experts as Experts>::Kind::activations(params);
-            let products = <E::Experts as Experts>::Kind::shapes(params).len();
-            let arithmetic = RecordArithmetic::from(vec![WeightArithmetic::Rounded; products]);
-
-            // A row may pick an expert twice.
-            let picks = rows.saturating_mul(own.top());
-            let there = activations.rows(rows).try_byte_len()?;
-            let back = activations.rows(picks).try_byte_len()?;
-            let request = packed_len(&arithmetic, picks, there).unwrap_or(usize::MAX);
-            room.rows = room.rows.max(there.saturating_add(back));
-            room.copies = (room.copies).max(request.saturating_add(back).saturating_mul(2));
-            room.results = room.results.max(back);
-        }
-        Ok(vec![room])
+        let most = provider::exchanged(own, catalog, owned, rows)?;
+        Ok(vec![Room {
+            rows: most.rows,
+            copies: most.both.saturating_mul(2),
+            results: most.reply,
+            ..Room::of_store(&beside.device, size, S::records(stored))
+        }])
     }
 
     /// Makes its store, which loads what it loads first, and its guesser, and has a thread serve them.

@@ -59,6 +59,11 @@ impl<L> Limited<L> {
         &self.link
     }
 
+    /// The network that it is of.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
     /// The link, held to nothing.
     pub fn into_link(self) -> L {
         self.link

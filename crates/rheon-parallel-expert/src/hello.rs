@@ -145,7 +145,7 @@ const HAS: u64 = 4;
 const OFFER: u8 = 1;
 
 /// Bytes of an answer fetched at a time: few enough for any link's slots.
-const PIECE: usize = 16 << 10;
+pub const PIECE: usize = 16 << 10;
 
 /// The tensors of one matrix of an expert, as a serving rank's checkpoint has them: the numbers of its quantization, and each tensor, as
 /// the format names them.
@@ -648,6 +648,12 @@ pub fn tell<L: Requests>(
     placement: &Placement,
 ) -> Result<BTreeMap<u16, Acknowledged>> {
     tell_by(links, placement, until())
+}
+
+/// Bytes of what [`tell`] says to `rank` of `placement`, and of what that answers.
+pub fn told_lengths(placement: &Placement, rank: u16) -> [usize; 2] {
+    let request = size_of::<u16>() + placement.to_bytes().len();
+    [request, acknowledged_len(placement.layers_of(rank).count())]
 }
 
 /// [`tell`], by `until`.

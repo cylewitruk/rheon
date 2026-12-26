@@ -92,6 +92,7 @@ use super::{
         has_tables,
     },
     guesser::{MakeGuesser, Routers},
+    joined::{NoLinks, Reaches},
     opened,
     parts::ExpertError,
     parts::{self, Ending},
@@ -294,7 +295,7 @@ where
     }
 }
 
-impl<'a, V, B, C, T, F, D, S, G, P> SpecKind<'a, V, C, T, F, D, ExpertChoices<S, G, P>>
+impl<'a, V, B, C, T, F, D, S, G, P, R> SpecKind<'a, V, C, T, F, D, ExpertChoices<S, G, P, R>>
     for RoutedKind
 where
     V: Opens<Backend = B>,
@@ -304,7 +305,8 @@ where
     T: Listed + 'a,
     F: Form,
     D: Dir + 'a,
-    P: ExpertProvider<B, RankFiles<'a, Spec<C>, F::Quant, T, OfSpec>>,
+    R: Reaches<B>,
+    R::Provider<P>: ExpertProvider<B, RankFiles<'a, Spec<C>, F::Quant, T, OfSpec, R::Links>>,
     S: MakeStore<B, ExpertsOf<C, F::Quant>, T>,
     G: MakeGuesser<B, S::Store, Spec<C>, F::Quant>,
     <RoutedModel<B, Spec<C>, F::Quant, T, S> as Architecture<B>>::State: SequenceState,
@@ -313,7 +315,19 @@ where
     <ExpertsOf<C, F::Quant> as Experts>::By: RunsExperts<B, ExpertsOf<C, F::Quant>>,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyRouted<B, Spec<C>, F::Quant, T, P::Running, (), S, G>;
+    type Ready = ReadyRouted<
+        B,
+        Spec<C>,
+        F::Quant,
+        T,
+        <R::Provider<P> as ExpertProvider<
+            B,
+            RankFiles<'a, Spec<C>, F::Quant, T, OfSpec, R::Links>,
+        >>::Running,
+        (),
+        S,
+        G,
+    >;
 
     /// Reads the engine's, the backend's and its parts' settings; prepares the backend and starts what provides its experts; resolves the
     /// spec, and opens the tensors by the names it gives them, every matrix it loads and every record of its experts held against the
@@ -324,13 +338,15 @@ where
         device: DeviceRef<V>,
         tensors: Tensors<'a, T, F, D>,
         mut settings: Settings,
-        experts: ExpertChoices<S, G, P>,
+        experts: ExpertChoices<S, G, P, R>,
     ) -> BuildResult<Self::Ready> {
         let ExpertChoices {
             store,
             guesser,
             provider,
+            reaches,
         } = experts;
+        let provider = reaches.around(provider);
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
         let read = ComposedRoutedSettings::<B, Own<(S::Settings, G::Settings)>>::read(
@@ -343,12 +359,13 @@ where
         let made = opened(&device, &read.backend)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
             let own = RankFiles::of_spec(spec, &tensors, read.build.validation)?;
+            let own = own.with_links(R::Links::default());
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
             let parts = (device.id(), &read.parts, &providing);
             let parts = (parts, (&read.engine, &tables, &mut settings));
             let chosen = (store, guesser);
-            routing::<B, Spec<C>, F::Quant, T, _, P, _, S, G>(
+            routing::<B, Spec<C>, F::Quant, T, _, _, R::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
             )
         })
@@ -410,12 +427,13 @@ where
         Ok(Self {
             source: Source { prepared },
             said: OfSpec,
+            links: NoLinks,
             validation: level,
         })
     }
 }
 
-impl<'a, C, T, Q> RankFiles<'a, Spec<C>, Q, T, OfSpec>
+impl<'a, C, T, Q, N> RankFiles<'a, Spec<C>, Q, T, OfSpec, N>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<Q, Choices = C>,
@@ -429,7 +447,7 @@ where
 }
 
 /// Its spec, as ranks compare it; nothing besides.
-impl<'a, C, T, Q> Agreement for RankFiles<'a, Spec<C>, Q, T, OfSpec>
+impl<'a, C, T, Q, N> Agreement for RankFiles<'a, Spec<C>, Q, T, OfSpec, N>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<Q, Choices = C>,

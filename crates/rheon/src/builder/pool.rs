@@ -32,18 +32,20 @@
 //! # }
 //! ```
 //!
-//! Nor is a device of another host, which says itself what it is, and whose experts are asked for over a link:
-//!
-//! ```compile_fail,E0599
-//! # use rheon::{builder::ExpertPool, cluster::Host};
-//! let pool = ExpertPool::over(&Host::remote("tower").device("gpu"));
-//! ```
+//! A device of another host is one too, in an engine that this host has [joined](super::joined).
 
-use std::{collections::BTreeMap, iter, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    iter,
+    sync::{Arc, OnceLock},
+    thread,
+    time::Instant,
+};
 
 use rheon_cluster::DeviceId;
 use rheon_core::{
     Activations, Backend, Error, ExpertCatalog, ExpertKey, Experts, PickId, Result, Routing,
+    unwind::contain,
 };
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_parallel_expert::{
@@ -56,7 +58,9 @@ use super::{
     BuildResult,
     parts::AgreementError,
     placement::{AssignExperts, HelperShare, Owners, PlacementError},
-    provider::{ExpertProvider, Names, OwnExperts, ProviderError, Reports, Room, Start, called},
+    provider::{
+        Asks, ExpertProvider, Names, OwnExperts, ProviderError, Reports, Room, Start, called,
+    },
 };
 use crate::ranks::SHUTDOWN;
 
@@ -125,6 +129,10 @@ where
 
     fn check(&self) -> BuildResult<()> {
         self.members.check()
+    }
+
+    fn asks(&self) -> Vec<Asks> {
+        self.members.asks()
     }
 
     fn names(&self, device: &DeviceId, first: usize) -> Names {
@@ -247,6 +255,10 @@ where
         M::rooms(&started.members, own, catalog, placement, (settings, rows))
     }
 
+    fn keeps(started: &Self::Started) -> u64 {
+        M::keeps(&started.members)
+    }
+
     fn run(
         started: Self::Started,
         own: &E,
@@ -332,6 +344,12 @@ where
     fn check(&self) -> BuildResult<()> {
         self.0.check()?;
         self.1.check()
+    }
+
+    fn asks(&self) -> Vec<Asks> {
+        let mut asks = self.0.asks();
+        asks.extend(self.1.asks());
+        asks
     }
 
     fn names(&self, device: &DeviceId, first: usize) -> Names {
@@ -427,6 +445,10 @@ where
         Ok(rooms)
     }
 
+    fn keeps(started: &Self::Started) -> u64 {
+        A::keeps(&started.first).saturating_add(C::keeps(&started.second))
+    }
+
     fn run(
         started: Self::Started,
         own: &E,
@@ -478,6 +500,46 @@ pub struct AndRunning<A, C> {
     layers: Vec<(u16, usize)>,
 }
 
+/// What two providers' targets say once they are told their experts, both at once, as each may take minutes to load. If one fails, whoever
+/// waits for the other is let go of, and the first failure is given.
+fn both_placed<B: Backend, A: Provides<B>, C: Provides<B>, T: Send>(
+    (one, places): (&A, impl FnOnce(&A) -> Result<T> + Send),
+    (other, places_other): (&C, impl FnOnce(&C) -> Result<T> + Send),
+) -> Result<(T, T)> {
+    let first = OnceLock::new();
+    // Whether this failure is the first, which then ends the other's wait.
+    let failed = |of_other: bool, error: &Error| {
+        if first.set(of_other).is_ok() {
+            let why = error.to_string();
+            if of_other {
+                one.abort(&why);
+            } else {
+                other.abort(&why);
+            }
+        }
+    };
+    let (told, told_other) = thread::scope(|scope| {
+        // One that panics is a failure too, as the other may wait until it is let go of.
+        let placing = || {
+            let told = contain(|| places_other(other)).unwrap_or(Err(Error::WorkerLost));
+            told.inspect_err(|error| failed(true, error))
+        };
+        let placing = match thread::Builder::new().spawn_scoped(scope, placing) {
+            Ok(placing) => placing,
+            Err(error) => return (Err(error.into()), Err(Error::WorkerLost)),
+        };
+        let told = contain(|| places(one)).unwrap_or(Err(Error::WorkerLost));
+        let told = told.inspect_err(|error| failed(false, error));
+        let told_other = placing.join().unwrap_or(Err(Error::WorkerLost));
+        (told, told_other)
+    });
+    match (told, told_other) {
+        (Ok(told), Ok(told_other)) => Ok((told, told_other)),
+        (Err(_), Err(error)) if first.get() == Some(&true) => Err(error),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
 /// One of two: what the first or the second of [`And`] has under way, or had land.
 pub enum OneOf<A, C> {
     /// The first's.
@@ -516,8 +578,10 @@ where
         let split = self.split;
         let first = part_of(placement, &self.layers, (0, split));
         let second = part_of(placement, &self.layers, (split, u16::MAX - split));
-        let mut all = self.first.placed(&first)?;
-        let more = self.second.placed(&second)?;
+        let (mut all, more) = both_placed(
+            (&self.first, |ranks: &A| ranks.placed(&first)),
+            (&self.second, |ranks: &C| ranks.placed(&second)),
+        )?;
         all.extend(
             more.into_iter()
                 .map(|(target, said)| (split + target, said)),

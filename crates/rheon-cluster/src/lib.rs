@@ -55,6 +55,6 @@ pub use serde_json::{Map, Value, json};
 pub use units::{GbitsS, GbytesS, Gflops, Gib, Micros, Rate};
 pub use values::{
     Beyond, Controller, Device, DeviceId, DeviceRef, Disk, Free, Host, InMemory, Led, Local,
-    Network, NoDriver, NoMemory, Port, Remote, SharedLane, Switch,
+    Network, NoDriver, NoMemory, Port, Remote, RemoteDevice, SharedLane, Switch,
 };
 pub use ways::{Leg, Priced, Routes, Ways};

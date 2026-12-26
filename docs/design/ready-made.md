@@ -215,7 +215,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 
 ## Construction failures
 
-`Builder::build` and a worker's `run_over` return `BuildResult`. A failed build leaves other engines' health alone.
+`Builder::build` and a worker's `run_over` and `run_once` return `BuildResult`. A failed build leaves other engines' health alone.
 `BuildError` identifies the failed operation. A rank failure keeps the rank, operation and local cause. A component
 that uses the execution contract keeps its original error. The owner can inspect the cause and try another build.
 

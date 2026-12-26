@@ -21,7 +21,9 @@ use rheon_settings::Sections;
 use serde::{Deserialize, Serialize};
 
 pub use links::{AsItsKind, Limited, LinkError, WithinLimit};
-pub use owner::{Connected, Connecting, FirstFailure, KindError, Linked, Networks, StartError};
+pub use owner::{
+    Connected, Connecting, FirstFailure, KindError, Linked, NetworkWork, Networks, StartError,
+};
 
 /// One host asking another over a network, by their places in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -174,6 +176,11 @@ pub trait Control: Clone + Send + Sync + 'static {
     /// Why it failed, if it has, without waiting for anything.
     fn lost(&self) -> Option<Error>;
 
+    /// Bytes of this host's memory that it keeps once it is connected, for receiving and sending. By default none that it knows of.
+    fn keeps(&self) -> u64 {
+        0
+    }
+
     /// Lets go of what is left of it, by `until`, once all of its links have been closed or dropped: in order, with its other hosts, unless it
     /// has failed.
     fn close(&self, until: Instant) -> Closed;
@@ -247,6 +254,13 @@ impl<A: Control, B: Control> Control for Either<A, B> {
         match self {
             Self::First(control) => control.lost(),
             Self::Second(control) => control.lost(),
+        }
+    }
+
+    fn keeps(&self) -> u64 {
+        match self {
+            Self::First(control) => control.keeps(),
+            Self::Second(control) => control.keeps(),
         }
     }
 

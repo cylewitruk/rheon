@@ -24,6 +24,7 @@ use crate::{
         family::{self, ConfigOf, Form, Model, OptionsOf, Tensors},
         guesser::{Lookahead, MakeGuesser},
         provider::{self, OwnExperts, Room, SharedExperts, StoredExperts},
+        remote::EXPERTS,
         sections::{BuildSettings, EngineSettings, Own, Parts as _, TableSettings, Validation},
         store::{BySource, Faded, Given, Made, MakeStore, OnDemand},
     },
@@ -235,6 +236,7 @@ where
     G: MakeGuesser<B, S::Store, E::Model, E::Format>,
     <E::Experts as Experts>::By: RunsExperts<B, E::Experts>,
 {
+    const NAME: &'static str = EXPERTS;
     const EXPERTS: bool = true;
 
     type Settings = ServedSettings<O::Options, S::Settings, G::Settings>;
@@ -329,7 +331,18 @@ where
             let owned: Vec<ExpertKey> = told.placement.keys_of(told.rank).collect();
             let size = S::size(&opened, &owned, &settings.store)?;
             let room = Room::of_store(on.id, size, S::records(&settings.store));
-            provider::fit_own(&[room])?;
+            match on.rows {
+                Some(rows) => {
+                    let most = provider::exchanged(files, catalog, owned, rows)?;
+                    let room = Room {
+                        rows: most.rows,
+                        copies: most.both,
+                        ..room
+                    };
+                    provider::fit(&[room], on.networks)?;
+                }
+                None => provider::fit_own(&[room])?,
+            }
 
             let made = files
                 .store::<B, S>((on.backend, catalog), opened, runs, &settings.store)

@@ -498,6 +498,11 @@ impl<L: JacclLink + 'static, P: Pins, H: Holds<L>> Link<L, Zero<P, L>, H> {
         )
     }
 
+    /// Bytes of the pinned memory that its small channel keeps.
+    pub fn pinned(&self) -> usize {
+        self.mode.pinned()
+    }
+
     /// How its exchanges went, as they go on and once it has ended; none without a small channel.
     pub fn counts(&self) -> Option<Arc<Counts>> {
         self.mode.counts()

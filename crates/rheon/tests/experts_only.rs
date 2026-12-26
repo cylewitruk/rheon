@@ -511,6 +511,7 @@ fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
 struct Leaves(Arc<AtomicBool>);
 
 impl Service<ExpertsOnly> for Leaves {
+    const NAME: &'static str = "leaves";
     type Settings = ();
     type Ready = ();
     type Did = ();
