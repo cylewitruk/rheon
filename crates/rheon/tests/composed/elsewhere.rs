@@ -64,17 +64,13 @@ fn of<const N: usize>(host: &Host<Local>, names: [&str; N]) -> [Cores; N] {
     names.map(|name| host.device(name).driven_by(Cpu).host_memory())
 }
 
-/// The model of `$spec` through the builder over `$file` on `$device`, of `$settings`.
+/// The model of `$spec` through the builder over `$file` on `$device`.
 macro_rules! on {
-    ($device:expr, $spec:expr, $file:expr, $settings:expr) => {
+    ($device:expr, $spec:expr, $file:expr) => {
         Engine::composed($spec)
             .with_tensors(Tensors::of($file).stored_as::<Dense>())
             .on($device)
-            .with_settings($settings)
             .build()
-    };
-    ($device:expr, $spec:expr, $file:expr) => {
-        on!($device, $spec, $file, Settings::default())
     };
 }
 

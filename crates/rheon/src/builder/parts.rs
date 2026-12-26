@@ -16,7 +16,7 @@ use rheon_sample::Fallback;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 
-use super::sections::{EngineSettings, Validation};
+use super::choices::{EngineChoices, Validation};
 use super::{BuildError, BuildResult};
 
 /// A disagreement between the local model and a peer.
@@ -149,10 +149,10 @@ pub enum Ending<'a> {
     Given(&'a Path),
 }
 
-/// The engine's settings: `settings`, eight saved points, and the end tokens that `ending` reads, which replace the model's own,
+/// The engine's settings: what `choices` say, eight saved points, and the end tokens that `ending` reads, which replace the model's own,
 /// `model`, if it reads any.
 pub fn engine_settings(
-    settings: &EngineSettings,
+    choices: &EngineChoices,
     ending: Ending<'_>,
     model: &[u32],
 ) -> Result<rheon_sched_single::Settings, rheon_sample::SettingsFileError> {
@@ -166,8 +166,8 @@ pub fn engine_settings(
         }
     };
     Ok(rheon_sched_single::Settings {
-        chunk: settings.chunk,
-        picks_on_device: settings.picks_on_device,
+        chunk: choices.prompt_chunk,
+        picks_on_device: choices.picks_on_device,
         points: 8,
         ends,
     })

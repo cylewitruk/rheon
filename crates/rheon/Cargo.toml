@@ -51,7 +51,6 @@ rheon-decoder.workspace = true
 rheon-devices.workspace = true
 rheon-elsewhere.workspace = true
 rheon-mixers.workspace = true
-rheon-settings.workspace = true
 rheon-states.workspace = true
 rheon-sched-single.workspace = true
 rheon-sample.workspace = true

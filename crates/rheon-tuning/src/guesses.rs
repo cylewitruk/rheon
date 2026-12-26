@@ -1,9 +1,7 @@
 //! `[guesses]`, which tunes [`Lookahead`].
 
-use rheon::{
-    builder::guesser::{GuessRows, Lookahead},
-    settings::Section,
-};
+use rheon::builder::guesser::{GuessRows, Lookahead};
+use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
 /// `[guesses]`.
@@ -58,7 +56,7 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::settings::Settings;
+    use rheon_settings::Settings;
 
     use super::*;
     use crate::testing::read;

@@ -2,7 +2,8 @@
 
 use std::{path::PathBuf, time::Duration};
 
-use rheon::{metal::Metal, settings::Section};
+use rheon::metal::Metal;
+use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
 use crate::Mib;
@@ -61,7 +62,7 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::settings::{Layers, Result};
+    use rheon_settings::{Layers, Result};
 
     use super::*;
     use crate::presets;

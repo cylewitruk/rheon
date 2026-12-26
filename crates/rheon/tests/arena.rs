@@ -36,11 +36,10 @@ use rheon::{
     quant_mlx::{Affine, AffineParams},
     records::RECORD_ALIGN,
     safetensors::Checkpoint,
-    settings::Settings,
     testing::{
         Config, MadeUpRouted, ROUTED, device_of,
         forms::{copies, folder, said},
-        settings, slots, weights, worker,
+        slots, weights, worker,
     },
     transport::inproc,
 };
@@ -394,11 +393,6 @@ fn unlike() -> Folder {
     folder("arena", &document.to_string(), &file)
 }
 
-/// Reads a token a step, so that a step needs two experts of a layer.
-fn a_token_a_step() -> Settings {
-    settings(&["engine.chunk=1"])
-}
-
 /// Slots for every expert.
 const EVERY: u32 = 12;
 
@@ -411,7 +405,7 @@ macro_rules! alone {
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&device_of($backend))
             .with_experts(|experts| experts.cached_in($store))
-            .with_settings(a_token_a_step())
+            .with_prompt_chunk(1)
             .build()
             .unwrap();
         let got = said(ready.engine(), &PROMPT, NEW);
@@ -520,7 +514,7 @@ macro_rules! over_ranks {
                 .with_experts(|experts| {
                     experts.provided_by(LinkedExperts::over(asks).placed_by(Written(placed.into())))
                 })
-                .with_settings(a_token_a_step())
+                .with_prompt_chunk(1)
                 .build()
                 .unwrap();
             let got = said(ready.engine(), &PROMPT, NEW);
@@ -599,7 +593,7 @@ macro_rules! recorded_ranks {
                 .with_experts(|experts| {
                     (experts.cached_in(recording($first, &records[0]))).provided_by(provider)
                 })
-                .with_settings(a_token_a_step())
+                .with_prompt_chunk(1)
                 .build()
                 .unwrap();
             let room = ready.room();

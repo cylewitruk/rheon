@@ -82,7 +82,6 @@ use rheon_cluster::{
 };
 use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, Result};
 use rheon_parallel_expert::{Acknowledged, Offer, PIECE, Placement, Provides, Share};
-use rheon_settings::Settings;
 use serde_json::{Map, Value};
 
 use self::told::{Begins, Ends, Says};
@@ -99,7 +98,6 @@ use super::{
         self, Asks, ExpertProvider, Reports, Room, SharedExperts, Start, StoredExperts, Targets,
     },
     remote::AskedError,
-    sections::ClusterSettings,
 };
 use crate::ranks::{RankError, SHUTDOWN};
 
@@ -115,8 +113,8 @@ pub trait Reaches<B: Backend> {
     /// What provides the experts if `P` was chosen to.
     type Provider<P>;
 
-    /// `provider`, which reaches other hosts so, and waits for them as `settings` say.
-    fn around<P>(self, provider: P, settings: &mut Settings) -> BuildResult<Self::Provider<P>>;
+    /// `provider`, which reaches other hosts so.
+    fn around<P>(self, provider: P) -> Self::Provider<P>;
 }
 
 /// No other host: an engine's own, and links that it is given.
@@ -131,8 +129,8 @@ impl<B: Backend> Reaches<B> for Alone {
     type Links = NoLinks;
     type Provider<P> = P;
 
-    fn around<P>(self, provider: P, _: &mut Settings) -> BuildResult<P> {
-        Ok(provider)
+    fn around<P>(self, provider: P) -> P {
+        provider
     }
 }
 
@@ -145,18 +143,44 @@ pub struct Joined<K> {
     pub kinds: K,
     /// Where the others join.
     pub listen: Listen,
+    /// How long they are waited for.
+    pub waits: Waits,
+}
+
+/// How long hosts are waited for as an engine starts over several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    /// Within which every host has to have joined the one that leads.
+    pub join: Duration,
+    /// Within which a host's networks have to be connected, once it knows them.
+    pub connect: Duration,
+}
+
+/// Five minutes each.
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            join: Duration::from_mins(5),
+            connect: Duration::from_mins(5),
+        }
+    }
+}
+
+/// When `limit` from now is over. One longer than a century is a century, as a clock doesn't go on for ever.
+pub fn end_of(limit: Duration) -> Instant {
+    const LONGEST: Duration = Duration::from_hours(100 * 365 * 24);
+    Instant::now() + limit.min(LONGEST)
 }
 
 impl<B: Backend, K: ConnectsOn<B, Link: Requesting<B>>> Reaches<B> for Joined<K> {
     type Links = LinksTo<K::Link>;
     type Provider<P> = Leads<K, P>;
 
-    fn around<P>(self, provider: P, settings: &mut Settings) -> BuildResult<Leads<K, P>> {
-        Ok(Leads {
+    fn around<P>(self, provider: P) -> Leads<K, P> {
+        Leads {
             joined: self,
-            limits: settings.section()?,
             provider,
-        })
+        }
     }
 }
 
@@ -265,7 +289,6 @@ fn lost(error: StartError) -> Error {
 /// `P`, whose engine leads other hosts, over networks of the kinds `K`.
 pub struct Leads<K, P> {
     joined: Joined<K>,
-    limits: ClusterSettings,
     provider: P,
 }
 
@@ -273,7 +296,6 @@ pub struct Leads<K, P> {
 pub struct LeadsStarted<B, K: Connects, S> {
     provider: S,
     asks: Vec<Asks>,
-    limits: ClusterSettings,
     /// Rows of the longest step.
     rows: usize,
     backend: Arc<B>,
@@ -413,7 +435,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         let joined = self.joined.take();
         let joined = joined.ok_or_else(|| Error::contract(RankError::Repeated))?;
         let hosts: Vec<_> = self.asks.iter().map(|asked| asked.device.host()).collect();
-        let until = Instant::now() + Duration::from_secs(self.limits.join_s);
+        let until = end_of(joined.waits.join);
         let gathered = joined.listen.gather(self.own.clone(), hosts, until);
         let Leading {
             start,
@@ -435,7 +457,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
             start.abort(&error.to_string());
         })?;
 
-        let until = Instant::now() + Duration::from_secs(self.limits.connect_s);
+        let until = end_of(joined.waits.connect);
         let connecting = Connecting::of(start, joined.kinds);
         let connecting = connecting.as_work(Arc::clone(&self.work));
         let connected = connecting.connect(&self.own, wirings, &self.backend, until)?;
@@ -497,7 +519,6 @@ where
         Ok(LeadsStarted {
             provider: self.provider.start(on)?,
             asks,
-            limits: self.limits,
             rows: on.rows,
             backend: Arc::clone(on.backend),
             own,
@@ -670,5 +691,17 @@ impl<B: Backend, R: Reports<B>, C: Control> Reports<B> for Led<R, C> {
 
     fn report(counts: &R::Counts) -> Map<String, Value> {
         R::report(counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limit_of_any_length_ends_at_some_time() {
+        let now = Instant::now();
+        assert!(end_of(Duration::from_secs(5)) >= now + Duration::from_secs(5));
+        assert!(end_of(Duration::MAX) > now + Duration::from_hours(24));
     }
 }

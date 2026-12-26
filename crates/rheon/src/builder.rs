@@ -1,5 +1,5 @@
-//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, the device it runs on, settings, text files, its config
-//! if not its folder's (`with_config`, `override_config`); `build` does the work, in the order it must happen. A host that serves a model's
+//! The builder: [`Engine::for_model`] starts one for a model, whose steps collect its tensors, the device it runs on, how it runs, its text files, its config
+//! if not its folder's (`with_config`, `override_config`), and its family's options (`with_options`); `build` does the work, in the order it must happen. A host that serves a model's
 //! experts to another is a [`Worker`] ([`worker`]). A model
 //! is a type that implements the contracts in [`family`] and [`text`], in a crate of its family; [`detect`] tells which of a list of
 //! them a folder is; the ranks it puts together are in [`ranks`](crate::ranks). [`Engine::composed`] starts one for a model composed
@@ -15,7 +15,7 @@
 //! let mut ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
 //!     .on(&gpu)
-//!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
+//!     .with_picks_on_device()
 //!     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(40))))
 //!     .build()?;
 //! ```
@@ -52,7 +52,7 @@
 //! let builder = Engine::for_model::<MadeUp>().on(&Host::remote("tower").device("gpu"));
 //! ```
 //!
-//! Without settings, each part has its defaults ([`sections`]). A step that's missing is named, whatever the device:
+//! What it isn't told has its default. A step that's missing is named, whatever the device:
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
@@ -84,7 +84,7 @@
 //!             .guessed_by(Lookahead::ahead([8, 6, 4, 2]))
 //!             .provided_by(LinkedExperts::over(link).placed_by(HelperShare::of(0.5)))
 //!     })
-//!     .with_settings(settings)
+//!     .with_prompt_chunk(1024)
 //!     .build()?;
 //! ```
 //!
@@ -144,6 +144,8 @@
 //! let builder = Engine::for_model::<MadeUp>().with_text();
 //! ```
 
+mod choices;
+pub use choices::{EngineChoices, OnDisk, Tables, Validation};
 pub mod composed;
 pub mod detect;
 mod ending;
@@ -161,7 +163,6 @@ pub mod pool;
 pub mod provider;
 pub mod release;
 pub mod remote;
-pub mod sections;
 pub mod store;
 pub mod tensors;
 pub mod text;
@@ -172,7 +173,7 @@ use std::{
     iter, mem,
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
@@ -196,7 +197,6 @@ use rheon_parallel_expert::{
 };
 use rheon_predict::Accuracy;
 use rheon_sample::TokenEngine;
-use rheon_settings::Settings;
 use rheon_transport::Requests;
 use serde_json::{Value, json};
 
@@ -206,10 +206,10 @@ use crate::{
 };
 use family::{
     ConfigOf, DiskTables, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded, Loading,
-    Model, Opened, OptionsOf, Tables, Tensors,
+    Model, Opened, OpenedTables, OptionsOf, Tensors,
 };
 use guesser::{GuessFor, MakeGuesser, NoGuesses};
-use joined::{Alone, ConnectedBy, HasLinks, Joined, LinksTo, NoLinks, Reaches};
+use joined::{Alone, ConnectedBy, HasLinks, Joined, LinksTo, NoLinks, Reaches, Waits};
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
 pub use local::LocalExperts;
 use network::{Connects, Limited};
@@ -220,7 +220,6 @@ use provider::{
     Asks, JoinedExperts, OwnDevice, OwnExperts, Reports, Room, SharedExperts, Start, StoredExperts,
 };
 pub use provider::{ExpertProvider, LinkedExperts};
-use sections::{DenseSettings, EngineSettings, RoutedSettings, Validation};
 pub use store::Store;
 use store::{EqualSlots, ExpertFiles, Made, MakeStore, NoStore, Saved};
 use tensors::{Chosen, ConfigSource, Dir};
@@ -233,7 +232,10 @@ pub struct Engine;
 impl Engine {
     /// A builder of an engine for the model `M`, with no step taken: its config is its folder's unless given.
     pub fn for_model<M: Model>() -> Builder<OfFamily<M>, Unset, Unset> {
-        Self::building(OfFamily(ConfigSource::Read))
+        Self::building(OfFamily {
+            config: ConfigSource::Read,
+            options: OptionsOf::<M>::default(),
+        })
     }
 
     /// A builder of an engine for the model that `spec` describes, with no step taken. A store of its experts, if it has them, reads the tensors
@@ -254,13 +256,17 @@ impl Engine {
                 provider: OwnDevice,
                 reaches: Alone,
             },
-            settings: Settings::default(),
+            engine: EngineChoices::default(),
         }
     }
 }
 
-/// A family's model `M`, and where its config comes from: its folder's `config.json`, or code. What [`Engine::for_model`] builds.
-pub struct OfFamily<M: Model>(ConfigSource<ConfigOf<M>>);
+/// A family's model `M`, where its config comes from, its folder's `config.json` or code, and the options of its family that it runs with.
+/// What [`Engine::for_model`] builds.
+pub struct OfFamily<M: Model> {
+    config: ConfigSource<ConfigOf<M>>,
+    options: OptionsOf<M>,
+}
 
 /// A builder for the model `M` ([`OfFamily`] or a [`Spec`]), with its tensors `T`, its device `V`, its text files `X` and what is chosen
 /// about its experts, `E`, each collected but not yet used. A dense model has no use for the last.
@@ -270,7 +276,7 @@ pub struct Builder<M, T, V, X = NoText, E = ExpertChoices> {
     device: V,
     text: X,
     experts: E,
-    settings: Settings,
+    engine: EngineChoices,
 }
 
 /// What is chosen about a model's experts, on any rank ([`Builder::with_experts`]): `S` makes their store, which has to be chosen, and `G`
@@ -403,7 +409,7 @@ impl<M, V, X, E> Builder<M, Unset, V, X, E> {
             device: self.device,
             text: self.text,
             experts: self.experts,
-            settings: self.settings,
+            engine: self.engine,
         }
     }
 }
@@ -419,7 +425,7 @@ impl<M, T, X, E> Builder<M, T, Unset, X, E> {
             device: On(device.reference()),
             text: self.text,
             experts: self.experts,
-            settings: self.settings,
+            engine: self.engine,
         }
     }
 }
@@ -451,11 +457,16 @@ impl<M: Model, T, V, X, E> Builder<OfFamily<M>, T, V, X, E> {
         self.configured(ConfigSource::Overridden(config))
     }
 
-    fn configured(self, source: ConfigSource<ConfigOf<M>>) -> Self {
-        Self {
-            model: OfFamily(source),
-            ..self
-        }
+    fn configured(mut self, source: ConfigSource<ConfigOf<M>>) -> Self {
+        self.model.config = source;
+        self
+    }
+
+    /// Runs the model with the options of its family that `choose` gives, of those chosen so far, at first the family's defaults.
+    #[must_use]
+    pub fn with_options(mut self, choose: impl FnOnce(OptionsOf<M>) -> OptionsOf<M>) -> Self {
+        self.model.options = choose(self.model.options);
+        self
     }
 }
 
@@ -475,7 +486,7 @@ impl<M: Kinded, T, V, X, S, G, P, C> Builder<M, T, V, X, ExpertChoices<S, G, P, 
             device: self.device,
             text: self.text,
             experts: choose(self.experts),
-            settings: self.settings,
+            engine: self.engine,
         }
     }
 }
@@ -501,7 +512,28 @@ impl<M, T, V, X, S, G, P, K> Builder<M, T, V, X, ExpertChoices<S, G, P, Connecte
     /// Has other hosts join this one as the engine is built, `listen` saying where: those that its ports lead to, and those whose devices are
     /// asked for experts, each running a [`Worker`]. See [`joined`].
     pub fn joined_at(self, listen: Listen) -> BuilderReaching<M, T, V, X, S, G, P, Joined<K>> {
-        self.reaching(|ConnectedBy(kinds)| Joined { kinds, listen })
+        self.reaching(|ConnectedBy(kinds)| Joined {
+            kinds,
+            listen,
+            waits: Waits::default(),
+        })
+    }
+}
+
+impl<M, T, V, X, S, G, P, K> Builder<M, T, V, X, ExpertChoices<S, G, P, Joined<K>>> {
+    /// Fails unless every host has joined within `limit`; 5 minutes unless told otherwise, and a century at the most.
+    #[must_use]
+    pub const fn with_join_limit(mut self, limit: Duration) -> Self {
+        self.experts.reaches.waits.join = limit;
+        self
+    }
+
+    /// Fails unless this host's networks are connected within `limit`, once every host has joined; 5 minutes unless told otherwise, and a century at
+    /// the most.
+    #[must_use]
+    pub const fn with_connect_limit(mut self, limit: Duration) -> Self {
+        self.experts.reaches.waits.connect = limit;
+        self
     }
 }
 
@@ -519,7 +551,7 @@ impl<M, T, V, X, S, G, P, C> Builder<M, T, V, X, ExpertChoices<S, G, P, C>> {
                 provider: experts.provider,
                 reaches: reaches(experts.reaches),
             },
-            settings: self.settings,
+            engine: self.engine,
         }
     }
 }
@@ -528,29 +560,101 @@ impl<M, T, V, X, S, G, P, C> Builder<M, T, V, X, ExpertChoices<S, G, P, C>> {
 pub trait Kinded {
     /// Its kind.
     type Kind;
+    /// Whether its type may have parts that read tables.
+    const TABLES: bool;
 }
 
 impl<M: Model> Kinded for OfFamily<M> {
     type Kind = M::Kind;
+    const TABLES: bool = M::TABLES;
 }
 
 impl<C: Choices> Kinded for Spec<C> {
     type Kind = <C::Experts as ExpertsChoice>::Kind;
+    const TABLES: bool = family::has_tables::<C>();
 }
 
 impl<M, T, V, X, E> Builder<M, T, V, X, E> {
-    /// Each part reads its own of `settings`, and has its defaults for what they don't give.
+    /// Reads at most `tokens` of a prompt in one step; 512 unless told otherwise.
     #[must_use]
-    pub fn with_settings(mut self, settings: Settings) -> Self {
-        self.settings = settings;
+    pub const fn with_prompt_chunk(mut self, tokens: usize) -> Self {
+        self.engine.prompt_chunk = tokens;
         self
     }
 
-    /// Builds the engine. Each part reads its settings. A dense model's config, read or given, is chosen and checked, its text files are
+    /// Has the device pick each row's best token, rather than the host of its scores.
+    #[must_use]
+    pub const fn with_picks_on_device(mut self) -> Self {
+        self.engine.picks_on_device = true;
+        self
+    }
+
+    /// Has the host pick each row's best token of its scores, as unless told otherwise.
+    #[must_use]
+    pub const fn without_picks_on_device(mut self) -> Self {
+        self.engine.picks_on_device = false;
+        self
+    }
+
+    /// Has the device choose sampled and penalized picks, where it can, rather than the host.
+    #[must_use]
+    pub const fn with_choices_on_device(mut self) -> Self {
+        self.engine.choices_on_device = true;
+        self
+    }
+
+    /// Has the host choose sampled and penalized picks, as unless told otherwise.
+    #[must_use]
+    pub const fn without_choices_on_device(mut self) -> Self {
+        self.engine.choices_on_device = false;
+        self
+    }
+
+    /// Reads the tables of the model's parts, such as n-grams', where `tables` says ([`Tables`]). Unless told, their rows are read from the files
+    /// of the model's folder, and where there is none, the tables whole into memory.
+    ///
+    /// A model whose type has none doesn't compile:
+    ///
+    /// ```compile_fail,E0080
+    /// # use rheon::{Engine, builder::Tables, testing::MadeUp};
+    /// let builder = Engine::for_model::<MadeUp>().with_tables(Tables::in_memory());
+    /// ```
+    #[must_use]
+    pub fn with_tables(mut self, tables: impl Into<Tables>) -> Self
+    where
+        M: Kinded,
+    {
+        const { assert!(M::TABLES, "no part of this model reads tables") };
+        self.engine.tables = Some(tables.into());
+        self
+    }
+
+    /// Compares nothing of the model with the ranks that run its experts: whoever runs them answers for it. Each of them has to be told so too
+    /// ([`ServedExperts::without_model_agreement`]).
+    #[must_use]
+    pub const fn without_model_agreement(mut self) -> Self
+    where
+        M: Kinded<Kind: HasExperts>,
+    {
+        self.engine.validation = Validation::Trust;
+        self
+    }
+
+    /// Agrees on the model with the ranks that run its experts, as unless told otherwise.
+    #[must_use]
+    pub const fn with_model_agreement(mut self) -> Self
+    where
+        M: Kinded<Kind: HasExperts>,
+    {
+        self.engine.validation = Validation::Strict;
+        self
+    }
+
+    /// Builds the engine. A dense model's config, read or given, is chosen and checked, its text files are
     /// read, the backend is prepared, and its folder is opened and loaded. A model with routed experts prepares the backend first and
     /// starts what provides its experts; then its config is chosen and checked, its folder prepared and its text files read; the
     /// provider says what its targets hold, and every expert is placed; the store is made for those this rank runs, loading first and
-    /// keeping what its settings say, and the guesser; the model is loaded, its end ids checked to be the chat format's, and its engine
+    /// keeping what it is told to, and the guesser; the model is loaded, its end ids checked to be the chat format's, and its engine
     /// made, after which the provider's targets are told the placement. Any failure once the provider has started lets whoever waits for
     /// it go. A model composed in code is built as [`composed`] says.
     pub fn build<Ready>(self) -> BuildResult<Ready>
@@ -575,8 +679,7 @@ where
 {
     fn build(self) -> BuildResult<M::Ready> {
         let (device, tensors) = (self.device.given(), self.tensors.given());
-        let (settings, text, experts) = (self.settings, self.text, self.experts);
-        (self.model).build(device, tensors, settings, text, experts)
+        (self.model).build(device, tensors, self.engine, self.text, self.experts)
     }
 }
 
@@ -609,12 +712,12 @@ pub trait Build<D, T, X, E> {
     /// What it builds.
     type Ready;
 
-    /// Builds it, each part reading its `settings`, the text files as `text` says, and the parts of `experts` as chosen.
+    /// Builds it, run as `engine` says, the text files as `text` says, and the parts of `experts` as chosen.
     fn build(
         self,
         device: D,
         tensors: T,
-        settings: Settings,
+        engine: EngineChoices,
         text: X,
         experts: E,
     ) -> BuildResult<Self::Ready>;
@@ -626,12 +729,12 @@ pub trait Kind<D, M: Model, T, F, X, E> {
     /// What it builds.
     type Ready;
 
-    /// Builds it, of the config `config` selects.
+    /// Builds it, run as `engine` says.
     fn built(
-        config: ConfigSource<ConfigOf<M>>,
+        model: OfFamily<M>,
         device: DeviceRef<D>,
         tensors: Tensors<T, F>,
-        settings: Settings,
+        engine: EngineChoices,
         text: X,
         experts: E,
     ) -> BuildResult<Self::Ready>;
@@ -654,16 +757,15 @@ where
         self,
         device: DeviceRef<D>,
         tensors: Tensors<T, F>,
-        settings: Settings,
+        engine: EngineChoices,
         text: X,
         experts: E,
     ) -> BuildResult<Self::Ready> {
-        let Self(config) = self;
-        M::Kind::built(config, device, tensors, settings, text, experts)
+        M::Kind::built(self, device, tensors, engine, text, experts)
     }
 }
 
-/// Where the engine chooses: on the device if its settings say so.
+/// Where the engine chooses: on the device if it is told to.
 pub type Slot = Option<OnDevice>;
 
 /// A dense model, on its backend.
@@ -678,7 +780,7 @@ pub type DenseEngine<B, M, Q> = EngineOn<B, DenseModel<B, M, Q>>;
 /// The engine of model `A` alone on backend `B`, without experts, ready, with what it read of its text files.
 pub struct ReadyOn<B: Backend, A: Drive<B>, X = ()> {
     engine: EngineOn<B, A>,
-    tables: Tables,
+    tables: OpenedTables,
     text: X,
     devices: Devices,
 }
@@ -743,41 +845,37 @@ where
     type Ready = ReadyDense<B, M, F::Quant, X::Text>;
 
     fn built(
-        config: ConfigSource<ConfigOf<M>>,
+        OfFamily { config, options }: OfFamily<M>,
         device: DeviceRef<D>,
         tensors: Tensors<T, F>,
-        mut settings: Settings,
+        engine: EngineChoices,
         text: X,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let read = DenseSettings::<M>::read(&mut settings)?;
-        let options = &read.options;
         tensors.read_by::<M>()?;
-        let chosen = tensors.chosen::<M>(config, options)?;
+        let chosen = tensors.chosen::<M>(config, &options)?;
         let text = text.read(&tensors.dir, &chosen)?;
-        let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
+        let tables = choices::opener(engine.tables, M::TABLES, Some(&tensors.dir))?;
         let (backend, mut devices) = opened(&device, Purpose::Model)?;
 
         let ending = chosen.ending(&tensors.dir);
         let Chosen {
             running, document, ..
         } = chosen;
-        let opened = Opened::of::<M>(&tensors, (&running, &document), options, false)?;
+        let opened = Opened::of::<M>(&tensors, (&running, &document), &options, false)?;
         let mut with = Loading {
             tables: &tables,
             devices: &mut devices,
         };
-        let loaded = M::load(Arc::clone(&backend), &opened, running, options, &mut with)?;
+        let loaded = M::load(Arc::clone(&backend), &opened, running, &options, &mut with)?;
         let model_ends = loaded.model.ends();
         let engine_settings =
-            parts::engine_settings(&read.engine, ending, model_ends).map_err(ModelError::from)?;
+            parts::engine_settings(&engine, ending, model_ends).map_err(ModelError::from)?;
         X::agrees(&text, engine_settings.ends_for(model_ends))?;
-        let on_device = read.engine.choose_on_device;
-        let loaded = (loaded, &tables);
         ReadyOn::new(
             (backend, devices),
-            loaded,
-            (engine_settings, on_device),
+            (loaded, &tables),
+            (engine_settings, engine.choices_on_device),
             text,
         )
     }
@@ -862,7 +960,7 @@ where
 {
     routing: RoutingRank<B, M, Q, T, R, S, G>,
     guesses: GuesserOf<B, M, Q, T, S, G>,
-    tables: Tables,
+    tables: OpenedTables,
     text: X,
     host: Host<B, M::Experts, S::Store>,
     /// Last, as all of the others work on them.
@@ -1033,10 +1131,10 @@ where
         >;
 
     fn built(
-        config: ConfigSource<ConfigOf<M>>,
+        OfFamily { config, options }: OfFamily<M>,
         device: DeviceRef<D>,
         tensors: Tensors<T, F>,
-        mut settings: Settings,
+        engine: EngineChoices,
         text: X,
         experts: ExpertChoices<S, G, P, C>,
     ) -> BuildResult<Self::Ready> {
@@ -1046,16 +1144,14 @@ where
             provider,
             reaches,
         } = experts;
-        let provider = reaches.around(provider, &mut settings)?;
+        let provider = reaches.around(provider);
         provider.check()?;
-        let read = RoutedSettings::<M>::read(&mut settings)?;
-        let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
+        let tables = choices::opener(engine.tables, M::TABLES, Some(&tensors.dir))?;
         let made = opened(&device, Purpose::Experts)?;
-        let steps = (device.id(), read.engine.chunk);
+        let steps = (device.id(), engine.prompt_chunk);
         with_provider(steps, made, provider, |made, stage| {
             tensors.read_by::<M>()?;
-            let level = read.build.validation;
-            let own = RankFiles::of(&tensors, (config, &read.options), level)?;
+            let own = RankFiles::of(&tensors, (config, &options), engine.validation)?;
             let own = own.with_links(C::Links::default());
             let chosen = &own.said.chosen;
             let text = text.read(&tensors.dir, chosen)?;
@@ -1064,7 +1160,7 @@ where
                 text,
                 X::agrees as fn(&_, &[u32]) -> BuildResult<()>,
             );
-            let parts = (device.id(), &read.engine, &tables);
+            let parts = (device.id(), &engine, &tables);
             let chosen = (store, guesser);
             routing::<B, M, F::Quant, T, _, _, C::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -1395,7 +1491,7 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
         let merged = if described.is_empty() {
             own
         } else {
-            // Named as this rank names them, and so called by its settings.
+            // Named as this rank names them.
             let all = Layered(&experts.tensors, described);
             for (key, rank) in by {
                 self.agrees(&all, key).map_err(|source| {
@@ -1563,14 +1659,14 @@ where
 }
 
 /// The rank that runs the model of the experts `own` over the provider that has come as far as `stage` says; its store and guesser made
-/// by `makes`, its engine as `settings` say, and its tables opened by `tables`; on the backend `made` prepared of `device`. Its text `text`, which `agrees` holds the engine's end ids, read as `ending` says, to.
+/// by `makes`, its engine run as `choices` say, and its tables opened by `tables`; on the backend `made` prepared of `device`. Its text `text`, which `agrees` holds the engine's end ids, read as `ending` says, to.
 #[expect(
     clippy::type_complexity,
     reason = "the rank that runs the model, as its parts make it"
 )]
 fn routing<B, M, Q, T, W, N, P, X, S, G>(
     own: &RankFiles<M, Q, T, W, N>,
-    (device, settings, tables): (&DeviceId, &EngineSettings, &DiskTables),
+    (device, choices, tables): (&DeviceId, &EngineChoices, &DiskTables),
     (backend, devices): (Arc<B>, &mut Devices),
     stage: &mut Stage<P::Started, P::Running>,
     (ending, text, agrees): (Ending<'_>, X, fn(&X, &[u32]) -> BuildResult<()>),
@@ -1632,7 +1728,7 @@ where
         &source.prepared,
         (ending, |ends: &[u32]| agrees(&text, ends)),
         (placement, provider, guesses.clone()),
-        (settings, &mut with),
+        (choices, &mut with),
     )?;
     Ok(ReadyRouted {
         routing,
@@ -1655,7 +1751,7 @@ fn engine<B, M, Q, T, R, S, G>(
     prepared: &M::Prepared<T>,
     (ending, agrees): (Ending<'_>, impl FnOnce(&[u32]) -> BuildResult<()>),
     (placement, provider, guesses): (Placement, Arc<R>, GuesserOf<B, M, Q, T, S, G>),
-    (settings, with): (&EngineSettings, &mut Loading<'_>),
+    (choices, with): (&EngineChoices, &mut Loading<'_>),
 ) -> BuildResult<RoutingRank<B, M, Q, T, R, S, G>>
 where
     B: RoutedBackend<M::Experts>,
@@ -1678,10 +1774,10 @@ where
         state,
     } = M::load(Arc::clone(&host.backend), prepared, parts, with)?;
     let engine_settings =
-        parts::engine_settings(settings, ending, model.ends()).map_err(ModelError::from)?;
+        parts::engine_settings(choices, ending, model.ends()).map_err(ModelError::from)?;
     agrees(engine_settings.ends_for(model.ends()))?;
     let queue = host.backend.new_queue()?;
-    let slot = settings.choose_on_device.then_some(OnDevice);
+    let slot = choices.choices_on_device.then_some(OnDevice);
     let parts = (placement, provider, Arc::clone(store), guesses);
     let routing = routing_on(
         Arc::clone(&host.backend),
@@ -1737,7 +1833,7 @@ impl<M: Model, T, V, E> Builder<OfFamily<M>, T, V, NoText, E> {
             device: self.device,
             text,
             experts: self.experts,
-            settings: self.settings,
+            engine: self.engine,
         }
     }
 }

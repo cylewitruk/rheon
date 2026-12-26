@@ -10,11 +10,9 @@ wrong type is an error, never a silent default.
 (`Layers::read`), or merged into `Settings` (`Layers::settings`), from which each part reads the `Section` it owns by its name.
 `Sections` lets a part read several sections, or none.
 
-It knows nothing of rheon's engine and depends on no other rheon crate. The facade re-exports it as `rheon::settings`, and the
-builder's `with_settings` step takes a `Settings`: each part reads its own section there (the builder's are in
-`rheon::builder::sections`; GLM-5's and Qwen4's model sections are in their crates' `family` modules). `rheon-cli` layers presets,
-files and the command line's changes; `rheon-bench` reads its cases with it. [Composition](../../docs/design/composition.md#builder)
-owns how the builder uses it.
+It knows nothing of rheon's engine and depends on no other rheon crate, and the engine doesn't depend on it.
+[`rheon-tuning`](../rheon-tuning) has the sections that tune an engine's parts, and `rheon-cli` layers presets, files and the command line's
+changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.
 
 ## How it is used
 
