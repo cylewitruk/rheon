@@ -13,7 +13,7 @@
 //! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
 //!
 //! let mut ready = rheon::Engine::for_model::<M>()
-//!     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+//!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
 //!     .on(&gpu)
 //!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
 //!     .build()?;
