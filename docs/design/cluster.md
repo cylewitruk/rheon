@@ -121,7 +121,8 @@ data:
 
 - **A device beside the model's** has its backend, a queue, a store and a guesser of its own, on a thread that serves as a rank does, over a
   link in the process. Rows go to it and back through the host's memory, in whole steps' rows as to a rank. Its backend needs the experts'
-  ops alone (`ExpertBackend`). It is opened beside the model's, once, with settings of its own over the host's (`devices.cores.store.gib`).
+  ops alone (`ExpertBackend`). It is opened beside the model's, once, and its store and guesser have settings of their own over the host's
+  (`devices.cores.store.gib`).
 - **The pool numbers targets** and gives each member its part of the placement in the member's own numbers, two members at a time (`And`), so
   that nothing is dispatched at run time. Members can't be pools, and a device is in one once.
 - **Its rule goes by names.** `placement.weights` and `placement.rooms` may be tables by target: `{ "desk.cores" = 0.5 }`, a link by its
@@ -202,7 +203,7 @@ values alone, is written over the same crossing (`examples/composed/tests/elsewh
   published with the model's others, all or none. A checkpoint holds no device, so one that somebody still has keeps no engine from ending.
 - **Layers that share a state** are on one device. A model where one isn't is refused, naming both layers and where each runs.
 - **The builder opens each device that a piece names** (`Named::devices`), beside the model's and before experts are read, once, whoever else uses
-  it: the same device may run experts for a pool. Its settings are at `devices.{its name}`, over the host's.
+  it: the same device may run experts for a pool, and is then opened for those.
 - **Rows of tables that the host gathers** go to the model's device first (`TokenPart::finish`), and cross from there with the streams: a
   value of a step is a buffer of the model's device.
 - **Two halves of ends** (`Apart<E, H>`) are an `Embeds` and a `Scores`, of one vocabulary, each of which loads its own table alone. Tied ones are
@@ -381,9 +382,6 @@ knows nothing of what is told.
   ended. One that had ended in order before isn't told.
 - **It ends in order** once each side of every connection has said that it is done. Until then an end that comes otherwise is a failure.
 - **Until a start begins, a leader that goes or gives up is waited for again.** From then on it is up to whoever joined.
-- **A host that joins is stopped from another thread** (`Join::start_while`, `Stopping`, `Stopper`): its wait ends, or the start that it is in is
-  lost, whose hosts hear that it was stopped. An address that is being dialled, five seconds at most, and a name that is being looked up
-  aren't let go of before.
 
 ## Connecting networks
 
@@ -392,7 +390,7 @@ knows nothing of what is told.
 - **Which networks** follows from who asks whom (`Wiring::of`): those that some leg goes over, in the order of the resolved hosts. All hosts
   are told the same: each network's kind, its hosts, which ports join them, and who talks to whom. A host opens only its own ports. One that
   talks to nobody over a network passes on what others say, and needs no device if that holds for all of them.
-- **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend). It sets up over streams between the network's hosts,
+- **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend), tuned as its value was told to. It sets up over streams between the network's hosts,
   so nothing but the leader's address is ever given. What its hosts have to have in common, its first host says to the others over such a
   stream, rather than that they compare it: a routed set's coordinator, number and whether it is measured, a pair's slots. Several kinds are
   one, as a tuple, whose links are of a sum of theirs (`Either`).
@@ -417,7 +415,7 @@ The host that runs the model leads. Others join it, each a [worker](#workers), a
 
 ```rust
 let desk = Host::local("desk").memory_gib(40);
-let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 let shelf = Host::remote("shelf");
 let other = shelf.device("gpu");
 desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
@@ -426,16 +424,16 @@ let mut ready = Engine::for_model::<M>()
     .with_tensors(tensors.stored_as::<Affine>())
     .on(&gpu)
     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
-    .connecting(JacclRouted)
+    .connecting(JacclRouted::new())
     .joined_at(Listen::tcp("0.0.0.0:7000"))
     .build()?;
 ```
 
 | | The leader | A worker |
 | ---- | ---- | ---- |
-| 1 | Opens its devices, and reads its model's files | Sees that its device opens, and reads what its service keeps |
+| 1 | Opens its devices, and reads its model's files | Opens its device, and gets its service ready |
 | 2 | Waits for the hosts that its ports lead to and that are asked for something | Joins, and says which service it gives on which device |
-| 3 | Finds the networks, holds each host to what is asked of it, and tells every host which networks it connects and how long a step can be | Hears it, and opens its device if anything is asked of it |
+| 3 | Finds the networks, holds each host to what is asked of it, and tells every host which networks it connects and how long a step can be | Hears it |
 | 4 | Connects its networks | The same |
 | 5 | Agrees with each worker on the model, and hears what it could run | Answers |
 | 6 | Assigns the experts, and holds the assignment to what each target can run, its networks carry and its memory has room for | – |
@@ -457,30 +455,23 @@ let mut ready = Engine::for_model::<M>()
   ends the start on every host, and each says the first that it saw.
 - **How long it waits:** `cluster.join_s` for hosts to join, `cluster.connect_s` for networks, 300 s each. A worker waits for a leader for as
   long as it takes.
-- **A host gives one service on one device,** and takes part in one start at a time.
+- **A host gives one service on one device,** and takes part in one start.
 
 ## Workers
 
-A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices. Its part in one start of a leader's
-engine is a **session**, from when that engine is built until it finishes or fails, whatever number of prompts it answers. A worker that is
-started goes from one session to the next, so whoever leads can be started again without it:
+A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices. It joins a leader and takes part in
+one start:
 
 ```rust
-let worker = Worker::on(&shelf)
-    .connecting(JacclRouted)
+let served = Worker::on(&shelf)
+    .connecting(JacclRouted::new())
     .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
     .with_settings(settings)
-    .on_session_ended(|ended| match ended {
-        SessionEnded::Served(did) => println!("{} requests", did.answered),
-        SessionEnded::Unasked => println!("nothing was asked of it"),
-        SessionEnded::Refused(why) | SessionEnded::Lost(why) => eprintln!("{why}"),
-    })
-    .start(Join::to("192.168.1.10:7000"))?;
-worker.wait()?;
+    .run_once(Join::to("192.168.1.10:7000"))?;
 ```
 
-`run_once(join)` takes part in one session, on the caller's thread, and gives what the service did: `None` if nothing was asked of it. A worker
-without a service needs no device: it is for a host that messages only pass through. Over a link that it is given a worker needs no leader:
+`None` comes back if nothing was asked of its service. A worker without one needs no device: it is for a host that messages only pass through. Over a
+link that it is given it needs no leader:
 
 ```rust
 let served = Worker::on(&shelf)
@@ -491,22 +482,10 @@ let served = Worker::on(&shelf)
 
 - **`ServedExperts`** runs a model's experts for the host that runs the model: a family's (`of_model`) or one composed in code (`of_spec`), its
   store and its guesser chosen as an engine's are. It hears which experts it runs, and only then makes its store.
-- **A service keeps some things and begins the others.** It reads its settings, those of its device over the host's, and prepares what it keeps for
-  every session: a model's files and their catalog, nothing of the device. What works on the device it begins once it is asked and has its
-  link: a store, a guesser, a queue. So what makes a store or a guesser is `Clone`.
-- **A service that fails aborts its link first,** also as it begins, so that whoever asks hears it at once. The link closes, then the service lets
-  go of what it began (an expert store saves its recording), then the device is ended. The service's own failure is told before any of these.
-- **What is wrong on this host fails `start`:** its settings, its device, files that don't open, also those that a store will read from. All else is
-  a session's end.
-- **Between sessions a worker holds no device, store or network.** So no GPU is kept awake for a leader that may come tomorrow, and each session
-  loads what it runs anew.
-- **It goes on after any session,** whoever's failure ended it: a leader that brought another model may be followed by one with the right one. A
-  leader that wants nothing of this host is asked again each second, and its refusal told once.
-- **It can't go on if something is still held:** a network, or a device that is still used five seconds after its session. That session's own end is
-  told, and then `wait` and `stop` fail with what is held. Something may still be at work there, so its program is to be started again.
-- **It is stopped** by its handle (`stop`, or as that goes) or from another thread (`stopper`). A session that it is in is lost, and the leader's
-  engine fails, naming this host. What goes on between hosts ends soon; what goes on in this one, such as a store that loads, is waited for, without
-  a deadline.
+- **A service is made in steps.** It reads its settings, those of its device over the host's, and gets ready with all that it knows of itself.
+  Then the link is made, so a model whose files don't open fails before anybody waits. It serves until whoever asks stops.
+- **A service that fails aborts its link first,** so that whoever asks hears it at once. The link closes, then the service lets go of what it has
+  (an expert store saves its recording), then the device is ended. The service's own failure is told before any of these.
 - **The device is one of the worker's own host,** not of another by the same name.
 - **A service of one's own** implements `Service<B>` for the backends that it runs on.
 
@@ -516,7 +495,7 @@ Constraints the design leaves room for, not current behaviour:
 
 - **Placement over a cluster by simulated time,** and routes over several networks
   ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then a rule assigns experts, and a host is asked over one network.
-- **A worker that keeps what it loaded** from one session to the next, for a leader that has it run the same experts.
+- **A worker that outlives its leader** ([#498](https://github.com/cylewitruk/rheon/issues/498)).
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.
 - **Data parallelism by sequence** is a separate pass: each rank runs whole steps for its own sequences, with routed
