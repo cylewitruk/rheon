@@ -72,6 +72,11 @@ impl Gib {
     }
 }
 
+/// `size` GiB.
+pub const fn gib(size: u32) -> Gib {
+    Gib((size as u64) << 30)
+}
+
 impl TryFrom<f64> for Gib {
     type Error = UnitError;
 
@@ -81,8 +86,8 @@ impl TryFrom<f64> for Gib {
 }
 
 impl From<u32> for Gib {
-    fn from(gib: u32) -> Self {
-        Self(u64::from(gib) << 30)
+    fn from(size: u32) -> Self {
+        gib(size)
     }
 }
 

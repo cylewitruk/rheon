@@ -52,7 +52,7 @@ pub use profile::{
 };
 pub use resolved::{FoundNetwork, Pair, Resolved};
 pub use serde_json::{Map, Value, json};
-pub use units::{GbitsS, GbytesS, Gflops, Gib, Micros, Rate};
+pub use units::{GbitsS, GbytesS, Gflops, Gib, Micros, Rate, gib};
 pub use values::{
     Beyond, Controller, Device, DeviceId, DeviceRef, Disk, Free, Host, InMemory, Led, Local,
     Network, NoDriver, NoMemory, Port, Remote, RemoteDevice, SharedLane, Switch,

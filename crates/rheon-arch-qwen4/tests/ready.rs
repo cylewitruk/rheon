@@ -5,7 +5,7 @@
 
 use rheon::{
     DType, Dense, Engine, Result,
-    builder::parts::reads,
+    builder::{guesser::Lookahead, parts::reads, store::EqualSlots},
     experts_store::Home,
     family::Tensors,
     metal::{self, Metal},
@@ -22,6 +22,8 @@ use rheon_arch_qwen4::{
     family::{DENSE, Qwen4, Qwen4Moe, TUNING},
     spec, testing as qwen4,
 };
+
+use crate::builder::{few, held};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -61,14 +63,15 @@ fn picks<E: TokenEngine>(engine: &mut E, reset: impl Fn(&mut E) -> Result<()>) -
     bytes
 }
 
-/// What `$model` alone, of `$folder` stored as `$form`, picks with `$settings`.
+/// What `$model` alone, of `$folder` stored as `$form`, picks with `$settings`, and with the builder's step `$step` if there is one.
 macro_rules! alone {
-    ($model:ty, $form:ty, $folder:expr, $settings:expr) => {{
+    ($model:ty, $form:ty, $folder:expr, $settings:expr $(, $step:ident($choose:expr))?) => {{
         let tensors = Checkpoint::read(&$folder.0).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new(&$folder.0, &tensors).stored_as::<$form>())
             .on(&driven_by(Metal::new()))
             .with_settings($settings)
+            $(.$step($choose))?
             .build()
             .unwrap();
         let got = picks(ready.engine(), sched_single::Engine::reset);
@@ -77,22 +80,27 @@ macro_rules! alone {
     }};
 }
 
-/// Qwen4 alone, with its tuning and each of `changes`: unquantized as the checkpoint is, and the same in affine that quantizes nothing.
-fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
+/// Qwen4 alone, with its tuning, its experts in `store` and guessed `ahead`: unquantized as the checkpoint is, and the same in affine that
+/// quantizes nothing.
+fn qwen4_alone(store: &EqualSlots, ahead: &[usize]) -> Vec<u8> {
     let folder = qwen4::folder();
-    // Room for every expert, its layers' and the layer that guesses'.
-    let mut layers = Layers::new()
-        .toml(TUNING)
-        .change("store.gib=1")
-        .unwrap()
-        .change("store.slots=40")
-        .unwrap();
-    for change in changes {
-        layers = layers.change(change).unwrap();
+    let settings = || Layers::new().toml(TUNING).settings().unwrap();
+    macro_rules! routed {
+        ($form:ty) => {
+            alone!(
+                Qwen4Moe,
+                $form,
+                folder,
+                settings(),
+                with_experts(|experts| {
+                    let guesser = Lookahead::ahead(ahead.iter().copied());
+                    experts.cached_in(store.clone()).guessed_by(guesser)
+                })
+            )
+        };
     }
-    let settings = || layers.clone().settings().unwrap();
-    let dense = alone!(Qwen4Moe, Dense, folder, settings());
-    assert_eq!(alone!(Qwen4Moe, Affine, folder, settings()), dense);
+    let dense = routed!(Dense);
+    assert_eq!(routed!(Affine), dense);
     dense
 }
 
@@ -102,18 +110,17 @@ fn qwen4_alone_with_every_expert() {
     rheon_testing::recorded!().check_gpu(
         &rheon_backend_metal::architecture().unwrap(),
         "qwen4_alone_metal",
-        &qwen4_alone(&[]),
+        &qwen4_alone(&held(), &[]),
     );
 }
 
 /// Room for a few experts, which land, and guesses of those of the next layers.
 #[test]
 fn qwen4_alone_with_room_for_a_few() {
-    let changes = ["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"];
     rheon_testing::recorded!().check_gpu(
         &rheon_backend_metal::architecture().unwrap(),
         "qwen4_alone_metal",
-        &qwen4_alone(&changes),
+        &qwen4_alone(&few(12), &[4, 2]),
     );
 }
 

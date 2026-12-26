@@ -7,7 +7,11 @@ use std::{sync::Arc, thread};
 
 use rheon::{
     CombineOrder, Dense, Engine, ExpertCatalog, Sequence, Set, TensorFile,
-    builder::{LinkedExperts, ServedExperts, Worker},
+    builder::{
+        LinkedExperts, ServedExperts, Worker,
+        placement::HelperShare,
+        store::{EqualSlots, Faded, Given},
+    },
     cpu::Backend,
     decoder::{
         Gated, NGrams, Scaled, StreamJoin, Table,
@@ -30,7 +34,6 @@ use rheon::{
     },
     mixers::{Attention, Either, GatedDelta, GatedGrouped, Indexed, Or, PartialRotary, RmsHeads},
     sample::{Chooser, Limit, TokenEngine},
-    settings::{Layers, Settings},
     transport::inproc,
 };
 use rheon_testing::steps::{step, step_passed_before};
@@ -410,16 +413,9 @@ fn by_hand(file: &TensorFile) -> Stepped {
         .collect()
 }
 
-/// Settings of a store of `slots`, and each of `more`.
-fn settings(slots: usize, more: &[&str]) -> Settings {
-    let slots = format!("store.slots={slots}");
-    let changes = ["store.gib=1", &slots]
-        .into_iter()
-        .chain(more.iter().copied());
-    let layers = changes.fold(Layers::new(), |layers, change| {
-        layers.change(change).unwrap()
-    });
-    layers.settings().unwrap()
+/// A store with `slots` slots, of experts read from the tensors given.
+fn store(slots: u32) -> EqualSlots<Faded, Given> {
+    EqualSlots::with_slots(slots).read_by(Given)
 }
 
 #[test]
@@ -435,7 +431,7 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
     let mut ready = Engine::composed(spec())
         .with_tensors(tensors.clone())
         .on(&cores())
-        .with_settings(settings(12, &[]))
+        .with_experts(|experts| experts.cached_in(store(12)))
         .build()
         .unwrap();
     let want = gave!(ready);
@@ -449,16 +445,18 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
     let (routing, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
             let shelf = cores();
+            let experts = ServedExperts::of_spec(spec(), tensors.clone()).cached_in(store(8));
             Worker::on(&shelf.host())
-                .serving(&shelf, ServedExperts::of_spec(spec(), tensors.clone()))
-                .with_settings(settings(8, &[]))
+                .serving(&shelf, experts)
                 .run_over(answer)
         });
         let routing = Engine::composed(spec())
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(vec![ask])))
-            .with_settings(settings(8, &["placement.helper_share=0.5"]))
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(vec![ask]).placed_by(HelperShare::of(0.5));
+                experts.cached_in(store(8)).provided_by(linked)
+            })
             .build()
             .and_then(|mut ready| {
                 let gave = gave!(ready);

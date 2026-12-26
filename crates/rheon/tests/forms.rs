@@ -4,7 +4,10 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{LinkedExperts, ServedExperts, parts::AgreementError, tensors::FormatError},
+    builder::{
+        LinkedExperts, ServedExperts, parts::AgreementError, placement::HelperShare,
+        tensors::FormatError,
+    },
     quant::QuantError,
     quant_mlx::MetadataError,
     testing::{cores, device_of, rejection, worker},
@@ -22,12 +25,12 @@ use rheon::{
     family::{ConfigSource, StoredAs, Tensors},
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
+    settings::Settings,
     testing::{
-        Config, DENSE, MadeUp, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
+        Config, DENSE, MadeUp, MadeUpRouted, Options, ROUTED,
         forms::{Said, apart, copies, folder, in_groups, paletted, said},
         given::sourced,
-        weights,
+        slots, weights,
     },
     transport::inproc,
 };
@@ -72,22 +75,25 @@ fn both(config: &Config, params: AffineParams) -> [TensorFile; 2] {
     })
 }
 
-fn settings() -> Settings {
-    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
-}
-
-/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them, on the CPU or `$backend`; or why it isn't built.
+/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them, on the CPU or `$backend`, with `$settings`, or its
+/// experts chosen as `$choose` says; or why it isn't built.
 macro_rules! says {
+    ($model:ty, $dir:expr, $form:expr, |$experts:ident| $choose:expr) => {
+        says!(@$model, $dir, $form, with_experts(|$experts| $choose), Backend::new())
+    };
     ($model:ty, $dir:expr, $form:expr, $settings:expr) => {
         says!($model, $dir, $form, $settings, Backend::new())
     };
-    ($model:ty, $dir:expr, $form:expr, $settings:expr, $backend:expr) => {{
+    ($model:ty, $dir:expr, $form:expr, $settings:expr, $backend:expr) => {
+        says!(@$model, $dir, $form, with_settings($settings), $backend)
+    };
+    (@$model:ty, $dir:expr, $form:expr, $step:ident($told:expr), $backend:expr) => {{
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let built = Engine::for_model::<$model>()
             .with_tensors($form(Tensors::new(dir, &tensors)))
             .on(&device_of($backend))
-            .with_settings($settings)
+            .$step($told)
             .build();
         built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
@@ -369,7 +375,7 @@ fn other_numbers_of_as_many_bits_a_group_are_refused_by_a_matrixs_columns() {
     let [mut quantized, _] = copies(&file, wider, DType::F32, experts);
     quantized.tensors.remove("embed.weight").unwrap();
     let dir = folder("forms", &document(&config, ROUTED, &eight), &quantized);
-    let got = says!(MadeUpRouted, &dir.0, affine, settings());
+    let got = says!(MadeUpRouted, &dir.0, affine, |e| e.cached_in(slots(12)));
     std::assert_matches!(
         cause(&got.unwrap_err()),
         MetadataError::Parameters { name, stored, .. }
@@ -392,17 +398,19 @@ fn two_ranks(lead: &Path, helper: &Path) -> (BuildResult<Said>, BuildResult<()>)
                 ServedExperts::of_model::<MadeUpRouted>(affine(Tensors::new(
                     helper,
                     &helper_tensors,
-                ))),
+                )))
+                .cached_in(slots(12)),
             )
-            .with_settings(settings())
             .run_over(answers)
             .map(drop)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(affine(Tensors::new(lead, &lead_tensors)))
             .on(&cores())
-            .with_settings(settings())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                experts.cached_in(slots(12)).provided_by(linked)
+            })
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
@@ -418,8 +426,10 @@ fn quantized_experts_of_one_rank_run_for_another_that_has_none() {
     let [quantized, values] = both(&config, four());
     let of = |file: &TensorFile| folder("ranks", &document(&config, ROUTED, &json!({})), file);
     let (whole, plain_whole) = (of(&quantized), of(&values));
-    let want = says!(MadeUpRouted, &whole.0, affine, settings()).unwrap();
-    let same = says!(MadeUpRouted, &plain_whole.0, plain, settings()).unwrap();
+    let want = says!(MadeUpRouted, &whole.0, affine, |e| e.cached_in(slots(12))).unwrap();
+    let same = says!(MadeUpRouted, &plain_whole.0, plain, |e| e
+        .cached_in(slots(12)))
+    .unwrap();
     let far = apart(&want, &same);
     eprintln!("routed: {far:e} of {LIMIT:e}");
     assert!(far <= LIMIT, "{far}");

@@ -12,12 +12,11 @@
 
 use rheon::{
     Dense, Engine,
-    builder::store::EqualSlots,
     builder::{BuildResult, LinkedExperts, ServedExperts},
     experts_store::Recent,
     family::Tensors,
     safetensors::Checkpoint,
-    testing::{MadeUp, MadeUpRouted, device_of, loads_dense, loads_routed, worker},
+    testing::{MadeUp, MadeUpRouted, device_of, loads_dense, loads_routed, slots, worker},
     transport::inproc,
 };
 
@@ -48,11 +47,13 @@ macro_rules! builds_on {
             let ids = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(12)))
                 .build()?;
             ids.finish(Ok(()))?;
             let chat = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(12)))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
@@ -60,6 +61,7 @@ macro_rules! builds_on {
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(12)))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
@@ -67,8 +69,7 @@ macro_rules! builds_on {
             worker(
                 &device_of(backend),
                 ServedExperts::of_model::<MadeUpRouted>(folder.clone().stored_as::<$form>())
-                    .cached_in(EqualSlots::default().evicted_by(Recent::default()))
-                    .without_guesses(),
+                    .cached_in(slots(12).evicted_by(Recent::default())),
             )
             .run_over(answers)
             .map(drop)
@@ -94,7 +95,7 @@ mod staying {
         Dense, Engine,
         builder::BuildResult,
         family::Tensors,
-        testing::{MadeUpStaying, device_of, loads_routed},
+        testing::{MadeUpStaying, device_of, loads_routed, slots},
     };
 
     use super::Source;
@@ -106,6 +107,7 @@ mod staying {
                 let ids = Engine::for_model::<MadeUpStaying>()
                     .with_tensors(folder.clone().stored_as::<$form>())
                     .on(&device_of(backend))
+                    .with_experts(|experts| experts.cached_in(slots(12)))
                     .build()?;
                 ids.finish(Ok(())).map_err(Into::into)
             };

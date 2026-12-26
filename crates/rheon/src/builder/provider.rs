@@ -6,7 +6,7 @@
 
 use std::{
     collections::BTreeMap,
-    mem,
+    iter, mem,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -28,7 +28,6 @@ use rheon_parallel_expert::{
     self as parallel, CannotRun, Exchange, Linked, Offer, Placement, Provides, Quantized,
     packed_len,
 };
-use rheon_settings::{self as settings, Sections, Settings};
 use rheon_transport::Requests;
 use serde_json::{Map, Value};
 
@@ -38,7 +37,7 @@ use super::{
     guesser::MakeGuesser,
     link::{MakeLink, MakeLinks, MakeRequesting, Requesting},
     network::Limited,
-    placement::{AssignExperts, HelperShare, Owners, PlacementError},
+    placement::{AssignExperts, HelperShare, Owners, PlacementError, Target, Who},
     store::{Made, MakeStore},
 };
 use crate::ranks::{RankError, SHUTDOWN};
@@ -81,7 +80,6 @@ pub trait StoredExperts: OwnExperts {
         &self,
         catalog: &Arc<ExpertCatalog<Self::Experts>>,
         make: S,
-        settings: &S::Settings,
     ) -> Result<S::Opened>;
 
     /// What a target on `backend` could run of the experts of `catalog`, over the store that `S` makes of what was `opened`: those that it
@@ -90,7 +88,6 @@ pub trait StoredExperts: OwnExperts {
         &self,
         on: (&B, &ExpertCatalog<Self::Experts>),
         opened: &S::Opened,
-        settings: &S::Settings,
     ) -> BuildResult<Offer>
     where
         B: ExpertBackend<Self::Experts>,
@@ -104,7 +101,6 @@ pub trait StoredExperts: OwnExperts {
         on: (&Arc<B>, &ExpertCatalog<Self::Experts>),
         opened: S::Opened,
         runs: (&Placement, u16),
-        settings: &S::Settings,
     ) -> BuildResult<Made<S::Store>>
     where
         B: ExpertBackend<Self::Experts>,
@@ -118,7 +114,6 @@ pub trait StoredExperts: OwnExperts {
         made: &Made<S>,
         guesser: G,
         runs: (&Placement, u16),
-        settings: &G::Settings,
     ) -> Result<Option<Arc<G::Guesses>>>
     where
         B: Backend,
@@ -177,14 +172,12 @@ pub trait JoinedExperts<B: Backend>: SharedExperts + StoredExperts {
     note = "what provides experts implements `rheon::builder::provider::ExpertProvider`, as `LinkedExperts` does for a model that ranks can compare"
 )]
 pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
-    /// What it reads of the settings.
-    type Settings;
     /// It, started, before it is known who runs which expert.
     type Started;
     /// It, at work.
     type Running: Reports<B>;
 
-    /// Fails if it can't work whatever the model and the settings are: asked before anything is read or made. By default it can.
+    /// Fails if it can't work whatever the model is: asked before anything is read or made. By default it can.
     fn check(&self) -> BuildResult<()> {
         Ok(())
     }
@@ -194,29 +187,18 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         Vec::new()
     }
 
-    /// What its targets are called where settings name them, the model running on `device`, and the first of its others being target `first`
-    /// of them all: a device by its host and itself.
-    fn names(&self, device: &DeviceId, first: usize) -> Names;
-
-    /// Reads its settings, the model running on `device`.
-    fn settings(
-        &self,
-        settings: &mut Settings,
-        device: &DeviceId,
-    ) -> settings::Result<Self::Settings>;
+    /// Who its targets are, the model running on `device`, and the first of its others being target `first` of them all: asked before it is
+    /// [started](Self::start).
+    fn targets(&self, device: &DeviceId, first: usize) -> Targets;
 
     /// Starts it, once the backend that the model runs on is prepared, and before the model's files are read: so that files that can't be
     /// read let whoever waits elsewhere go.
-    fn start(self, on: &mut Start<'_, B>, settings: &Self::Settings) -> BuildResult<Self::Started>;
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started>;
 
     /// The catalog of every expert that it knows of, `own` being what this rank's files say of them: an expert that only another target's files
     /// describe is described by those. By default this rank's own.
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        settings: &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
-        let _ = (started, settings);
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
+        let _ = started;
         Ok(own.catalog()?)
     }
 
@@ -232,7 +214,6 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
-        settings: &Self::Settings,
     ) -> BuildResult<Vec<Offer>>;
 
     /// Assigns every expert of `catalog` to one of the targets that `offers` lists, the model's own device first.
@@ -240,7 +221,6 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        settings: &Self::Settings,
     ) -> Result<Owners>;
 
     /// Fails if `placement` can't run by what `offers` say, `runs` saying which experts the model runs ([`can_run`](parallel::can_run)). By
@@ -256,16 +236,15 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         ran.map_err(|error| PlacementError::from(error).into())
     }
 
-    /// What it will take of the host's memory, each expert run where `placement` says, for steps of at most `rows` rows: asked before any
-    /// store is made, the model's device's too. By default nothing that it knows of.
+    /// What it will take of the host's memory, each expert run where `placement` says, for steps as long as it was
+    /// [told](Start::rows): asked before any store is made, the model's device's too. By default nothing that it knows of.
     fn rooms(
         started: &Self::Started,
         own: &E,
         catalog: &ExpertCatalog<E::Experts>,
         placement: &Placement,
-        (settings, rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
-        let _ = (started, own, catalog, placement, settings, rows);
+        let _ = (started, own, catalog, placement);
         Ok(Vec::new())
     }
 
@@ -283,7 +262,6 @@ pub trait ExpertProvider<B: Backend, E: OwnExperts>: Sized {
         backend: &Arc<B>,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         placement: &Placement,
-        settings: &Self::Settings,
     ) -> BuildResult<Self::Running>;
 
     /// Ends it for `why`, before it ran: whoever waits for it elsewhere is let go of at once.
@@ -298,18 +276,25 @@ pub struct Start<'a, B> {
     pub device: &'a DeviceId,
     /// The devices that are open, which others can be opened beside.
     pub devices: &'a mut Devices,
+    /// Rows of the longest step.
+    pub rows: usize,
     /// Those that run experts of their own so far, each once.
     taken: Vec<DeviceId>,
     pooled: bool,
 }
 
 impl<'a, B> Start<'a, B> {
-    /// For a model on `backend`, which `device` opened, beside `devices`.
-    pub const fn new(backend: &'a Arc<B>, device: &'a DeviceId, devices: &'a mut Devices) -> Self {
+    /// For a model on `backend`, which `device` opened, beside `devices`, whose steps are of `rows` rows at most.
+    pub const fn new(
+        (device, backend): (&'a DeviceId, &'a Arc<B>),
+        devices: &'a mut Devices,
+        rows: usize,
+    ) -> Self {
         Self {
             backend,
             device,
             devices,
+            rows,
             taken: Vec::new(),
             pooled: false,
         }
@@ -318,7 +303,7 @@ impl<'a, B> Start<'a, B> {
     /// Takes `device` for a target, and says whether it is the one the model runs on. Fails if it is one already.
     pub fn take(&mut self, device: &DeviceId) -> Result<bool, ProviderError> {
         if self.taken.contains(device) {
-            return Err(ProviderError::Twice(called(device)));
+            return Err(ProviderError::Twice(device.to_string()));
         }
         self.taken.push(device.clone());
         Ok(device == self.device)
@@ -344,25 +329,47 @@ impl<'a, B> Start<'a, B> {
     }
 }
 
-/// What a provider's targets are called where settings name them.
+/// Who a provider's targets are.
 #[derive(Clone, Debug, Default)]
-pub struct Names {
-    /// Whether the model's device is one, which is called as any device is.
+pub struct Targets {
+    /// Whether the model's device is one.
     pub own: bool,
     /// The others, in the order that the provider gives them.
-    pub others: Vec<String>,
+    pub others: Vec<Who>,
 }
 
-/// What settings call `device`.
-pub fn called(device: &DeviceId) -> String {
-    format!("{}.{}", device.host(), device.name())
+impl Targets {
+    /// All of them, by number: the model's device, `own`, first, which is nobody where it is none of them.
+    pub fn numbered(self, own: &DeviceId) -> Vec<Option<Who>> {
+        let own = self.own.then(|| own.clone().into());
+        iter::once(own)
+            .chain(self.others.into_iter().map(Some))
+            .collect()
+    }
+
+    /// The same, of a provider alone, beside which the model's device `own` always takes part.
+    pub fn beside(self, own: &DeviceId) -> Vec<Option<Who>> {
+        Self { own: true, ..self }.numbered(own)
+    }
+}
+
+/// What assigns the experts of `catalog`, `placed`, is asked for: an owner of each, one of those that are `who`, each of which could run what
+/// `offers` lists.
+pub fn assigned<'a, X: Experts>(
+    placed: impl AssignExperts,
+    catalog: &ExpertCatalog<X>,
+    (who, offers): (&'a [Option<Who>], impl IntoIterator<Item = &'a Offer>),
+) -> Result<Owners> {
+    let targets = who.iter().map(Option::as_ref).zip(offers);
+    let targets: Vec<_> = targets.map(|(who, offer)| Target { who, offer }).collect();
+    placed.assign(catalog, &targets)
 }
 
 /// What a device takes for experts, at most, in steps as long as the engine's chunks. Of what another host's device runs, it is what this
 /// host takes, and the model's device.
 #[derive(Clone, Debug)]
 pub struct Room {
-    /// What settings call the device that runs them.
+    /// What the device that runs them is called, by its host and itself.
     pub called: String,
     /// The device.
     pub device: DeviceId,
@@ -382,7 +389,7 @@ impl Room {
     /// Of `device`, whose store has `slots` slots of `size` bytes, and which is sent nothing.
     pub fn of_store(device: &DeviceId, [slots, size]: [usize; 2], records: Option<&Path>) -> Self {
         Self {
-            called: called(device),
+            called: device.to_string(),
             device: device.clone(),
             store: slots.saturating_mul(size),
             rows: 0,
@@ -486,7 +493,7 @@ pub fn fit_own(rooms: &[Room]) -> Result<()> {
         let taken = taken(rooms, |other| other == device, |_| 0);
         taken.within(has).map_err(|(needs, of)| {
             Error::request(ProviderError::OwnMemory {
-                device: called(device),
+                device: device.to_string(),
                 has,
                 needs,
                 of,
@@ -496,7 +503,7 @@ pub fn fit_own(rooms: &[Room]) -> Result<()> {
     Ok(())
 }
 
-/// Bytes that each device's room takes in one memory, by what settings call the device.
+/// Bytes that each device's room takes in one memory, by what the device is called.
 struct Taken(Vec<(String, u64)>);
 
 /// What `rooms`, the model's device's first, take in the memory that the devices `within` it work in, through which `copies` of each go.
@@ -552,9 +559,11 @@ pub enum ProviderError {
     /// A device is a target already.
     #[error("device {0} is given twice to run experts")]
     Twice(String),
-    /// Choices for the model's own device are made elsewhere.
-    #[error("device {0} runs the model: its store and its guesser are chosen beside `provided_by`")]
-    Chosen(String),
+    /// The model's own device is one already.
+    #[error(
+        "device {0} runs the model: give `OwnDevice`, whose store and guesser are chosen beside `provided_by`"
+    )]
+    Own(String),
     /// The experts were assigned already.
     #[error("a pool's experts are assigned twice")]
     Assigned,
@@ -566,7 +575,7 @@ pub enum ProviderError {
     Named(String),
     /// Two stores record in one file.
     #[error(
-        "the stores of {one} and {other} would both record in {path:?}: give each a file of its own, as `devices.NAME.store.record`"
+        "the stores of {one} and {other} would both record in {path:?}: give each a file of its own"
     )]
     Recorded {
         /// The file.
@@ -587,7 +596,7 @@ pub enum ProviderError {
     /// A target can't run what it is given.
     #[error("{target}: {source}")]
     CannotRun {
-        /// What settings call the target.
+        /// What the target is called.
         target: String,
         /// What it can't run, and why.
         source: CannotRun,
@@ -620,42 +629,32 @@ pub enum ProviderError {
     },
 }
 
-/// The model's own device runs every expert: it has no other target.
+/// The model's own device, over the store and the guesser that are chosen beside [`provided_by`](super::ExpertChoices::provided_by). Alone
+/// it runs every expert; in a [pool](super::ExpertPool) it is what lets the model's device take part.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OwnDevice;
 
 impl<B: Backend, E: OwnExperts> ExpertProvider<B, E> for OwnDevice {
-    type Settings = ();
     type Started = ();
     type Running = ();
 
-    fn names(&self, _: &DeviceId, _: usize) -> Names {
-        Names::default()
+    fn targets(&self, _: &DeviceId, _: usize) -> Targets {
+        Targets {
+            own: true,
+            others: Vec::new(),
+        }
     }
 
-    fn settings(&self, _: &mut Settings, _: &DeviceId) -> settings::Result<()> {
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<()> {
+        on.take(on.device).map_err(Error::request)?;
         Ok(())
     }
 
-    fn start(self, _: &mut Start<'_, B>, (): &()) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn offers(
-        (): &mut (),
-        _: &E,
-        _: &Arc<ExpertCatalog<E::Experts>>,
-        (): &(),
-    ) -> BuildResult<Vec<Offer>> {
+    fn offers((): &mut (), _: &E, _: &Arc<ExpertCatalog<E::Experts>>) -> BuildResult<Vec<Offer>> {
         Ok(Vec::new())
     }
 
-    fn assign(
-        (): &mut (),
-        catalog: &ExpertCatalog<E::Experts>,
-        _: &[Offer],
-        (): &(),
-    ) -> Result<Owners> {
+    fn assign((): &mut (), catalog: &ExpertCatalog<E::Experts>, _: &[Offer]) -> Result<Owners> {
         let layers = catalog.layers();
         Ok(layers
             .map(|(layer, experts)| (layer, vec![0; experts.count()]))
@@ -668,7 +667,6 @@ impl<B: Backend, E: OwnExperts> ExpertProvider<B, E> for OwnDevice {
         _: &Arc<B>,
         _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Placement,
-        (): &(),
     ) -> BuildResult<()> {
         Ok(())
     }
@@ -689,9 +687,14 @@ pub trait Reports<B: Backend>: Provides<B> {
         let _ = counts;
         Map::new()
     }
+
+    /// The same, for one provider among others: by default as alone.
+    fn report_among(counts: &Self::Counts) -> Map<String, Value> {
+        Self::report(counts)
+    }
 }
 
-/// Nobody asked: none was copied.
+/// Nobody asked: none was copied. Among others it has nothing to say.
 impl<B: Backend> Reports<B> for () {
     type Counts = ();
 
@@ -699,6 +702,10 @@ impl<B: Backend> Reports<B> for () {
 
     fn report((): &()) -> Map<String, Value> {
         link_report([], 0)
+    }
+
+    fn report_among((): &()) -> Map<String, Value> {
+        Map::new()
     }
 }
 
@@ -715,7 +722,7 @@ impl<L: MakeLink> LinkedExperts<L> {
     pub fn over(links: impl MakeLinks<Each = L>) -> Self {
         Self {
             links: links.each(),
-            placed: HelperShare,
+            placed: HelperShare::default(),
         }
     }
 }
@@ -738,6 +745,7 @@ pub struct LinkedRanks<B: Backend, L: Requesting<B>, P> {
     provider: LinkedTo<B, L>,
     /// Until it has assigned the experts.
     placed: Option<P>,
+    who: Vec<Option<Who>>,
     /// What each rank said that it has.
     offers: Vec<Offer>,
 }
@@ -749,7 +757,6 @@ where
     L: MakeRequesting<B>,
     P: AssignExperts,
 {
-    type Settings = P::Settings;
     type Started = LinkedRanks<B, L::Link, P>;
     type Running = LinkedTo<B, L::Link>;
 
@@ -760,21 +767,17 @@ where
         Ok(())
     }
 
-    /// By the number of each target.
-    fn names(&self, _: &DeviceId, first: usize) -> Names {
-        let links = (first..).take(self.links.len());
-        Names {
+    fn targets(&self, _: &DeviceId, first: usize) -> Targets {
+        let ranks = (0..=u16::MAX).skip(first).take(self.links.len());
+        Targets {
             own: false,
-            others: links.map(|target| format!("link.{target}")).collect(),
+            others: ranks.map(Who::Rank).collect(),
         }
     }
 
-    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> settings::Result<Self::Settings> {
-        Sections::read(settings)
-    }
-
     /// Connects every link. If one fails, those linked before it are let go of.
-    fn start(self, on: &mut Start<'_, B>, _: &Self::Settings) -> BuildResult<Self::Started> {
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
+        let targets = ExpertProvider::<B, E>::targets(&self, on.device, 1);
         let backend = on.backend;
         let mut linked = BTreeMap::new();
         for (rank, link) in (1..).zip(self.links) {
@@ -790,16 +793,13 @@ where
         Ok(LinkedRanks {
             provider: over(linked),
             placed: Some(self.placed),
+            who: targets.beside(on.device),
             offers: Vec::new(),
         })
     }
 
     /// Agrees with each rank that it runs the same model, and hears what it has.
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        _: &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
         let (catalog, others) = own.agreed(&started.provider.links())?;
         let offers = others.values().map(|has| Offer::holding(has.held()));
         started.offers = offers.collect();
@@ -810,7 +810,6 @@ where
         started: &mut Self::Started,
         _: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
-        _: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
         Ok(mem::take(&mut started.offers))
     }
@@ -819,11 +818,10 @@ where
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        placing: &Self::Settings,
     ) -> Result<Owners> {
         let placed = started.placed.take();
         let placed = placed.ok_or_else(|| Error::contract(RankError::Repeated))?;
-        placed.assign(catalog, offers, placing)
+        assigned(placed, catalog, (&started.who, offers))
     }
 
     /// The ranks are told once the engine is made: until then a failure lets them go before they load anything.
@@ -833,7 +831,6 @@ where
         _: &Arc<B>,
         _: &Arc<ExpertCatalog<E::Experts>>,
         _: &Placement,
-        _: &Self::Settings,
     ) -> BuildResult<Self::Running> {
         Ok(started.provider)
     }

@@ -342,7 +342,6 @@ qwen4_text!(Qwen4Moe: Qwen4Choices, Qwen4: DenseChoices);
 
 #[cfg(test)]
 mod tests {
-    use rheon::testing::cores;
     use std::{assert_matches, collections::BTreeMap};
 
     use rheon::{
@@ -359,20 +358,18 @@ mod tests {
 
     use super::*;
     use rheon_testing::cause;
+    use rheon_tuning::{guesses, placement, store};
 
-    /// The tuning with a host's room and each of `changes`.
+    /// The tuning with each of `changes`.
     fn layers(changes: &[&str]) -> Layers {
-        let mut layers = Layers::new().toml(TUNING);
-        for change in ["store.gib=24"].iter().chain(changes) {
-            layers = layers.change(change).unwrap();
-        }
-        layers
+        let layers = Layers::new().toml(TUNING);
+        (changes.iter()).fold(layers, |layers, change| layers.change(change).unwrap())
     }
 
     /// What a build reads of `layers`, and what it and a migration leave unread.
     fn read(layers: Layers) -> BuildResult<(RoutedSettings<Qwen4Moe>, Vec<String>)> {
         let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings, cores().reference().id())?;
+        let build = RoutedSettings::read(&mut settings)?;
         let _: MigrateSettings = settings.section()?;
         Ok((build, settings.unread()))
     }
@@ -383,14 +380,22 @@ mod tests {
     }
 
     #[test]
-    fn the_tuning_reads_with_a_hosts_room_and_leaves_the_links() {
+    fn the_tuning_is_read_but_for_what_a_program_tunes() {
         let (build, unread) = read(layers(&[])).unwrap();
-        // A program tunes its links by the rest.
-        assert_eq!(unread, ["link"]);
+        assert_eq!(unread, ["guesses", "link", "load", "placement", "store"]);
+        // What a program tunes, with a host's room, which is its own.
+        let mut settings = layers(&["store.gib=24"]).settings().unwrap();
+        let store = store::Tuning::read(&mut settings).unwrap();
+        assert!(store.load.preload && store.load.stay);
+        settings.section::<placement::Tuning>().unwrap();
+        settings.section::<guesses::Tuning>().unwrap();
+        assert_eq!(
+            settings.unread(),
+            ["engine", "link", "migrate", "model", "tables"]
+        );
+
         let tables = build.tables.unwrap();
         assert_eq!((tables.on_disk, tables.window_kb), (Some(true), 4));
-        // A host's room is its own: without it, nothing is read.
-        assert!(read(Layers::new().toml(TUNING)).is_err());
         // The setting that `migrate.encoding` replaced is refused, naming it.
         let got = read(layers(&["migrate.palette=true"])).map(drop);
         assert_matches!(
@@ -418,8 +423,7 @@ mod tests {
 
     #[test]
     fn without_a_preset_it_doesnt_guess_and_reads_its_tables_from_its_folder() {
-        let room = Layers::new().set("store.gib", 1.into()).unwrap();
-        let (build, _) = read(room).unwrap();
+        let (build, _) = read(Layers::new()).unwrap();
         assert_eq!(build.options.model.guessing, Guessing::Set(false));
 
         // Unsaid, its tables' rows are read from its folder's files, which a family's model has.

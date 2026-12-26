@@ -220,7 +220,12 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
 #[cfg(unix)]
 #[test]
 fn through_the_builder_it_is_the_model_built_in_code() {
-    use rheon::{Engine, family::Tensors, settings::Layers, testing::cores};
+    use rheon::{
+        Engine,
+        builder::store::{EqualSlots, Given},
+        family::Tensors,
+        testing::cores,
+    };
     use rheon_core::capability::ExactOn;
 
     fn exact<A: ExactOn<Backend>>(_: &A) {}
@@ -229,14 +234,7 @@ fn through_the_builder_it_is_the_model_built_in_code() {
     let mut ready = Engine::composed(spec(&config).unwrap())
         .with_tensors(Tensors::of(weights.clone()).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(
-            Layers::new()
-                .change("store.gib=1")
-                .and_then(|layers| layers.change(&format!("store.slots={SLOTS}")))
-                .unwrap()
-                .settings()
-                .unwrap(),
-        )
+        .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(SLOTS).read_by(Given)))
         .build()
         .unwrap();
     let composed = ready.engine().model();

@@ -12,12 +12,14 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Held},
     settings::Layers,
-    testing::driven_by,
+    testing::{driven_by, slots},
 };
 use rheon_arch_glm5::{
     family::{Glm5, REFERENCE},
     testing as glm5,
 };
+
+use crate::builder::reference_guesses;
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -88,25 +90,21 @@ fn picks<E: TokenEngine>(
     (bytes, guesses)
 }
 
-/// GLM-5 alone, with the reference's tuning, without its extra layer, and each of `changes`: in affine that quantizes nothing, and the
-/// same unquantized.
-fn glm5_alone(changes: &[&str]) -> Vec<u8> {
-    let without = ["model.drafts=false"];
-    glm5_picks(&PROMPT, &[&without, changes].concat(), false).0
+/// GLM-5 alone, with the reference's tuning, without its extra layer, and room for `room` experts: in affine that quantizes nothing, and
+/// the same unquantized.
+fn glm5_alone(room: u32) -> Vec<u8> {
+    glm5_picks(&PROMPT, room, &["model.drafts=false"], false).0
 }
 
-/// The picks of GLM-5 alone over `prompt`, with the reference's tuning and each of `changes`, and its guesses if `guessing`: in
-/// affine that quantizes nothing, and the same unquantized.
-fn glm5_picks(prompt: &[u32], changes: &[&str], guessing: bool) -> (Vec<u8>, Guesses) {
+/// Slots for every expert.
+const EVERY: u32 = 15;
+
+/// The picks of GLM-5 alone over `prompt`, with the reference's tuning and each of `changes`, and room for `room` experts, and its guesses
+/// if `guessing`: in affine that quantizes nothing, and the same unquantized.
+fn glm5_picks(prompt: &[u32], room: u32, changes: &[&str], guessing: bool) -> (Vec<u8>, Guesses) {
     let folder = glm5::guessing_folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
-    // Room for every expert.
-    let mut layers = Layers::new()
-        .toml(REFERENCE)
-        .change("store.gib=1")
-        .unwrap()
-        .change("store.slots=15")
-        .unwrap();
+    let mut layers = Layers::new().toml(REFERENCE);
     for change in changes {
         layers = layers.change(change).unwrap();
     }
@@ -116,6 +114,9 @@ fn glm5_picks(prompt: &[u32], changes: &[&str], guessing: bool) -> (Vec<u8>, Gue
                 .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<$form>())
                 .on(&driven_by(Metal::new()))
                 .with_settings(layers.clone().settings().unwrap())
+                .with_experts(|experts| {
+                    (experts.cached_in(slots(room))).guessed_by(reference_guesses())
+                })
                 .build()
                 .unwrap();
             let got = picks(
@@ -142,13 +143,13 @@ fn recorded(name: &str, bytes: &[u8]) {
 /// Every expert, and guesses of those of the next layers.
 #[test]
 fn glm5_alone_with_every_expert() {
-    recorded("glm5_alone_metal", &glm5_alone(&[]));
+    recorded("glm5_alone_metal", &glm5_alone(EVERY));
 }
 
 /// Room for a few experts.
 #[test]
 fn glm5_alone_with_room_for_a_few() {
-    recorded("glm5_alone_metal", &glm5_alone(&["store.slots=4"]));
+    recorded("glm5_alone_metal", &glm5_alone(4));
 }
 
 /// With its layer that guesses and the device picking, as the reference runs, in each profile: a prompt in chunks of [`CHUNK`]
@@ -161,7 +162,7 @@ fn glm5_guessing() {
             format!("engine.chunk={CHUNK}"),
         ];
         let changes: Vec<&str> = changes.iter().map(String::as_str).collect();
-        let (bytes, guesses) = glm5_picks(&LONG, &changes, true);
+        let (bytes, guesses) = glm5_picks(&LONG, EVERY, &changes, true);
 
         // Guesses were made and checked. The made-up layer that guesses is wrong on this prompt, so every check keeps part of its
         // rows; checks that keep all are among the device tests' recordings.

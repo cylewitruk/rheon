@@ -16,6 +16,7 @@
 //!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
 //!     .on(&gpu)
 //!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
+//!     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(40))))
 //!     .build()?;
 //! ```
 //!
@@ -51,8 +52,7 @@
 //! let builder = Engine::for_model::<MadeUp>().on(&Host::remote("tower").device("gpu"));
 //! ```
 //!
-//! Without settings, each part has its defaults ([`sections`]), but for what has none: the room of a routed model's store. A step
-//! that's missing is named, whatever the device:
+//! Without settings, each part has its defaults ([`sections`]). A step that's missing is named, whatever the device:
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
@@ -70,8 +70,9 @@
 //!
 //! What an engine is made of is chosen by what makes each part: its store of experts and its guesser on any rank ([`store`],
 //! [`guesser`]), and on the rank that runs the model, what provides the experts that its own device doesn't run ([`provider`]), such as
-//! links to other ranks and who runs which expert ([`link`], [`placement`]). What isn't chosen is the builder's own; the numbers of each are its section of the settings, but for
-//! a link's, which it is given by its methods:
+//! links to other ranks and who runs which expert ([`link`], [`placement`]). Each is tuned by its own methods. The store has to be chosen, as
+//! nobody else knows what room there is; what isn't chosen beside it is the builder's own: nothing is guessed, and the model's device runs
+//! every expert.
 //!
 //! ```ignore
 //! let ready = rheon::Engine::for_model::<M>()
@@ -79,9 +80,9 @@
 //!     .on(gpu)
 //!     .with_experts(|experts| {
 //!         experts
-//!             .cached_in(EqualSlots::default().evicted_by(Faded))
-//!             .without_guesses()
-//!             .provided_by(LinkedExperts::over(link).placed_by(HelperShare))
+//!             .cached_in(EqualSlots::with_room(gib(40)).loaded_by(OnDemand::new().with_preload()))
+//!             .guessed_by(Lookahead::ahead([8, 6, 4, 2]))
+//!             .provided_by(LinkedExperts::over(link).placed_by(HelperShare::of(0.5)))
 //!     })
 //!     .with_settings(settings)
 //!     .build()?;
@@ -106,8 +107,8 @@
 //! A dense model has no experts to choose for, nor other ranks to route to:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, testing::MadeUp};
-//! let builder = Engine::for_model::<MadeUp>().with_experts(|experts| experts.without_guesses());
+//! # use rheon::{Engine, builder::guesser::NoGuesses, testing::MadeUp};
+//! let builder = Engine::for_model::<MadeUp>().with_experts(|experts| experts.guessed_by(NoGuesses));
 //! ```
 //!
 //! ```compile_fail,E0277
@@ -122,7 +123,8 @@
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
-//! # use rheon::{layers::base::{BestTokens, ChooseTokens}, testing::{MadeUpRouted, RoutedOps}, transport::inproc::Requester};
+//! # use rheon::{builder::store::EqualSlots, cluster::gib, layers::base::{BestTokens, ChooseTokens}};
+//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Requester};
 //! # fn bare<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Requester)
 //! # where
 //! #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens>,
@@ -130,7 +132,7 @@
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
 //!     .on(gpu)
-//!     .with_experts(|experts| experts.provided_by(link))
+//!     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))).provided_by(link))
 //!     .build();
 //! # }
 //! ```
@@ -202,12 +204,11 @@ use crate::{
     ranks::{RankError, Routing, SHUTDOWN, Split, routing_on},
     timed::Timing,
 };
-use composed::ComposedChoices;
 use family::{
     ConfigOf, DiskTables, ExpertSource, Form, FromFolder, LoadDense, LoadRouted, Loaded, Loading,
     Model, Opened, OptionsOf, Tables, Tensors,
 };
-use guesser::{GuessFor, Lookahead, MakeGuesser, NoGuesses};
+use guesser::{GuessFor, MakeGuesser, NoGuesses};
 use joined::{Alone, ConnectedBy, HasLinks, Joined, LinksTo, NoLinks, Reaches};
 pub use link::{MakeLinks, MakeRequesting, MakeServing, Requesting, ServingLink, Unlinked};
 pub use local::LocalExperts;
@@ -219,9 +220,9 @@ use provider::{
     Asks, JoinedExperts, OwnDevice, OwnExperts, Reports, Room, SharedExperts, Start, StoredExperts,
 };
 pub use provider::{ExpertProvider, LinkedExperts};
-use sections::{DenseSettings, EngineSettings, Own, RoutedSettings, Validation};
+use sections::{DenseSettings, EngineSettings, RoutedSettings, Validation};
 pub use store::Store;
-use store::{EqualSlots, ExpertFiles, Made, MakeStore, Saved};
+use store::{EqualSlots, ExpertFiles, Made, MakeStore, NoStore, Saved};
 use tensors::{Chosen, ConfigSource, Dir};
 use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 pub use worker::{Served, ServedExperts, Service, Worker};
@@ -232,26 +233,24 @@ pub struct Engine;
 impl Engine {
     /// A builder of an engine for the model `M`, with no step taken: its config is its folder's unless given.
     pub fn for_model<M: Model>() -> Builder<OfFamily<M>, Unset, Unset> {
-        Self::building(OfFamily(ConfigSource::Read), EqualSlots::default())
+        Self::building(OfFamily(ConfigSource::Read))
     }
 
-    /// A builder of an engine for the model that `spec` describes, with no step taken. Its experts, if it has them, are read from the
-    /// tensors it is given unless told otherwise.
-    pub fn composed<C: Choices>(
-        spec: Spec<C>,
-    ) -> Builder<Spec<C>, Unset, Unset, NoText, ComposedChoices> {
-        Self::building(spec, EqualSlots::default().read_by(store::Given))
+    /// A builder of an engine for the model that `spec` describes, with no step taken. A store of its experts, if it has them, reads the tensors
+    /// that the builder is given with [`Given`](store::Given), and the files of their folder, if they have one, otherwise.
+    pub fn composed<C: Choices>(spec: Spec<C>) -> Builder<Spec<C>, Unset, Unset> {
+        Self::building(spec)
     }
 
-    fn building<M, S>(model: M, store: S) -> Builder<M, Unset, Unset, NoText, ExpertChoices<S>> {
+    fn building<M>(model: M) -> Builder<M, Unset, Unset> {
         Builder {
             model,
             tensors: Unset,
             device: Unset,
             text: NoText,
             experts: ExpertChoices {
-                store,
-                guesser: Lookahead,
+                store: NoStore,
+                guesser: NoGuesses,
                 provider: OwnDevice,
                 reaches: Alone,
             },
@@ -274,11 +273,12 @@ pub struct Builder<M, T, V, X = NoText, E = ExpertChoices> {
     settings: Settings,
 }
 
-/// What is chosen about a model's experts, on any rank ([`Builder::with_experts`]): `S` makes their store, and `G` the guesser. On the rank
-/// that runs the model `P` provides those that its own device doesn't run: by default there are none.
+/// What is chosen about a model's experts, on any rank ([`Builder::with_experts`]): `S` makes their store, which has to be chosen, and `G`
+/// the guesser: by default there is none. On the rank that runs the model `P` provides those that its own device doesn't run: by default
+/// it runs all.
 ///
 /// `C` says how other hosts are reached: not at all unless the builder is told ([`Builder::joined_at`]).
-pub struct ExpertChoices<S = EqualSlots, G = Lookahead, P = OwnDevice, C = Alone> {
+pub struct ExpertChoices<S = NoStore, G = NoGuesses, P = OwnDevice, C = Alone> {
     store: S,
     guesser: G,
     provider: P,
@@ -296,11 +296,6 @@ impl<S, G, P, C> ExpertChoices<S, G, P, C> {
         }
     }
 
-    /// Holds them [in](Self::cached_in) the store that the default `N` makes.
-    pub fn cached_using<N: Default>(self) -> ExpertChoices<N, G, P, C> {
-        self.cached_in(N::default())
-    }
-
     /// Guesses which experts later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
     pub fn guessed_by<N>(self, guesser: N) -> ExpertChoices<S, N, P, C> {
         ExpertChoices {
@@ -309,11 +304,6 @@ impl<S, G, P, C> ExpertChoices<S, G, P, C> {
             provider: self.provider,
             reaches: self.reaches,
         }
-    }
-
-    /// Guesses no experts.
-    pub fn without_guesses(self) -> ExpertChoices<S, NoGuesses, P, C> {
-        self.guessed_by(NoGuesses)
     }
 
     /// Has the experts provided by `provider` ([`ExpertProvider`]), such as [`LinkedExperts`](provider::LinkedExperts), but for the part
@@ -832,7 +822,7 @@ pub type RoutedModel<B, M, Q, T, S = EqualSlots> =
 
 /// The engine of the rank that runs the model, of tensors `T`, the experts that aren't its own provided by `R`, its store made by `S` and its
 /// guesser by `G`.
-pub type RoutedEngine<B, M, Q, T, R, S = EqualSlots, G = Lookahead> = Split<
+pub type RoutedEngine<B, M, Q, T, R, S = EqualSlots, G = NoGuesses> = Split<
     B,
     RoutedModel<B, M, Q, T, S>,
     R,
@@ -861,7 +851,7 @@ struct Host<B: Backend, X: Experts, S> {
 
 /// The rank that runs the model, of tensors `T`, ready, the experts that aren't its own provided by `R` (none, alone), its store made by
 /// `S` and its guesser by `G`, with what it read of its text files.
-pub struct ReadyRouted<B, M, Q, T, R, X = (), S = EqualSlots, G = Lookahead>
+pub struct ReadyRouted<B, M, Q, T, R, X = (), S = EqualSlots, G = NoGuesses>
 where
     B: Backend,
     M: LoadRouted<B, Q>,
@@ -880,7 +870,7 @@ where
 }
 
 /// A rank alone, ready.
-pub type ReadyAlone<B, M, Q, T, X = (), S = EqualSlots, G = Lookahead> =
+pub type ReadyAlone<B, M, Q, T, X = (), S = EqualSlots, G = NoGuesses> =
     ReadyRouted<B, M, Q, T, (), X, S, G>;
 
 impl<B, M, Q, T, R, X, S, G> ReadyRouted<B, M, Q, T, R, X, S, G>
@@ -918,7 +908,7 @@ where
         self.guesses.as_deref().map(G::counts)
     }
 
-    /// What its guesser measured, if `guesses.measure` is set.
+    /// What its guesser measured, if it was told to.
     pub fn accuracy(&self) -> Accuracy {
         (self.guesses.as_deref()).map_or_else(Accuracy::new, G::accuracy)
     }
@@ -928,12 +918,17 @@ where
         S::room(&self.host.made.store)
     }
 
-    /// Bytes this rank's store read from each source, in the order of `store.sources`.
+    /// Whether this rank's store holds its experts for good.
+    pub const fn stays(&self) -> bool {
+        self.host.made.stays
+    }
+
+    /// Bytes this rank's store read from each source, in the order that its reader was told them.
     pub fn read(&self) -> Vec<u64> {
         S::read(&self.host.made.store).bytes
     }
 
-    /// The store's reads from each source, by how, in the order of `store.sources`.
+    /// The store's reads from each source, by how, in the same order.
     pub fn reads(&self) -> Vec<SourceReads> {
         S::read(&self.host.made.store).reads
     }
@@ -1051,14 +1046,13 @@ where
             provider,
             reaches,
         } = experts;
-        let provider = reaches.around(provider);
+        let provider = reaches.around(provider, &mut settings)?;
         provider.check()?;
-        let providing = provider.settings(&mut settings, device.id())?;
-        let read =
-            RoutedSettings::<M, Own<(S::Settings, G::Settings)>>::read(&mut settings, device.id())?;
+        let read = RoutedSettings::<M>::read(&mut settings)?;
         let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
         let made = opened(&device, Purpose::Experts)?;
-        with_provider(device.id(), made, provider, &providing, |made, stage| {
+        let steps = (device.id(), read.engine.chunk);
+        with_provider(steps, made, provider, |made, stage| {
             tensors.read_by::<M>()?;
             let level = read.build.validation;
             let own = RankFiles::of(&tensors, (config, &read.options), level)?;
@@ -1070,8 +1064,7 @@ where
                 text,
                 X::agrees as fn(&_, &[u32]) -> BuildResult<()>,
             );
-            let parts = (device.id(), &read.parts, &providing);
-            let parts = (parts, (&read.engine, &tables));
+            let parts = (device.id(), &read.engine, &tables);
             let chosen = (store, guesser);
             routing::<B, M, F::Quant, T, _, _, C::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -1117,13 +1110,12 @@ impl<S, R> Stage<S, R> {
     }
 }
 
-/// What `built` makes over `provider`, started with `settings` on the backend that `made` prepared. If it fails, the provider is given
-/// up, however far it has come, and then the devices are let go of, unless `built` took them.
+/// What `built` makes over `provider`, started on the backend that `made` prepared of `device`, for steps of `rows` rows at most. If it fails, the
+/// provider is given up, however far it has come, and then the devices are let go of, unless `built` took them.
 fn with_provider<B, E, P, Ready>(
-    device: &DeviceId,
+    (device, rows): (&DeviceId, usize),
     (backend, mut devices): (Arc<B>, Devices),
     provider: P,
-    settings: &P::Settings,
     built: impl FnOnce((Arc<B>, &mut Devices), &mut Stage<P::Started, P::Running>) -> BuildResult<Ready>,
 ) -> BuildResult<Ready>
 where
@@ -1133,8 +1125,8 @@ where
 {
     // After the backend, whose memory a link's small channel may use; before the model is read, so that a model that fails lets the
     // other ranks go.
-    let mut start = Start::new(&backend, device, &mut devices);
-    let mut stage = Stage::Started(provider.start(&mut start, settings)?);
+    let mut start = Start::new((device, &backend), &mut devices, rows);
+    let mut stage = Stage::Started(provider.start(&mut start)?);
     built((backend, &mut devices), &mut stage).inspect_err(|error| {
         let why = error.to_string();
         match stage {
@@ -1244,16 +1236,14 @@ where
         &self,
         catalog: &Arc<ExpertCatalog<M::Experts>>,
         make: S,
-        settings: &S::Settings,
     ) -> Result<S::Opened> {
-        self.source.open::<B, S>(catalog, make, settings)
+        self.source.open::<B, S>(catalog, make)
     }
 
     fn offer<B, S>(
         &self,
         (backend, catalog): (&B, &ExpertCatalog<M::Experts>),
         opened: &S::Opened,
-        settings: &S::Settings,
     ) -> BuildResult<Offer>
     where
         B: ExpertBackend<M::Experts>,
@@ -1267,7 +1257,7 @@ where
         let arithmetic = M::arithmetic(&self.source.prepared);
         Ok(Offer {
             refused: parts::refused(backend, catalog, &runs, arithmetic)?,
-            slots: S::slots(opened, settings)?,
+            slots: S::slots(opened)?,
             ..Offer::holding(holds)
         })
     }
@@ -1277,14 +1267,13 @@ where
         on: (&Arc<B>, &ExpertCatalog<M::Experts>),
         opened: S::Opened,
         runs: (&Placement, u16),
-        settings: &S::Settings,
     ) -> BuildResult<Made<S::Store>>
     where
         B: ExpertBackend<M::Experts>,
         S: MakeStore<B, M::Experts, T>,
         <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     {
-        self.source.store::<B, S>(on, opened, runs, settings)
+        self.source.store::<B, S>(on, opened, runs)
     }
 
     fn guesser<B, S, G>(
@@ -1292,15 +1281,13 @@ where
         made: &Made<S>,
         guesser: G,
         runs: (&Placement, u16),
-        settings: &G::Settings,
     ) -> Result<Option<Arc<G::Guesses>>>
     where
         B: Backend,
         S: ExpertStore<B> + 'static,
         G: MakeGuesser<B, S, M, Q>,
     {
-        self.source
-            .guesser::<B, S, G>(made, guesser, runs, settings)
+        self.source.guesser::<B, S, G>(made, guesser, runs)
     }
 }
 
@@ -1430,7 +1417,6 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
         &self,
         catalog: &Arc<ExpertCatalog<M::Experts>>,
         make: S,
-        settings: &S::Settings,
     ) -> Result<S::Opened> {
         let experts = &M::opened(&self.prepared).experts;
         let files = ExpertFiles {
@@ -1439,7 +1425,7 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
             ways: &experts.ways,
             view: &experts.tensors,
         };
-        make.open(files, settings)
+        make.open(files)
     }
 
     /// Makes the store of the experts that `rank` runs by `placement`, of what was `opened`: fails unless it holds each of them, the
@@ -1449,7 +1435,6 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
         (backend, catalog): (&Arc<B>, &ExpertCatalog<M::Experts>),
         opened: S::Opened,
         (placement, rank): (&Placement, u16),
-        settings: &S::Settings,
     ) -> BuildResult<Made<S::Store>>
     where
         B: ExpertBackend<M::Experts>,
@@ -1464,7 +1449,7 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
         let arithmetic = M::arithmetic(&self.prepared);
         parts::reads(&**backend, catalog, runs.iter().copied(), arithmetic)?;
         parts::runs::<B, M::Experts>(catalog, &runs)?;
-        S::make(opened, backend, &owned, settings).map_err(Into::into)
+        S::make(opened, backend, &owned).map_err(Into::into)
     }
 
     /// What `guesser` makes over the store `made`, of the experts that `rank` runs by `placement`.
@@ -1473,7 +1458,6 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
         made: &Made<S>,
         guesser: G,
         (placement, rank): (&Placement, u16),
-        settings: &G::Settings,
     ) -> Result<Option<Arc<G::Guesses>>> {
         let wanted = GuessFor {
             store: &made.store,
@@ -1482,7 +1466,7 @@ impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
             stays: made.stays,
             top: M::top(&self.prepared),
         };
-        let made = guesser.guesser(&wanted, &self.prepared, settings)?;
+        let made = guesser.guesser(&wanted, &self.prepared)?;
         Ok(made.map(Arc::new))
     }
 }
@@ -1579,18 +1563,14 @@ where
 }
 
 /// The rank that runs the model of the experts `own` over the provider that has come as far as `stage` says; its store and guesser made
-/// by `makes`, of the settings of each, the provider's and the engine's beside them and what opens its tables; on the backend `made`
-/// prepared. Its text `text`, which `agrees` holds the engine's end ids, read as `ending` says, to.
+/// by `makes`, its engine as `settings` say, and its tables opened by `tables`; on the backend `made` prepared of `device`. Its text `text`, which `agrees` holds the engine's end ids, read as `ending` says, to.
 #[expect(
     clippy::type_complexity,
     reason = "the rank that runs the model, as its parts make it"
 )]
 fn routing<B, M, Q, T, W, N, P, X, S, G>(
     own: &RankFiles<M, Q, T, W, N>,
-    ((device, Own((stored, guessing)), providing), (settings, tables)): (
-        (&DeviceId, &Own<(S::Settings, G::Settings)>, &P::Settings),
-        (&EngineSettings, &DiskTables),
-    ),
+    (device, settings, tables): (&DeviceId, &EngineSettings, &DiskTables),
     (backend, devices): (Arc<B>, &mut Devices),
     stage: &mut Stage<P::Started, P::Running>,
     (ending, text, agrees): (Ending<'_>, X, fn(&X, &[u32]) -> BuildResult<()>),
@@ -1614,43 +1594,34 @@ where
     // Before a store takes its room, and reads what it loads first.
     M::devices(&source.prepared, &mut with)?;
 
-    let catalog = P::describe(stage.started()?, own, providing)?;
+    let catalog = P::describe(stage.started()?, own)?;
     catalog.whole()?;
     let catalog = Arc::new(catalog);
-    let others = P::offers(stage.started()?, own, &catalog, providing)?;
-    let opened = source.open::<B, _>(&catalog, makes.0, stored)?;
+    let others = P::offers(stage.started()?, own, &catalog)?;
+    let opened = source.open::<B, _>(&catalog, makes.0)?;
 
     // What each target could run, this rank's own part first.
     let here = if P::asks_own(stage.started()?) {
-        own.offer::<B, S>((&backend, &catalog), &opened, stored)?
+        own.offer::<B, S>((&backend, &catalog), &opened)?
     } else {
         Offer::holding(catalog.keys().filter(|&key| S::has(&opened, key)))
     };
     let offers: Vec<Offer> = iter::once(here).chain(others).collect();
-    let owners = P::assign(stage.started()?, &catalog, &offers, providing)?;
+    let owners = P::assign(stage.started()?, &catalog, &offers)?;
     let placement = placement::placed(&catalog, owners, offers.len())?;
     P::can_run(stage.started()?, &offers, &placement, |key| own.runs(key))?;
 
     // Before any store takes its room.
     let owned: Vec<ExpertKey> = placement.keys_of(0).collect();
-    let size = S::size(&opened, &owned, stored)?;
-    let mut rooms = vec![Room::of_store(device, size, S::records(stored))];
-    let rows = settings.chunk;
-    let others = P::rooms(
-        stage.started()?,
-        own,
-        &catalog,
-        &placement,
-        (providing, rows),
-    )?;
-    rooms.extend(others);
+    let size = S::size(&opened, &owned)?;
+    let mut rooms = vec![Room::of_store(device, size, S::records(&opened))];
+    rooms.extend(P::rooms(stage.started()?, own, &catalog, &placement)?);
     provider::fit(&rooms, P::keeps(stage.started()?))?;
 
     let runs = (&placement, 0);
-    let made = source.store::<B, S>((&backend, &catalog), opened, runs, stored)?;
-    let guesses = source.guesser::<B, _, _>(&made, makes.1, runs, guessing)?;
-    let provider =
-        stage.run(|started| P::run(started, own, &backend, &catalog, &placement, providing))?;
+    let made = source.store::<B, S>((&backend, &catalog), opened, runs)?;
+    let guesses = source.guesser::<B, _, _>(&made, makes.1, runs)?;
+    let provider = stage.run(|started| P::run(started, own, &backend, &catalog, &placement))?;
     let host = Host {
         backend,
         catalog,
@@ -1972,7 +1943,7 @@ where
             .collect();
         let began = (marks.began().duration_since(UNIX_EPOCH)).map_or(0.0, |d| d.as_secs_f64());
         Ok(json!({
-            "read_bytes": self.read(), "reads": self.reads(), "room": self.room(),
+            "read_bytes": self.read(), "reads": self.reads(), "room": self.room(), "stays": self.stays(),
             "marks_count_us": marks.means(), "layers_asked_ready_late": marks.layers(),
             "answers_step_layer_peer_rows_request_reply_landed_ns_at": answers, "answers_dropped": dropped,
             "marks_began_unix_s": began, "picks_layer_expert_count": marks.picks(),
@@ -2007,7 +1978,7 @@ mod tests {
 
     use super::*;
     use crate::testing::device_of;
-    use provider::Names;
+    use provider::Targets;
 
     /// What has ended, in order.
     #[derive(Clone, Default)]
@@ -2052,19 +2023,14 @@ mod tests {
     struct Telling(Ended);
 
     impl ExpertProvider<Backend, NoFiles> for Telling {
-        type Settings = ();
         type Started = Ended;
         type Running = ();
 
-        fn names(&self, _: &DeviceId, _: usize) -> Names {
-            Names::default()
+        fn targets(&self, _: &DeviceId, _: usize) -> Targets {
+            Targets::default()
         }
 
-        fn settings(&self, _: &mut Settings, _: &DeviceId) -> rheon_settings::Result<()> {
-            Ok(())
-        }
-
-        fn start(self, _: &mut Start<'_, Backend>, (): &()) -> BuildResult<Ended> {
+        fn start(self, _: &mut Start<'_, Backend>) -> BuildResult<Ended> {
             Ok(self.0)
         }
 
@@ -2072,7 +2038,6 @@ mod tests {
             _: &mut Ended,
             _: &NoFiles,
             _: &Arc<ExpertCatalog<<NoFiles as OwnExperts>::Experts>>,
-            (): &(),
         ) -> BuildResult<Vec<Offer>> {
             Ok(Vec::new())
         }
@@ -2081,7 +2046,6 @@ mod tests {
             _: &mut Ended,
             _: &ExpertCatalog<<NoFiles as OwnExperts>::Experts>,
             _: &[Offer],
-            (): &(),
         ) -> Result<placement::Owners> {
             Err(Error::Abandoned)
         }
@@ -2092,7 +2056,6 @@ mod tests {
             _: &Arc<Backend>,
             _: &Arc<ExpertCatalog<<NoFiles as OwnExperts>::Experts>>,
             _: &Placement,
-            (): &(),
         ) -> BuildResult<()> {
             Ok(())
         }
@@ -2120,10 +2083,9 @@ mod tests {
         let ended = Ended::default();
         let provider = Telling(ended.clone());
         let built = with_provider(
-            &id(),
+            (&id(), 1),
             on_device(&ended),
             provider,
-            &(),
             |_, _| -> BuildResult<()> { Err(Error::Abandoned.into()) },
         );
         assert!(built.is_err());
@@ -2136,10 +2098,9 @@ mod tests {
         let ended = Ended::default();
         let provider = Telling(ended.clone());
         let taken = with_provider(
-            &id(),
+            (&id(), 1),
             on_device(&ended),
             provider,
-            &(),
             |(_, devices), _| Ok(mem::take(devices)),
         );
         let taken = taken.unwrap();

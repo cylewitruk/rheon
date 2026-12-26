@@ -109,7 +109,7 @@ Vulkan.
 
 - **An arena** (`rheon_experts::arena`) keeps the books, on the host: slots are runs of 16 KiB pages in as few blocks as the backend can
   make, and holes are found by two-level segregated fit. A record starts on a page, as in a copy, so it is read straight into place.
-- **Its room is bytes:** `store.gib`, or the whole pages of `store.slots` of the largest record. How many of the largest fit at once
+- **Its room is bytes:** those given (`Arena::with_room`), or the whole pages of so many of the largest record (`with_slots`). How many of the largest fit at once
   depends on the backend's blocks too, as at the end of each less than one may be left over.
 - **Where none fits, neighbours leave:** the run of neighbours whose experts are worth least, for their pages, looked for around the
   largest holes and the experts worth least. Room left over counts: a page of a hole that some expert fits in is worth as much as one of
@@ -126,42 +126,44 @@ Vulkan.
   the store. In 40 GiB, five sizes divided by use in other text were [not shown to be faster](../benchmarks/experts/packed-slots.md#a-few-sizes-from-disk)
   than the arena for any mix, and 5.5% slower where records are of any size. The arena needs no division.
 - **Slots of unlike sizes have no number to offer.** A pool gives each device as many of the most used experts as it has equal slots, and one
-  with others needs to be told (`placement.rooms`).
+  with others needs to be told (`ByUse::with_room_on`).
 - **Nothing is named by `kept`,** as idle slots of unlike sizes don't say what there is room for. `stay` holds where every expert fits in
   any order, and names none while a failed load has left a gap.
 
 ### A cache's parts
 
-The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default a
-`Cache` of four parts, each replaceable. It is named by where its slots lie:
+The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)). rheon's is a
+`Cache` of four parts, each replaceable, named by where its slots lie, and told its room. There is no default, as nothing else knows how much
+a host has left:
 
 ```rust
-experts.cached_in(EqualSlots::default())    // unless told otherwise
+experts.cached_in(EqualSlots::with_room(gib(40)))
 experts.cached_in(SizedSlots::of(sizes))
 experts.cached_in(
-    Arena::default()
+    Arena::with_room(gib(40))
         .clearing(Clearing::Least)          // an arena's own
-        .evicted_by(Faded)
-        .read_by(Disks)
-        .loaded_using::<OnDemand>(),
+        .evicted_by(Faded::new().with_half_lives(8.0, 32.0))
+        .read_by(Disks::of([internal, external]))
+        .loaded_by(OnDemand::new().with_readers(12).with_preload())
+        .with_experts_staying(),            // any cache's
 )
 ```
 
 | Part | Chosen with | Unless told otherwise | One's own |
 | ---- | ---- | ---- | ---- |
-| Where slots lie | The cache's name | `EqualSlots` | Of these three, `store::MakeLayout` around one of theirs |
+| Where slots lie | The cache's name | – | Of these three, `store::MakeLayout` around one of theirs |
 | What is evicted | `evicted_by` | `Faded` | `Keep`, and `Ranked` for slots of unlike sizes |
 | What it is read from | `read_by` | `Disks` | `MakeReader`. `Given` reads the tensors the builder is given, through a `SourceReader` of their stacked view, in place of the folder's files |
 | How it is loaded | `loaded_by` | `OnDemand` | `LoadingStrategy` |
 
-- **By value or by name.** Each `_by` takes a part, and its `_using` makes the one named, by its `Default`; so does `cached_using`.
+- **By value or by name.** Each `_by` takes a part, and its `_using` makes the one named, by its `Default`.
 - **A loading strategy** is given the cache, whatever its other parts, before anything is loaded, and makes the store that the engine asks: the
   cache with threads of its own, or a store around it that asks for more, and passes on all that it is asked. In what order threads read, and
   when a guess is given up, stay the cache's: another scheduler is a `MakeStore`.
-- **Each part reads its own settings,** so what a choice doesn't use is reported as unread: the threads that read and `load.preload` are
-  `OnDemand`'s, `store.gib` and `store.slots` are equal slots' and an arena's.
-- **`FromSettings`** is a cache whose layout `store.layout` says: `equal`, `arena`, or `sized`, which reads `store.sizes`. The program's is
-  one.
+- **Each part holds its values,** given by its methods, and says its defaults there alone. The cache has what is of none of its parts: whether
+  slots are kept ready (`without_ready_slots`), whether experts stay (`with_experts_staying`), and where it records (`with_recording`).
+- **A layout that is known only once a program runs** is a `MakeStore` over the three caches, as `rheon-tuning`'s `AnyCache` is for a file's
+  `store.layout`.
 
 A cache names what the rank holds, makes the store for what the rank runs, and tells a report its room and what it read.
 
@@ -197,7 +199,7 @@ A cache names what the rank holds, makes the store for what the rank runs, and t
   (`Safetensors`: the checkpoint, a plain mirror, a rank's folder) or a contiguous copy (`Contiguous`), each checked against the
   catalog, and optionally (`of`) against a reference: their origins, the checkpoints their weights came from, mustn't contradict. Each
   read goes to the source, of those holding the whole expert, with the fewest reads under way, so sources on other disks add their
-  speed. The ready-made engines name them in `store.sources`.
+  speed. `Disks::of` names them.
 - **A failed read, from another source.** A piece whose read fails at a source with an I/O error (a device error, a file
   shorter than its header said) is read again, whole, from another source holding the expert: the least busy of those not yet
   tried, each once. Interruptions and short reads that make progress are the file reader's own and don't reach this. A
@@ -212,7 +214,7 @@ A cache names what the rank holds, makes the store for what the rank runs, and t
   its bytes; [identity](https://github.com/cylewitruk/rheon/issues/123) would. `Disks::reads_by_source` counts each
   source's failed reads.
 - **Runs.** A reader says which ranges of a slot it reads a record into (`Reader::runs`): its parts, or for an expert that a copy
-  holds in one range, the whole record, which the store then cuts into pieces as it does parts (`store.whole_records`, off unless set:
+  holds in one range, the whole record, which the store then cuts into pieces as it does parts (`Disks::with_whole_records`, off unless set:
   [measured slower](../benchmarks/experts/whole-records.md)). A piece of a whole record from a copy laid out
   otherwise reads each part it overlaps.
 - **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router read, counting how far
@@ -222,8 +224,8 @@ A cache names what the rank holds, makes the store for what the rank runs, and t
   when the engine is built.
   - Each router (`Gate`) rounds, scores and picks as the model's route does. Its sums may be added in another order than the
     device's, so a guess can part from the route where scores are close, which costs a load and changes no answer.
-  - A layer without a router, or routed by token, is passed over; those after it are still guessed. A step of `guesses.many` rows
-    or more, a prompt's, asks for all that the rank runs of the nearest later layer with a router.
+  - A layer without a router, or routed by token, is passed over; those after it are still guessed. A step of so many rows
+    (`Lookahead::with_all_from`) or more, a prompt's, asks for all that the rank runs of the nearest later layer with a router.
   - If guesses pin room that is needed, they are let go of, and none are asked for until the next layer asks.
   - It runs on every rank. One host alone then splits its layers into picks, experts and sum, as the routing rank does; that lands
     every route, so a host whose experts stay has no guesser. Guessing saved 6 to 15% of a token for GLM-5.3-Flash on one host,
@@ -264,7 +266,7 @@ is worth it where experts' reads matter: decode 2% faster for GLM-5.3-Flash on t
 ### Recording and replay
 
 `OnDemand::with_recording` notes every call with its outcome, each lease's release, and each load's issue, commitment and end, by
-one clock (`rheon_experts::recording`); engines record with `store.record`. A recording holds expert numbers, times, the numbers of threads and requests, marks and
+one clock (`rheon_experts::recording`); a cache records where `with_recording` says. A recording holds expert numbers, times, the numbers of threads and requests, marks and
 what errors said, and no text or tokens; but it comes from somebody's session.
 
 - **`bench/`'s `reads`** makes a recording's calls again, at their times, on GLM-5's store built as the engine builds it, and lets
@@ -311,7 +313,7 @@ A replay whose clock reacts predicts a rank's time per decoded token under anoth
   failed or gave up where it hadn't live, none's load went unread, and no recorded wait is unknown; each is counted. One that
   waits for room that only a later release would give, as a smaller store may, gives up at the caller's deadline.
 - **The candidate** is the store `reads` builds from its settings, from the same calls, read from this host's disks: queueing and
-  service as they come, not fitted. Loading settings are reset, so preloading isn't predicted.
+  service as they come, not fitted. Neither preloading nor staying is predicted.
 - **What it assumes.** Needed waits don't overlap: a rank's experts are asked by one chain at a time. Guesses are the recorded
   ones, at their times on the clock: which guesses the guesser makes, keeps or drops under another store, and its own cost, aren't
   predicted. Work that the engine did between a call and its wait counts as waiting, and a wait that work hid stays hidden in no
@@ -344,7 +346,7 @@ every output is bitwise that of the plain matrix.
   writer rebuilds every pair before a record is written. Verify makes each record from the source again and compares it, padding
   included.
 - **An even slot is as large as the largest record that its rank holds,** not the catalog's largest: else a peer's plain experts would
-  undo a paletted rank's room. `store.slots` sets the count exactly, to compare stores of equal room.
+  undo a paletted rank's room. `with_slots` sets the count exactly, to compare stores of equal room.
 - **Ranks choose apart.** One rank may read paletted copies and another plain ones; what they agree on is the arithmetic, not how
   records are stored.
 - **Products read it as stored, or decoded first** ([backends](backends.md#what-every-backend-provides)), so a family's arithmetic

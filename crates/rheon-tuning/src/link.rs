@@ -69,15 +69,13 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon::settings::Layers;
+    use rheon::settings::Settings;
 
     use super::*;
+    use crate::testing;
 
     fn read(changes: &[&str]) -> Tuning {
-        let layers =
-            (changes.iter()).try_fold(Layers::new(), |layers, change| layers.change(change));
-        let mut settings = layers.unwrap().settings().unwrap();
-        settings.section().unwrap()
+        testing::read(changes, Settings::section)
     }
 
     #[test]

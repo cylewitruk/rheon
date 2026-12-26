@@ -8,18 +8,27 @@
 //! let ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(tensors.stored_as::<Affine>())
 //!     .on(&gpu)
-//!     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
+//!     .with_experts(|experts| {
+//!         let beside = LocalExperts::on(&cores).cached_in(EqualSlots::with_room(gib(8)));
+//!         experts
+//!             .cached_in(EqualSlots::with_room(gib(24)))
+//!             .provided_by(
+//!                 ExpertPool::over(OwnDevice)
+//!                     .and(beside)
+//!                     .placed_by(HelperShare::of(0.5).with_weight(&cores, 2.0)),
+//!             )
+//!     })
 //!     .build()?;
 //! ```
 //!
-//! Who runs what is said by the devices' names: `placement.weights = { "desk.cores" = 1.0 }`. A device's store is set in its own layer of
-//! the settings: `devices.cores.store.gib = 8`, and `devices.cores.store.record`, if it records, as each records in a file of its own.
+//! The model's own device takes part as [`OwnDevice`](super::provider::OwnDevice), over the store that the engine is told. Each of the others has
+//! a store of its own, and if it records, a file of its own to record in.
 //!
 //! A device of the pool runs the model's experts, and needs nothing else of the model. One whose backend can't run them isn't taken:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Backend, Dense, Engine, builder::{ExpertPool, Opens}, cluster::{Device, InMemory}, cpu::Cpu};
-//! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
+//! # use rheon::{Backend, Dense, Engine, builder::{ExpertPool, LocalExperts, Opens, provider::OwnDevice, store::EqualSlots}};
+//! # use rheon::{cluster::{Device, InMemory, gib}, cpu::Cpu, family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unable<D: Opens<Backend: Backend>>(
 //! #     (cores, npu): (&Device<Cpu, InMemory>, &Device<D, InMemory>),
 //! #     tensors: Tensors<Checkpoint<Vec<u8>>>,
@@ -27,7 +36,12 @@
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
 //!     .on(cores)
-//!     .with_experts(|experts| experts.provided_by(ExpertPool::over(cores).and(npu)))
+//!     .with_experts(|experts| {
+//!         let beside = LocalExperts::on(npu).cached_in(EqualSlots::with_room(gib(1)));
+//!         experts
+//!             .cached_in(EqualSlots::with_room(gib(1)))
+//!             .provided_by(ExpertPool::over(OwnDevice).and(beside))
+//!     })
 //!     .build();
 //! # }
 //! ```
@@ -51,21 +65,20 @@ use rheon_layers::moe::{PickRows, Sum};
 use rheon_parallel_expert::{
     self as parallel, Acknowledged, CannotRun, Offer, Placed, Placement, Provides, Share, Underway,
 };
-use rheon_settings::{self as settings, Sections as _, Settings};
 use serde_json::{Map, Value};
 
 use super::{
     BuildResult,
     parts::AgreementError,
-    placement::{AssignExperts, HelperShare, Owners, PlacementError},
+    placement::{AssignExperts, HelperShare, Owners, PlacementError, Who},
     provider::{
-        Asks, ExpertProvider, Names, OwnExperts, ProviderError, Reports, Room, Start, called,
+        self, Asks, ExpertProvider, OwnExperts, ProviderError, Reports, Room, Start, Targets,
     },
 };
 use crate::ranks::SHUTDOWN;
 
-/// Experts shared over providers, `M`, as `P` says ([`AssignExperts`]). A device is one, given as itself or as
-/// [`LocalExperts`](super::LocalExperts); so is anything else that provides experts, but another pool.
+/// Experts shared over providers, `M`, as `P` says ([`AssignExperts`]). The model's device is one, as [`OwnDevice`](super::provider::OwnDevice),
+/// and others of the host are, as [`LocalExperts`](super::LocalExperts); so is anything else that provides experts, but another pool.
 ///
 /// Target 0 is the device that the model runs on, wherever it is listed. A pool that doesn't list it gives it nothing to run. The others'
 /// targets follow, in the pool's order.
@@ -76,10 +89,10 @@ pub struct ExpertPool<M, P = HelperShare> {
 
 impl<M> ExpertPool<M> {
     /// Over `member` alone, so far.
-    pub const fn over(member: M) -> Self {
+    pub fn over(member: M) -> Self {
         Self {
             members: member,
-            placed: HelperShare,
+            placed: HelperShare::default(),
         }
     }
 }
@@ -107,14 +120,24 @@ pub struct PoolStarted<M, P> {
     members: M,
     /// Until it has assigned the experts.
     placed: Option<P>,
-    /// Whether the model's own device is in it.
-    own: bool,
-    /// What settings call each target, the model's device first, in the pool or not.
-    names: Vec<String>,
+    /// Who each target is, the model's device first, which is nobody if it isn't in the pool.
+    who: Vec<Option<Who>>,
+    /// The device that the model runs on.
+    model: DeviceId,
 }
 
-/// The settings that a pool may be given by its targets' names.
-const BY_NAME: [&str; 2] = ["weights", "rooms"];
+impl<M, P> PoolStarted<M, P> {
+    /// Whether the model's own device is in it.
+    fn has_own(&self) -> bool {
+        self.who.first().is_some_and(Option::is_some)
+    }
+
+    /// What target `target` is called, the model's device in the pool or not.
+    fn called(&self, target: u16) -> String {
+        let who = self.who.get(usize::from(target)).and_then(Option::as_ref);
+        who.map_or_else(|| self.model.to_string(), Who::to_string)
+    }
+}
 
 impl<B, E, M, P> ExpertProvider<B, E> for ExpertPool<M, P>
 where
@@ -123,7 +146,6 @@ where
     M: ExpertProvider<B, E>,
     P: AssignExperts,
 {
-    type Settings = (M::Settings, P::Settings);
     type Started = PoolStarted<M::Started, P>;
     type Running = M::Running;
 
@@ -135,38 +157,19 @@ where
         self.members.asks()
     }
 
-    fn names(&self, device: &DeviceId, first: usize) -> Names {
-        self.members.names(device, first)
+    fn targets(&self, device: &DeviceId, first: usize) -> Targets {
+        self.members.targets(device, first)
     }
 
-    /// `placement.weights` and `placement.rooms` may be tables by its targets' names, the model's device's among them.
-    fn settings(
-        &self,
-        settings: &mut Settings,
-        device: &DeviceId,
-    ) -> settings::Result<Self::Settings> {
-        // Nothing is called as the model's device is if it isn't in the pool.
-        let Names { own, others } = self.members.names(device, 1);
-        let own = if own { called(device) } else { String::new() };
-        let names: Vec<_> = iter::once(own).chain(others).collect();
-        settings.by_name("placement", &BY_NAME, &names, |settings| {
-            let members = self.members.settings(settings, device)?;
-            Ok((members, P::Settings::read(settings)?))
-        })
-    }
-
-    fn start(
-        self,
-        on: &mut Start<'_, B>,
-        (settings, _): &Self::Settings,
-    ) -> BuildResult<Self::Started> {
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
         on.pool().map_err(Error::request)?;
-        let Names { own, others } = self.members.names(on.device, 1);
-        let names: Vec<_> = iter::once(called(on.device)).chain(others).collect();
-        let members = self.members.start(on, settings)?;
-        let mut sorted = names[usize::from(!own)..].to_vec();
-        sorted.sort_unstable();
-        if let Some(twice) = sorted.windows(2).find(|two| two[0] == two[1]) {
+        let who = self.members.targets(on.device, 1).numbered(on.device);
+        let members = self.members.start(on)?;
+
+        // A report has each by its name.
+        let mut names: Vec<_> = who.iter().flatten().map(Who::to_string).collect();
+        names.sort_unstable();
+        if let Some(twice) = names.windows(2).find(|two| two[0] == two[1]) {
             let error = ProviderError::Named(twice[0].clone());
             M::give_up(members, &error.to_string());
             return Err(Error::request(error).into());
@@ -174,52 +177,44 @@ where
         Ok(PoolStarted {
             members,
             placed: Some(self.placed),
-            own: on.takes_own(),
-            names,
+            who,
+            model: on.device.clone(),
         })
     }
 
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        (settings, _): &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
-        M::describe(&mut started.members, own, settings)
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
+        M::describe(&mut started.members, own)
     }
 
     /// If it is in the pool.
     fn asks_own(started: &Self::Started) -> bool {
-        started.own
+        started.has_own()
     }
 
     fn offers(
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
-        (settings, _): &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
-        let offers = M::offers(&mut started.members, own, catalog, settings)?;
-        as_named(started.names.len() - 1, offers)
+        let offers = M::offers(&mut started.members, own, catalog)?;
+        as_named(started.who.len() - 1, offers)
     }
 
     fn assign(
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        (_, settings): &Self::Settings,
     ) -> Result<Owners> {
         let placed = started.placed.take();
         let placed = placed.ok_or_else(|| Error::contract(ProviderError::Assigned))?;
-        if started.own {
-            return placed.assign(catalog, offers, settings);
+        if started.has_own() {
+            return provider::assigned(placed, catalog, (&started.who, offers));
         }
 
         // The model's device has none for it, whatever its disks hold.
-        let mut offers = offers.to_vec();
-        if let Some(own) = offers.first_mut() {
-            *own = Offer::default();
-        }
-        let owners = placed.assign(catalog, &offers, settings)?;
+        let none = Offer::default();
+        let offers = iter::once(&none).chain(offers.iter().skip(1));
+        let owners = provider::assigned(placed, catalog, (&started.who, offers))?;
         for (&layer, targets) in &owners {
             if let Some(expert) = targets.iter().position(|&target| target == 0) {
                 return Err(Error::request(PlacementError::Unassigned { layer, expert }));
@@ -228,7 +223,7 @@ where
         Ok(owners)
     }
 
-    /// Names the target as settings call it.
+    /// Names the target.
     fn can_run(
         started: &Self::Started,
         offers: &[Offer],
@@ -239,8 +234,7 @@ where
             let (CannotRun::Missing { target, .. }
             | CannotRun::Refused { target, .. }
             | CannotRun::Slots { target, .. }) = source;
-            let target = started.names.get(usize::from(target));
-            let target = target.cloned().unwrap_or_default();
+            let target = started.called(target);
             Error::request(ProviderError::CannotRun { target, source }).into()
         })
     }
@@ -250,9 +244,8 @@ where
         own: &E,
         catalog: &ExpertCatalog<E::Experts>,
         placement: &Placement,
-        ((settings, _), rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
-        M::rooms(&started.members, own, catalog, placement, (settings, rows))
+        M::rooms(&started.members, own, catalog, placement)
     }
 
     fn keeps(started: &Self::Started) -> u64 {
@@ -265,9 +258,8 @@ where
         backend: &Arc<B>,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         placement: &Placement,
-        (settings, _): &Self::Settings,
     ) -> BuildResult<Self::Running> {
-        M::run(started.members, own, backend, catalog, placement, settings)
+        M::run(started.members, own, backend, catalog, placement)
     }
 
     fn give_up(started: Self::Started, why: &str) {
@@ -337,7 +329,6 @@ where
     A: ExpertProvider<B, E>,
     C: ExpertProvider<B, E>,
 {
-    type Settings = (A::Settings, C::Settings);
     type Started = AndStarted<A::Started, C::Started>;
     type Running = AndRunning<A::Running, C::Running>;
 
@@ -352,28 +343,19 @@ where
         asks
     }
 
-    fn names(&self, device: &DeviceId, first: usize) -> Names {
-        let mut names = self.0.names(device, first);
-        let more = self.1.names(device, first + names.others.len());
-        names.own |= more.own;
-        names.others.extend(more.others);
-        names
+    fn targets(&self, device: &DeviceId, first: usize) -> Targets {
+        let mut targets = self.0.targets(device, first);
+        let more = self.1.targets(device, first + targets.others.len());
+        targets.own |= more.own;
+        targets.others.extend(more.others);
+        targets
     }
 
-    fn settings(
-        &self,
-        settings: &mut Settings,
-        device: &DeviceId,
-    ) -> settings::Result<Self::Settings> {
-        let first = self.0.settings(settings, device)?;
-        Ok((first, self.1.settings(settings, device)?))
-    }
-
-    fn start(self, on: &mut Start<'_, B>, settings: &Self::Settings) -> BuildResult<Self::Started> {
-        let split = self.0.names(on.device, 1).others.len();
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
+        let split = self.0.targets(on.device, 1).others.len();
         let split = u16::try_from(split).map_err(Error::request)?;
-        let first = self.0.start(on, &settings.0)?;
-        match self.1.start(on, &settings.1) {
+        let first = self.0.start(on)?;
+        match self.1.start(on) {
             Ok(second) => Ok(AndStarted {
                 first,
                 second,
@@ -387,13 +369,9 @@ where
     }
 
     /// Each may describe experts that the other doesn't.
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        settings: &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
-        let first = A::describe(&mut started.first, own, &settings.0)?;
-        let second = C::describe(&mut started.second, own, &settings.1)?;
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
+        let first = A::describe(&mut started.first, own)?;
+        let second = C::describe(&mut started.second, own)?;
         if own.agree() {
             let [one, other] = [&first, &second].map(parallel::quantized);
             if let Some((key, [here, there])) = parallel::differing(&one?, &other?) {
@@ -412,12 +390,11 @@ where
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
-        settings: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
         let split = usize::from(started.split);
-        let first = A::offers(&mut started.first, own, catalog, &settings.0)?;
+        let first = A::offers(&mut started.first, own, catalog)?;
         let mut offers = as_named(split, first)?;
-        offers.extend(C::offers(&mut started.second, own, catalog, &settings.1)?);
+        offers.extend(C::offers(&mut started.second, own, catalog)?);
         Ok(offers)
     }
 
@@ -426,9 +403,8 @@ where
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        settings: &Self::Settings,
     ) -> Result<Owners> {
-        A::assign(&mut started.first, catalog, offers, &settings.0)
+        A::assign(&mut started.first, catalog, offers)
     }
 
     fn rooms(
@@ -436,11 +412,10 @@ where
         own: &E,
         catalog: &ExpertCatalog<E::Experts>,
         placement: &Placement,
-        (settings, rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
         let [first, second] = started.parts(catalog, placement);
-        let mut rooms = A::rooms(&started.first, own, catalog, &first, (&settings.0, rows))?;
-        let more = C::rooms(&started.second, own, catalog, &second, (&settings.1, rows))?;
+        let mut rooms = A::rooms(&started.first, own, catalog, &first)?;
+        let more = C::rooms(&started.second, own, catalog, &second)?;
         rooms.extend(more);
         Ok(rooms)
     }
@@ -455,7 +430,6 @@ where
         backend: &Arc<B>,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         placement: &Placement,
-        settings: &Self::Settings,
     ) -> BuildResult<Self::Running> {
         let parts = started.parts(catalog, placement);
         let AndStarted {
@@ -463,14 +437,14 @@ where
             second,
             split,
         } = started;
-        let first = match A::run(first, own, backend, catalog, &parts[0], &settings.0) {
+        let first = match A::run(first, own, backend, catalog, &parts[0]) {
             Ok(first) => first,
             Err(error) => {
                 C::give_up(second, &error.to_string());
                 return Err(error);
             }
         };
-        match C::run(second, own, backend, catalog, &parts[1], &settings.1) {
+        match C::run(second, own, backend, catalog, &parts[1]) {
             Ok(second) => Ok(AndRunning {
                 first,
                 second,
@@ -679,8 +653,8 @@ impl<B: Backend, A: Reports<B>, C: Reports<B>> Reports<B> for AndRunning<A, C> {
     }
 
     fn report((first, second): &Self::Counts) -> Map<String, Value> {
-        let mut report = A::report(first);
-        for (name, said) in C::report(second) {
+        let mut report = A::report_among(first);
+        for (name, said) in C::report_among(second) {
             // Ranks over links of two kinds are reported alike.
             let mut at = name.clone();
             for n in 2.. {

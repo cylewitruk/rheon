@@ -8,11 +8,12 @@ use rheon::{
     builder::{
         LinkedExperts, Requesting, ServedExperts,
         network::{Connected, Connecting, Connects, ConnectsOn, Limited, LinkError, Wiring},
+        placement::HelperShare,
     },
     family::Tensors,
     safetensors::Checkpoint,
     sample::TokenEngine,
-    testing::{MadeUpRouted, cores, routed_settings, try_picks, worker},
+    testing::{MadeUpRouted, cores, slots, try_picks, worker},
 };
 use rheon_backend_cpu::Backend;
 use rheon_cluster::{description, join::Start};
@@ -94,7 +95,7 @@ pub fn alone(dir: &Path, prompts: &[Prompt]) -> Vec<Vec<u8>> {
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &checkpoint).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(routed_settings(&[]))
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .build()
         .unwrap();
     let ran = runs(ready.engine(), prompts);
@@ -130,12 +131,10 @@ fn over(
         } = connected;
         let checkpoint = Checkpoint::read(&dir).unwrap();
         let tensors = Tensors::new(&*dir, checkpoint).stored_as::<Dense>();
-        let settings = routed_settings(&["placement.helper_share=1.0"]);
 
         if own.name != "desk" {
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(12));
             let served = worker(&cores(), experts)
-                .with_settings(settings)
                 .run_over(links.remove(0).link)
                 .unwrap();
             networks.finish(soon()).unwrap();
@@ -147,8 +146,10 @@ fn over(
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(tensors)
             .on(&cores())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(links)))
-            .with_settings(settings)
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(links).placed_by(HelperShare::of(1.0));
+                experts.cached_in(slots(12)).provided_by(linked)
+            })
             .build()
             .unwrap();
         let runs = runs(ready.engine(), &prompts);

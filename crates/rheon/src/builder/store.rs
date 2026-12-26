@@ -1,9 +1,9 @@
 //! What makes a rank's store of experts, for the builder's [`cached_in`](super::ExpertChoices::cached_in): [`MakeStore`], in two
-//! phases, and [`Cache`], the one a builder takes unless told otherwise. A cache is made of four parts, each of which can be replaced:
+//! phases, and [`Cache`], which holds as much as it is told to. A cache is made of four parts, each of which can be replaced:
 //!
 //! | Part | Chosen with | Unless told otherwise | Others |
 //! | ---- | ---- | ---- | ---- |
-//! | Where its slots lie | The cache's name | [`EqualSlots`] | [`Arena`], [`SizedSlots`], [`FromSettings`] |
+//! | Where its slots lie | The cache's name | None: a cache has no room unless told | [`EqualSlots`], [`Arena`], [`SizedSlots`] |
 //! | What is evicted | [`evicted_by`](Cache::evicted_by) | [`Faded`] | Any [`Keep`] ([`MakeRule`]) |
 //! | What it is read from | [`read_by`](Cache::read_by) | [`Disks`] | [`Given`] ([`MakeReader`]) |
 //! | How it is loaded | [`loaded_by`](Cache::loaded_by) | [`OnDemand`] | [`LoadingStrategy`] |
@@ -11,21 +11,36 @@
 //! Each `_by` takes a part, and its `_using` makes the one named, by its `Default`:
 //!
 //! ```
-//! use rheon::{builder::store::{Arena, Disks, Faded, OnDemand}, experts_store::Clearing};
+//! use rheon::{builder::store::{Arena, Disks, Faded, OnDemand}, cluster::gib, experts_store::Clearing};
 //!
-//! let _ = Arena::default()
+//! let _ = Arena::with_room(gib(40))
 //!     .clearing(Clearing::Least)
-//!     .evicted_by(Faded)
+//!     .evicted_by(Faded::new().with_half_lives(4.0, 16.0))
 //!     .read_using::<Disks>()
-//!     .loaded_using::<OnDemand>();
+//!     .loaded_by(OnDemand::new().with_readers(8).with_preload());
 //! ```
 //!
 //! An arena and slots of a few sizes evict what is worth least, so a rule that doesn't say what that is doesn't compile:
 //!
 //! ```compile_fail,E0277
-//! use rheon::{builder::store::Arena, experts_store::Recent};
+//! use rheon::{builder::store::Arena, cluster::gib, experts_store::Recent};
 //!
-//! let _ = Arena::default().evicted_using::<Recent>();
+//! let _ = Arena::with_room(gib(40)).evicted_using::<Recent>();
+//! ```
+//!
+//! How much memory a model's experts may take is nobody's to guess, so an engine with routed experts doesn't build until it is told
+//! what keeps them:
+//!
+//! ```compile_fail,E0277
+//! # use rheon::{Dense, Engine, builder::{Opens, RoutedBackend}, cluster::{Device, InMemory}, family::Tensors};
+//! # use rheon::{layers::base::ChooseTokens, safetensors::Checkpoint, testing::{self, MadeUpRouted, RoutedOps}};
+//! # fn roomless<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
+//! # where D: Opens<Backend: RoutedBackend<testing::Experts> + RoutedOps + ChooseTokens> {
+//! let ready = Engine::for_model::<MadeUpRouted>()
+//!     .with_tensors(tensors.stored_as::<Dense>())
+//!     .on(gpu)
+//!     .build();
+//! # }
 //! ```
 //!
 //! What can't make a store of the model's experts on the builder's backend is refused when the engine is built, here one that asks for
@@ -41,13 +56,12 @@
 //!
 //! impl<B: Backend + Pins, X: Experts, T> MakeStore<B, X, T> for Pinned {
 //!     // …
-//! #     type Settings = ();
 //! #     type Opened = ();
 //! #     type Store = Resident<B>;
-//! #     fn open(self, _: ExpertFiles<'_, X, T>, (): &()) -> Result<()> { Ok(()) }
+//! #     fn open(self, _: ExpertFiles<'_, X, T>) -> Result<()> { Ok(()) }
 //! #     fn has((): &(), _: ExpertKey) -> bool { true }
-//! #     fn size((): &(), _: &[ExpertKey], (): &()) -> Result<[usize; 2]> { Ok([0; 2]) }
-//! #     fn make((): (), _: &Arc<B>, _: &[ExpertKey], (): &()) -> Result<Made<Resident<B>>> { todo!() }
+//! #     fn size((): &(), _: &[ExpertKey]) -> Result<[usize; 2]> { Ok([0; 2]) }
+//! #     fn make((): (), _: &Arc<B>, _: &[ExpertKey]) -> Result<Made<Resident<B>>> { todo!() }
 //! #     fn room(_: &Resident<B>) -> [usize; 2] { [0; 2] }
 //! }
 //!
@@ -75,27 +89,28 @@ use std::{
     time::Duration,
 };
 
+use rheon_cluster::Gib;
 use rheon_core::{
-    Backend, Blocks, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Lease, Priority,
-    Result, TensorSource, budget::bytes,
+    Backend, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Result, TensorSource,
 };
 use rheon_experts::{
-    self as experts, Clearing, Fading, Keep, Ranked, Reader, Recording, SlotSize, SourceReader,
-    Stacked, Ways,
+    self as experts, Clearing, Fading, Keep, Reader, Recording, SlotSize, SourceReader, Stacked,
+    Ways,
 };
 use rheon_experts_ssd::{self as ssd, Origin as _, Reads, Source, contiguous};
-use rheon_settings::Sections;
 
-use super::{
-    StoreError,
-    sections::{CacheSettings, FadingSettings, LayoutSettings, SizesSettings, SourceSettings},
-};
+use self::layout::Budget;
+use super::StoreError;
 
 pub use layout::{EvictedBy, MakeLayout};
 pub use loading::{LoadingStrategy, OnDemand};
 
-/// The store that a builder makes unless told otherwise, of experts `X` on backend `B`, of tensors `T`.
+/// The store that [`EqualSlots`] make, of experts `X` on backend `B`, of tensors `T`.
 pub type Store<B, X, T> = <EqualSlots as MakeStore<B, X, T>>::Store;
+
+/// No store yet: what a builder starts with. A dense model needs none, and one with routed experts doesn't build with it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoStore;
 
 /// A model's experts, as a store's sources are opened for them: in a folder, if they have one, and among the tensors `T` that the
 /// builder is given.
@@ -117,40 +132,35 @@ pub struct ExpertFiles<'a, X: Experts, T> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't make a store of the experts `{X}` on the backend `{B}` of the tensors `{T}`",
     label = "chosen with `cached_in`",
+    note = "a model with routed experts needs a store: add `cached_in(EqualSlots::with_room(…))`",
     note = "a store's maker implements `rheon::builder::store::MakeStore`, as `EqualSlots` does"
 )]
 pub trait MakeStore<B: Backend, X: Experts, T>: Sized {
-    /// What it reads of the settings.
-    type Settings: Sections;
-    /// What experts are read from, opened.
+    /// What experts are read from, opened, with all that the store is still to be made by.
     type Opened;
     /// The store.
     type Store: ExpertStore<B> + 'static;
 
     /// Opens what the experts of `files` are read from.
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened>;
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Opened>;
 
     /// Whether what it `opened` holds the expert `key`.
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool;
 
     /// The slots that any expert may use of a store made of what it `opened`, without those that some take for good, if they are a fixed
     /// number whichever experts it is made for. A step can't ask for more experts at once. By default it doesn't say.
-    fn slots(opened: &Self::Opened, settings: &Self::Settings) -> Result<Option<usize>> {
-        let _ = (opened, settings);
+    fn slots(opened: &Self::Opened) -> Result<Option<usize>> {
+        let _ = opened;
         Ok(None)
     }
 
     /// The room that a store made of what it `opened` for `owned` will take, as [`room`](Self::room) says it then: asked before any store
     /// is made, so that what doesn't fit is refused before it takes anything.
-    fn size(
-        opened: &Self::Opened,
-        owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<[usize; 2]>;
+    fn size(opened: &Self::Opened, owned: &[ExpertKey]) -> Result<[usize; 2]>;
 
-    /// The file that the store will record in, if it will, which no other store may. By default none.
-    fn records(settings: &Self::Settings) -> Option<&Path> {
-        let _ = settings;
+    /// The file that a store made of what it `opened` will record in, if it will, which no other store may. By default none.
+    fn records(opened: &Self::Opened) -> Option<&Path> {
+        let _ = opened;
         None
     }
 
@@ -160,7 +170,6 @@ pub trait MakeStore<B: Backend, X: Experts, T>: Sized {
         opened: Self::Opened,
         backend: &Arc<B>,
         owned: &[ExpertKey],
-        settings: &Self::Settings,
     ) -> Result<Made<Self::Store>>;
 
     /// The room of `store`: its slots, and bytes of each.
@@ -184,8 +193,8 @@ pub struct Made<S> {
 }
 
 impl<S> Made<S> {
-    /// The same store as `into` makes of it.
-    fn map<N>(self, into: impl FnOnce(Arc<S>) -> N) -> Made<N> {
+    /// The same store as `into` makes of it, for a maker that is made of others.
+    pub fn map<N>(self, into: impl FnOnce(Arc<S>) -> N) -> Made<N> {
         Made {
             store: Arc::new(into(self.store)),
             stays: self.stays,
@@ -215,13 +224,11 @@ pub struct BySource {
     note = "a reader's maker implements `rheon::builder::store::MakeReader`, as `Disks` and `Given` do; `Given` holds the tensors it reads, so they must be the builder's own, not borrowed"
 )]
 pub trait MakeReader<X: Experts, T>: Sized {
-    /// What it reads of the settings.
-    type Settings: Sections;
     /// The reader.
     type Reader: Reader + 'static;
 
     /// Opens it for the experts of `files`.
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Reader>;
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Reader>;
 
     /// What `reader` read so far. By default it doesn't say.
     fn read(reader: &Self::Reader) -> BySource {
@@ -232,70 +239,127 @@ pub trait MakeReader<X: Experts, T>: Sized {
 
 /// What makes a rule of which experts a store keeps ([`Cache::evicted_by`]): a rule made already makes itself.
 pub trait MakeRule {
-    /// What it reads of the settings.
-    type Settings: Sections;
     /// The rule.
     type Rule: Keep + 'static;
 
-    /// Makes it as `settings` say.
-    fn rule(self, settings: &Self::Settings) -> Result<Self::Rule>;
+    /// Makes it.
+    fn rule(self) -> Result<Self::Rule>;
 }
 
 impl<K: Keep + 'static> MakeRule for K {
-    type Settings = ();
     type Rule = K;
 
-    fn rule(self, (): &()) -> Result<K> {
+    fn rule(self) -> Result<K> {
         Ok(self)
     }
 }
 
-/// Makes the rule that drops the least used as uses fade ([`experts::Faded`]), fading as the settings say.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Faded;
+/// Makes the rule that drops the least used as uses fade ([`experts::Faded`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Faded {
+    fading: Fading,
+}
 
-impl MakeRule for Faded {
-    type Settings = FadingSettings;
-    type Rule = experts::Faded;
-
-    fn rule(self, settings: &FadingSettings) -> Result<experts::Faded> {
-        let [fast, slow, weight] = settings.fading;
-        experts::Faded::new(Fading {
-            half_lives: [fast, slow],
-            weight,
-        })
+impl Default for Faded {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Opens the disks that experts are read from past the system's cache ([`ssd::Disks`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Disks;
+impl Faded {
+    /// Two counts of uses: one halves in 8 steps of a layer, and the other, which counts a fifth as much, in 32.
+    pub const fn new() -> Self {
+        Self {
+            fading: Fading {
+                half_lives: [8.0, 32.0],
+                weight: 0.2,
+            },
+        }
+    }
+
+    /// The counts halve in `fast` and in `slow` steps of a layer.
+    #[must_use]
+    pub const fn with_half_lives(mut self, fast: f64, slow: f64) -> Self {
+        self.fading.half_lives = [fast, slow];
+        self
+    }
+
+    /// The slow count counts `weight` times what the fast one does.
+    #[must_use]
+    pub const fn with_slow_weight(mut self, weight: f64) -> Self {
+        self.fading.weight = weight;
+        self
+    }
+
+    /// How uses fade.
+    pub const fn fading(&self) -> Fading {
+        self.fading
+    }
+}
+
+impl MakeRule for Faded {
+    type Rule = experts::Faded;
+
+    fn rule(self) -> Result<experts::Faded> {
+        experts::Faded::new(self.fading)
+    }
+}
+
+/// Opens the disks that experts are read from past the system's cache ([`ssd::Disks`]): the experts' own folder, unless it is told
+/// [others](Self::of).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Disks {
+    sources: Vec<PathBuf>,
+    whole_records: bool,
+}
+
+impl Disks {
+    /// Those of `folders`, in that order: safetensors files, or contiguous copies. None reads the experts' own folder.
+    pub fn of<P: Into<PathBuf>>(folders: impl IntoIterator<Item = P>) -> Self {
+        Self {
+            sources: folders.into_iter().map(Into::into).collect(),
+            whole_records: false,
+        }
+    }
+
+    /// Reads an expert that a source holds in one range as one, in pieces.
+    #[must_use]
+    pub const fn with_whole_records(mut self) -> Self {
+        self.whole_records = true;
+        self
+    }
+
+    /// The folders that it was told; none for the experts' own.
+    pub fn sources(&self) -> &[PathBuf] {
+        &self.sources
+    }
+
+    /// Whether an expert that a source holds in one range is read as one.
+    pub const fn reads_whole_records(&self) -> bool {
+        self.whole_records
+    }
+}
 
 impl<X: Experts, T> MakeReader<X, T> for Disks {
-    type Settings = SourceSettings;
     type Reader = ssd::Disks<X>;
 
-    /// Each of `sources` in turn, each found as it keeps the experts, each one's origin agreeing with that of the experts'
-    /// folder and with every other's; or that folder alone if none are named. Fails for experts without a folder.
-    fn open(
-        self,
-        files: ExpertFiles<'_, X, T>,
-        settings: &SourceSettings,
-    ) -> Result<ssd::Disks<X>> {
+    /// Each of its sources in turn, each found as it keeps the experts, each one's origin agreeing with that of the experts'
+    /// folder and with every other's; or that folder alone if it has none. Fails for experts without a folder.
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<ssd::Disks<X>> {
         let ExpertFiles {
             catalog, dir, ways, ..
         } = files;
         let dir = dir.ok_or_else(|| Error::request(StoreError::Folder))?;
         let mut disks = ssd::Disks::new(catalog)
             .kept(ways)
-            .whole_records(settings.whole_records);
-        if settings.sources.is_empty() {
+            .whole_records(self.whole_records);
+        if self.sources.is_empty() {
             return disks.with(Source::open(dir)?);
         }
         // Every source's origin agrees with the experts' folder's and every other's.
         let reference = Source::open(dir)?;
-        let mut opened: Vec<Source> = Vec::with_capacity(settings.sources.len());
-        for dir in &settings.sources {
+        let mut opened: Vec<Source> = Vec::with_capacity(self.sources.len());
+        for dir in &self.sources {
             let source = Source::open(dir)?.of(&reference)?;
             for other in &opened {
                 contiguous::agree(&source.origin()?, &other.origin()?, dir)?;
@@ -326,65 +390,69 @@ where
     X: Experts,
     T: TensorSource + Send + Sync + 'static,
 {
-    type Settings = ();
     type Reader = SourceReader<X, Stacked<Arc<T>>>;
 
     /// What `files` view, held: each expert's tensors as the model reads them, a slice of a stack among them. It has an expert of the
     /// catalog if they hold every tensor of its record.
-    fn open(self, files: ExpertFiles<'_, X, T>, (): &()) -> Result<Self::Reader> {
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Reader> {
         Ok(SourceReader::new(files.catalog, files.view.clone()))
     }
 }
 
 /// Makes a store that holds experts in slots laid out as `L` says, evicts by the rule that `E` makes, reads from what `R` opens, and loads
-/// by the strategy `S`. Named by its layout: [`EqualSlots`], [`Arena`], [`SizedSlots`], or [`FromSettings`].
-#[derive(Clone, Copy, Debug)]
+/// by the strategy `S`. Named by its layout: [`EqualSlots`], [`Arena`] or [`SizedSlots`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cache<L, E = Faded, R = Disks, S = OnDemand> {
     layout: L,
     eviction: E,
     reader: R,
     loading: S,
+    keeping: Keeping,
 }
 
-/// Slots that are each as large as the largest expert: `store.gib` of them, or `store.slots`. The cache that a builder takes unless told
-/// otherwise.
+/// What a cache does with its slots, whatever it is made of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Keeping {
+    /// Whether each is kept ready, in use or not.
+    ready: bool,
+    /// Whether what is loaded stays, if every expert the rank runs has room.
+    stays: bool,
+    /// The file that calls and loads are recorded in, if they are.
+    recording: Option<PathBuf>,
+}
+
+/// Slots that are each as large as the largest expert.
 pub type EqualSlots<E = Faded, R = Disks, S = OnDemand> = Cache<layout::Equal, E, R, S>;
 
-/// Slots that are each as large as their expert, in an arena of `store.gib`: for experts of unlike sizes. Neighbours that are worth least
-/// together leave for one that fits nowhere, unless [`clearing`](Cache::clearing) says otherwise.
+/// Slots that are each as large as their expert, in an arena: for experts of unlike sizes. Neighbours that are worth least together leave
+/// for one that fits nowhere, unless [`clearing`](Cache::clearing) says otherwise.
 pub type Arena<E = Faded, R = Disks, S = OnDemand> = Cache<layout::Arena, E, R, S>;
 
 /// Slots of a few sizes, so many of each ([`of`](Cache::of)): for experts of a few sizes, whose uses are known well enough to divide the
 /// memory by.
 pub type SizedSlots<E = Faded, R = Disks, S = OnDemand> = Cache<layout::Sized, E, R, S>;
 
-/// Whichever of [`EqualSlots`], [`Arena`] and [`SizedSlots`] `store.layout` says, made of the same parts otherwise
-/// ([`laid_out_as_set`](Cache::laid_out_as_set)): for a program whose user chooses. Its rule has to be [`Ranked`], as it may be any.
-#[derive(Clone, Copy, Debug)]
-pub struct FromSettings<E = Faded, R = Disks, S = OnDemand>(EqualSlots<E, R, S>);
+impl EqualSlots {
+    /// As many as `memory` holds.
+    pub fn with_room(memory: Gib) -> Self {
+        Self::laid_out(layout::Equal(Budget::Memory(memory)))
+    }
 
-impl Default for FromSettings {
-    fn default() -> Self {
-        EqualSlots::default().laid_out_as_set()
+    /// `slots` of them: for stores that are to have as much room as each other, however large an expert is.
+    pub fn with_slots(slots: u32) -> Self {
+        Self::laid_out(layout::Equal(Budget::Slots(slots)))
     }
 }
 
-/// Evicting what is used least as uses fade, reading the experts' disks, and loading on demand.
-impl<L: Default> Default for Cache<L> {
-    fn default() -> Self {
-        Self::laid_out(L::default())
+impl Arena {
+    /// Of `memory`.
+    pub fn with_room(memory: Gib) -> Self {
+        Self::laid_out(layout::Arena::of(Budget::Memory(memory)))
     }
-}
 
-impl<L> Cache<L> {
-    /// The same, with slots laid out by `layout`.
-    pub const fn laid_out(layout: L) -> Self {
-        Self {
-            layout,
-            eviction: Faded,
-            reader: Disks,
-            loading: OnDemand,
-        }
+    /// Of as many bytes as `slots` slots of the largest expert take.
+    pub fn with_slots(slots: u32) -> Self {
+        Self::laid_out(layout::Arena::of(Budget::Slots(slots)))
     }
 }
 
@@ -395,19 +463,29 @@ impl SizedSlots {
     }
 }
 
-impl<E, R, S> EqualSlots<E, R, S> {
-    /// The same, but laid out as the settings say.
-    pub const fn laid_out_as_set(self) -> FromSettings<E, R, S> {
-        FromSettings(self)
-    }
-}
-
 impl<E, R, S> Arena<E, R, S> {
     /// The same, where those experts leave that `clearing` says for one that fits nowhere.
     #[must_use]
     pub const fn clearing(mut self, clearing: Clearing) -> Self {
         self.layout.clearing = clearing;
         self
+    }
+}
+
+impl<L> Cache<L> {
+    /// Slots laid out by `layout`, which evicts what is used least as uses fade, reads the experts' disks, and loads on demand.
+    pub fn laid_out(layout: L) -> Self {
+        Self {
+            layout,
+            eviction: Faded::new(),
+            reader: Disks::default(),
+            loading: OnDemand::new(),
+            keeping: Keeping {
+                ready: true,
+                stays: false,
+                recording: None,
+            },
+        }
     }
 }
 
@@ -422,6 +500,7 @@ impl<L, E, R, S> Cache<L, E, R, S> {
             eviction,
             reader: self.reader,
             loading: self.loading,
+            keeping: self.keeping,
         }
     }
 
@@ -440,6 +519,7 @@ impl<L, E, R, S> Cache<L, E, R, S> {
             eviction: self.eviction,
             reader,
             loading: self.loading,
+            keeping: self.keeping,
         }
     }
 
@@ -455,6 +535,7 @@ impl<L, E, R, S> Cache<L, E, R, S> {
             eviction: self.eviction,
             reader: self.reader,
             loading,
+            keeping: self.keeping,
         }
     }
 
@@ -463,96 +544,48 @@ impl<L, E, R, S> Cache<L, E, R, S> {
         self.loaded_by(N::default())
     }
 
-    /// The same, laid out by `layout`.
-    fn within<N>(self, layout: N) -> Cache<N, E, R, S> {
-        Cache {
-            layout,
-            eviction: self.eviction,
-            reader: self.reader,
-            loading: self.loading,
-        }
+    /// The same, keeping only the slots in use ready, rather than all of them.
+    #[must_use]
+    pub const fn without_ready_slots(mut self) -> Self {
+        self.keeping.ready = false;
+        self
     }
 
-    /// The same, its reader opened for the experts of `files`.
-    fn opened<X: Experts, T>(
-        self,
-        files: ExpertFiles<'_, X, T>,
-        settings: &R::Settings,
-    ) -> Result<Cache<L, E, R::Reader, S>>
-    where
-        R: MakeReader<X, T>,
-    {
-        Ok(Cache {
-            reader: self.reader.open(files, settings)?,
-            layout: self.layout,
-            eviction: self.eviction,
-            loading: self.loading,
-        })
+    /// The same, holding its experts for good, where it has room for all that the rank runs: layers whose experts are all loaded then run
+    /// from the route on the device, without landing. Elsewhere they land.
+    #[must_use]
+    pub const fn with_experts_staying(mut self) -> Self {
+        self.keeping.stays = true;
+        self
+    }
+
+    /// The same, recording its calls and loads for a replay, which is saved in the file `to`.
+    #[must_use]
+    pub fn with_recording(mut self, to: impl Into<PathBuf>) -> Self {
+        self.keeping.recording = Some(to.into());
+        self
+    }
+
+    /// Whether every slot is kept ready.
+    pub const fn keeps_slots_ready(&self) -> bool {
+        self.keeping.ready
+    }
+
+    /// Whether its experts are to stay.
+    pub const fn keeps_experts(&self) -> bool {
+        self.keeping.stays
+    }
+
+    /// The file that it is to record in, if it is.
+    pub fn recording(&self) -> Option<&Path> {
+        self.keeping.recording.as_deref()
     }
 }
 
-// The rule, the reader and the store of a cache's parts, and the store made.
+// The rule and the store of a cache's parts.
 type RuleOf<E> = <E as MakeRule>::Rule;
-type ReaderOf<X, T, R> = <R as MakeReader<X, T>>::Reader;
 type LoadedOf<B, S, R, K, L> =
     <S as LoadingStrategy<B>>::Store<R, K, <L as MakeLayout<B, K>>::Room>;
-type MadeOf<B, S, R, E, L> = Made<LoadedOf<B, S, R, RuleOf<E>, L>>;
-
-impl<L, E: MakeRule, R: Reader + 'static, S> Cache<L, E, R, S> {
-    /// The room that `settings` give it for `owned`; none for a rank that runs no experts.
-    fn size_for<B: Backend>(
-        &self,
-        owned: &[ExpertKey],
-        settings: &L::Settings,
-    ) -> Result<[usize; 2]>
-    where
-        L: MakeLayout<B, E::Rule>,
-    {
-        let largest = self.reader.size();
-        if owned.is_empty() {
-            return Ok([0, largest]);
-        }
-        self.layout.size(settings, largest)
-    }
-
-    /// The store for `owned`, with `room`, as `settings` say. Its experts stay if `load.stay` and it has room for every
-    /// one of them.
-    fn started<B: Backend, A, Q>(
-        self,
-        backend: &Arc<B>,
-        owned: &[ExpertKey],
-        room: [usize; 2],
-        settings: &CacheSettings<A, E::Settings, Q, S::Settings>,
-    ) -> Result<MadeOf<B, S, R, E, L>>
-    where
-        L: MakeLayout<B, E::Rule>,
-        S: LoadingStrategy<B>,
-    {
-        let rule = self.eviction.rule(&settings.eviction)?;
-        let cache = self.layout.store(backend, room, self.reader, rule)?;
-
-        // As it is to be before anything is loaded.
-        let cache = if settings.store.all_ready {
-            cache.with_all_ready()
-        } else {
-            cache
-        };
-        let record = (settings.store.record.as_ref()).map(|to| (Recording::new(), to.clone()));
-        if let Some((recording, _)) = &record {
-            cache.record(Arc::clone(recording));
-        }
-        let stays = settings.stay.stay && cache.room_for(owned)? == owned.len();
-        cache.set_stay(stays);
-
-        let store = self.loading.start(cache, owned, &settings.loading)?;
-        Ok(Made {
-            store: Arc::new(store),
-            stays,
-            // Only now, as a file there already is replaced even if this is dropped.
-            saved: record.map(|(recording, to)| Saved::new(recording, to)),
-        })
-    }
-}
 
 impl<B, X, T, L, E, R, S> MakeStore<B, X, T> for Cache<L, E, R, S>
 where
@@ -563,43 +596,76 @@ where
     R: MakeReader<X, T>,
     S: LoadingStrategy<B>,
 {
-    type Settings = CacheSettings<L::Settings, E::Settings, R::Settings, S::Settings>;
     type Opened = Cache<L, E, R::Reader, S>;
-    type Store = LoadedOf<B, S, R::Reader, E::Rule, L>;
+    type Store = LoadedOf<B, S, R::Reader, RuleOf<E>, L>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
-        self.opened(files, &settings.reader)
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Opened> {
+        Ok(Cache {
+            reader: self.reader.open(files)?,
+            layout: self.layout,
+            eviction: self.eviction,
+            loading: self.loading,
+            keeping: self.keeping,
+        })
     }
 
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
         opened.reader.has(key)
     }
 
-    fn slots(opened: &Self::Opened, settings: &Self::Settings) -> Result<Option<usize>> {
-        let slots = (opened.layout).slots(&settings.layout, opened.reader.size())?;
-        Ok(slots.and_then(|slots| opened.loading.slots(slots, &settings.loading)))
+    fn slots(opened: &Self::Opened) -> Result<Option<usize>> {
+        let slots = opened.layout.slots(opened.reader.size())?;
+        Ok(slots.and_then(|slots| opened.loading.slots(slots)))
     }
 
-    fn size(
-        opened: &Self::Opened,
-        owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<[usize; 2]> {
-        opened.size_for::<B>(owned, &settings.layout)
+    /// None for a rank that runs no experts.
+    fn size(opened: &Self::Opened, owned: &[ExpertKey]) -> Result<[usize; 2]> {
+        let largest = opened.reader.size();
+        if owned.is_empty() {
+            return Ok([0, largest]);
+        }
+        opened.layout.size(largest)
     }
 
-    fn records(settings: &Self::Settings) -> Option<&Path> {
-        settings.store.record.as_deref()
+    fn records(opened: &Self::Opened) -> Option<&Path> {
+        opened.recording()
     }
 
     fn make(
         opened: Self::Opened,
         backend: &Arc<B>,
         owned: &[ExpertKey],
-        settings: &Self::Settings,
     ) -> Result<Made<Self::Store>> {
-        let room = opened.size_for::<B>(owned, &settings.layout)?;
-        opened.started(backend, owned, room, settings)
+        let room = <Self as MakeStore<B, X, T>>::size(&opened, owned)?;
+        let Cache {
+            layout,
+            eviction,
+            reader,
+            loading,
+            keeping,
+        } = opened;
+        let cache = layout.store(backend, room, reader, eviction.rule()?)?;
+
+        // As it is to be before anything is loaded.
+        let cache = if keeping.ready {
+            cache.with_all_ready()
+        } else {
+            cache
+        };
+        let record = keeping.recording.map(|to| (Recording::new(), to));
+        if let Some((recording, _)) = &record {
+            cache.record(Arc::clone(recording));
+        }
+        let stays = keeping.stays && cache.room_for(owned)? == owned.len();
+        cache.set_stay(stays);
+
+        let store = loading.start(cache, owned)?;
+        Ok(Made {
+            store: Arc::new(store),
+            stays,
+            // Only now, as a file there already is replaced even if this is dropped.
+            saved: record.map(|(recording, to)| Saved::new(recording, to)),
+        })
     }
 
     fn room(store: &Self::Store) -> [usize; 2] {
@@ -608,171 +674,6 @@ where
 
     fn read(store: &Self::Store) -> BySource {
         R::read(S::cache(store).reader())
-    }
-}
-
-/// A store whose slots are laid out in one of three ways, each of which it holds by a store of its own.
-pub enum LaidOut<Q, A, Z> {
-    /// Each as large as the largest expert.
-    Equal(Q),
-    /// Each as large as its expert.
-    Arena(A),
-    /// Each of one of a few sizes.
-    Sized(Z),
-}
-
-/// What an expression is of the store that a [`LaidOut`] holds.
-macro_rules! whichever {
-    ($laid:expr, $store:pat => $of:expr) => {
-        match $laid {
-            LaidOut::Equal($store) => $of,
-            LaidOut::Arena($store) => $of,
-            LaidOut::Sized($store) => $of,
-        }
-    };
-}
-
-impl<B, Q, A, Z> ExpertStore<B> for LaidOut<Q, A, Z>
-where
-    B: Backend,
-    Q: ExpertStore<B>,
-    A: ExpertStore<B>,
-    Z: ExpertStore<B>,
-{
-    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
-        whichever!(self, store => store.request(layer, ids, prio))
-    }
-
-    fn request_for(
-        &self,
-        layer: u16,
-        ids: &[u16],
-        rows: usize,
-        used: &[usize],
-        prio: Priority,
-    ) -> Result<Vec<Lease<B>>> {
-        whichever!(self, store => store.request_for(layer, ids, rows, used, prio))
-    }
-
-    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
-        whichever!(self, store => store.stay(layer))
-    }
-
-    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
-        whichever!(self, store => store.kept(layer, need))
-    }
-}
-
-/// Slots of the sizes that `given` says.
-fn slot_sizes(given: &SizesSettings) -> Result<layout::Sized> {
-    let sizes = given.sizes.iter().map(|size| {
-        Ok(SlotSize {
-            bytes: bytes(size.kib, 1024)?,
-            slots: size.slots,
-        })
-    });
-    Ok(layout::Sized(sizes.collect::<Result<_>>()?))
-}
-
-impl<B, X, T, E, R, S> MakeStore<B, X, T> for FromSettings<E, R, S>
-where
-    B: Blocks,
-    X: Experts,
-    E: MakeRule<Rule: Ranked>,
-    R: MakeReader<X, T>,
-    S: LoadingStrategy<B>,
-{
-    type Settings = CacheSettings<LayoutSettings, E::Settings, R::Settings, S::Settings>;
-    type Opened = EqualSlots<E, R::Reader, S>;
-    type Store = LaidOut<
-        Arc<LoadedOf<B, S, ReaderOf<X, T, R>, RuleOf<E>, layout::Equal>>,
-        Arc<LoadedOf<B, S, ReaderOf<X, T, R>, RuleOf<E>, layout::Arena>>,
-        Arc<LoadedOf<B, S, ReaderOf<X, T, R>, RuleOf<E>, layout::Sized>>,
-    >;
-
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
-        self.0.opened(files, &settings.reader)
-    }
-
-    fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
-        opened.reader.has(key)
-    }
-
-    fn slots(opened: &Self::Opened, settings: &Self::Settings) -> Result<Option<usize>> {
-        let largest = opened.reader.size();
-        let slots = match &settings.layout {
-            LayoutSettings::Equal(room) => {
-                MakeLayout::<B, E::Rule>::slots(&layout::Equal, room, largest)?
-            }
-            LayoutSettings::Arena(room) => {
-                MakeLayout::<B, E::Rule>::slots(&layout::Arena::default(), room, largest)?
-            }
-            LayoutSettings::Sized(sizes) => {
-                MakeLayout::<B, E::Rule>::slots(&slot_sizes(sizes)?, &(), largest)?
-            }
-        };
-        let loading = &opened.loading;
-        Ok(slots.and_then(|slots| loading.slots(slots, &settings.loading)))
-    }
-
-    fn size(
-        opened: &Self::Opened,
-        owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<[usize; 2]> {
-        let largest = opened.reader.size();
-        if owned.is_empty() {
-            return Ok([0, largest]);
-        }
-        match &settings.layout {
-            LayoutSettings::Equal(room) => {
-                MakeLayout::<B, E::Rule>::size(&layout::Equal, room, largest)
-            }
-            LayoutSettings::Arena(room) => {
-                MakeLayout::<B, E::Rule>::size(&layout::Arena::default(), room, largest)
-            }
-            LayoutSettings::Sized(sizes) => {
-                MakeLayout::<B, E::Rule>::size(&slot_sizes(sizes)?, &(), largest)
-            }
-        }
-    }
-
-    fn records(settings: &Self::Settings) -> Option<&Path> {
-        settings.store.record.as_deref()
-    }
-
-    fn make(
-        opened: Self::Opened,
-        backend: &Arc<B>,
-        owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<Made<Self::Store>> {
-        let room = <Self as MakeStore<B, X, T>>::size(&opened, owned, settings)?;
-        Ok(match &settings.layout {
-            LayoutSettings::Equal(_) => {
-                let cache = opened.within(layout::Equal);
-                let made = cache.started(backend, owned, room, settings)?;
-                made.map(LaidOut::Equal)
-            }
-            LayoutSettings::Arena(_) => {
-                let cache = opened.within(layout::Arena::default());
-                let made = cache.started(backend, owned, room, settings)?;
-                made.map(LaidOut::Arena)
-            }
-            LayoutSettings::Sized(sizes) => {
-                let cache = opened.within(slot_sizes(sizes)?);
-                let made = cache.started(backend, owned, room, settings)?;
-                made.map(LaidOut::Sized)
-            }
-        })
-    }
-
-    fn room(store: &Self::Store) -> [usize; 2] {
-        whichever!(store, store => S::cache(store).room())
-    }
-
-    fn read(store: &Self::Store) -> BySource {
-        whichever!(store, store => R::read(S::cache(store).reader()))
     }
 }
 
@@ -843,26 +744,21 @@ impl Drop for Saved {
 mod tests {
     use std::{assert_matches, error::Error as _, fs};
 
+    #[cfg(feature = "backend-cpu")]
+    use rheon_cluster::gib;
     use rheon_core::TensorFile;
     use rheon_experts::Stacks;
     use rheon_experts_ssd::contiguous::{self, VerificationError, Writing};
     use rheon_testing::cause;
-    use serde_json::json;
 
     use super::*;
-    #[cfg(feature = "backend-cpu")]
-    use crate::builder::sections::RoomSettings;
     use crate::migrate::fixture::{Folder, catalog};
 
-    fn settings(sources: &[&Path]) -> SourceSettings {
-        serde_json::from_value(json!({"whole_records": true, "sources": sources})).unwrap()
-    }
-
-    /// The disks that `settings` name for the experts of `dir`, if they have a folder, as `catalog` has them.
+    /// The disks of `sources`, for the experts of `dir`, if they have a folder, as `catalog` has them.
     fn disks<X: Experts>(
         catalog: &Arc<ExpertCatalog<X>>,
         dir: Option<&Path>,
-        settings: &SourceSettings,
+        sources: &[&Path],
     ) -> Result<ssd::Disks<X>> {
         let view = Stacked {
             source: Arc::new(TensorFile::default()),
@@ -874,7 +770,7 @@ mod tests {
             ways: &Ways::default(),
             view: &view,
         };
-        Disks.open(files, settings)
+        Disks::of(sources).with_whole_records().open(files)
     }
 
     #[cfg(feature = "backend-cpu")]
@@ -890,19 +786,18 @@ mod tests {
             })
             .unwrap()
             .size();
-        let mut given_settings: RoomSettings = serde_json::from_value(json!({"gib": 0})).unwrap();
-        for (given, want) in [(None, 0), (Some(3), 3)] {
-            given_settings.slots = given;
-            let disks = disks(&catalog, Some(&experts.0), &settings(&[])).unwrap();
+        for (budget, want) in [(Budget::Memory(gib(0)), 0), (Budget::Slots(3), 3)] {
+            let disks = disks(&catalog, Some(&experts.0), &[]).unwrap();
             let rule = experts::Recent::default();
+            let layout = layout::Equal(budget);
             let by =
                 <layout::Equal as MakeLayout<rheon_backend_cpu::Backend, experts::Recent>>::size;
-            let room = by(&layout::Equal, &given_settings, disks.size()).unwrap();
-            let store = layout::Equal.store(&backend, room, disks, rule).unwrap();
+            let room = by(&layout, disks.size()).unwrap();
+            let store = layout.store(&backend, room, disks, rule).unwrap();
             assert_eq!(
                 (store.slots(), store.slot_bytes()),
                 (want, held),
-                "{given:?}"
+                "{budget:?}"
             );
         }
     }
@@ -922,7 +817,7 @@ mod tests {
         )
         .unwrap();
         let plain = Folder::new("plain", false);
-        let opened = |named: &[&Path]| disks(&catalog, Some(&experts.0), &settings(named));
+        let opened = |named: &[&Path]| disks(&catalog, Some(&experts.0), named);
         // None named: the experts' folder alone. Then the copy alone, then both.
         for (named, count) in [
             (vec![], 1),
@@ -972,18 +867,12 @@ mod tests {
         }
         let both = opened(&[&one.0, &two.0]);
         assert_matches!(both, Err(ref error) if matches!(cause::<VerificationError>(error),VerificationError::OriginFile {..}));
-        // `copies` is refused, naming its replacement.
-        let got = serde_json::from_value::<SourceSettings>(json!({"copies": [copy]}));
-        let error = got.unwrap_err();
-        assert!(error.is_data());
-        assert!(error.to_string().contains("store.sources"), "{error}");
-        serde_json::from_value::<SourceSettings>(json!({"copies": null})).unwrap();
     }
 
     #[test]
     fn experts_without_a_folder_arent_read_from_disks() {
         let catalog = catalog();
-        let got = disks(&catalog, None, &settings(&[]));
+        let got = disks(&catalog, None, &[]);
         assert_matches!(got, Err(Error::Request(cause)) if matches!(cause.source().and_then(|e|e.downcast_ref()),Some(StoreError::Folder)));
     }
 
@@ -1018,10 +907,9 @@ mod tests {
         struct OpensKnows;
 
         impl<X: Experts, T> MakeReader<X, T> for OpensKnows {
-            type Settings = ();
             type Reader = Knows;
 
-            fn open(self, _: ExpertFiles<'_, X, T>, (): &()) -> Result<Knows> {
+            fn open(self, _: ExpertFiles<'_, X, T>) -> Result<Knows> {
                 Ok(Knows)
             }
         }
@@ -1033,7 +921,7 @@ mod tests {
                 type Over = EqualSlots<Faded, OpensKnows>;
                 let key = ExpertKey { layer: 0, expert };
                 <Over as MakeStore<rheon_backend_cpu::Backend, X, ()>>::has(
-                    &EqualSlots::default().read_by(Knows),
+                    &EqualSlots::with_slots(0).read_by(Knows),
                     key,
                 )
             }

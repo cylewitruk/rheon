@@ -82,7 +82,8 @@ use crate::builder::{
     },
     guesser::Routers,
     link::MakeLink,
-    placement::{AssignExperts, Offer, Owners},
+    placement::{AssignExperts, Owners, Target},
+    store::{EqualSlots, OnDemand},
     text::{HasText, HasTokenizer},
 };
 
@@ -408,14 +409,15 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// alone serves them:
 ///
 /// ```
-/// # use rheon::{Dense, builder::{BuildResult, Opens, ServedExperts, Worker}, cluster::{Device, InMemory}, family::Tensors};
+/// # use rheon::{Dense, builder::{BuildResult, Opens, ServedExperts, Worker, store::EqualSlots}, cluster::{Device, InMemory}, family::Tensors};
 /// # use rheon::{safetensors::Checkpoint, testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
 /// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
 /// # where
 /// #     D: Opens<Backend: ExpertOps>,
 /// # {
+/// let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>());
 /// Worker::on(&gpu.host())
-///     .serving(gpu, ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>()))
+///     .serving(gpu, experts.cached_in(EqualSlots::with_slots(8)))
 ///     .run_over(link)?;
 /// # Ok(())
 /// # }
@@ -424,12 +426,13 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// and builds no model, which asks for the ops of every layer:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, Engine, builder::{Opens, store::EqualSlots}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::testing::{ExpertOps, MadeUpRouted};
 /// # fn alone<D: Opens<Backend: ExpertOps>>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 /// let ready = Engine::for_model::<MadeUpRouted>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
 ///     .on(gpu)
+///     .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8)))
 ///     .build();
 /// # }
 /// ```
@@ -437,15 +440,16 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// A backend that doesn't run the experts themselves serves none, though it combines and reads them:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, ReadBack, builder::{Opens, ServedExperts, Worker}, cluster::{Device, InMemory}};
+/// # use rheon::{Dense, DenseLayout, ReadBack, builder::{Opens, ServedExperts, Worker, store::EqualSlots}, cluster::{Device, InMemory}};
 /// # use rheon::{family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
 /// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Server)
 /// # where
 /// #     D: Opens<Backend: ReadBack + MoeCombine + Reads<DenseLayout>>,
 /// # {
+/// let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>());
 /// let served = Worker::on(&gpu.host())
-///     .serving(gpu, ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>()))
+///     .serving(gpu, experts.cached_in(EqualSlots::with_slots(8)))
 ///     .run_over(link);
 /// # }
 /// ```
@@ -1009,26 +1013,18 @@ pub type MadeUpStaying = MadeUpWith<Stays>;
 /// What [`MadeUpRouted`]'s `config.json` is tagged.
 pub const ROUTED: &str = "made_up_routed";
 
-/// A preset of [`MadeUpRouted`], in TOML: room for every expert of [`Config::routed`], half of them given to the rank that serves.
-pub const ROUTED_PRESET: &str = "
-[store]
-gib = 0
-slots = 12
-readers = 2
+/// A store of [`MadeUpRouted`]'s experts with `slots` slots, read by two threads: 12 hold every expert of [`Config::routed`].
+pub fn slots(slots: u32) -> EqualSlots {
+    EqualSlots::with_slots(slots).loaded_by(OnDemand::new().with_readers(2))
+}
 
-[placement]
-helper_share = 0.5
-";
-
-/// [`ROUTED_PRESET`]'s settings with each of `changes`.
+/// The settings that `changes` say.
 ///
 /// # Panics
 ///
 /// If a change can't be read.
-pub fn routed_settings(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
-        layers.change(change)
-    });
+pub fn settings(changes: &[&str]) -> Settings {
+    let layers = (changes.iter()).try_fold(Layers::new(), |layers, change| layers.change(change));
     layers.unwrap().settings().unwrap()
 }
 
@@ -1037,9 +1033,7 @@ pub fn routed_settings(changes: &[&str]) -> Settings {
 pub struct Written(pub Vec<Vec<u16>>);
 
 impl AssignExperts for Written {
-    type Settings = ();
-
-    fn assign<X: ExpertSet>(self, _: &ExpertCatalog<X>, _: &[Offer], (): &()) -> Result<Owners> {
+    fn assign<X: ExpertSet>(self, _: &ExpertCatalog<X>, _: &[Target<'_>]) -> Result<Owners> {
         Ok((0..).zip(self.0).collect())
     }
 }
@@ -1179,10 +1173,10 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 }
 
 /// Model `M` without its routers, all else its own: a model for which a guesser that reads routers can't be chosen. One that reads none
-/// can, as can none:
+/// can, as can none, which is what the builder takes unless told otherwise:
 ///
 /// ```
-/// # use rheon::{Dense, DenseLayout, Engine, builder::{BuildResult, Opens}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::{BuildResult, Opens, store::EqualSlots}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
 /// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) -> BuildResult<()>
@@ -1192,16 +1186,16 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
 ///     .on(gpu)
-///     .with_experts(|experts| experts.without_guesses())
+///     .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8)))
 ///     .build()?;
 /// # ready.finish(Ok(())).map_err(Into::into)
 /// # }
 /// ```
 ///
-/// `Lookahead`, which reads them, can't, whether the builder takes it unless told otherwise:
+/// `Lookahead`, which reads them, can't:
 ///
 /// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
+/// # use rheon::{Dense, DenseLayout, Engine, builder::{Opens, guesser::Lookahead, store::EqualSlots}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
 /// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
@@ -1211,24 +1205,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
 ///     .on(gpu)
-///     .build();
-/// # }
-/// ```
-///
-/// or is told to:
-///
-/// ```compile_fail,E0277
-/// # use rheon::{Dense, DenseLayout, Engine, builder::{Opens, guesser::Lookahead}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
-/// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
-/// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
-/// # where
-/// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
-/// # {
-/// let ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
-///     .with_tensors(tensors.stored_as::<Dense>())
-///     .on(gpu)
-///     .with_experts(|experts| experts.guessed_by(Lookahead))
+///     .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8)).guessed_by(Lookahead::ahead([2])))
 ///     .build();
 /// # }
 /// ```

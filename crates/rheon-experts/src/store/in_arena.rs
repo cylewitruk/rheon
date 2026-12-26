@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Which experts leave for one that fits nowhere.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Clearing {
     /// Neighbours that are worth least together, looked for as far as this says.
     Neighbours(Look),

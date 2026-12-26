@@ -5,7 +5,7 @@
 //! let shelf = Host::local("shelf").memory_gib(40);
 //! let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
 //!
-//! let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()).without_guesses();
+//! let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()).cached_in(EqualSlots::with_room(gib(30)));
 //! let served = Worker::on(&shelf)
 //!     .serving(&gpu, experts)
 //!     .with_settings(settings)
@@ -112,8 +112,7 @@ pub trait Service<B: Backend>: Sized {
     /// What it did. It holds nothing of the device: its backend ends before this is given.
     type Did;
 
-    /// Reads its settings: those that `device` has of its own, at `devices.{its name}`, over the host's
-    /// ([`Settings::over`](rheon_settings::Settings::over)) where they are the device's to say.
+    /// Reads its settings, for its work on `device`.
     fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<Self::Settings>;
 
     /// Reads all that it needs to know of itself. Asked once.

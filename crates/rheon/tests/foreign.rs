@@ -16,6 +16,7 @@ use rheon::{
         LinkedExperts, ServedExperts,
         guesser::Routers,
         parts::AgreementError,
+        placement::HelperShare,
         tensors::{FormatError, VisitForm, find_form},
     },
     error::Cause,
@@ -29,11 +30,11 @@ use rheon::{
     predict::Gate,
     quant_mlx::{Affine, AffineParams},
     safetensors::Checkpoint,
-    settings::{self, Layers, Settings},
+    settings::{self, Settings},
     testing::{
-        self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET, cores,
+        self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, cores,
         forms::{Said, copies, folder, said},
-        weights, worker,
+        slots, weights, worker,
     },
     transport::inproc,
 };
@@ -204,17 +205,13 @@ fn nested(file: &TensorFile) -> Folder {
     folder("nested", &document.to_string(), file)
 }
 
-fn settings() -> Settings {
-    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
-}
-
 /// What the nested model in `dir` says alone.
 fn alone(dir: &Path) -> Said {
     let tensors = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<NestedRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .build()
         .unwrap();
     let got = said(ready.engine(), &PROMPT, NEW);
@@ -232,16 +229,17 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
         let serving = scope.spawn(|| {
             worker(
                 &cores(),
-                ServedExperts::of_model::<NestedRouted>(tensors.clone()),
+                ServedExperts::of_model::<NestedRouted>(tensors.clone()).cached_in(slots(12)),
             )
-            .with_settings(settings())
             .run_over(answers)
         });
         let built = Engine::for_model::<NestedRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                experts.cached_in(slots(12)).provided_by(linked)
+            })
             .build();
         let got = built.and_then(|mut ready| {
             let got = said(ready.engine(), &PROMPT, NEW);
@@ -259,26 +257,25 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
     let made = nested(&weights(&Config::routed()));
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let settings = |clamp: &str| {
-        let layers = Layers::new().toml(ROUTED_PRESET).change(clamp).unwrap();
-        layers.settings().unwrap()
-    };
     let (asks, answers) = inproc::link();
     let (routed, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
             worker(
                 &cores(),
-                ServedExperts::of_model::<NestedRouted>(tensors.clone()),
+                ServedExperts::of_model::<NestedRouted>(tensors.clone()).cached_in(slots(12)),
             )
-            .with_settings(settings("model.clamp=2.5"))
+            .with_settings(testing::settings(&["model.clamp=2.5"]))
             .run_over(answers)
             .map(drop)
         });
         let built = Engine::for_model::<NestedRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings("model.clamp=1.5"))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)));
+            .with_settings(testing::settings(&["model.clamp=1.5"]))
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                experts.cached_in(slots(12)).provided_by(linked)
+            });
         let routed = built
             .build()
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));

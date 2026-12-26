@@ -7,7 +7,7 @@ use rheon::{
     builder::{LinkedExperts, ModelError, ServedExperts, parts::AgreementError},
     decoder::spec::Difference,
     quant_fp::MetadataError,
-    testing::{cores, rejection, worker},
+    testing::{cores, rejection, slots, worker},
 };
 use rheon_arch_deepseek4::{ConfigError, SpecError};
 use rheon_testing::cause;
@@ -23,8 +23,12 @@ use std::{
 use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
-    builder::BuildResult,
-    builder::store::{self, EqualSlots, ExpertFiles, MakeStore},
+    builder::{
+        BuildResult,
+        guesser::Lookahead,
+        placement::HelperShare,
+        store::{EqualSlots, ExpertFiles, Made as MadeStore, MakeStore},
+    },
     decoder::spec::build_shared,
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
@@ -115,9 +119,17 @@ fn picks(engine: &mut impl TokenEngine) -> Vec<u8> {
     bytes
 }
 
+/// Room for `room` experts, which stay where every one has some, as the tuning says.
+fn held(room: u32) -> EqualSlots {
+    slots(room).with_experts_staying()
+}
+
+/// Slots for every expert.
+const EVERY: u32 = 40;
+
 /// The tuning, and each of `changes`.
 fn settings(changes: &[&str]) -> Settings {
-    let mut layers = Layers::new().toml(TUNING).change("store.gib=1").unwrap();
+    let mut layers = Layers::new().toml(TUNING);
     for change in changes {
         layers = layers.change(change).unwrap();
     }
@@ -210,15 +222,23 @@ macro_rules! by_spec {
     }};
 }
 
-/// The made-up model in `dir` through the builder alone on `device`, by ids, with `settings`.
+/// The made-up model in `dir` through the builder alone on `device`, by ids, its experts in `$store` and guessed `$ahead`.
 macro_rules! built {
-    ($device:expr, $dir:expr, $settings:expr) => {{
+    ($device:expr, $dir:expr) => {
+        built!($device, $dir, held(EVERY), &[])
+    };
+    ($device:expr, $dir:expr, $store:expr, $ahead:expr) => {{
         let dir = $dir;
+        let ahead: &[usize] = $ahead;
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
             .on(&$device)
-            .with_settings($settings)
+            .with_settings(settings(&[]))
+            .with_experts(|experts| {
+                let lookahead = Lookahead::ahead(ahead.iter().copied());
+                experts.cached_in($store).guessed_by(lookahead)
+            })
             .build()
             .unwrap();
         let got = picks(ready.engine());
@@ -230,19 +250,19 @@ macro_rules! built {
 }
 
 /// Every expert held, then room for a few that land, guessed ahead.
-const ROOMS: [&[&str]; 2] = [
-    &["store.slots=40"],
-    &["store.slots=12", "load.stay=false", "guesses.ahead=[2, 1]"],
-];
+fn rooms() -> [(EqualSlots, &'static [usize]); 2] {
+    [(held(EVERY), &[]), (slots(12), &[2, 1])]
+}
 
 #[test]
 fn the_made_up_model_through_the_builder_is_its_spec_on_the_cpu() {
     let made = made_up();
     let want = by_spec!(rheon::cpu::Backend::new(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    for changes in ROOMS {
-        let got = built!(cores(), &made.0, settings(changes));
-        assert_eq!(got, want, "{changes:?}");
+    for (store, ahead) in rooms() {
+        let said = format!("{store:?} {ahead:?}");
+        let got = built!(cores(), &made.0, store, ahead);
+        assert_eq!(got, want, "{said}");
     }
 }
 
@@ -252,9 +272,10 @@ fn the_made_up_model_through_the_builder_is_its_spec_on_metal() {
     let made = made_up();
     let want = by_spec!(rheon::metal::Backend::new().unwrap(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    for changes in ROOMS {
-        let got = built!(driven_by(Metal::new()), &made.0, settings(changes));
-        assert_eq!(got, want, "{changes:?}");
+    for (store, ahead) in rooms() {
+        let said = format!("{store:?} {ahead:?}");
+        let got = built!(driven_by(Metal::new()), &made.0, store, ahead);
+        assert_eq!(got, want, "{said}");
     }
 }
 
@@ -362,7 +383,8 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
             let mut ready = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
                 .on(&cores())
-                .with_settings(settings(&["store.slots=40"]))
+                .with_settings(settings(&[]))
+                .with_experts(|experts| experts.cached_in(held(EVERY)))
                 .build()
                 .unwrap();
             let got = said(ready.engine(), &ABSORBED, NEW);
@@ -378,7 +400,8 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
         .on(&cores())
-        .with_settings(settings(&["store.slots=40"]))
+        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(held(EVERY)))
         .with_config(serde_json::from_str(&config).unwrap())
         .build()
         .unwrap();
@@ -491,43 +514,37 @@ fn stored_as(source: &impl TensorSource, name: &str, block: [usize; 2]) -> (Stri
     }
 }
 
-/// Makes the builder's own store, which is opened after the folder's form is checked and before the model loads: then it leaves in what was
+/// Makes a store with room for a few experts, which is opened after the folder's form is checked and before the model loads: then it leaves in what was
 /// asked the experts' tensors alone, which the catalog names, and forgets what checking asked of every matrix.
 struct FromHere(Arc<Mutex<BTreeSet<String>>>);
 
 impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for FromHere {
-    type Settings = <EqualSlots as MakeStore<B, X, T>>::Settings;
     type Opened = <EqualSlots as MakeStore<B, X, T>>::Opened;
     type Store = <EqualSlots as MakeStore<B, X, T>>::Store;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Opened> {
         let mut named = BTreeSet::new();
         for key in files.catalog.keys() {
             named.extend(files.catalog.tensors(key)?.iter().cloned());
         }
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = named;
-        MakeStore::<B, X, T>::open(EqualSlots::default(), files, settings)
+        MakeStore::<B, X, T>::open(held(8), files)
     }
 
     fn has(opened: &Self::Opened, key: ExpertKey) -> bool {
         <EqualSlots as MakeStore<B, X, T>>::has(opened, key)
     }
 
-    fn size(
-        opened: &Self::Opened,
-        owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<[usize; 2]> {
-        <EqualSlots as MakeStore<B, X, T>>::size(opened, owned, settings)
+    fn size(opened: &Self::Opened, owned: &[ExpertKey]) -> Result<[usize; 2]> {
+        <EqualSlots as MakeStore<B, X, T>>::size(opened, owned)
     }
 
     fn make(
         opened: Self::Opened,
         backend: &Arc<B>,
         owned: &[ExpertKey],
-        settings: &Self::Settings,
-    ) -> Result<store::Made<Self::Store>> {
-        <EqualSlots as MakeStore<B, X, T>>::make(opened, backend, owned, settings)
+    ) -> Result<MadeStore<Self::Store>> {
+        <EqualSlots as MakeStore<B, X, T>>::make(opened, backend, owned)
     }
 
     fn room(store: &Self::Store) -> [usize; 2] {
@@ -560,7 +577,7 @@ fn names_checked(dir: &Path) -> (usize, Vec<String>) {
         .with_tensors(Tensors::new(dir, &noted).stored_as::<BlockFloat>())
         .on(&cores())
         .with_experts(|experts| experts.cached_in(FromHere(Arc::clone(&noted.asked))))
-        .with_settings(settings(&["store.slots=8"]))
+        .with_settings(settings(&[]))
         .build()
         .unwrap()
         .finish(Ok(()))
@@ -641,7 +658,7 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
-    use rheon_tuning::{metal::Tuning, presets::DEEPSEEK4_ON_METAL};
+    use rheon_tuning::{guesses, metal::Tuning, placement, presets::DEEPSEEK4_ON_METAL, store};
 
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
     let prompts = env::var_os("DEEPSEEK_V41_PROMPTS").expect("DEEPSEEK_V41_PROMPTS");
@@ -659,7 +676,10 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     }
     let mut settings = layers.settings().unwrap();
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
-    RoutedSettings::<DeepSeek4>::read(&mut settings, gpu.reference().id()).unwrap();
+    let cache = store::Tuning::read(&mut settings).unwrap().cache();
+    let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
+    RoutedSettings::<DeepSeek4>::read(&mut settings).unwrap();
+    settings.section::<placement::Tuning>().unwrap();
     settings.section::<MigrateSettings>().unwrap();
     eprintln!("unread settings: {:?}", settings.unread());
 
@@ -669,6 +689,7 @@ fn the_checkpoints_greedy_tokens_are_printed() {
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
         .on(&gpu)
         .with_settings(settings)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead))
         .build()
         .unwrap();
     let text = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();
@@ -701,16 +722,22 @@ macro_rules! two_ranks {
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
                 let tensors = Tensors::new(dir, &tensors).stored_with($helper);
-                worker(&cores(), ServedExperts::of_model::<DeepSeek4>(tensors))
-                    .with_settings(settings(&["store.slots=40"]))
-                    .run_over(answers)
-                    .map(drop)
+                worker(
+                    &cores(),
+                    ServedExperts::of_model::<DeepSeek4>(tensors).cached_in(held(EVERY)),
+                )
+                .with_settings(settings(&[]))
+                .run_over(answers)
+                .map(drop)
             });
             let built = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
                 .on(&cores())
-                .with_settings(settings(&["store.slots=40"]))
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+                .with_settings(settings(&[]))
+                .with_experts(|experts| experts.cached_in(held(EVERY)))
+                .with_experts(|experts| {
+                    experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+                })
                 .build();
             let routed = built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
             (routed, serving.join().unwrap())
@@ -723,7 +750,7 @@ macro_rules! two_ranks {
 #[test]
 fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
     let made = made_up();
-    let want = built!(cores(), &made.0, settings(&["store.slots=40"]));
+    let want = built!(cores(), &made.0);
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
     let (tensors, theirs) = (
@@ -738,16 +765,20 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
                 &cores(),
                 ServedExperts::of_model::<DeepSeek4>(
                     Tensors::new(&bare.0, &theirs).stored_as::<BlockFloat>(),
-                ),
+                )
+                .cached_in(held(EVERY)),
             )
-            .with_settings(settings(&["store.slots=40", "tables.on_disk=false"]))
+            .with_settings(settings(&["tables.on_disk=false"]))
             .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&["store.slots=40"]))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(held(EVERY)))
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+            })
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
@@ -772,18 +803,21 @@ fn ranks_of(
     let (asks, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<DeepSeek4>(tensors());
+            let experts = ServedExperts::of_model::<DeepSeek4>(tensors()).cached_in(held(EVERY));
             worker(&cores(), sourced_experts(experts, helper))
-                .with_settings(settings(&["store.slots=40"]))
+                .with_settings(settings(&[]))
                 .run_over(answers)
                 .map(drop)
         });
         let builder = Engine::for_model::<DeepSeek4>()
             .with_tensors(tensors())
             .on(&cores())
-            .with_settings(settings(&["store.slots=40"]));
+            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(held(EVERY)));
         let routed = sourced(builder, lead)
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+            })
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine());
@@ -799,7 +833,7 @@ fn ranks_of(
 #[test]
 fn ranks_agree_on_its_records_spec_whatever_their_configs_source() {
     let made = made_up();
-    let want = built!(cores(), &made.0, settings(&["store.slots=40"]));
+    let want = built!(cores(), &made.0);
     let read = read();
     let ngrams = read.ngrams.clone().unwrap();
     let padded = Config {
@@ -890,16 +924,20 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
                 &cores(),
                 ServedExperts::of_model::<DeepSeek4>(
                     Tensors::new(&named.0, &theirs).stored_as::<BlockFloat>(),
-                ),
+                )
+                .cached_in(held(EVERY)),
             )
-            .with_settings(settings(&["store.slots=40"]))
+            .with_settings(settings(&[]))
             .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&["store.slots=40"]))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(held(EVERY)))
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+            })
             .build()
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into));
         (routed, serving.join().unwrap())
@@ -922,16 +960,17 @@ fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
             .with_settings(settings(changes))
+            .with_experts(|experts| experts.cached_in(held(EVERY)))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
-    let error = built(&bare, &["store.slots=40"]).unwrap_err();
+    let error = built(&bare, &[]).unwrap_err();
     std::assert_matches!(cause(&error), ModelError::Tokenizer { path, .. } if path.ends_with("tokenizer.json"));
 
     let made = made_up();
-    let why = built(&made, &["store.slots=40", "tables.on_disk=false"]).unwrap_err();
+    let why = built(&made, &["tables.on_disk=false"]).unwrap_err();
     std::assert_matches!(cause(&why), SpecError::Plane { .. });
 }
 
@@ -943,7 +982,8 @@ fn experts_are_stored_in_the_type_the_config_says() {
         let built = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&["store.slots=40"]))
+            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(held(EVERY)))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
@@ -965,7 +1005,8 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
         .on(&cores())
-        .with_settings(settings(&["store.slots=40"]));
+        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(held(EVERY)));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
     let (config, state) = (model.config(), model.state()?);
@@ -1007,7 +1048,8 @@ fn without_a_config_json_its_blocks_are_said_by_the_call() {
     let got = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
         .on(&cores())
-        .with_settings(settings(&["store.slots=40"]))
+        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(held(EVERY)))
         .with_config(read())
         .build()
         .map(drop);
@@ -1059,14 +1101,17 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         let alone = Engine::for_model::<DeepSeek4>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings(&["store.slots=40"]))
+            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(held(EVERY)))
             .override_config(config.clone())
             .build()
             .map(drop);
         let (_, answers) = inproc::link();
-        let experts = ServedExperts::of_model::<DeepSeek4>(tensors).override_config(config);
+        let experts = ServedExperts::of_model::<DeepSeek4>(tensors)
+            .cached_in(held(EVERY))
+            .override_config(config);
         let serving = worker(&cores(), experts)
-            .with_settings(settings(&["store.slots=40"]))
+            .with_settings(settings(&[]))
             .run_over(answers)
             .map(drop);
         for got in [alone, serving] {

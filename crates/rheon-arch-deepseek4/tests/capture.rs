@@ -19,7 +19,7 @@ use rheon::{
 };
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 use rheon_testing::{prompts, steps};
-use rheon_tuning::{metal::Tuning, presets::DEEPSEEK4_ON_METAL};
+use rheon_tuning::{guesses, metal::Tuning, presets::DEEPSEEK4_ON_METAL, store};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -61,10 +61,13 @@ fn logits_of_each_step_are_written() {
         .unwrap();
     let mut settings = layers.settings().unwrap();
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
+    let cache = store::Tuning::read(&mut settings).unwrap().cache();
+    let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<BlockFloat>())
         .on(&gpu)
         .with_settings(settings)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead))
         .build()
         .unwrap();
 

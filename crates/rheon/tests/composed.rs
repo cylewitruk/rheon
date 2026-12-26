@@ -11,7 +11,7 @@ use rheon::{
     quant::QuantError,
     quant_mlx::MetadataError,
     sched_single::SettingsError,
-    testing::cores,
+    testing::{cores, settings},
 };
 use rheon_testing::cause;
 use std::{
@@ -27,7 +27,10 @@ use std::{
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, ProductKey, Sequence,
     TensorDesc, TensorFile, TensorSource, TensorView,
-    builder::sections::ComposedSettings,
+    builder::{
+        sections::ComposedSettings,
+        store::{EqualSlots, Given},
+    },
     cpu::Backend,
     decoder::{
         Gated, NGrams, NoDraft, NoTokens, StreamJoin, Table,
@@ -53,7 +56,7 @@ use rheon::{
     safetensors::Checkpoint,
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
+    settings::Settings,
     testing::{
         forms::{copies, folder, in_groups, save},
         picks,
@@ -312,12 +315,6 @@ fn weights() -> TensorFile {
     file
 }
 
-/// The settings of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new(), |layers, change| layers.change(change));
-    layers.unwrap().settings().unwrap()
-}
-
 /// The model of `$spec` through the builder over `$tensors`, with `$settings`.
 macro_rules! built {
     ($spec:expr, $tensors:expr, $settings:expr) => {
@@ -325,6 +322,17 @@ macro_rules! built {
             .with_tensors($tensors)
             .on(&cores())
             .with_settings($settings)
+            .build()
+    };
+}
+
+/// The model of `$spec`, which routes to experts, over `$tensors`, which have them, with room for every one of [`routed`]'s.
+macro_rules! built_routed {
+    ($spec:expr, $tensors:expr) => {
+        Engine::composed($spec)
+            .with_tensors($tensors)
+            .on(&cores())
+            .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8).read_by(Given)))
             .build()
     };
 }
@@ -434,8 +442,7 @@ fn tensors_go_once_nothing_reads_them() {
     // Those of a model with experts go with its engine, once the store's threads have ended.
     let tensors = Tensors::of(routed_weights()).stored_as::<Dense>();
     let held = Arc::downgrade(&tensors.source);
-    let room = settings(&["store.gib=1", "store.slots=8"]);
-    let ready = built!(routed(), tensors, room).unwrap();
+    let ready = built_routed!(routed(), tensors).unwrap();
     assert!(held.strong_count() > 0);
     ready.finish(Ok(())).unwrap();
     let end = Instant::now() + Duration::from_secs(10);
@@ -803,11 +810,6 @@ fn routed_quantized(picks: impl Fn(&str) -> bool) -> TensorFile {
     quantized
 }
 
-/// Room for every expert of [`routed`]'s model.
-fn room() -> Settings {
-    settings(&["store.gib=1", "store.slots=8"])
-}
-
 /// A source whose settings may also call one matrix by another name, which experts read from the tensors given can hold.
 type Calling<S> = Aliased<Arc<S>, fn(&str) -> Option<String>>;
 
@@ -839,15 +841,14 @@ fn a_routed_models_matrices_are_held_against_what_the_files_say_by_any_name_the_
             source: unsaid,
             alias,
         };
-        let mut ready =
-            built!(routed(), Tensors::of(unsaid).stored_as::<Affine>(), room()).unwrap();
+        let mut ready = built_routed!(routed(), Tensors::of(unsaid).stored_as::<Affine>()).unwrap();
         picks(ready.engine(), &PROMPT, NEW);
         ready.finish(Ok(())).unwrap();
         let said: Calling<TensorFile> = Aliased {
             source: said,
             alias,
         };
-        let got = built!(routed(), Tensors::of(said).stored_as::<Affine>(), room());
+        let got = built_routed!(routed(), Tensors::of(said).stored_as::<Affine>());
         let error = got.err().expect("refused");
         std::assert_matches!(cause(&error), MetadataError::Dense { name, .. } if name == plain);
     }
@@ -887,7 +888,7 @@ fn experts_that_run_nowhere_keep_their_records_and_hold_no_router_against_the_fo
             .unwrap()
             .contains("unused.mlp.experts.0.gate_proj")
     );
-    let mut ready = built!(unused(), Tensors::of(file).stored_as::<Dense>(), room()).unwrap();
+    let mut ready = built_routed!(unused(), Tensors::of(file).stored_as::<Dense>()).unwrap();
     picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
 }
@@ -900,10 +901,9 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
         .filter_map(|(name, _)| name.strip_suffix(".weight"));
     let matrices: Vec<&str> = matrices.collect();
     let plain = Arc::new(file.clone());
-    let mut ready = built!(
+    let mut ready = built_routed!(
         routed(),
-        Tensors::of(Arc::clone(&plain)).stored_as::<Dense>(),
-        room()
+        Tensors::of(Arc::clone(&plain)).stored_as::<Dense>()
     )
     .unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
@@ -926,7 +926,7 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
             alias: |name: &str| Some(format!("alias.{name}")),
         };
         let tensors = Tensors::new(&made.0, aliased).stored_as::<Affine>();
-        let mut ready = built!(routed(), tensors, room()).unwrap();
+        let mut ready = built_routed!(routed(), tensors).unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
         ready.finish(Ok(())).unwrap();
     }

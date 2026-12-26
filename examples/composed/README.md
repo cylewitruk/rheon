@@ -64,7 +64,7 @@ Tested on the CPU, in CI (the `examples` job, on Linux: format, clippy, tests an
   its convolution stored as a checkpoint stores it, and generates through the engine the best token of each row's scores, the same
   when built again.
 - A model of shifts and rheon's attention, in turn, each with SwiGLU experts routed by the best of a softmax, gives the same bits alone
-  and over two and three ranks in one process (`inproc` links), of uneven budgets (`store.gib` and `store.slots`), each other rank
+  and over two and three ranks in one process (`inproc` links), of uneven budgets, each other rank
   running some of the experts: stepped by hand with the engine's pass, the logits of every row and the rows each layer keeps (the
   shift's and attention's keys and values), over a prompt in two cuts and two decoded tokens; and through the engine, the log
   probability of every token of each row decoded after a prompt read as its first four tokens and then whole, going on from them. A

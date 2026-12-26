@@ -8,6 +8,7 @@ use std::{fs, path::Path, sync::Arc};
 use foreign_expert::Counted;
 use rheon::{
     Engine,
+    builder::store::{EqualSlots, Given, OnDemand},
     experts_store::Stacked,
     family::{Family as _, Model as _, Tensors},
     layers::moe::OnHost,
@@ -31,14 +32,18 @@ const NEW: usize = 12;
 /// Qwen4's choices, its experts run by [`Counted`] as the preset runs them.
 type Mine = Qwen4Choices<Route, Counted>;
 
-/// Qwen4's tuning with room for every expert, which then stays, and its layer that guesses on.
+/// Qwen4's tuning, its layer that guesses on.
 fn settings() -> Settings {
-    let changes = ["store.gib=1", "store.slots=40", "model.guessing=true"];
-    let mut layers = Layers::new().toml(TUNING);
-    for change in changes {
-        layers = layers.change(change).unwrap();
-    }
+    let layers = Layers::new().toml(TUNING);
+    let layers = layers.change("model.guessing=true").unwrap();
     layers.settings().unwrap()
+}
+
+/// Room for every expert, all loaded first, which then stay.
+fn held() -> EqualSlots {
+    EqualSlots::with_slots(40)
+        .loaded_by(OnDemand::new().with_preload())
+        .with_experts_staying()
 }
 
 /// What model `$model` of the folder `$dir` picks through the builder, with their log probabilities, as bytes.
@@ -50,6 +55,7 @@ macro_rules! built {
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&cores())
             .with_settings(settings())
+            .with_experts(|experts| experts.cached_in(held()))
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, NEW);
@@ -75,6 +81,7 @@ fn by_hand(dir: &Path) -> Vec<u8> {
         .with_tensors(Tensors::new(dir, tensors.clone()).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(held().read_by(Given)))
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);

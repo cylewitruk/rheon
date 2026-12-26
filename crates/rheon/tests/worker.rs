@@ -14,22 +14,27 @@ use std::{
 
 use jaccl_rs::fake::FakeLink;
 use rheon::{
-    Dense, Engine, Error, ExpertKey,
-    budget::BudgetError,
+    Dense, Engine, Error, ExpertKey, Result,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, ServedExperts,
         Service, ServingLink, Worker,
         link::MakeLink,
         parts::trusting,
+        placement::HelperShare,
+        store::{
+            Cache, EqualSlots,
+            layout::{Budget, Equal, EvictedBy, MakeLayout},
+        },
         worker::{ServiceDevice, WorkerError},
     },
-    cluster::{DeviceId, Host},
+    cluster::{DeviceId, Host, gib},
     cpu::{Backend, Cpu},
+    experts_store::{Keep, OnDemand, Reader},
     family::Tensors,
     parallel_expert::{self as parallel, Offer, Placement},
     safetensors::Checkpoint,
-    settings::{Layers, Section, Settings},
-    testing::{Config, MadeUpRouted, cores, picks, routed_settings, worker},
+    settings::{Section, Settings},
+    testing::{Config, MadeUpRouted, cores, picks, settings, slots, worker},
     transport::{
         Request as _, Requests as _,
         inproc::{self, Requester},
@@ -64,7 +69,7 @@ fn a_worker_takes_its_own_hosts_devices_alone() {
     assert!(far.host().has(far.reference().id()));
 }
 
-/// Answers each request with its bytes, so many times, and fails at one that is empty.
+/// Answers each request with its bytes, as many times as its settings say, and fails at one that is empty.
 #[derive(Clone, Default)]
 struct Echo(Log);
 
@@ -95,8 +100,8 @@ impl Service<Backend> for Echo {
     type Serving = Answering;
     type Did = usize;
 
-    fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<EchoSettings> {
-        Ok(settings.over("devices", &device.name(), Settings::section)?)
+    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> BuildResult<EchoSettings> {
+        Ok(settings.section()?)
     }
 
     fn prepare(self, _: &EchoSettings) -> BuildResult<Log> {
@@ -140,15 +145,13 @@ impl Service<Backend> for Echo {
     }
 }
 
-/// `Echo` on this host's cores, whose own settings are over the host's: what came of it, what it did, and what `asks` gives.
+/// `Echo` on this host's cores, so many times: what came of it, what it did, and what `asks` gives.
 fn echoing<T>(
     times: usize,
     asks: impl FnOnce(Requester) -> T,
 ) -> (BuildResult<usize>, Vec<&'static str>, T) {
     let (requester, answers) = inproc::link();
-    let layers = Layers::new().toml("[echo]\ntimes = 1");
-    let layers = layers.change(&format!("devices.cores.echo.times={times}"));
-    let settings = layers.unwrap().settings().unwrap();
+    let settings = settings(&[&format!("echo.times={times}")]);
     let echo = Echo::default();
     let log = Arc::clone(&echo.0);
     let (served, asked) = thread::scope(|scope| {
@@ -290,23 +293,21 @@ fn a_service_that_panics_loses_its_link_before_it_lets_go() {
     assert_eq!(*log.lock().unwrap(), ["in order"]);
 }
 
-/// What the experts of the made-up model, served with `changes` to the settings, say to `asks`, the other host by hand, which then has them run
+/// What the experts of the made-up model, kept in `store`, say to `asks`, the other host by hand, which then has them run
 /// what `runs` says and stops.
 fn asked<T>(
-    changes: &[&str],
+    store: EqualSlots,
     asks: impl FnOnce(&Requester) -> T,
     runs: impl Fn(ExpertKey) -> bool,
 ) -> (BuildResult<usize>, T) {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let changes = [changes, &["build.validation=\"trust\""]].concat();
-    let settings = routed_settings(&changes);
+    let settings = settings(&["build.validation=\"trust\""]);
     let (requester, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts =
-                ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).without_guesses();
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).cached_in(store);
             worker(&cores(), experts)
                 .with_settings(settings)
                 .run_over(answers)
@@ -346,7 +347,7 @@ fn experts() -> Vec<ExpertKey> {
 #[test]
 fn served_experts_offer_what_their_store_does() {
     let (room, (has, offered)) = asked(
-        &["store.slots=7"],
+        slots(7),
         |link| {
             (
                 parallel::has(link).unwrap(),
@@ -365,39 +366,66 @@ fn served_experts_offer_what_their_store_does() {
     assert_eq!(room.unwrap(), 7);
 }
 
-/// A store that nobody needs may be set to anything, as long as nobody asks how many slots it has.
+/// Slots that can't be counted.
+#[derive(Clone, Copy)]
+struct Uncounted(Equal);
+
+impl<K: Keep> EvictedBy<K> for Uncounted {}
+
+impl<B: rheon::Backend, K: Keep> MakeLayout<B, K> for Uncounted {
+    type Room = <Equal as MakeLayout<B, K>>::Room;
+
+    fn size(&self, largest: usize) -> Result<[usize; 2]> {
+        MakeLayout::<B, K>::size(&self.0, largest)
+    }
+
+    fn slots(&self, _: usize) -> Result<Option<usize>> {
+        Err(Error::request(std::io::Error::other("too many to count")))
+    }
+
+    fn store<R: Reader>(
+        self,
+        backend: &Arc<B>,
+        room: [usize; 2],
+        reader: R,
+        rule: K,
+    ) -> Result<OnDemand<B, R, K, Self::Room>> {
+        self.0.store(backend, room, reader, rule)
+    }
+}
+
+/// A store that nobody needs may be told anything, as long as nobody asks how many slots it has.
 #[test]
 fn what_a_store_has_room_for_is_said_only_if_asked() {
-    let more_than_can_be_counted = ["store.gib=9000000000000000000", "store.slots=null"];
     let (room, has) = asked(
-        &more_than_can_be_counted,
+        EqualSlots::with_room(gib(u32::MAX)),
         |link| parallel::has(link).unwrap(),
         |_| false,
     );
     assert_eq!(has.offer(), Offer::holding(experts()));
     assert_eq!(room.unwrap(), 0);
-    // It is counted for who asks.
+
+    // They are counted for who asks alone.
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let changes = [
-        &more_than_can_be_counted[..],
-        &["build.validation=\"trust\""],
-    ]
-    .concat();
     let (requester, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
+            let uncounted = Cache::laid_out(Uncounted(Equal(Budget::Slots(12))));
             let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone());
-            let settings = routed_settings(&changes);
-            worker(&cores(), experts)
-                .with_settings(settings)
+            worker(&cores(), experts.cached_in(uncounted))
+                .with_settings(settings(&["build.validation=\"trust\""]))
                 .run_over(answers)
         });
         parallel::agree(&requester, &trusting()).unwrap();
+        parallel::has(&requester).unwrap();
         assert!(parallel::offered(&requester).is_err());
         let refused = serving.join().unwrap().unwrap_err();
-        assert_matches!(cause(&refused), BudgetError::Overflow { .. });
+        assert!(
+            refused.to_string().contains("too many to count"),
+            "{refused}"
+        );
     });
 }
 
@@ -451,31 +479,32 @@ fn a_worker_over_a_pair_reads_requests_where_they_land() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let engine = |settings| {
+    let engine = || {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings)
+            .with_experts(|experts| experts.cached_in(slots(12)))
     };
-    let mut alone = engine(routed_settings(&[])).build().unwrap();
+    let mut alone = engine().build().unwrap();
     let want = picks(alone.engine(), &PROMPT, 12);
     alone.finish(Ok(())).unwrap();
 
-    let slots = Slots {
+    let cut = Slots {
         large: 33,
         small: Some([5, 9]),
     };
     let (asks, answers) =
-        in_process_zero_copy(slots, [(); 2].map(|()| Arc::new(Backend::new()))).unwrap();
+        in_process_zero_copy(cut, [(); 2].map(|()| Arc::new(Backend::new()))).unwrap();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
             let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone());
-            worker(&cores(), experts)
-                .with_settings(routed_settings(&[]))
-                .run_over(Made(answers))
+            worker(&cores(), experts.cached_in(slots(12))).run_over(Made(answers))
         });
-        let mut ready = engine(routed_settings(&["placement.helper_share=1.0"]))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(Made(asks))))
+        let mut ready = engine()
+            .with_experts(|experts| {
+                let share = HelperShare::of(1.0);
+                experts.provided_by(LinkedExperts::over(Made(asks)).placed_by(share))
+            })
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, 12);

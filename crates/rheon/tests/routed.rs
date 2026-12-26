@@ -19,6 +19,7 @@ use rheon::{
     builder::{
         BuildError, BuildResult, LinkedExperts, Ready, Served, ServedExperts,
         placement::{CannotRun, HelperShare, PlacementError},
+        store::{EqualSlots, Faded},
     },
     experts_store::PolicyError,
     family::Tensors,
@@ -27,7 +28,7 @@ use rheon::{
     testing::{
         Config, MadeUpRouted, ROUTED, Written, cores, folder_of,
         forms::{Said, decoded},
-        routed_settings as settings,
+        slots,
         steps::{Stepped, stepped},
         worker,
     },
@@ -101,10 +102,10 @@ enum Place {
 /// What each rank of a graph does.
 #[derive(Clone)]
 enum Role {
-    /// Routes, asking these ranks, numbered by the builder in this order from 1, placing as given, with these setting changes.
-    Routes(Vec<usize>, Place, Vec<&'static str>),
-    /// Serves the rank that routes, reading this folder if given, with these setting changes.
-    Serves(usize, Option<PathBuf>, Vec<&'static str>),
+    /// Routes, asking these ranks, numbered by the builder in this order from 1, placing as given, its experts in this store.
+    Routes(Vec<usize>, Place, EqualSlots),
+    /// Serves the rank that routes, reading this folder if given, its experts in this store.
+    Serves(usize, Option<PathBuf>, EqualSlots),
     /// Only forwards.
     Forwards,
 }
@@ -136,7 +137,7 @@ fn alone() -> Gave {
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&whole.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .build()
         .unwrap();
     let fabric = Fabric::default();
@@ -171,13 +172,13 @@ fn ranks(
         let ranks = in_process_ranks(&fabric, roles.len(), &edges, move |config| {
             let rank = config.rank();
             match roles[rank].clone() {
-                Role::Routes(peers, place, changes) => {
+                Role::Routes(peers, place, store) => {
                     let tensors = Checkpoint::read(&whole.0).unwrap();
                     let links = RoutedRdma::peers_by(Routed::new(config, 1, peers), on.clone());
                     let builder = Engine::for_model::<MadeUpRouted>()
                         .with_tensors(Tensors::new(&whole.0, &tensors).stored_as::<Dense>())
                         .on(&cores())
-                        .with_settings(settings(&changes));
+                        .with_experts(|experts| experts.cached_in(store));
                     let mut ready = match place {
                         Place::Written(placed) => builder
                             .with_experts(|experts| {
@@ -186,8 +187,8 @@ fn ranks(
                             .build()?,
                         Place::Shared => builder
                             .with_experts(|experts| {
-                                experts
-                                    .provided_by(LinkedExperts::over(links).placed_by(HelperShare))
+                                let share = HelperShare::of(1.0);
+                                experts.provided_by(LinkedExperts::over(links).placed_by(share))
                             })
                             .build()?,
                     };
@@ -200,7 +201,7 @@ fn ranks(
                         .collect();
                     Ok(Came::Said(gave, exchanges))
                 }
-                Role::Serves(routing, folder, changes) => {
+                Role::Serves(routing, folder, store) => {
                     let dir = folder.unwrap_or_else(|| whole.0.clone());
                     let tensors = Checkpoint::read(&dir).unwrap();
                     let mut link =
@@ -209,9 +210,9 @@ fn ranks(
                         &cores(),
                         ServedExperts::of_model::<MadeUpRouted>(
                             Tensors::new(&dir, &tensors).stored_as::<Dense>(),
-                        ),
+                        )
+                        .cached_in(store),
                     )
-                    .with_settings(settings(&changes))
                     .run_over(link.remove(0))?;
                     Ok(Came::Served(served))
                 }
@@ -291,9 +292,9 @@ fn one_ranks(came: Vec<BuildResult<Came>>, peers: &[usize], want: &Gave) -> BTre
 #[test]
 fn ranks_over_routed_sets_give_one_ranks_tokens_however_the_graph_is_laid_out() {
     let want = alone();
-    let serves = |changes: &[&'static str]| Role::Serves(0, None, changes.to_vec());
+    let serves = |room| Role::Serves(0, None, slots(room));
     // Uneven budgets: the last has room for the fewest.
-    let budgets: [&[&str]; 3] = [&["store.slots=12"], &["store.slots=8"], &["store.slots=6"]];
+    let budgets = [12, 8, 6];
     let peers = [1, 2, 3];
     // A star around the routing rank; a line from it, the far serving ranks reached through the others. Placed as written, and as
     // the builder places, every expert of the routing rank's shared out.
@@ -301,8 +302,7 @@ fn ranks_over_routed_sets_give_one_ranks_tokens_however_the_graph_is_laid_out() 
     let line = [(0, 1), (1, 2), (2, 3)];
     for (edges, place) in [(star, placed()), (line, placed()), (line, Place::Shared)] {
         let fabric = Arc::new(Fabric::default());
-        let changes = vec!["store.slots=7", "placement.helper_share=1.0"];
-        let lead = Role::Routes(peers.to_vec(), place, changes);
+        let lead = Role::Routes(peers.to_vec(), place, slots(7));
         let roles = vec![
             lead,
             serves(budgets[0]),
@@ -319,10 +319,10 @@ fn ranks_over_routed_sets_give_one_ranks_tokens_however_the_graph_is_laid_out() 
     let fabric = Arc::new(Fabric::default());
     let two = Written(vec![vec![1, 2, 1, 2, 0, 1], vec![2, 1, 2, 1, 2, 0]]);
     let roles = vec![
-        Role::Serves(1, None, vec![]),
-        Role::Routes(vec![0, 3], Place::Written(two), vec![]),
+        Role::Serves(1, None, slots(12)),
+        Role::Routes(vec![0, 3], Place::Written(two), slots(12)),
         Role::Forwards,
-        Role::Serves(1, None, vec![]),
+        Role::Serves(1, None, slots(12)),
     ];
     one_ranks(ranks(&fabric, &line, roles, says), &[0, 3], &want);
 }
@@ -352,8 +352,8 @@ fn the_path_an_exchange_takes_changes_no_byte() {
         for device in unused {
             fabric.drop_send(device, 1);
         }
-        let mut roles = vec![Role::Serves(0, None, vec![]); 4];
-        roles[0] = Role::Routes(peers.clone(), placed(), vec![]);
+        let mut roles = vec![Role::Serves(0, None, slots(12)); 4];
+        roles[0] = Role::Routes(peers.clone(), placed(), slots(12));
         one_ranks(ranks(&fabric, &edges, roles, says), &peers, &want);
         assert_eq!(
             fabric.pending_drops(),
@@ -396,12 +396,16 @@ fn lacking() -> Folder {
 #[test]
 fn a_rank_that_fails_lets_every_other_go_soon() {
     let line = [(0, 1), (1, 2), (2, 3)];
-    let serves = || Role::Serves(0, None, vec![]);
-    let routes = || Role::Routes(vec![1, 2, 3], placed(), vec![]);
+    let serves = || Role::Serves(0, None, slots(12));
+    let routes = || Role::Routes(vec![1, 2, 3], placed(), slots(12));
 
     // A serving rank that can't make its store once it is told the placement.
     let fabric = Arc::new(Fabric::default());
-    let unmade = Role::Serves(0, None, vec!["store.fading=[-1.0, 1.0, 0.5]"]);
+    let unmade = Role::Serves(
+        0,
+        None,
+        slots(12).evicted_by(Faded::new().with_half_lives(-1.0, 1.0)),
+    );
     let began = Instant::now();
     let came = ranks(
         &fabric,
@@ -419,9 +423,9 @@ fn a_rank_that_fails_lets_every_other_go_soon() {
     let lacks = lacking();
     let wrong = Place::Written(Written(vec![vec![0, 1, 2, 0, 2, 0], vec![0; 6]]));
     let roles = vec![
-        Role::Routes(vec![1, 2, 3], wrong, vec![]),
+        Role::Routes(vec![1, 2, 3], wrong, slots(12)),
         serves(),
-        Role::Serves(0, Some(lacks.0.clone()), vec![]),
+        Role::Serves(0, Some(lacks.0.clone()), slots(12)),
         serves(),
     ];
     let began = Instant::now();

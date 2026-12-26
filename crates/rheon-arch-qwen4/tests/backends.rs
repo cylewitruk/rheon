@@ -9,7 +9,7 @@ use rheon::{
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::{device_of, loads_dense, loads_routed, serves_experts, worker},
+    testing::{device_of, loads_dense, loads_routed, serves_experts, slots, worker},
     transport::inproc,
 };
 use rheon_arch_qwen4::family::{Qwen4, Qwen4_35B_A3B, Qwen4Moe};
@@ -54,23 +54,27 @@ macro_rules! routed_builds_on {
             let ids = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))?;
             let release = Engine::for_model::<Qwen4_35B_A3B>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .with_text()
                 .build()?;
             release.finish(Ok(()))?;
             let chat = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
@@ -78,13 +82,15 @@ macro_rules! routed_builds_on {
             let routing = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             worker(
                 &device_of(backend),
-                ServedExperts::of_model::<Qwen4Moe>(folder.clone().stored_as::<$form>()),
+                ServedExperts::of_model::<Qwen4Moe>(folder.clone().stored_as::<$form>())
+                    .cached_in(slots(40)),
             )
             .run_over(answers)
             .map(drop)

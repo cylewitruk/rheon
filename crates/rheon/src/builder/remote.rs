@@ -7,20 +7,17 @@ use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, ReadBack, Result};
 use rheon_parallel_expert::{
     self as parallel, Acknowledged, Linked, Offer, Placement, Provides, Share,
 };
-use rheon_settings::{self as settings, Sections as _, Settings};
 use serde_json::{Map, Value, json};
 
 use super::{
     BuildError, BuildResult,
-    joined::called,
     link::Requesting,
     network::Limited,
-    placement::{AssignExperts as _, HelperShare, Owners},
+    placement::{HelperShare, Owners, Who},
     provider::{
-        self, Asks, ExpertProvider, JoinedExperts, LinkCounts, LinkedTo, Names, Reports, Room,
-        Start,
+        self, Asks, ExpertProvider, JoinedExperts, LinkCounts, LinkedTo, Reports, Room, Start,
+        Targets,
     },
-    sections::PlacementSettings,
 };
 use crate::ranks::{RankError, SHUTDOWN};
 
@@ -34,7 +31,7 @@ const THERE: u16 = 1;
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("device {device}: {operation}: {source}")]
 pub struct AskedError {
-    /// What settings call it.
+    /// The device, by its host and itself.
     pub device: String,
     /// What it was asked.
     pub operation: &'static str,
@@ -43,7 +40,7 @@ pub struct AskedError {
 }
 
 /// `error`, which the device `device` failed with, by its name rather than by its number, which is this provider's own.
-fn of_device(device: &str, error: Error) -> Error {
+fn of_device(device: &impl ToString, error: Error) -> Error {
     let (operation, source) = match error {
         Error::Rank {
             operation, source, ..
@@ -51,7 +48,7 @@ fn of_device(device: &str, error: Error) -> Error {
         other => return other,
     };
     Error::request(AskedError {
-        device: device.to_owned(),
+        device: device.to_string(),
         operation,
         source: Arc::new(source),
     })
@@ -62,6 +59,9 @@ pub struct RemoteStarted<B: Backend, L: Requesting<B>> {
     asked: Asks,
     /// The device that the model runs on.
     model: DeviceId,
+    /// Rows of the longest step.
+    rows: usize,
+    who: Vec<Option<Who>>,
     link: Option<(LinkedTo<B, Limited<L>>, String)>,
 }
 
@@ -90,7 +90,6 @@ where
     B: Backend + ReadBack,
     E: JoinedExperts<B>,
 {
-    type Settings = PlacementSettings;
     type Started = RemoteStarted<B, E::Link>;
     type Running = Asked<B, E::Link>;
 
@@ -101,35 +100,28 @@ where
         }]
     }
 
-    fn names(&self, _: &DeviceId, _: usize) -> Names {
-        let asked = ExpertProvider::<B, E>::asks(self);
-        Names {
+    fn targets(&self, _: &DeviceId, _: usize) -> Targets {
+        Targets {
             own: false,
-            others: asked.iter().map(called).collect(),
+            others: vec![Who::from(*self)],
         }
     }
 
-    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> settings::Result<Self::Settings> {
-        PlacementSettings::read(settings)
-    }
-
-    fn start(self, on: &mut Start<'_, B>, _: &Self::Settings) -> BuildResult<Self::Started> {
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
         Ok(RemoteStarted {
             asked: Asks {
                 device: self.clone(),
                 service: EXPERTS,
             },
             model: on.device.clone(),
+            rows: on.rows,
+            who: ExpertProvider::<B, E>::targets(&self, on.device, 1).beside(on.device),
             link: None,
         })
     }
 
     /// Takes its link, now that its host has joined, and agrees with it that both run the same model.
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        _: &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
         let link = own.link(&started.asked)?;
         let network = link.network().to_owned();
         let links = BTreeMap::from([(THERE, link)]);
@@ -137,7 +129,7 @@ where
         let (linked, _) = started.link.insert((linked, network));
         match own.agreed(&linked.links()) {
             Ok((catalog, _)) => Ok(catalog),
-            Err(BuildError::Rank(error)) => Err(of_device(&called(&started.asked), error).into()),
+            Err(BuildError::Rank(error)) => Err(of_device(&started.asked.device, error).into()),
             Err(other) => Err(other),
         }
     }
@@ -147,23 +139,21 @@ where
         started: &mut Self::Started,
         _: &E,
         _: &Arc<ExpertCatalog<E::Experts>>,
-        _: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
         let link = started.link()?;
         let offered = parallel::offered(&*link)
             .map_err(|error| parallel::of_rank(usize::from(THERE), "list what it can run", error))
-            .map_err(|error| of_device(&called(&started.asked), error))?;
+            .map_err(|error| of_device(&started.asked.device, error))?;
         Ok(vec![offered.offer()])
     }
 
-    /// As [`HelperShare`] does, which a pool's rule takes the place of.
+    /// As [`HelperShare`] does by default, which gives it what the model's device lacks. A pool's rule takes its place.
     fn assign(
-        _: &mut Self::Started,
+        started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        settings: &Self::Settings,
     ) -> Result<Owners> {
-        HelperShare.assign(catalog, offers, settings)
+        provider::assigned(HelperShare::default(), catalog, (&started.who, offers))
     }
 
     /// The rows that go there and come back, on this host. Fails if its network doesn't carry them, or what it is told first.
@@ -172,15 +162,14 @@ where
         own: &E,
         catalog: &ExpertCatalog<E::Experts>,
         placement: &Placement,
-        (_, rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
         let owned: Vec<ExpertKey> = placement.keys_of(THERE).collect();
-        let most = provider::exchanged(own, catalog, owned, rows)?;
+        let most = provider::exchanged(own, catalog, owned, started.rows)?;
         let link = started.link()?;
         link.carries([most.request, most.reply])?;
         link.carries(parallel::told_lengths(placement, THERE))?;
         Ok(vec![Room {
-            called: called(&started.asked),
+            called: started.asked.device.to_string(),
             copies: most.both,
             results: most.reply,
             ..Room::of_store(&started.model, [0, 0], None)
@@ -194,7 +183,6 @@ where
         _: &Arc<B>,
         _: &Arc<ExpertCatalog<E::Experts>>,
         placement: &Placement,
-        _: &Self::Settings,
     ) -> BuildResult<Self::Running> {
         let RemoteStarted { asked, link, .. } = started;
         let (linked, network) = link.ok_or_else(|| Error::contract(RankError::Stopped))?;
@@ -203,7 +191,7 @@ where
             .map(|keys| (keys[0].layer, keys.iter().map(|key| key.expert).collect()));
         Ok(Asked {
             linked,
-            called: called(&asked),
+            called: asked.device.to_string(),
             network,
             runs: runs.collect(),
         })

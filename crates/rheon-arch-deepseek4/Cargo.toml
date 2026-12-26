@@ -46,6 +46,7 @@ rheon-weights-safetensors.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 rheon-experts-ssd.workspace = true
+rheon-tuning.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }

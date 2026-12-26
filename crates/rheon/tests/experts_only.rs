@@ -23,15 +23,18 @@ use rheon::{
     QueueId, ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
     builder::{
-        BuildError, BuildResult, ExpertPool, Hold, LinkedExperts, Purpose, Ready, Served,
-        ServedExperts, Service, ServingLink,
+        BuildError, BuildResult, ExpertPool, Hold, LinkedExperts, LocalExperts, Purpose, Ready,
+        Served, ServedExperts, Service, ServingLink,
         parts::{ExpertError, trusting},
-        placement::CannotRun,
-        provider::ProviderError,
+        placement::{CannotRun, HelperShare},
+        provider::{OwnDevice, ProviderError},
+        store::Disks,
         worker::ServiceDevice,
     },
     cluster::{DeviceId, Host},
     cpu::{self, Cpu},
+    experts_ssd::contiguous::{self, Writing},
+    experts_store::Ways,
     family::Tensors,
     layers::{
         base::{Reads, Usage},
@@ -40,10 +43,10 @@ use rheon::{
     },
     parallel_expert,
     safetensors::{Checkpoint, write},
-    settings::{Layers, Settings},
+    settings::Settings,
     testing::{
-        Config, Given, MadeUpRouted, ROUTED_PRESET, Telling, cores, device_keeping, device_of,
-        picks, routed_settings, serves_experts, weights, worker,
+        self, Config, Given, MadeUpRouted, Telling, cores, device_keeping, device_of, picks,
+        serves_experts, settings, slots, weights, worker,
     },
     transport::inproc,
 };
@@ -274,10 +277,8 @@ impl ExpertsOnly {
 
 // ---- the runs ----
 
-/// The made-up family's preset.
-fn preset() -> Settings {
-    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
-}
+/// Slots for every expert.
+const EVERY: u32 = 12;
 
 /// The picks of the made-up model in `dir` alone on the CPU.
 fn alone(dir: &Path) -> Vec<u8> {
@@ -285,7 +286,7 @@ fn alone(dir: &Path) -> Vec<u8> {
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset())
+        .with_experts(|experts| experts.cached_in(slots(EVERY)))
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -308,16 +309,18 @@ fn served_on(
                 &device_keeping(backend, kept),
                 ServedExperts::of_model::<MadeUpRouted>(
                     Tensors::new(dir, &tensors).stored_as::<Dense>(),
-                ),
+                )
+                .cached_in(slots(EVERY)),
             )
-            .with_settings(preset())
             .run_over(answers)
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
-            .with_settings(preset())
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+            })
+            .with_experts(|experts| experts.cached_in(slots(EVERY)))
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -350,8 +353,8 @@ fn a_rank_says_which_experts_its_backend_cannot_run() {
     let backend = ExpertsOnly::refusing(DType::F32);
     let (asks, answers) = inproc::link();
     let offer = thread::scope(|scope| {
-        let settings = routed_settings(&["build.validation=\"trust\""]);
-        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+        let settings = settings(&["build.validation=\"trust\""]);
+        let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(EVERY));
         let serving = scope.spawn(|| {
             let device = device_of(backend);
             worker(&device, experts)
@@ -380,7 +383,7 @@ fn a_device_beside_needs_only_the_experts_ops() {
     let want = alone(dir);
     let tensors = Checkpoint::read(dir).unwrap();
 
-    for (share, fails) in [("1.0", None), ("0.5", None), ("0.5", Some(LaunchFailed))] {
+    for (share, fails) in [(1.0, None), (0.5, None), (0.5, Some(LaunchFailed))] {
         let desk = Host::local("desk");
         let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
         let driver = Given::new(ExpertsOnly::default(), Kept(fails));
@@ -388,10 +391,12 @@ fn a_device_beside_needs_only_the_experts_ops() {
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&gpu)
-            .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&only)))
-            .with_settings(routed_settings(&[&format!(
-                "placement.helper_share={share}"
-            )]))
+            .with_experts(|experts| {
+                let beside = LocalExperts::on(&only).cached_in(slots(EVERY));
+                let pool = ExpertPool::over(OwnDevice).and(beside);
+                (experts.cached_in(slots(EVERY)))
+                    .provided_by(pool.placed_by(HelperShare::of(share)))
+            })
             .build()
             .unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want, "{share}");
@@ -438,12 +443,16 @@ fn a_pools_device_is_given_only_what_its_backend_runs() {
         Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&gpu)
-            .with_settings(routed_settings(&["placement.helper_share=1.0"]))
+            .with_experts(|experts| experts.cached_in(slots(EVERY)))
     };
 
     let only = narrow("narrow");
     let mut ready = builder()
-        .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&only)))
+        .with_experts(|experts| {
+            let beside = LocalExperts::on(&only).cached_in(slots(EVERY));
+            let pool = ExpertPool::over(OwnDevice).and(beside);
+            experts.provided_by(pool.placed_by(HelperShare::of(1.0)))
+        })
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -453,7 +462,10 @@ fn a_pools_device_is_given_only_what_its_backend_runs() {
     // Nobody else in the pool has them.
     let only = narrow("lone");
     let refused = builder()
-        .with_experts(|experts| experts.provided_by(ExpertPool::over(&only)))
+        .with_experts(|experts| {
+            let beside = LocalExperts::on(&only).cached_in(slots(EVERY));
+            experts.provided_by(ExpertPool::over(beside))
+        })
         .build()
         .map(drop)
         .unwrap_err();
@@ -471,10 +483,20 @@ fn a_pools_device_is_given_only_what_its_backend_runs() {
             if *of == key && why.contains("no kernel for BF16")
     );
 
-    // Alone, it is given its share by what it holds.
+    // Without a pool, it is given what the model's device lacks, here all, by what it holds.
     let only = narrow("beside");
+    let empty = dir.join("empty");
+    let lacking = Writing {
+        experts: Some(Vec::new()),
+        ..Writing::default()
+    };
+    let catalog = Arc::new(testing::catalog(&Config::routed(), &Dense, &tensors).unwrap());
+    contiguous::write(&catalog, dir, &Ways::default(), &empty, &lacking).unwrap();
     let refused = builder()
-        .with_experts(|experts| experts.provided_by(&only))
+        .with_experts(|experts| {
+            let beside = LocalExperts::on(&only).cached_in(slots(EVERY));
+            (experts.cached_in(slots(EVERY).read_by(Disks::of([&empty])))).provided_by(beside)
+        })
         .build()
         .map(drop)
         .unwrap_err();
@@ -565,9 +587,11 @@ fn a_workers_device_is_opened_for_its_service() {
     let (asks, answers) = inproc::link();
     drop(asks);
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let ran = worker(&device, ServedExperts::of_model::<MadeUpRouted>(tensors))
-        .with_settings(preset())
-        .run_over(answers);
+    let ran = worker(
+        &device,
+        ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(EVERY)),
+    )
+    .run_over(answers);
 
     // Whoever would have asked went at once.
     assert!(ran.is_err());

@@ -10,7 +10,11 @@
 //! let ready = Engine::for_model::<M>()
 //!     .with_tensors(tensors.stored_as::<Affine>())
 //!     .on(&gpu)
-//!     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
+//!     .with_experts(|experts| {
+//!         experts
+//!             .cached_in(EqualSlots::with_room(gib(30)))
+//!             .provided_by(ExpertPool::over(OwnDevice).and(&other).placed_by(HelperShare::of(0.5)))
+//!     })
 //!     .connecting(JacclRouted::new())
 //!     .joined_at(Listen::tcp("0.0.0.0:7000"))
 //!     .build()?;
@@ -23,14 +27,17 @@
 //! A device of another host needs both steps:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Device, Host, InMemory}, cpu::Cpu};
+//! # use rheon::{Dense, Engine, builder::{ExpertPool, provider::OwnDevice, store::EqualSlots}, cluster::{Device, Host, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unjoined(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let there = Host::remote("tower").device("gpu");
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
 //!     .on(cores)
-//!     .with_experts(|experts| experts.provided_by(ExpertPool::over(cores).and(&there)))
+//!     .with_experts(|experts| {
+//!         let pool = ExpertPool::over(OwnDevice).and(&there);
+//!         experts.cached_in(EqualSlots::with_slots(8)).provided_by(pool)
+//!     })
 //!     .build();
 //! # }
 //! ```
@@ -38,12 +45,13 @@
 //! And kinds of network alone say nothing of where hosts join:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Device, InMemory}, cpu::Cpu};
+//! # use rheon::{Dense, Engine, builder::{network::Connects, store::EqualSlots}, cluster::{Device, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn nowhere<K: Connects>(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, kinds: K) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
 //!     .on(cores)
+//!     .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8)))
 //!     .connecting(kinds)
 //!     .build();
 //! # }
@@ -74,7 +82,7 @@ use rheon_cluster::{
 };
 use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, Result};
 use rheon_parallel_expert::{Acknowledged, Offer, PIECE, Placement, Provides, Share};
-use rheon_settings::{self as settings, Settings};
+use rheon_settings::Settings;
 use serde_json::{Map, Value};
 
 use self::told::{Begins, Ends, Says};
@@ -88,10 +96,10 @@ use super::{
     },
     placement::Owners,
     provider::{
-        self, Asks, ExpertProvider, Names, Reports, Room, SharedExperts, Start, StoredExperts,
+        self, Asks, ExpertProvider, Reports, Room, SharedExperts, Start, StoredExperts, Targets,
     },
     remote::AskedError,
-    sections::{ClusterSettings, EngineSettings},
+    sections::ClusterSettings,
 };
 use crate::ranks::{RankError, SHUTDOWN};
 
@@ -107,8 +115,8 @@ pub trait Reaches<B: Backend> {
     /// What provides the experts if `P` was chosen to.
     type Provider<P>;
 
-    /// `provider`, which reaches other hosts so.
-    fn around<P>(self, provider: P) -> Self::Provider<P>;
+    /// `provider`, which reaches other hosts so, and waits for them as `settings` say.
+    fn around<P>(self, provider: P, settings: &mut Settings) -> BuildResult<Self::Provider<P>>;
 }
 
 /// No other host: an engine's own, and links that it is given.
@@ -123,8 +131,8 @@ impl<B: Backend> Reaches<B> for Alone {
     type Links = NoLinks;
     type Provider<P> = P;
 
-    fn around<P>(self, provider: P) -> P {
-        provider
+    fn around<P>(self, provider: P, _: &mut Settings) -> BuildResult<P> {
+        Ok(provider)
     }
 }
 
@@ -143,11 +151,12 @@ impl<B: Backend, K: ConnectsOn<B, Link: Requesting<B>>> Reaches<B> for Joined<K>
     type Links = LinksTo<K::Link>;
     type Provider<P> = Leads<K, P>;
 
-    fn around<P>(self, provider: P) -> Leads<K, P> {
-        Leads {
+    fn around<P>(self, provider: P, settings: &mut Settings) -> BuildResult<Leads<K, P>> {
+        Ok(Leads {
             joined: self,
+            limits: settings.section()?,
             provider,
-        }
+        })
     }
 }
 
@@ -170,7 +179,8 @@ impl<L> LinksTo<L> {
     pub fn take(&self, asked: &Asks) -> Result<Limited<L>> {
         let mut links = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let place = links.iter().position(|(asks, _)| asks == asked);
-        let place = place.ok_or_else(|| Error::contract(JoinedError::NoLink(called(asked))))?;
+        let place =
+            place.ok_or_else(|| Error::contract(JoinedError::NoLink(asked.device.to_string())))?;
         Ok(links.swap_remove(place).1)
     }
 }
@@ -179,11 +189,6 @@ impl<L> LinksTo<L> {
 pub trait HasLinks<L> {
     /// It.
     fn links(&self) -> &LinksTo<L>;
-}
-
-/// What settings call the device that `asked` is of.
-pub fn called(asked: &Asks) -> String {
-    format!("{}.{}", asked.device.host(), asked.device.name())
 }
 
 /// Hosts that don't come to what an engine asks of them.
@@ -260,14 +265,7 @@ fn lost(error: StartError) -> Error {
 /// `P`, whose engine leads other hosts, over networks of the kinds `K`.
 pub struct Leads<K, P> {
     joined: Joined<K>,
-    provider: P,
-}
-
-/// What [`Leads`] reads of the settings, and the provider's `P`.
-pub struct LeadsSettings<P> {
-    cluster: ClusterSettings,
-    /// Rows of the longest step.
-    rows: usize,
+    limits: ClusterSettings,
     provider: P,
 }
 
@@ -275,6 +273,9 @@ pub struct LeadsSettings<P> {
 pub struct LeadsStarted<B, K: Connects, S> {
     provider: S,
     asks: Vec<Asks>,
+    limits: ClusterSettings,
+    /// Rows of the longest step.
+    rows: usize,
     backend: Arc<B>,
     own: Host,
     work: Arc<NetworkWork>,
@@ -305,7 +306,7 @@ fn check_asked(asks: &[Asks], own: &Host) -> Result<()> {
     for asked in asks {
         let host = asked.device.host();
         if host == own.name {
-            return Err(Error::request(JoinedError::Own(called(asked))));
+            return Err(Error::request(JoinedError::Own(asked.device.to_string())));
         }
         if !hosts.insert(host.clone()) {
             return Err(Error::request(JoinedError::Several(host)));
@@ -333,7 +334,7 @@ fn check_gives(asked: &Asks, topology: &Topology, says: &Says) -> Result<()> {
         let gives =
             (says.services.iter()).map(|gives| format!("{} on {}", gives.service, gives.device));
         return Err(Error::request(JoinedError::Service {
-            device: called(asked),
+            device: asked.device.to_string(),
             service: asked.service.to_owned(),
             gives: gives.collect(),
         }));
@@ -404,11 +405,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
     }
 
     /// Waits for the other hosts, says which networks they connect, and connects this host's: its links, each with what is asked over it.
-    fn joins(
-        &mut self,
-        needs: usize,
-        (cluster, rows): (&ClusterSettings, usize),
-    ) -> BuildResult<Vec<(Asks, Limited<K::Link>)>>
+    fn joins(&mut self, needs: usize) -> BuildResult<Vec<(Asks, Limited<K::Link>)>>
     where
         B: Backend,
         K: ConnectsOn<B>,
@@ -416,7 +413,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         let joined = self.joined.take();
         let joined = joined.ok_or_else(|| Error::contract(RankError::Repeated))?;
         let hosts: Vec<_> = self.asks.iter().map(|asked| asked.device.host()).collect();
-        let until = Instant::now() + Duration::from_secs(cluster.join_s);
+        let until = Instant::now() + Duration::from_secs(self.limits.join_s);
         let gathered = joined.listen.gather(self.own.clone(), hosts, until);
         let Leading {
             start,
@@ -425,9 +422,12 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         } = gathered.map_err(StartError::of)?;
 
         // Whatever goes wrong here is told to every host as it is.
-        let planned = planned::<K>(&topology, says, &self.asks, (needs, rows));
+        let planned = planned::<K>(&topology, says, &self.asks, (needs, self.rows));
         let planned = planned.and_then(|networks| {
-            let begins = Begins { networks, rows };
+            let begins = Begins {
+                networks,
+                rows: self.rows,
+            };
             told::tell(&start, &begins).map_err(StartError::of)?;
             Ok(begins.networks)
         });
@@ -435,7 +435,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
             start.abort(&error.to_string());
         })?;
 
-        let until = Instant::now() + Duration::from_secs(cluster.connect_s);
+        let until = Instant::now() + Duration::from_secs(self.limits.connect_s);
         let connecting = Connecting::of(start, joined.kinds);
         let connecting = connecting.as_work(Arc::clone(&self.work));
         let connected = connecting.connect(&self.own, wirings, &self.backend, until)?;
@@ -475,7 +475,6 @@ where
     K: ConnectsOn<B, Link: Requesting<B>>,
     P: ExpertProvider<B, E>,
 {
-    type Settings = LeadsSettings<P::Settings>;
     type Started = LeadsStarted<B, K, P::Started>;
     type Running = Led<P::Running, K::Control>;
 
@@ -483,23 +482,11 @@ where
         self.provider.check()
     }
 
-    fn names(&self, device: &DeviceId, first: usize) -> Names {
-        self.provider.names(device, first)
+    fn targets(&self, device: &DeviceId, first: usize) -> Targets {
+        self.provider.targets(device, first)
     }
 
-    fn settings(
-        &self,
-        settings: &mut Settings,
-        device: &DeviceId,
-    ) -> settings::Result<Self::Settings> {
-        Ok(LeadsSettings {
-            cluster: settings.section()?,
-            rows: settings.section::<EngineSettings>()?.chunk,
-            provider: self.provider.settings(settings, device)?,
-        })
-    }
-
-    fn start(self, on: &mut Start<'_, B>, settings: &Self::Settings) -> BuildResult<Self::Started> {
+    fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
         let asks = self.provider.asks();
         let own = on.device.described().map_err(Error::request)?;
         let own = own.connecting::<K>();
@@ -508,8 +495,10 @@ where
         let work = Arc::<NetworkWork>::default();
         on.devices.ends(on.device, Arc::clone(&work));
         Ok(LeadsStarted {
-            provider: self.provider.start(on, &settings.provider)?,
+            provider: self.provider.start(on)?,
             asks,
+            limits: self.limits,
+            rows: on.rows,
             backend: Arc::clone(on.backend),
             own,
             work,
@@ -519,15 +508,10 @@ where
     }
 
     /// Has the other hosts join first, now that this one's files are read: if they can't be, nobody has waited for this host.
-    fn describe(
-        started: &mut Self::Started,
-        own: &E,
-        settings: &Self::Settings,
-    ) -> BuildResult<ExpertCatalog<E::Experts>> {
-        let needs = largest(own, settings.rows)?;
-        let with = (&settings.cluster, settings.rows);
-        own.links().fill(started.joins(needs, with)?);
-        let described = P::describe(&mut started.provider, own, &settings.provider);
+    fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
+        let needs = largest(own, started.rows)?;
+        own.links().fill(started.joins(needs)?);
+        let described = P::describe(&mut started.provider, own);
         described.map_err(|error| started.failed(error))
     }
 
@@ -539,9 +523,8 @@ where
         started: &mut Self::Started,
         own: &E,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
-        settings: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
-        let offers = P::offers(&mut started.provider, own, catalog, &settings.provider);
+        let offers = P::offers(&mut started.provider, own, catalog);
         offers.map_err(|error| started.failed(error))
     }
 
@@ -549,9 +532,8 @@ where
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        settings: &Self::Settings,
     ) -> Result<Owners> {
-        P::assign(&mut started.provider, catalog, offers, &settings.provider)
+        P::assign(&mut started.provider, catalog, offers)
     }
 
     fn can_run(
@@ -568,10 +550,8 @@ where
         own: &E,
         catalog: &ExpertCatalog<E::Experts>,
         placement: &Placement,
-        (settings, rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
-        let settings = (&settings.provider, rows);
-        P::rooms(&started.provider, own, catalog, placement, settings)
+        P::rooms(&started.provider, own, catalog, placement)
     }
 
     /// What its networks do, beside what its provider does.
@@ -586,19 +566,11 @@ where
         backend: &Arc<B>,
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         placement: &Placement,
-        settings: &Self::Settings,
     ) -> BuildResult<Self::Running> {
         let networks = started.networks;
         let networks = networks.ok_or_else(|| Error::contract(RankError::Repeated))?;
         let provider = started.provider;
-        match P::run(
-            provider,
-            own,
-            backend,
-            catalog,
-            placement,
-            &settings.provider,
-        ) {
+        match P::run(provider, own, backend, catalog, placement) {
             Ok(provider) => Ok(Led { provider, networks }),
             Err(error) => {
                 networks.fail(&error.to_string());

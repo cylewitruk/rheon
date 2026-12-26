@@ -374,7 +374,7 @@ folder's `config.json`, if it has one, is read only for what it says of quantiza
 exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
 source holds them (`Opened::described`); its tables aren't (`Reads::Table`, of `Resolved::tables`), whole or in shards; a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their
 place. A family holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor
-under a layer's name. Its experts are read from the tensors given (`EqualSlots::default().read_by(Given)`) unless told otherwise.
+under a layer's name. Its experts can be read from the tensors given (`EqualSlots::with_room(gib(8)).read_by(Given)`), as they need no folder.
 Over ranks, each rank is given a spec of its own and its own tensors, and builds as a family's rank does, of its spec opened as it is
 alone once the others are linked, with no folder's end tokens nor text.
 
@@ -430,29 +430,30 @@ partial section, rows are read from the files where there is a folder, and into 
 folder, it is refused; `false` is memory. A family may ask for disk, as DeepSeek-V4.1 does. A model whose type has no tables leaves
 the section unread.
 
-**Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and the part's numbers are its own section
-of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and of a
-worker's `run_over`, `run_once` or `start`, whose errors name the choice. A dense model has none of these steps.
+**Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and it holds the part's numbers, given by methods
+of its own. So two devices' stores are told apart by being described apart. Nothing in a choice fails, and whether the backend and the model
+can run it is the bounds of `build` and of a worker's `run_over`, `run_once` or `start`, whose errors name the choice. A dense model has none
+of these steps.
 
 ```rust
 // the rank that routes
     .with_experts(|experts| experts
-        .cached_in(EqualSlots::default().evicted_by(Faded))
-        .guessed_by(Lookahead)
-        .provided_by(LinkedExperts::over(ThunderboltRdma::from_env()).placed_by(HelperShare)))
+        .cached_in(EqualSlots::with_room(gib(40)).loaded_by(OnDemand::new().with_preload()))
+        .guessed_by(Lookahead::ahead([8, 6, 4, 2]))
+        .provided_by(LinkedExperts::over(ThunderboltRdma::from_env()).placed_by(HelperShare::of(0.5))))
 // the rank that serves
 Worker::on(&shelf)
-    .serving(&gpu, ServedExperts::of_model::<M>(tensors).cached_in(EqualSlots::default().evicted_by(Faded)))
+    .serving(&gpu, ServedExperts::of_model::<M>(tensors).cached_in(EqualSlots::with_room(gib(30))))
     .run_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
 ```
 
-| Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
-| ---- | ---- | ---- | ---- |
-| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `EqualSlots`, a [cache](experts.md#a-caches-parts) that evicts by `Faded`, reads `Disks` and loads `OnDemand`, each of them replaceable, as is its layout; the program's is `FromSettings` | `store`, `load`, and its loading strategy's |
-| What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
-| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its placement's, a device's are at `devices.{its name}` |
-| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | None: a link holds its own values, given by its methods |
-| Which rank or device runs which expert | `placement::AssignExperts`, of `LinkedExperts` and `ExpertPool` | `HelperShare` | `placement` |
+| Part | Contract (`rheon::builder`) | Unless told otherwise |
+| ---- | ---- | ---- |
+| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | None: a routed model without one doesn't build. `EqualSlots`, `Arena` and `SizedSlots` are [caches](experts.md#a-caches-parts) that evict by `Faded`, read `Disks` and load `OnDemand`, each of them replaceable |
+| What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `NoGuesses`. `Lookahead::ahead(counts)` is for a model whose routers it reads (`guesser::Routers`) |
+| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `LocalExperts::on(&device)` another device of the host, with a store of its own; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) |
+| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set |
+| Which rank or device runs which expert | `placement::AssignExperts`, of `LinkedExperts` and `ExpertPool` | `HelperShare::of(0.0)`: others run only what the routing rank lacks |
 
 **A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
 built by them. Whatever can't work whatever the model is is refused first (`check`). Once the backend is prepared the provider starts,
@@ -500,13 +501,11 @@ GPU awake) is finished where the engine ends, by its `finish`, or by a worker on
 are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
-defaults: a family its options, each part chosen its own, and the builder the engine's, the tables' and, with routed
-experts, its own (`build`) (`builder::sections`), all
-before any work. A caller who
-gives none gets one plain rank, but must give what has no default, the room of a routed model's store (`store.gib`). What no part
+defaults: a family its options, and the builder the engine's, the tables' and, with routed experts, its own (`build`) and those of joining
+hosts (`cluster`) (`builder::sections`), all before any work. A caller who gives none gets the defaults. What no part
 reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
-a model names the one it layers first. Backends and links read none, and are tuned by methods of their own: `rheon-tuning` has the sections
-(`[metal]`, `[cuda]`, `[vulkan]`, `[link]`) that a program tunes them by, and what a preset says for each backend, which is layered only
+a model names the one it layers first. Backends, links, stores, guessers and placements read none, and are tuned by methods of their own: `rheon-tuning` has the sections
+(`[metal]`, `[cuda]`, `[vulkan]`, `[link]`, `[store]`, `[load]`, `[guesses]`, `[placement]`) that a program tunes them by, and what a preset says for each backend, which is layered only
 where that runs.
 
 **Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller

@@ -24,10 +24,21 @@ let mut settings = Layers::new()
 let metal = settings.section::<Tuning>()?.driver();
 ```
 
+And what a rank keeps experts in, whichever layout the file says:
+
+```rust,ignore
+let cache = store::Tuning::read(&mut settings)?.cache();
+let guesser = settings.section::<guesses::Tuning>()?.guesser();
+let placement = settings.section::<placement::Tuning>()?;
+```
+
 ## State
 
-- **Sections:** `[metal]` (on macOS), `[cuda]` and `[vulkan]` (on Linux alone), each with the feature that is named for its backend; and
+- **What experts are kept in, guessed and placed by** (on Unix): `[store]` and `[load]` make a cache (`AnyCache`, of the layout that
+  `store.layout` says), `[guesses]` a `Lookahead`, and `[placement]` assigns experts itself, by a share or a recorded use, its weights and rooms
+  lists by rank, the model's device first.
+- **Other sections:** `[metal]` (on macOS), `[cuda]` and `[vulkan]` (on Linux alone), each with the feature that is named for its backend; and
   `[link]`, for the links between hosts of `rheon-transport-jaccl`, with `transport-jaccl` (on Unix). What a section leaves out has its
-  part's default, which is said there alone. The rest of an engine's settings are still read by the parts
-  themselves, from what the builder is given (`with_settings`).
+  part's default, which is said there alone. A family's options, the engine's own settings
+  and its tables' are read by the builder, from what it is given (`with_settings`).
 - **Presets:** what is for Metal, of GLM-5.3-Flash, Qwen4 and DeepSeek-V4.1. The rest of each is in its family's crate.

@@ -8,6 +8,7 @@ use std::path::Path;
 use foreign_expert::Counted;
 use rheon::{
     Engine,
+    builder::store::{EqualSlots, OnDemand},
     family::Tensors,
     layers::moe::Fused,
     quant_mlx::Affine,
@@ -26,20 +27,18 @@ const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 
-/// GLM-5's reference tuning, with room for every expert, loaded first and kept, and its layer that guesses off.
+/// GLM-5's reference tuning, its layer that guesses off.
 fn settings() -> Settings {
-    let changes = [
-        "store.gib=1",
-        "store.slots=20",
-        "load.preload=true",
-        "load.stay=true",
-        "model.drafts=false",
-    ];
-    let mut layers = Layers::new().toml(REFERENCE);
-    for change in changes {
-        layers = layers.change(change).unwrap();
-    }
+    let layers = Layers::new().toml(REFERENCE);
+    let layers = layers.change("model.drafts=false").unwrap();
     layers.settings().unwrap()
+}
+
+/// Room for every expert, all loaded first and held for good.
+fn held() -> EqualSlots {
+    EqualSlots::with_slots(20)
+        .loaded_by(OnDemand::new().with_preload())
+        .with_experts_staying()
 }
 
 /// What GLM-5 of choices `$model` of the folder `$dir` picks through the builder, with their log probabilities, as bytes.
@@ -51,6 +50,7 @@ macro_rules! glm5 {
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&cores())
             .with_settings(settings())
+            .with_experts(|experts| experts.cached_in(held()))
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, NEW);

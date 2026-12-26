@@ -14,17 +14,17 @@ use std::{assert_matches, fs, path::Path, thread};
 use rheon::{
     Dense, Engine,
     builder::{
-        BuildError, BuildResult, ExpertChoices, LinkedExperts, ModelError, Served, ServedExperts,
+        BuildError, BuildResult, LinkedExperts, ModelError, Served, ServedExperts,
+        placement::HelperShare,
     },
     chat::{Format as _, testing as made},
     cpu::Backend,
     family::{ConfigSource, Tensors},
     safetensors::Checkpoint,
-    settings::{Layers, Settings},
     testing::{
-        Config, MadeUp, MadeUpRelease, MadeUpRouted, ROUTED_PRESET, cores,
+        Config, MadeUp, MadeUpRelease, MadeUpRouted, cores,
         given::{Configs, holds_given_config, sourced, sourced_experts, stepped, without_config},
-        picks, worker,
+        picks, slots, worker,
     },
     transport::inproc,
 };
@@ -35,11 +35,6 @@ use serde_json::json;
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
-
-/// The routed model's preset.
-fn preset() -> Settings {
-    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
-}
 
 /// The dense model of `dir`, its config taken as `source` says: what it scores and keeps of a prompt, and decodes after it.
 fn dense(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
@@ -66,8 +61,7 @@ fn routed(dir: &Path, source: ConfigSource<Config>) -> BuildResult<(Vec<u8>, Vec
     let builder = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset())
-        .with_experts(ExpertChoices::without_guesses);
+        .with_experts(|experts| experts.cached_in(slots(12)));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
     let kept = stepped(
@@ -132,9 +126,8 @@ fn the_routed_model_holds_to_a_config_given_in_code_after_its_experts_are_chosen
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset())
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .with_config(Config::routed())
-        .with_experts(ExpertChoices::without_guesses)
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want.1);
@@ -149,7 +142,7 @@ fn a_release_given_its_config_is_held_to_its_sizes() {
         Engine::for_model::<MadeUpRelease>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(preset())
+            .with_experts(|experts| experts.cached_in(slots(12)))
             .override_config(config)
             .build()
             .and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
@@ -209,7 +202,7 @@ fn ends(dir: &Path, text: Option<&Path>, source: ConfigSource<Config>) -> (Vec<u
     let builder = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset());
+        .with_experts(|experts| experts.cached_in(slots(12)));
     let ready = sourced(builder.with_text_from(text.unwrap_or(dir)), source).build();
     let mut ready = ready.unwrap();
     let engine = ready.engine().ends().to_vec();
@@ -277,7 +270,7 @@ fn raw_texts_defaults_end_as_the_engine_does() {
     let ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(preset())
+        .with_experts(|experts| experts.cached_in(slots(12)))
         .with_tokenizer()
         .override_config(Config {
             ends: vec![9],
@@ -304,17 +297,17 @@ fn two_ranks(
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
             let tensors = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
-            worker(&cores(), sourced_experts(experts, helper_config))
-                .with_settings(preset())
-                .run_over(server)
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(12));
+            worker(&cores(), sourced_experts(experts, helper_config)).run_over(server)
         });
         let builder = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(preset());
+            .with_experts(|experts| experts.cached_in(slots(12)));
         let routing = sourced(builder, lead_config)
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+            .with_experts(|experts| {
+                experts.provided_by(LinkedExperts::over(requester).placed_by(HelperShare::of(0.5)))
+            })
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);

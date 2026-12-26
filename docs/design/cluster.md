@@ -5,12 +5,14 @@
 - **`Placement`** (`rheon-parallel-expert`) names the rank that routes and, by layer, the rank that runs each expert;
   an unlisted expert runs where the routing is. It is given explicitly (`Placement::new`, or `by_rule` from a function
   of the expert key).
-- **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog and what
-  each target [offers](#what-a-target-offers), it names an owner for every expert. `HelperShare` keeps on the routing rank what it holds
-  but for a share, and spreads the rest over the ranks that hold it, evenly or by `placement.weights`. `ByUse`, which the program
-  takes, first gives the experts that a recorded run picked, the most picked first (`placement.uses`, from its report), to the first ranks
-  that hold them and have room (`placement.rooms`, a number of experts for each rank; in a pool, without it, each device's slots), and the rest as `HelperShare` does;
-  without a recording it is `HelperShare`. A placement says who runs an expert, not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
+- **What assigns experts is a part** the builder takes (`rheon::builder::placement::AssignExperts`): given the catalog, and who each target is
+  and what it [offers](#what-a-target-offers), it names an owner for every expert. `HelperShare::of(share)` keeps on the routing rank what it
+  holds but for a share, and spreads the rest over those that hold it, evenly or by weights (`with_weight`). `ByUse::read_from(report)` first
+  gives the experts that a recorded run picked, the most picked first, to the first targets that hold them and have room (`with_room_on`, a
+  number of experts; without any, the slots that each says it has), and the rest as the `HelperShare` it is given does (`otherwise`).
+- **A target is told by its handle** (`Who`): a device of this host or another's, a rank over a link by its number, or what a provider of one's
+  own calls it. One that a rule names and that is no target is refused. Once one has a weight, or a room, the others have none unless given one.
+- **A placement says who runs an expert,** not that it stays in memory. An expert given to a rank that lacks it is refused on the routing
   rank, and a serving rank checks what it is given too.
 - **The builder links any number of ranks.** `LinkedExperts::over` takes what makes one link, or a list of them, whose ranks are numbered
   in its order from 1. It is what [provides the experts](#what-provides-experts) that the routing rank doesn't run. Over a two-host RDMA link a rank reaches one other; over a routed set (`RoutedRdma`), one value per logical peer,
@@ -69,9 +71,9 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 
 | Provider | Its targets |
 | ---- | ---- |
-| `OwnDevice`, the default | None: the model's device runs every expert |
+| `OwnDevice`, the default | The model's own device, target 0: alone it runs every expert, and in a pool it is one of those that do |
 | `LinkedExperts::over(links)` | Other ranks |
-| `&device`, or `LocalExperts::on(&device)` with a store and a guesser of one's choosing | Another device of the host. For the model's own, none: its part is target 0 |
+| `LocalExperts::on(&device)`, with a store and, if wanted, a guesser of its own | Another device of the host. The model's own is refused |
 | `ExpertPool::over(a).and(b).placed_by(rule)` | Those of several, in that order: devices, ranks, or one's own |
 
 | Stage | The pass | The provider |
@@ -121,17 +123,22 @@ data:
 
 - **A device beside the model's** has its backend, a queue, a store and a guesser of its own, on a thread that serves as a rank does, over a
   link in the process. Rows go to it and back through the host's memory, in whole steps' rows as to a rank. Its backend needs the experts'
-  ops alone (`ExpertBackend`). It is opened beside the model's, once, and its store and guesser have settings of their own over the host's
-  (`devices.cores.store.gib`).
+  ops alone (`ExpertBackend`). It is opened beside the model's, once. `LocalExperts::on(&cores)` describes it, with a store and a guesser of its
+  own. The model's device in a pool is `OwnDevice`, which has the store and the guesser that the engine is given:
+
+  ```rust
+  ExpertPool::over(OwnDevice)
+      .and(LocalExperts::on(&cores).cached_in(EqualSlots::with_room(gib(8))))
+      .placed_by(HelperShare::of(0.5))
+  ```
+
 - **The pool numbers targets** and gives each member its part of the placement in the member's own numbers, two members at a time (`And`), so
   that nothing is dispatched at run time. Members can't be pools, and a device is in one once.
-- **Its rule goes by names.** `placement.weights` and `placement.rooms` may be tables by target: `{ "desk.cores" = 0.5 }`, a link by its
-  target's number, `link.2`. A name that isn't in the pool is refused, the model's device's too if it isn't.
 - **The model's device may be left out.** Then it runs no expert, whatever its disks hold, and each needs another target. Who is given no
   expert, a rank too, makes no room for any.
 - **The host's memory is counted once,** before any store takes its room (`MakeStore::size`): where the host says `memory_gib`, the stores of
   the devices that work in it, and the rows of a whole chunk, with as many picks as a device can get, on their way there and back, have to
-  fit together. A check of more guesses than a chunk has rows isn't counted. Without it each store's own setting is all there is.
+  fit together. A check of more guesses than a chunk has rows isn't counted. Without it each store's own room is all there is.
 - **A device's own memory is counted too,** where the device says how much of it may be used (`own_memory_gib`), in a pool or not: its store, the
   rows that it is sent and makes, and on the model's device what the host's others make for it. On a rank that serves over a link it is the
   store. The model itself, its parts elsewhere and what links keep aren't counted, in the host's memory either.
@@ -426,7 +433,11 @@ desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
 let mut ready = Engine::for_model::<M>()
     .with_tensors(tensors.stored_as::<Affine>())
     .on(&gpu)
-    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
+    .with_experts(|experts| {
+        experts
+            .cached_in(EqualSlots::with_room(gib(30)))
+            .provided_by(ExpertPool::over(OwnDevice).and(&other).placed_by(HelperShare::of(0.5)))
+    })
     .connecting(JacclRouted::new())
     .joined_at(Listen::tcp("0.0.0.0:7000"))
     .build()?;
@@ -446,8 +457,8 @@ let mut ready = Engine::for_model::<M>()
   experts are `JoinedExperts` is given the link to each. A `RemoteDevice` is one such. Others know nothing of a cluster, and run in such an
   engine as they are.
 - **The provider that was chosen is wrapped in one that owns the start** (`Leads`), so there is one way to build an engine.
-- **Settings name a device as its host does,** `shelf.gpu`: in `placement.weights`, in the engine's report, which also says its
-  network and the experts that it runs, and in what fails.
+- **A device goes by its host's name and its own,** `shelf.gpu`, in the engine's report, which also says its network and the experts that it
+  runs, and in what fails.
 - **Each host is asked over one network,** the first that has both hosts and carries the longest step. A host between two others in a
   routed set passes on what they say.
 - **A host's memory has to have room** for its stores, the longest step's rows, their copies on the way and what its networks keep, on the
@@ -467,9 +478,11 @@ engine is a **session**, from when that engine is built until it finishes or fai
 started goes from one session to the next, so whoever leads can be started again without it:
 
 ```rust
+let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>())
+    .cached_in(EqualSlots::with_room(gib(30)));
 let worker = Worker::on(&shelf)
     .connecting(JacclRouted::new())
-    .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
+    .serving(&gpu, experts)
     .with_settings(settings)
     .on_session_ended(|ended| match ended {
         SessionEnded::Served(did) => println!("{} requests", did.answered),
@@ -485,14 +498,14 @@ without a service needs no device: it is for a host that messages only pass thro
 
 ```rust
 let served = Worker::on(&shelf)
-    .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
+    .serving(&gpu, experts)
     .with_settings(settings)
     .run_over(link)?;
 ```
 
 - **`ServedExperts`** runs a model's experts for the host that runs the model: a family's (`of_model`) or one composed in code (`of_spec`), its
   store and its guesser chosen as an engine's are. It hears which experts it runs, and only then makes its store.
-- **A service keeps some things and begins the others.** It reads its settings, those of its device over the host's, and prepares what it keeps for
+- **A service keeps some things and begins the others.** It reads its settings, and prepares what it keeps for
   every session: a model's files and their catalog, nothing of the device. What works on the device it begins once it is asked and has its
   link: a store, a guesser, a queue. So what makes a store or a guesser is `Clone`.
 - **A service that fails aborts its link first,** also as it begins, so that whoever asks hears it at once. The link closes, then the service lets

@@ -1,7 +1,7 @@
 //! A store written from scratch, with what any crate has: an arena, which puts experts of unlike sizes into a few blocks of memory,
 //! each where it first fits, and clears neighbours for one that fits nowhere. Through the builder, alone and over two ranks, on
 //! the CPU and on Metal, and over three on the CPU, it gives the tokens and log probabilities of the builder's own store, though it has
-//! room for two experts of twelve and leaves gaps. So does the builder's store whose slots are packed, on each rank as its settings say.
+//! room for two experts of twelve and leaves gaps. So does the builder's store whose slots are packed, on each rank as it is told.
 
 #![cfg(unix)]
 
@@ -24,10 +24,10 @@ use rheon::{
     Experts, Fill, Lease, Priority, Resource, Result, Slot, SlotStatus,
     builder::{
         LinkedExperts, ServedExperts,
-        placement::{AssignExperts, Offer, Owners},
-        sections::SourceSettings,
+        placement::{AssignExperts, Owners, Target},
         store::{
-            Arena as InTheArena, Disks, ExpertFiles, FromSettings, Made, MakeReader as _, MakeStore,
+            Arena as InTheArena, Cache, Disks, EqualSlots, ExpertFiles, Made, MakeReader as _,
+            MakeStore, OnDemand,
         },
     },
     cpu, experts_ssd as ssd,
@@ -36,32 +36,16 @@ use rheon::{
     quant_mlx::{Affine, AffineParams},
     records::RECORD_ALIGN,
     safetensors::Checkpoint,
-    settings::{Layers, Section, Settings},
+    settings::Settings,
     testing::{
-        Config, MadeUpRouted, ROUTED, ROUTED_PRESET, device_of,
+        Config, MadeUpRouted, ROUTED, device_of,
         forms::{copies, folder, said},
-        weights, worker,
+        settings, slots, weights, worker,
     },
     transport::inproc,
 };
 use rheon_testing::folder::Folder;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-
-/// What an arena reads of the settings.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ArenaSettings {
-    /// Its blocks.
-    blocks: usize,
-    /// KiB of each.
-    kib: usize,
-    /// Threads that load.
-    readers: usize,
-}
-
-impl Section for ArenaSettings {
-    const NAME: &'static str = "arena";
-}
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -95,9 +79,26 @@ impl Did {
     }
 }
 
-/// Makes an arena, which tells what it did.
-#[derive(Clone, Default)]
-struct InArena(Arc<Did>);
+/// Makes an arena of `blocks` blocks of `kib` KiB each, which tells what it did.
+#[derive(Clone)]
+struct InArena {
+    blocks: usize,
+    kib: usize,
+    did: Arc<Did>,
+}
+
+impl InArena {
+    fn of([blocks, kib]: [usize; 2]) -> Self {
+        Self {
+            blocks,
+            kib,
+            did: Arc::default(),
+        }
+    }
+}
+
+/// Threads that load into one.
+const READERS: usize = 2;
 
 /// A record in a block.
 struct Placed<B: Blocks> {
@@ -299,40 +300,38 @@ impl<B: Blocks, X: Experts> ExpertStore<B> for Arena<B, X> {
 }
 
 impl<B: Blocks, X: Experts, T> MakeStore<B, X, T> for InArena {
-    type Settings = ArenaSettings;
     type Opened = (ssd::Disks<X>, Self);
     type Store = Arena<B, X>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, _: &ArenaSettings) -> Result<Self::Opened> {
-        Ok((Disks.open(files, &SourceSettings::default())?, self))
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Opened> {
+        Ok((Disks::default().open(files)?, self))
     }
 
     fn has((disks, _): &Self::Opened, key: ExpertKey) -> bool {
         disks.has(key)
     }
 
-    fn size(_: &Self::Opened, _: &[ExpertKey], settings: &ArenaSettings) -> Result<[usize; 2]> {
-        Ok([settings.blocks, settings.kib << 10])
+    fn size((_, arena): &Self::Opened, _: &[ExpertKey]) -> Result<[usize; 2]> {
+        Ok([arena.blocks, arena.kib << 10])
     }
 
     fn make(
-        (disks, Self(did)): Self::Opened,
+        (disks, Self { blocks, kib, did }): Self::Opened,
         backend: &Arc<B>,
         _: &[ExpertKey],
-        settings: &ArenaSettings,
     ) -> Result<Made<Arena<B, X>>> {
-        let len = settings.kib << 10;
+        let len = kib << 10;
         assert!(len <= backend.largest_block());
-        let blocks = (0..settings.blocks).map(|_| Ok((backend.block(len)?, BTreeMap::new())));
+        let empty = (0..blocks).map(|_| Ok((backend.block(len)?, BTreeMap::new())));
         let places = Places {
-            blocks: blocks.collect::<Result<_>>()?,
+            blocks: empty.collect::<Result<_>>()?,
             len,
             asked: 0,
             did,
         };
         let (loads, fills) = mpsc::channel();
         let (disks, fills) = (Arc::new(disks), Arc::new(Mutex::new(fills)));
-        for _ in 0..settings.readers {
+        for _ in 0..READERS {
             let (disks, fills) = (Arc::clone(&disks), Arc::clone(&fills));
             thread::spawn(move || load(&*disks, &fills));
         }
@@ -342,7 +341,7 @@ impl<B: Blocks, X: Experts, T> MakeStore<B, X, T> for InArena {
                 disks,
                 places: Mutex::new(places),
                 loads,
-                room: [settings.blocks, len],
+                room: [blocks, len],
             }),
             stays: false,
             saved: None,
@@ -395,31 +394,24 @@ fn unlike() -> Folder {
     folder("arena", &document.to_string(), &file)
 }
 
-/// The made-up family's preset, or an arena of `blocks` blocks of `kib` KiB each; reading a token a step, so that a step needs two
-/// experts of a layer.
-fn settings(arena: Option<[usize; 2]>) -> Settings {
-    let layers = match arena {
-        None => Layers::new().toml(ROUTED_PRESET),
-        Some([blocks, kib]) => [("blocks", blocks), ("kib", kib), ("readers", 2)]
-            .into_iter()
-            .try_fold(Layers::new(), |layers, (name, value)| {
-                layers.change(&format!("arena.{name}={value}"))
-            })
-            .unwrap(),
-    };
-    layers.change("engine.chunk=1").unwrap().settings().unwrap()
+/// Reads a token a step, so that a step needs two experts of a layer.
+fn a_token_a_step() -> Settings {
+    settings(&["engine.chunk=1"])
 }
 
-/// What the model in `$dir` says alone on `$backend`, with `$settings` and what `$choose` chooses.
+/// Slots for every expert.
+const EVERY: u32 = 12;
+
+/// What the model in `$dir` says alone on `$backend`, its experts in `$store`.
 macro_rules! alone {
-    ($backend:expr, $dir:expr, $settings:expr, $choose:expr) => {{
+    ($backend:expr, $dir:expr, $store:expr) => {{
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
             .on(&device_of($backend))
-            .with_experts($choose)
-            .with_settings($settings)
+            .with_experts(|experts| experts.cached_in($store))
+            .with_settings(a_token_a_step())
             .build()
             .unwrap();
         let got = said(ready.engine(), &PROMPT, NEW);
@@ -433,19 +425,17 @@ macro_rules! alone {
 macro_rules! says_the_same {
     ($backend:expr) => {{
         let made = unlike();
-        let want = alone!($backend, &made.0, settings(None), |experts| experts);
+        let want = alone!($backend, &made.0, slots(EVERY));
         assert!(want[0].1.len() > 200, "{} tokens", want[0].1.len());
         // Room for two experts of any size, of twelve: in one block, and in two.
         for room in [[1, 200], [2, 130]] {
-            let arena = InArena::default();
-            let cached = arena.clone();
-            let got = alone!($backend, &made.0, settings(Some(room)), |experts| experts
-                .cached_in(cached));
+            let arena = InArena::of(room);
+            let got = alone!($backend, &made.0, arena.clone());
             assert_eq!(got, want, "{room:?}");
-            let did = arena.0.counts();
+            let did = arena.did.counts();
             eprintln!("{room:?}: {did:?} let go of, several for one, gaps");
             assert!(did.iter().all(|count| *count > 0), "{room:?}: {did:?}");
-            assert!(lock(&arena.0.sizes).iter().eq(&SIZES));
+            assert!(lock(&arena.did.sizes).iter().eq(&SIZES));
         }
     }};
 }
@@ -455,15 +445,10 @@ macro_rules! says_the_same {
 macro_rules! packed_says_the_same {
     ($backend:expr) => {{
         let made = unlike();
-        let want = alone!($backend, &made.0, settings(None), |experts| experts);
+        let want = alone!($backend, &made.0, slots(EVERY));
         for clearing in [Clearing::default(), Clearing::Least] {
-            let settings = Layers::new()
-                .toml(ROUTED_PRESET)
-                .change("store.slots=2")
-                .and_then(|layers| layers.change("engine.chunk=1"));
-            let settings = settings.unwrap().settings().unwrap();
-            let got = alone!($backend, &made.0, settings, |experts| experts
-                .cached_in(InTheArena::default().clearing(clearing)));
+            let packed = InTheArena::with_slots(2).clearing(clearing);
+            let got = alone!($backend, &made.0, packed);
             assert_eq!(got, want, "{clearing:?}");
         }
     }};
@@ -496,14 +481,7 @@ fn an_arena_on_metal_says_what_the_builders_store_does() {
 struct Written(Vec<u16>);
 
 impl AssignExperts for Written {
-    type Settings = ();
-
-    fn assign<X: Experts>(
-        self,
-        catalog: &ExpertCatalog<X>,
-        _: &[Offer],
-        (): &(),
-    ) -> Result<Owners> {
+    fn assign<X: Experts>(self, catalog: &ExpertCatalog<X>, _: &[Target<'_>]) -> Result<Owners> {
         let layers = catalog.layers().map(|(layer, _)| layer);
         Ok(layers.map(|layer| (layer, self.0.clone())).collect())
     }
@@ -515,7 +493,7 @@ macro_rules! over_ranks {
     ($backend:expr, $dir:expr, $placed:expr, $rooms:expr) => {{
         let (dir, placed, rooms): (&Path, &[u16], &[[usize; 2]]) = ($dir, $placed, $rooms);
         let tensors = Checkpoint::read(dir).unwrap();
-        let arenas: Vec<_> = rooms.iter().map(|_| InArena::default()).collect();
+        let arenas: Vec<_> = rooms.iter().copied().map(InArena::of).collect();
         let (asks, answers): (Vec<_>, Vec<_>) = rooms[1..].iter().map(|_| inproc::link()).unzip();
         let said = thread::scope(|scope| {
             let others = answers.into_iter().zip(&rooms[1..]).zip(&arenas[1..]);
@@ -529,7 +507,6 @@ macro_rules! over_ranks {
                         )
                         .cached_in(arena.clone()),
                     )
-                    .with_settings(settings(Some(*room)))
                     .run_over(link)
                     .unwrap();
                     assert!(served.answered > 0, "{served:?}");
@@ -543,13 +520,13 @@ macro_rules! over_ranks {
                 .with_experts(|experts| {
                     experts.provided_by(LinkedExperts::over(asks).placed_by(Written(placed.into())))
                 })
-                .with_settings(settings(Some(rooms[0])))
+                .with_settings(a_token_a_step())
                 .build()
                 .unwrap();
             let got = said(ready.engine(), &PROMPT, NEW);
             ready.finish(Ok(got)).unwrap()
         });
-        let did: Vec<[usize; 3]> = arenas.iter().map(|arena| arena.0.counts()).collect();
+        let did: Vec<[usize; 3]> = arenas.iter().map(|arena| arena.did.counts()).collect();
         (said, did)
     }};
 }
@@ -558,7 +535,7 @@ macro_rules! over_ranks {
 macro_rules! ranks_say_the_same {
     ($backend:expr, $([$placed:expr, $rooms:expr]),+) => {{
         let made = unlike();
-        let want = alone!($backend, &made.0, settings(None), |experts| experts);
+        let want = alone!($backend, &made.0, slots(EVERY));
         $(
             let (got, did) = over_ranks!($backend, &made.0, &$placed, &$rooms);
             assert_eq!(got, want, "{:?}", $placed);
@@ -589,78 +566,84 @@ fn arenas_of_two_ranks_on_metal_say_what_one_rank_does() {
     );
 }
 
-/// The settings of a rank whose slots take the room of two of the largest experts, laid out as `layout` changes say, that loads what it
-/// can first and records.
-fn laid_out(layout: &[&str], record: &Path) -> Settings {
-    let record = format!("store.record={:?}", record.to_str().unwrap());
-    let changes = ["store.slots=2", "engine.chunk=1", "load.preload=true"];
-    let changes = changes.iter().chain(layout).copied().chain([&*record]);
-    let layers = Layers::new().toml(ROUTED_PRESET);
-    changes
-        .fold(layers, |layers, change| layers.change(change).unwrap())
-        .settings()
-        .unwrap()
+/// `cache`, which loads what it can first, and records in `record`.
+fn recording<L>(cache: Cache<L>, record: &Path) -> Cache<L> {
+    let loading = OnDemand::new().with_readers(2).with_preload();
+    cache.loaded_by(loading).with_recording(record)
 }
 
-/// Checks that two ranks on `$backend`, the slots of each laid out as its settings say, say what one rank does, and that each has the room
+/// Two ranks on `$backend` over the model in `$dir`, their experts in `$first` and in `$other`, each of which records: what they say, and the
+/// rooms of both.
+macro_rules! recorded_ranks {
+    ($backend:expr, $dir:expr, $first:expr, $other:expr) => {{
+        let dir: &Path = $dir;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let records = [0, 1].map(|rank| dir.join(format!("rank{rank}.jsonl")));
+        let (ask, answer) = inproc::link();
+        let said = thread::scope(|scope| {
+            let (tensors, record) = (&tensors, &records[1]);
+            let serving = scope.spawn(move || {
+                let tensors = Tensors::new(dir, tensors).stored_as::<Affine>();
+                let experts = ServedExperts::of_model::<MadeUpRouted>(tensors)
+                    .cached_in(recording($other, record));
+                worker(&device_of($backend), experts)
+                    .run_over(answer)
+                    .unwrap()
+            });
+
+            let provider = LinkedExperts::over(vec![ask]);
+            let provider = provider.placed_by(Written(vec![0, 0, 0, 1, 1, 1]));
+            let mut ready = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
+                .on(&device_of($backend))
+                .with_experts(|experts| {
+                    (experts.cached_in(recording($first, &records[0]))).provided_by(provider)
+                })
+                .with_settings(a_token_a_step())
+                .build()
+                .unwrap();
+            let room = ready.room();
+            let got = said(ready.engine(), &PROMPT, NEW);
+            let got = ready.finish(Ok(got)).unwrap();
+            let served = serving.join().unwrap();
+            assert!(served.answered > 0, "{served:?}");
+            (got, [room, served.room])
+        });
+        for record in &records {
+            // More loads than there are experts on a rank: they left, and came back.
+            let lines = fs::read_to_string(record).unwrap();
+            let loads = lines.matches(r#""e":"committed""#).count();
+            assert!(loads > 6, "{record:?}: {loads}");
+            fs::remove_file(record).unwrap();
+        }
+        said
+    }};
+}
+
+/// Checks that two ranks on `$backend`, the slots of each laid out in a way of its own, say what one rank does, and that each has the room
 /// of its layout, and records.
 macro_rules! layouts_say_the_same {
     ($backend:expr) => {{
         let made = unlike();
         let dir: &Path = &made.0;
-        let want = alone!($backend, dir, settings(None), |experts| experts);
-        let tensors = Checkpoint::read(dir).unwrap();
+        let want = alone!($backend, dir, slots(EVERY));
 
-        // The other rank's device is packed by its own settings alone.
-        let (equal, packed) = (&["store.layout=equal"][..], &["store.layout=arena"][..]);
-        let own = &["devices.given.store.layout=arena"][..];
+        // Each with the room of two of the largest experts.
+        let (equal, packed) = (|| EqualSlots::with_slots(2), || InTheArena::with_slots(2));
         let largest = SIZES[2];
-        let rooms = |layout: &[&str]| match layout == equal {
-            true => [2, largest],
-            false => [1, 2 * largest],
-        };
-        for [first, other] in [[equal, own], [packed, equal], [packed, packed]] {
-            let records = [0, 1].map(|rank| dir.join(format!("rank{rank}.jsonl")));
-            let (ask, answer) = inproc::link();
-            let got = thread::scope(|scope| {
-                let (tensors, record) = (&tensors, &records[1]);
-                scope.spawn(move || {
-                    let tensors = Tensors::new(dir, tensors).stored_as::<Affine>();
-                    let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
-                    let experts = experts.cached_in(FromSettings::default());
-                    let served = worker(&device_of($backend), experts)
-                        .with_settings(laid_out(other, record))
-                        .run_over(answer)
-                        .unwrap();
-                    assert!(served.answered > 0, "{served:?}");
-                    assert_eq!(served.room, rooms(other), "{other:?}");
-                });
-
-                let provider = LinkedExperts::over(vec![ask]);
-                let provider = provider.placed_by(Written(vec![0, 0, 0, 1, 1, 1]));
-                let mut ready = Engine::for_model::<MadeUpRouted>()
-                    .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
-                    .on(&device_of($backend))
-                    .with_experts(|experts| {
-                        experts
-                            .cached_in(FromSettings::default())
-                            .provided_by(provider)
-                    })
-                    .with_settings(laid_out(first, &records[0]))
-                    .build()
-                    .unwrap();
-                let got = said(ready.engine(), &PROMPT, NEW);
-                ready.finish(Ok(got)).unwrap()
-            });
-            assert_eq!(got, want, "{first:?} {other:?}");
-            for record in &records {
-                // More loads than there are experts on a rank: they left, and came back.
-                let lines = fs::read_to_string(record).unwrap();
-                let loads = lines.matches(r#""e":"committed""#).count();
-                assert!(loads > 6, "{first:?} {other:?}: {loads}");
-                fs::remove_file(record).unwrap();
-            }
-        }
+        let (of_equal, of_packed) = ([2, largest], [1, 2 * largest]);
+        assert_eq!(
+            recorded_ranks!($backend, dir, equal(), packed()),
+            (want.clone(), [of_equal, of_packed])
+        );
+        assert_eq!(
+            recorded_ranks!($backend, dir, packed(), equal()),
+            (want.clone(), [of_packed, of_equal])
+        );
+        assert_eq!(
+            recorded_ranks!($backend, dir, packed(), packed()),
+            (want, [of_packed, of_packed])
+        );
     }};
 }
 

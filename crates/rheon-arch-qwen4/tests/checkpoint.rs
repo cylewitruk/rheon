@@ -16,7 +16,7 @@ use rheon::{
 use rheon_arch_qwen4::family::{Qwen4_35B_A3B, TUNING};
 use rheon_core::Sequence;
 use rheon_testing::steps;
-use rheon_tuning::{metal::Tuning, presets::QWEN4_ON_METAL};
+use rheon_tuning::{guesses, metal::Tuning, presets::QWEN4_ON_METAL, store};
 use rheon_weights_safetensors::save_new;
 
 /// The prompt, then the tokens decoded after it, one a step.
@@ -52,10 +52,13 @@ fn scores_of_each_step_are_written() {
         .unwrap();
     let mut settings = layers.settings().unwrap();
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
+    let cache = store::Tuning::read(&mut settings).unwrap().cache();
+    let guesser = settings.section::<guesses::Tuning>().unwrap().guesser();
     let mut ready = Engine::for_model::<Qwen4_35B_A3B>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
         .on(&gpu)
         .with_settings(settings)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
         .build()
         .unwrap();
 

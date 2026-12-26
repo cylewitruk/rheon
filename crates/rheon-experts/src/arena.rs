@@ -194,7 +194,7 @@ pub enum Fit {
 }
 
 /// How far an arena looks for the run to clear.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     /// How many of the largest holes it looks around.
     pub holes: usize,
