@@ -182,17 +182,17 @@ mod macos {
             self as experts, Clearing, Reader, Recording, SlotSize, SourceReader,
             recording::{self, Line},
         },
-        family::{Form, Model as _, Tensors},
+        family::{Form, Tensors},
         metal::{Awake, Backend},
         quant_mlx::Affine,
         records::COPY_BLOCK,
         safetensors::{Checkpoint, Mmap},
-        settings::Layers,
     };
-    use rheon_arch_glm5::family::{self as glm5, Glm5};
+    use rheon_arch_glm5::family as glm5;
     use rheon_bench::stats::Draws;
     use rheon_tuning::{
-        metal, presets,
+        glm5 as glm5_tuning, metal, presets,
+        settings::Layers,
         store::{Load, Room, Store},
     };
     use serde_json::{Value, json};
@@ -271,7 +271,7 @@ mod macos {
             layers = layers.change(change)?;
         }
         let mut settings = layers.settings()?;
-        let options = <Glm5>::options(&mut settings)?;
+        let options = settings.section::<glm5_tuning::Tuning>()?.options();
         let (room, store): (Room, Store) = (settings.section()?, settings.section()?);
         // Read, so that a wrong value is refused, and set aside: the replay asks for what it loads.
         settings.section::<Load>()?;
@@ -350,7 +350,7 @@ mod macos {
         (backend, tensors, options): (
             Arc<Backend>,
             &Tensors<Checkpoint<Mmap>, impl Form<Quant = Affine>>,
-            &glm5::ModelSettings,
+            &glm5::Options,
         ),
         maker: Cache<L, Faded, Resize>,
         (args, live, awake): (&Args, Recorded, Option<Awake>),

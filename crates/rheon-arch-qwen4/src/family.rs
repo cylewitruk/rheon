@@ -1,5 +1,5 @@
 //! Qwen4 for the builder: its family, and its models, [`Qwen4Moe`], with experts as the authors store them read from the checkpoint's
-//! files past the system's cache as routes pick them, its n-gram tables read as the builder's `tables` settings say, alone or split over
+//! files past the system's cache as routes pick them, its n-gram tables read as the builder is told, alone or split over
 //! ranks; and [`Qwen4`], without experts. Each is its spec ([`Specced`]): its loading contract is its spec's. [`TUNING`] and [`DENSE`]
 //! are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a release. Their matrices are in any format,
 //! the experts' too, which may be read from a folder of their own.
@@ -18,11 +18,10 @@ use rheon::{
         self, Dense, Family, Migrate, Names, Opened, Reads, Release, Routed, Size, Sizes, Specced,
         has_tables, tagged_as,
     },
-    settings::{self, Section, Sections, Settings},
     tokens::Tokens,
 };
 use rheon_core::error::Cause;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 pub use rheon::migrate::MigrateSettings;
@@ -60,7 +59,7 @@ impl Family for Qwen4Family {
 
     /// Guessing as its options say.
     fn running(config: Config, options: &Options) -> Config {
-        running(config, options.model.guessing)
+        running(config, options.guessing)
     }
 
     fn config(document: &Value) -> Result<Config, Cause> {
@@ -103,75 +102,41 @@ impl Family for Qwen4Family {
     }
 }
 
-/// Qwen4's options: how a model of it runs.
-#[derive(Clone, Debug, Default)]
+/// Qwen4's options: how a model of it runs. Ranks share them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Options {
-    /// The model.
-    pub model: ModelSettings,
+    guessing: Guessing,
 }
 
-impl Sections for Options {
-    fn read(settings: &mut Settings) -> settings::Result<Self> {
-        check_replaced(settings)?;
-        Ok(Self {
-            model: settings.section()?,
-        })
+/// When the layer that guesses the token after each step's last runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+enum Guessing {
+    #[default]
+    Never,
+    IfPresent,
+    Always,
+}
+
+impl Options {
+    /// Runs the layer that guesses the token after each step's last. A checkpoint that has none that rheon runs is refused.
+    #[must_use]
+    pub const fn with_guessing(mut self) -> Self {
+        self.guessing = Guessing::Always;
+        self
     }
-}
 
-/// Fails if `settings` hold one that the files took the place of.
-fn check_replaced(settings: &Settings) -> settings::Result<()> {
-    let gone = ["model.bits", "model.group_size"];
-    match gone.into_iter().find(|name| settings.has(name)) {
-        Some(path) => Err(settings::Error::Removed {
-            path,
-            reason: "the files say how their experts are quantized, by config.json, their metadata or their tensors' shapes",
-        }),
-        None => Ok(()),
+    /// The same, where the checkpoint has such a layer that rheon runs.
+    #[must_use]
+    pub const fn with_guessing_if_present(mut self) -> Self {
+        self.guessing = Guessing::IfPresent;
+        self
     }
-}
-
-/// How the model runs.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ModelSettings {
-    /// Whether the layer that guesses the token after each step's last runs.
-    pub guessing: Guessing,
-}
-
-impl Section for ModelSettings {
-    const NAME: &'static str = "model";
-}
-
-/// Whether the layer that guesses runs.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum Guessing {
-    /// Always (`true`), refused where the checkpoint has no layer that guesses that rheon runs; or never (`false`).
-    Set(bool),
-    /// Where the checkpoint has a layer that guesses that rheon runs (`"auto"`).
-    Auto(Auto),
-}
-
-impl Default for Guessing {
-    /// Never.
-    fn default() -> Self {
-        Self::Set(false)
-    }
-}
-
-/// The word `"auto"`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Auto {
-    /// `"auto"`.
-    Auto,
 }
 
 /// Qwen4 with experts, of any size, of choices `C` alike its own ([`Qwen4Choices`]).
 pub struct Qwen4Moe<C = Qwen4Choices>(PhantomData<fn() -> C>);
 
-/// Its n-gram tables are read as the builder's `tables` settings say.
+/// Its n-gram tables are read as the builder is told.
 impl<C: Alike<Qwen4Choices>> family::Model for Qwen4Moe<C> {
     type Family = Qwen4Family;
     type Kind = Routed;
@@ -192,9 +157,10 @@ impl<C: Alike<Qwen4Choices>> family::Model for Qwen4Moe<C> {
 
     /// Guessing, where the checkpoint has a layer that does.
     fn migrating(read: &Config, _: &Options) -> Options {
-        let guessing = Guessing::Set(!read.guesses.is_empty());
-        Options {
-            model: ModelSettings { guessing },
+        if read.guesses.is_empty() {
+            Options::default()
+        } else {
+            Options::default().with_guessing()
         }
     }
 }
@@ -259,9 +225,9 @@ impl<C: Alike<Qwen4Choices>> Specced for Qwen4Moe<C> {
         Ok(spec::spec::<Qwen4Choices>(config, home)?.chosen())
     }
 
-    /// The `model` section, which says whether it guesses.
+    /// Its options, which say whether it guesses.
     fn shared(options: &Options, _: &Value) -> Result<Map<String, Value>> {
-        let model = serde_json::to_value(&options.model).map_err(Error::request)?;
+        let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Map::from_iter([("model".into(), model)]))
     }
 }
@@ -275,11 +241,12 @@ impl<C: Alike<DenseChoices>> Specced for Qwen4<C> {
     }
 }
 
-/// Whether a model of `read` guesses, as `wanted`: `"auto"` where it has a layer that guesses that rheon runs.
+/// Whether a model of `read` guesses, as `wanted`.
 fn guesses(read: &Config, wanted: Guessing) -> bool {
     match wanted {
-        Guessing::Set(guessing) => guessing,
-        Guessing::Auto(_) => {
+        Guessing::Never => false,
+        Guessing::Always => true,
+        Guessing::IfPresent => {
             let mut guessing = read.clone();
             guessing.guessing = true;
             guessing.validate().is_ok()
@@ -304,9 +271,7 @@ impl<Q: FromFiles, C: Alike<Qwen4Choices>> Migrate<Q> for Qwen4Moe<C> {
         read: Config,
         options: &Options,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
-        let every = <Self as family::Model>::migrating(&read, options)
-            .model
-            .guessing;
+        let every = <Self as family::Model>::migrating(&read, options).guessing;
         let records = records::<Qwen4Choices>(&running(read, every), tensors.home)?;
         let resolved = records
             .resolve()?
@@ -346,129 +311,14 @@ mod tests {
 
     use rheon::{
         DType, Described, ExpertKey, Layered, Numbers, QuantFormat, TensorDesc, TensorFile,
-        builder::{
-            BuildError, BuildResult, ModelError, parts,
-            sections::{DenseSettings, RoutedSettings, TableSettings},
-        },
+        builder::{ModelError, parts},
         family::{FromFolder, Model as _, Tensors},
         parallel_expert::{self as parallel, Quantized},
         quant_mlx::Affine,
-        settings::{Error as SettingsError, Layers},
     };
 
     use super::*;
     use rheon_testing::cause;
-    use rheon_tuning::{guesses, placement, store};
-
-    /// The tuning with each of `changes`.
-    fn layers(changes: &[&str]) -> Layers {
-        let layers = Layers::new().toml(TUNING);
-        (changes.iter()).fold(layers, |layers, change| layers.change(change).unwrap())
-    }
-
-    /// What a build reads of `layers`, and what it and a migration leave unread.
-    fn read(layers: Layers) -> BuildResult<(RoutedSettings<Qwen4Moe>, Vec<String>)> {
-        let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings)?;
-        let _: MigrateSettings = settings.section()?;
-        Ok((build, settings.unread()))
-    }
-
-    /// The model's settings as the tuning has them.
-    fn tuned() -> ModelSettings {
-        read(layers(&[])).unwrap().0.options.model
-    }
-
-    #[test]
-    fn the_tuning_is_read_but_for_what_a_program_tunes() {
-        let (build, unread) = read(layers(&[])).unwrap();
-        assert_eq!(unread, ["guesses", "link", "load", "placement", "store"]);
-        // What a program tunes, with a host's room, which is its own.
-        let mut settings = layers(&["store.gib=24"]).settings().unwrap();
-        let store = store::Tuning::read(&mut settings).unwrap();
-        assert!(store.load.preload && store.load.stay);
-        settings.section::<placement::Tuning>().unwrap();
-        settings.section::<guesses::Tuning>().unwrap();
-        assert_eq!(
-            settings.unread(),
-            ["engine", "link", "migrate", "model", "tables"]
-        );
-
-        let tables = build.tables.unwrap();
-        assert_eq!((tables.on_disk, tables.window_kb), (Some(true), 4));
-        // The setting that `migrate.encoding` replaced is refused, naming it.
-        let got = read(layers(&["migrate.palette=true"])).map(drop);
-        assert_matches!(
-            &got,
-            Err(BuildError::Settings(SettingsError::Removed {
-                path: "migrate.palette",
-                ..
-            }))
-        );
-        // So are those the files took the place of, with experts or without.
-        for gone in ["model.bits=4", "model.group_size=64"] {
-            let name = gone.split('=').next().unwrap();
-            let refused = |got: BuildResult<()>| {
-                assert_matches!(
-                    &got,
-                    Err(BuildError::Settings(SettingsError::Removed { path, .. }))
-                        if *path == name
-                );
-            };
-            refused(read(layers(&[gone])).map(drop));
-            let mut given = Layers::new().change(gone).unwrap().settings().unwrap();
-            refused(DenseSettings::<Qwen4>::read(&mut given).map(drop));
-        }
-    }
-
-    #[test]
-    fn without_a_preset_it_doesnt_guess_and_reads_its_tables_from_its_folder() {
-        let (build, _) = read(Layers::new()).unwrap();
-        assert_eq!(build.options.model.guessing, Guessing::Set(false));
-
-        // Unsaid, its tables' rows are read from its folder's files, which a family's model has.
-        let tables = build.tables.unwrap();
-        assert_eq!(tables.on_disk, None);
-        assert!(
-            tables
-                .opener(Some(Path::new("checkpoint")))
-                .unwrap()
-                .on_disk()
-        );
-
-        // How they are read is the tuning's.
-        let (tuned, _) = read(layers(&[])).unwrap();
-        let reading = |settings: TableSettings| {
-            let unsaid = TableSettings {
-                on_disk: None,
-                ..settings
-            };
-            serde_json::to_value(unsaid).unwrap()
-        };
-        assert_eq!(reading(tables), reading(tuned.tables.unwrap()));
-    }
-
-    #[test]
-    fn without_experts_it_reads_neither_their_settings_nor_tables() {
-        let mut given = layers(&[]).settings().unwrap();
-        let build = DenseSettings::<Qwen4>::read(&mut given).unwrap();
-        assert_eq!(build.options.model.guessing, Guessing::Auto(Auto::Auto));
-        let unread = given.unread();
-        let want = [
-            "guesses",
-            "link",
-            "load",
-            "migrate",
-            "placement",
-            "store",
-            "tables",
-        ];
-        assert_eq!(unread, want);
-        // Its own preset leaves nothing unread.
-        let mut given = Layers::new().toml(DENSE).settings().unwrap();
-        DenseSettings::<Qwen4>::read(&mut given).unwrap();
-        assert_eq!(given.unread(), [""; 0]);
-    }
 
     /// The made-up model's `config.json` in Qwen4-35B-A3B's sizes.
     fn released() -> Value {
@@ -530,15 +380,12 @@ mod tests {
         let document = include_str!("../tests/fixtures/moe.json");
         let config: Config = serde_json::from_str(document).unwrap();
         let last = config.layers.len() - 1;
-        let of = |guessing: Guessing| Options {
-            model: ModelSettings { guessing },
-        };
         // Of the config that runs, as its options say.
         let reads = |config: &Config, options: &Options, name: &str| {
             let running = Qwen4Family::running(config.clone(), options);
             Qwen4Family::reads(&running, options)(name)
         };
-        let auto = of(Guessing::Auto(Auto::Auto));
+        let auto = Options::default().with_guessing_if_present();
         let read = |config: &Config, name: &str| reads(config, &auto, name);
         for prefix in ["model.", "model.language_model.", "language_model.model."] {
             for (name, want) in [
@@ -581,7 +428,7 @@ mod tests {
             assert_eq!(read(&config, name), want, "{name}");
         }
         // The layer that guesses is loaded only where the model guesses.
-        let silent = of(Guessing::Set(false));
+        let silent = Options::default();
         for name in ["mtp.fc_hidden.weight", "mtp.layers.0.mlp.experts.down_proj"] {
             assert_eq!(reads(&config, &silent, name), Reads::Nothing);
         }
@@ -594,28 +441,19 @@ mod tests {
     }
 
     #[test]
-    fn guessing_is_auto_and_runs_where_the_checkpoint_has_a_layer_that_guesses() {
-        assert_eq!(tuned().guessing, Guessing::Auto(Auto::Auto));
+    fn it_guesses_if_told_to_or_where_the_checkpoint_has_a_layer_that_does() {
         let with: Config =
             serde_json::from_str(include_str!("../tests/fixtures/moe.json")).unwrap();
         let mut without = with.clone();
         without.guesses = Vec::new();
-        assert!(guesses(&with, Guessing::Auto(Auto::Auto)));
-        assert!(!guesses(&without, Guessing::Auto(Auto::Auto)));
-        // `true` insists: a model without one is refused, as before.
-        assert!(guesses(&without, Guessing::Set(true)));
+        assert!(guesses(&with, Guessing::IfPresent));
+        assert!(!guesses(&without, Guessing::IfPresent));
+        // Told to, it insists: a model without one is refused.
+        assert!(guesses(&without, Guessing::Always));
         let mut insisting = without;
         insisting.guessing = true;
         assert!(insisting.validate().is_err());
-        assert!(!guesses(&with, Guessing::Set(false)));
-        // Each spelling reads.
-        for (given, wanted) in [
-            ("true", Guessing::Set(true)),
-            ("false", Guessing::Set(false)),
-        ] {
-            let (read, _) = read(layers(&[&format!("model.guessing={given}")])).unwrap();
-            assert_eq!(read.options.model.guessing, wanted);
-        }
+        assert!(!guesses(&with, Guessing::Never));
     }
 
     /// The made-up model's `config.json`, and its config with the type of its activations.
@@ -628,20 +466,20 @@ mod tests {
     }
 
     /// What a rank of the made-up model, its activations of `dtype`, shares with the others, as the options say.
-    fn shared_of(dtype: DType, options: &Options) -> Value {
+    fn shared_of(dtype: DType, options: Options) -> Value {
         let checkpoint = zeros(&[EMBEDDING]);
         let (document, mut config) = made(dtype);
         config.dtype = None;
         let config = config.typed(dtype);
         let tensors = Tensors::new(Path::new("checkpoint"), &checkpoint).stored_as::<Affine>();
-        let opened = Opened::of::<Qwen4Moe>(&tensors, (&config, &document), options, true);
-        let prepared = Qwen4Moe::prepare(opened.unwrap(), (config, &document), options).unwrap();
+        let opened = Opened::of::<Qwen4Moe>(&tensors, (&config, &document), &options, true);
+        let prepared = Qwen4Moe::prepare(opened.unwrap(), (config, &document), &options).unwrap();
         <Qwen4Moe as FromFolder<Affine>>::shared(&prepared)
     }
 
     #[test]
     fn hosts_whose_activations_differ_disagree() {
-        let shared = |dtype| shared_of(dtype, &Options::default());
+        let shared = |dtype| shared_of(dtype, Options::default());
         let (config, none) = (serde_json::json!({"hidden": 8}), BTreeMap::new());
         let theirs = parts::agreement(&config, &shared(DType::F16), &Numbers::new(), &none);
         let same = |c: &Value| parts::agrees(c, &config);
@@ -651,15 +489,11 @@ mod tests {
         parts::check(&theirs, same, &shared(DType::F16), &Numbers::new(), &none).unwrap();
 
         // Nor do hosts that guess and don't.
-        let guessing = Options {
-            model: ModelSettings {
-                guessing: Guessing::Set(true),
-            },
-        };
+        let guessing = Options::default().with_guessing();
         let error = parts::check(
             &theirs,
             same,
-            &shared_of(DType::F16, &guessing),
+            &shared_of(DType::F16, guessing),
             &Numbers::new(),
             &none,
         );
@@ -793,7 +627,7 @@ mod tests {
         assert_eq!(*all, [[0, 7]]);
         let model = serde_json::json!({"hidden": 8});
         let agree = |theirs: &Quantized, ours: &Quantized| {
-            let shared = shared_of(DType::BF16, &Options::default());
+            let shared = shared_of(DType::BF16, Options::default());
             let agreed = parts::agreement(&model, &shared, &Numbers::new(), theirs);
             parts::check(
                 &agreed,

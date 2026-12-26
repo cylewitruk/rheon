@@ -27,11 +27,10 @@ use rheon::{
     cluster::Host,
     cpu::{Backend, Cpu},
     decoder::spec::Difference,
-    family::{ConfigSource, Model as _, Tensors, cataloged},
+    family::{ConfigSource, Tensors, cataloged},
     quant_mlx::Affine,
     records::RecordError,
     safetensors::{Checkpoint, Safetensors, write},
-    settings::{Layers, Settings},
     testing::{
         Seen, Watched, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
@@ -41,7 +40,7 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     Config,
-    family::{Glm5, REFERENCE, stored},
+    family::{Glm5, Options, stored},
     testing::{
         TEXT_FILES, folder as glm5_folder, guessing_folder, lacks, text_folder as glm5_text_folder,
     },
@@ -65,7 +64,7 @@ fn experts_loaded_first_or_held_for_good_change_no_byte() {
         let mut ready = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(given_settings(&[]))
+            .with_picks_on_device()
             .with_experts(|experts| experts.cached_in(store).guessed_by(reference_guesses()))
             .build()
             .unwrap();
@@ -104,14 +103,13 @@ fn fails_after_linking(
                 )
                 .cached_in(slots(EVERY)),
             )
-            .with_settings(given_settings(&[]))
             .run_over(answers)
         });
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<Glm5>()
             .with_tensors(lead.clone().stored_as::<Affine>())
             .on(&cores())
-            .with_settings(given_settings(&[]))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -187,14 +185,13 @@ fn ranks(
     helpers: &[&Path],
     drafts: bool,
 ) -> (BuildResult<Vec<u8>>, Vec<BuildResult<Served>>) {
-    let drafts = format!("model.drafts={drafts}");
-    let settings = || given_settings(&[&drafts]);
     let tensors = Checkpoint::read(lead).unwrap();
     let routing = || {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(lead, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(settings())
+            .with_options(|_| drafting(drafts))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -221,9 +218,9 @@ fn ranks(
                             Tensors::new(dir, &tensors).stored_as::<Affine>(),
                         )
                         .cached_in(slots(EVERY))
-                        .guessed_by(reference_guesses()),
+                        .guessed_by(reference_guesses())
+                        .with_options(|_| drafting(drafts)),
                     )
-                    .with_settings(settings())
                     .run_over(link)
                 })
             })
@@ -302,7 +299,7 @@ fn a_store_of_part_of_the_experts_has_those() {
     let folder = part(|name| lacks(name, 1, &held) || lacks(name, 3, &[]));
     let checkpoint = Checkpoint::read(&folder.0).unwrap();
     let tensors = Tensors::new(&folder.0, &checkpoint).stored_as::<Affine>();
-    let options = <Glm5>::options(&mut given_settings(&["model.drafts=true"])).unwrap();
+    let options = Options::default().with_drafts();
 
     let backend = Arc::new(Backend);
     let stored = stored(backend, &tensors, &options, slots(EVERY)).unwrap();
@@ -332,11 +329,12 @@ fn devices_of_one_host_that_share_experts_give_one_devices_bytes() {
     let tensors = Checkpoint::read(&folder.0).unwrap();
     let desk = Host::local("desk");
     let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
-    let builder = |changes: &[&str]| {
+    let builder = |drafts: bool| {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
             .on(&gpu)
-            .with_settings(given_settings(changes))
+            .with_options(|_| drafting(drafts))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -345,13 +343,13 @@ fn devices_of_one_host_that_share_experts_give_one_devices_bytes() {
     };
     let prompt = [1, 7, 3, 2, 8, 4];
 
-    let mut alone = builder(&[]).build().unwrap();
+    let mut alone = builder(false).build().unwrap();
     let want = picks(alone.engine(), &prompt, 8);
     alone.finish(Ok(())).unwrap();
 
-    for drafts in ["model.drafts=true", "model.drafts=false"] {
+    for drafts in [true, false] {
         for share in [0.5, 1.0] {
-            let mut shared = builder(&[drafts])
+            let mut shared = builder(drafts)
                 .with_experts(|experts| {
                     let beside = LocalExperts::on(&beside)
                         .cached_in(slots(EVERY))
@@ -398,11 +396,11 @@ fn experts_that_a_model_does_not_run_are_sent_no_rows() {
         let desk = Host::local("desk").memory_gib(1);
         let [gpu, beside] =
             ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
-        let drafts = format!("model.drafts={drafts}");
         let built = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
             .on(&gpu)
-            .with_settings(given_settings(&[&drafts]))
+            .with_options(|_| drafting(drafts))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 let beside = LocalExperts::on(&beside).cached_in(slots(room));
                 let pool = ExpertPool::over(OwnDevice).and(beside);
@@ -433,7 +431,8 @@ fn experts_that_a_model_does_not_run_take_no_slots() {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
             .on(&gpu)
-            .with_settings(given_settings(&[drafts]))
+            .with_options(|_| drafting(drafts))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 let beside = LocalExperts::on(&beside).cached_in(slots(1));
                 let pool = ExpertPool::over(OwnDevice).and(beside);
@@ -442,8 +441,8 @@ fn experts_that_a_model_does_not_run_take_no_slots() {
             .build()
     };
 
-    build("model.drafts=false").unwrap().finish(Ok(())).unwrap();
-    let refused = build("model.drafts=true").map(drop).unwrap_err();
+    build(false).unwrap().finish(Ok(())).unwrap();
+    let refused = build(true).map(drop).unwrap_err();
     std::assert_matches!(
         cause(&refused),
         ProviderError::CannotRun {
@@ -466,15 +465,15 @@ fn ranks_of_other_profiles_are_refused() {
                 ServedExperts::of_model::<Glm5>(
                     Tensors::new(&glm5.0, &tensors).stored_as::<Affine>(),
                 )
-                .cached_in(slots(EVERY)),
+                .cached_in(slots(EVERY))
+                .with_options(Options::with_replay_rounding),
             )
-            .with_settings(given_settings(&["model.profile=replay"]))
             .run_over(answers)
         });
         let routing = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(given_settings(&["model.profile=native"]))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -492,20 +491,21 @@ fn ranks_of_other_profiles_are_refused() {
     std::assert_matches!(cause(&refused), Difference { path, .. } if path == "routes.route.settings.weigh.settings.normalize");
 }
 
-/// The reference's tuning, none of its layers guessing, and each of `changes`.
-fn given_settings(changes: &[&str]) -> Settings {
-    let layers = (["model.drafts=false"].iter().chain(changes))
-        .fold(Layers::new().toml(REFERENCE), |layers, change| {
-            layers.change(change).unwrap()
-        });
-    layers.settings().unwrap()
+/// Options whose extra layer guesses if it `drafts`.
+fn drafting(drafts: bool) -> Options {
+    let options = Options::default();
+    if drafts {
+        options.with_drafts()
+    } else {
+        options
+    }
 }
 
-/// GLM-5 of `dir` alone, with the settings of `changes`, its config taken as `source` says: what it scores and keeps of `prompt`, and
+/// GLM-5 of `dir` alone, with `options`, its config taken as `source` says: what it scores and keeps of `prompt`, and
 /// apart, what it picks after it.
 fn given(
     dir: &Path,
-    changes: &[&str],
+    options: Options,
     prompt: &[u32],
     source: ConfigSource<Config>,
 ) -> BuildResult<(Vec<u8>, Vec<u8>)> {
@@ -513,7 +513,8 @@ fn given(
     let builder = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(given_settings(changes))
+        .with_options(|_| options)
+        .with_picks_on_device()
         .with_experts(|experts| {
             experts
                 .cached_in(slots(EVERY))
@@ -556,7 +557,7 @@ fn glm5_given_its_config_holds_to_the_tensors_it_reads() {
         read,
     };
     holds_given_config(&glm5.0, &configs, |dir, source| {
-        given(dir, &[], &LONG, source)
+        given(dir, Options::default(), &LONG, source)
     });
 }
 
@@ -575,7 +576,7 @@ fn a_config_given_as_its_folder_reads_ends_as_the_folders_files_say() {
         let builder = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(given_settings(&[]))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -596,7 +597,7 @@ fn a_config_given_as_its_folder_reads_ends_as_the_folders_files_say() {
 fn ranks_rounding_natively_agree_on_the_configs_they_read() {
     let glm5 = glm5_folder();
     let bare = without_config(&glm5.0);
-    let (_, want) = given(&glm5.0, &[], &LONG, ConfigSource::Read).unwrap();
+    let (_, want) = given(&glm5.0, Options::default(), &LONG, ConfigSource::Read).unwrap();
     let (lead, helper) = (
         Checkpoint::read(&glm5.0).unwrap(),
         Checkpoint::read(&bare.0).unwrap(),
@@ -610,14 +611,12 @@ fn ranks_rounding_natively_agree_on_the_configs_they_read() {
                 .cached_in(slots(EVERY))
                 .guessed_by(reference_guesses())
                 .with_config(read.clone());
-            worker(&cores(), experts)
-                .with_settings(given_settings(&[]))
-                .run_over(answers)
+            worker(&cores(), experts).run_over(answers)
         });
         let ready = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&glm5.0, &lead).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(given_settings(&[]))
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))

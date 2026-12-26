@@ -24,13 +24,15 @@ use rheon::{
     family::Tensors,
     quant_mlx::Affine,
     safetensors::{Checkpoint, save_new},
-    settings::Layers,
     testing::driven_by,
 };
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 use rheon_testing::{prompts, steps};
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::{guesses, link, metal, placement, presets::GLM5_FLASH_ON_METAL, store};
+use rheon_tuning::{
+    agreement, engine, glm5, guesses, link, metal, placement, presets::GLM5_FLASH_ON_METAL,
+    settings::Layers, store,
+};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -84,15 +86,20 @@ fn logits_of_each_step_are_written() {
     let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
     let placed = settings.section::<placement::Tuning>().unwrap();
     let linked = LinkedExperts::over(link).placed_by(placed);
-    let mut ready = Engine::for_model::<Glm5>()
+    let options = settings.section::<glm5::Tuning>().unwrap().options();
+    let builder = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
         .on(&gpu)
-        .with_settings(settings)
+        .with_options(|_| options)
         .with_experts(|experts| {
             (experts.cached_in(cache).guessed_by(lookahead)).provided_by(linked)
-        })
-        .build()
-        .unwrap();
+        });
+    let builder = settings.section::<engine::Tuning>().unwrap().tune(builder);
+    let builder = settings
+        .section::<agreement::Tuning>()
+        .unwrap()
+        .tune(builder);
+    let mut ready = builder.build().unwrap();
 
     // The prompt, then an id a step, each step's every row scored, its plan rewritten by the passes that run experts over ranks; a
     // model that guesses is given the id after each step's.

@@ -29,15 +29,15 @@ rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
-use rheon_arch_glm5::family::{Glm5, REFERENCE};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint};
+use rheon_arch_glm5::family::{Glm5, Options};
 
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&cores)
-    .with_settings(Layers::new().toml(REFERENCE).settings()?)
+    .with_options(Options::with_drafts)
     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .build()?;
 ```
@@ -96,7 +96,7 @@ The headline numbers are in [status](../../docs/status.md#latest-numbers).
 
 ## To know
 
-- **Arithmetic.** `model.profile` is `native` (rheon's own rounding) through the builder, or `replay`, as the engine its runs
+- **Arithmetic.** It rounds natively (rheon's own rounding) through the builder, or with `Options::with_replay_rounding`, as the engine its runs
   are replayed from; a `Config` read alone is `Replay`. `Native` fuses forward products but heads' maps (keys and values) and the
   index gate; `Replay` stores every product's weights (`Choices`). CUDA has `Native` only. Where `Native` differs from the authors'
   code: [Numbers](../../docs/design/numbers.md#differences-from-the-authors-code). The model claims exactness (`ExactOn`) where

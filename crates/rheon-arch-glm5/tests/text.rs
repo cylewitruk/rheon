@@ -28,12 +28,11 @@ use rheon::{
     quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
-    settings::{self, Layers},
     tokens::Specials,
 };
 use rheon_arch_glm5::{
     chat,
-    family::{Glm5, REFERENCE},
+    family::Glm5,
     testing::{TEXT_FILES as ALL, text_folder},
 };
 use rheon_testing::{fixtures, folder::Folder as Made};
@@ -61,13 +60,6 @@ fn folder(files: &[&str]) -> Made {
 /// What transformers made of each conversation with the tokenizer written for the test.
 fn expected() -> Value {
     read(&text_fixture("text.json"))
-}
-
-/// The reference's tuning, without its extra layer.
-fn settings() -> settings::Settings {
-    let layers = Layers::new().toml(REFERENCE);
-    let layers = layers.change("model.drafts=false").unwrap();
-    layers.settings().unwrap()
 }
 
 /// Each conversation of `rheon-chat`'s shared cases, its settings passed as template arguments, as the generator passes them.
@@ -121,7 +113,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
@@ -155,7 +147,7 @@ fn chatting(
     Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
@@ -228,7 +220,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
     let refused = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
@@ -239,7 +231,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_tokenizer()
         .build()
@@ -274,7 +266,7 @@ fn raw_text_ends_as_the_engine_says() {
     let ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_tokenizer()
         .build()
@@ -323,7 +315,7 @@ fn ids_take_no_text_files_and_reply_as_chat_does() {
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .build()
         .unwrap();
@@ -394,7 +386,7 @@ fn text_files_with_other_ends_are_refused() {
     let refused = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text_from(&text.0)
         .build()

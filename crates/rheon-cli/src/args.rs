@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{ArgAction, Args, Parser, ValueEnum};
-use rheon::settings::{Layers, Settings};
+use rheon_tuning::settings::{Layers, Settings};
 
 use crate::Failure;
 

@@ -6,10 +6,13 @@ use rheon::{
     builder::Purpose,
     cluster::{Device, InMemory},
     cuda::{Backend, Cuda},
-    settings::{Section as _, Settings},
 };
 use rheon_transport_jaccl::builder::CopiedRdma;
-use rheon_tuning::{cuda::Tuning, link};
+use rheon_tuning::{
+    cuda::Tuning,
+    link,
+    settings::{Section as _, Settings},
+};
 use serde_json::Value;
 
 use super::{Platform, this_host};

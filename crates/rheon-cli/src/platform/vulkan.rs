@@ -5,10 +5,13 @@ use std::sync::{Arc, OnceLock};
 use rheon::{
     builder::{Opens, Purpose, Unlinked},
     cluster::{Device, Driver, InMemory},
-    settings::{Section as _, Settings},
     vulkan::{Backend, Vulkan},
 };
-use rheon_tuning::{link, vulkan::Tuning};
+use rheon_tuning::{
+    link,
+    settings::{Section as _, Settings},
+    vulkan::Tuning,
+};
 use serde_json::{Map, Value, json};
 
 use super::{Platform, this_host};

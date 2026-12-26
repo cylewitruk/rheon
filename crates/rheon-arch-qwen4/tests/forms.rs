@@ -23,13 +23,9 @@ use rheon::{
         store::{Disks, EqualSlots, Given},
         tensors::{FormatError, VisitForm, find_form},
     },
-    family::{
-        Family as _, Migrate as _, Model as _, Release, Size, Sizes, Specced as _, Tensors,
-        cataloged,
-    },
+    family::{Family as _, Migrate as _, Release, Size, Sizes, Specced as _, Tensors, cataloged},
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors},
-    settings::{Layers, Settings},
     testing::{
         forms::{Said, apart, copies, folder, in_groups, renamed, said, save, stacked},
         picks,
@@ -38,10 +34,7 @@ use rheon::{
 };
 use rheon_arch_qwen4::{
     Config,
-    family::{
-        DENSE, Guessing, MigrateSettings, ModelSettings, Options, Qwen4, Qwen4Family, Qwen4Moe,
-        TUNING,
-    },
+    family::{MigrateSettings, Options, Qwen4, Qwen4Family, Qwen4Moe},
     testing::folder_of,
 };
 use rheon_testing::{folder::Folder, values};
@@ -57,9 +50,9 @@ const NEW: usize = 12;
 /// run, as four steps of `bf16` at a logit between 8 and 16.
 const LIMIT: f32 = 0.25;
 
-/// The tuning.
-fn settings() -> Settings {
-    Layers::new().toml(TUNING).settings().unwrap()
+/// Options that guess where the model has a layer that does.
+fn guessing() -> Options {
+    Options::default().with_guessing_if_present()
 }
 
 /// The made-up model of `kind`, its tensors and its `config.json`.
@@ -85,23 +78,24 @@ fn opened(dir: &Path, experts: Option<&Path>) -> Tensors<Checkpoint<Vec<u8>>> {
 /// An engine of the model `$model` in `$dir`, stored as `$form`, its experts read from `$experts` if given, and kept as `$store` says: all of
 /// them, by default.
 macro_rules! run {
-    (Qwen4Moe, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
-        run!(Qwen4Moe in held(), $form, $dir, $experts, $settings, |$engine| $with)
+    (Qwen4Moe, $form:ty, $dir:expr, $experts:expr, $options:expr, |$engine:ident| $with:expr) => {
+        run!(Qwen4Moe in held(), $form, $dir, $experts, $options, |$engine| $with)
     };
-    ($model:ident in $store:expr, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
-        run!(@$model, $form, $dir, $experts, $settings, |builder| builder
+    ($model:ident in $store:expr, $form:ty, $dir:expr, $experts:expr, $options:expr, |$engine:ident| $with:expr) => {
+        run!(@$model, $form, $dir, $experts, $options, |builder| builder
             .with_experts(|experts| experts.cached_in($store)), |$engine| $with)
     };
-    ($model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
-        run!(@$model, $form, $dir, $experts, $settings, |builder| builder, |$engine| $with)
+    ($model:ty, $form:ty, $dir:expr, $experts:expr, $options:expr, |$engine:ident| $with:expr) => {
+        run!(@$model, $form, $dir, $experts, $options, |builder| builder, |$engine| $with)
     };
-    (@$model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$builder:ident| $step:expr, |$engine:ident| $with:expr) => {{
+    (@$model:ty, $form:ty, $dir:expr, $experts:expr, $options:expr, |$builder:ident| $step:expr, |$engine:ident| $with:expr) => {{
         let (dir, experts): (&Path, Option<&Path>) = ($dir, $experts);
         let opened = opened(dir, experts).stored_as::<$form>();
         let $builder = Engine::for_model::<$model>()
             .with_tensors(opened)
             .on(&cores())
-            .with_settings($settings);
+            .with_options(|_| $options)
+            .with_choices_on_device();
         let built = $step.build();
         built.and_then(|mut ready| {
             let $engine = ready.engine();
@@ -121,7 +115,8 @@ macro_rules! given {
             .with_tensors(opened)
             .on(&cores())
             .with_experts(|experts| experts.cached_in(held().read_by(Given)))
-            .with_settings(settings())
+            .with_options(|_| guessing())
+            .with_choices_on_device()
             .build()
             .unwrap();
         let got = said(ready.engine(), &PROMPT, NEW);
@@ -132,7 +127,7 @@ macro_rules! given {
 /// What the model with experts in `$dir` picks, as bytes.
 macro_rules! bytes {
     ($form:ty, $dir:expr) => {
-        run!(Qwen4Moe, $form, $dir, None, settings(), |engine| picks(
+        run!(Qwen4Moe, $form, $dir, None, guessing(), |engine| picks(
             engine, &PROMPT, NEW
         ))
         .unwrap()
@@ -149,11 +144,10 @@ fn unquantized_it_is_the_affine_one_that_quantizes_nothing() {
     assert_eq!(bytes!(Dense, &moe.0), want);
     let (file, config) = made("dense");
     let dense = folder("qwen4-dense", &config, &file);
-    let preset = || Layers::new().toml(DENSE).settings().unwrap();
-    let want = run!(Qwen4, Affine, &dense.0, None, preset(), |engine| picks(
+    let want = run!(Qwen4, Affine, &dense.0, None, guessing(), |engine| picks(
         engine, &PROMPT, NEW
     ));
-    let got = run!(Qwen4, Dense, &dense.0, None, preset(), |engine| picks(
+    let got = run!(Qwen4, Dense, &dense.0, None, guessing(), |engine| picks(
         engine, &PROMPT, NEW
     ));
     assert_eq!(got.unwrap(), want.unwrap());
@@ -210,7 +204,7 @@ fn wherever_its_tensors_are_and_however_stacked_it_is_the_same_model() {
     // In none of them, it is no Qwen4's.
     let lost = renamed(&file, |name| name.replace("model.", "lost."));
     let lost = folder("qwen4-lost", &config, &lost);
-    let got = run!(Qwen4Moe, Dense, &lost.0, None, settings(), |_engine| ());
+    let got = run!(Qwen4Moe, Dense, &lost.0, None, guessing(), |_engine| ());
     assert_matches!(
         cause(&got.unwrap_err()),
         FormatError::Embedding { model: "qwen4", .. }
@@ -273,7 +267,7 @@ impl Apart {
             Affine,
             &self.model.0,
             Some(dir),
-            settings(),
+            guessing(),
             |engine| said(engine, &PROMPT, NEW)
         )
     }
@@ -288,14 +282,14 @@ fn quantized_experts_of_their_own_folder_say_what_their_values_say_plain() {
         Dense,
         &made.model.0,
         Some(&made.plain.0),
-        settings(),
+        guessing(),
         |engine| said(engine, &PROMPT, NEW)
     );
     let far = apart(&got, &want.unwrap());
     eprintln!("qwen4's experts in affine: {far:e} of {LIMIT:e}");
     assert!(far <= LIMIT, "{far}");
     // They are read from there, not from the model's folder, which has others.
-    let own = run!(Qwen4Moe, Dense, &made.model.0, None, settings(), |engine| {
+    let own = run!(Qwen4Moe, Dense, &made.model.0, None, guessing(), |engine| {
         said(engine, &PROMPT, NEW)
     });
     assert_ne!(own.unwrap(), got);
@@ -326,10 +320,10 @@ fn quantized_whole_it_says_what_its_values_say_plain() {
         says("qwen4-whole", &quantized),
         says("qwen4-values", &plain),
     );
-    let got = run!(Qwen4Moe, Affine, &quantized.0, None, settings(), |engine| {
+    let got = run!(Qwen4Moe, Affine, &quantized.0, None, guessing(), |engine| {
         said(engine, &PROMPT, NEW)
     });
-    let want = run!(Qwen4Moe, Dense, &plain.0, None, settings(), |engine| said(
+    let want = run!(Qwen4Moe, Dense, &plain.0, None, guessing(), |engine| said(
         engine, &PROMPT, NEW
     ));
     let far = apart(&got.unwrap(), &want.unwrap());
@@ -416,7 +410,7 @@ fn an_escaped_copy_of_experts_alone_is_read_by_itself() {
         Dense,
         &whole.0,
         Some(&copy),
-        settings(),
+        guessing(),
         |engine| picks(engine, &PROMPT, NEW)
     );
     let affine = run!(
@@ -424,7 +418,7 @@ fn an_escaped_copy_of_experts_alone_is_read_by_itself() {
         Affine,
         &whole.0,
         Some(&copy),
-        settings(),
+        guessing(),
         |engine| picks(engine, &PROMPT, NEW)
     );
     assert_eq!([dense.unwrap(), affine.unwrap()], [want.clone(), want]);
@@ -440,7 +434,7 @@ fn experts_read_from_the_tensors_given_say_what_their_files_say() {
         ("qwen4-given-fused", fused(&file)),
     ] {
         let dir = folder(tag, &config, &file);
-        let want = run!(Qwen4Moe, Dense, &dir.0, None, settings(), |engine| said(
+        let want = run!(Qwen4Moe, Dense, &dir.0, None, guessing(), |engine| said(
             engine, &PROMPT, NEW
         ));
         assert_eq!(given!(Dense, &dir.0, None), want.unwrap(), "{tag}");
@@ -462,17 +456,16 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, Bu
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts =
-                ServedExperts::of_model::<Qwen4Moe>(of(helper, &helper_experts)).cached_in(held());
-            worker(&cores(), experts)
-                .with_settings(settings())
-                .run_over(answers)
-                .map(drop)
+            let experts = ServedExperts::of_model::<Qwen4Moe>(of(helper, &helper_experts))
+                .with_options(|_| guessing())
+                .cached_in(held());
+            worker(&cores(), experts).run_over(answers).map(drop)
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(of(lead, &lead_experts))
             .on(&cores())
-            .with_settings(settings())
+            .with_options(|_| guessing())
+            .with_choices_on_device()
             .with_experts(|experts| {
                 let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
                 experts.cached_in(held()).provided_by(linked)
@@ -609,9 +602,8 @@ fn what_the_text_model_never_loads_tells_nothing_of_its_form() {
         Name,
     );
     assert_eq!(found.unwrap(), "dense");
-    let preset = || Layers::new().toml(DENSE).settings().unwrap();
     let [want, got] = [&alone, &whole].map(|dir| {
-        let said = run!(Qwen4, Dense, &dir.0, None, preset(), |engine| picks(
+        let said = run!(Qwen4, Dense, &dir.0, None, guessing(), |engine| picks(
             engine, &PROMPT, NEW
         ));
         said.unwrap()
@@ -633,15 +625,16 @@ macro_rules! two_folders {
                     ServedExperts::of_model::<Qwen4Moe>(
                         Tensors::new(helper, &helper_tensors).stored_as::<$form>(),
                     )
+                    .with_options(|_| guessing())
                     .cached_in(held()),
                 )
-                .with_settings(settings())
                 .run_over(answers)
             });
             let built = Engine::for_model::<Qwen4Moe>()
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .on(&cores())
-                .with_settings(settings())
+                .with_options(|_| guessing())
+                .with_choices_on_device()
                 .with_experts(|experts| {
                     let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
                     experts.cached_in(held()).provided_by(linked)
@@ -707,11 +700,11 @@ fn ranks_that_name_the_model_otherwise_take_each_others_experts() {
             .map(|(file, config)| {
                 let whole = folder("qwen4-named", config, file);
                 let says = if affine {
-                    run!(Qwen4Moe, Affine, &whole.0, None, settings(), |engine| said(
+                    run!(Qwen4Moe, Affine, &whole.0, None, guessing(), |engine| said(
                         engine, &PROMPT, NEW
                     ))
                 } else {
-                    run!(Qwen4Moe, Dense, &whole.0, None, settings(), |engine| said(
+                    run!(Qwen4Moe, Dense, &whole.0, None, guessing(), |engine| said(
                         engine, &PROMPT, NEW
                     ))
                 };
@@ -775,7 +768,7 @@ fn a_copy_of_experts_of_mixed_numbers_alone_is_read_by_itself() {
                 Affine,
                 &model.0,
                 Some(dir),
-                settings(),
+                guessing(),
                 |engine| { said(engine, &PROMPT, NEW) }
             )
         };
@@ -818,7 +811,7 @@ fn ranks_whose_copies_hold_experts_of_other_numbers_run_them_together() {
         Affine,
         &model.0,
         Some(&whole.0),
-        settings(),
+        guessing(),
         |engine| said(engine, &PROMPT, NEW)
     );
     let want = want.unwrap();
@@ -942,7 +935,7 @@ fn a_checkpoint_kept_elsewhere_is_a_source_of_experts() {
         .unwrap();
         let model = folder("qwen4-beside", &config, &stack(&file));
         let store = reading(&source.0);
-        let got = run!(Qwen4Moe in store, Dense, &model.0, None, settings(), |engine| picks(
+        let got = run!(Qwen4Moe in store, Dense, &model.0, None, guessing(), |engine| picks(
             engine, &PROMPT, NEW
         ));
         assert_eq!(got.unwrap(), want);
@@ -977,12 +970,12 @@ fn a_copy_of_experts_serves_a_model_kept_elsewhere() {
                 Dense,
                 &model.0,
                 Some(&copy),
-                settings(),
+                guessing(),
                 |engine| picks(engine, &PROMPT, NEW)
             );
             assert_eq!(got.expect(&case), want, "{case}");
             let store = reading(&copy);
-            let got = run!(Qwen4Moe in store, Dense, &model.0, None, settings(), |engine| picks(
+            let got = run!(Qwen4Moe in store, Dense, &model.0, None, guessing(), |engine| picks(
                 engine, &PROMPT, NEW
             ));
             assert_eq!(got.expect(&case), want, "{case}, as a source");
@@ -1023,11 +1016,11 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
         assert!(wrote.experts.len() > 1);
         for (model, other) in [(&original.0, &copy), (&copy, &original.0)] {
             let case = format!("{tag}: {} beside {}", other.display(), model.display());
-            let got = run!(Qwen4Moe in reading(other), Dense, model, None, settings(), |engine| {
+            let got = run!(Qwen4Moe in reading(other), Dense, model, None, guessing(), |engine| {
                 picks(engine, &PROMPT, NEW)
             });
             assert_eq!(got.expect(&case), want, "{case}, as a source");
-            let got = run!(Qwen4Moe, Dense, model, Some(other), settings(), |engine| {
+            let got = run!(Qwen4Moe, Dense, model, Some(other), guessing(), |engine| {
                 picks(engine, &PROMPT, NEW)
             });
             assert_eq!(got.expect(&case), want, "{case}, as a folder of experts");
@@ -1059,13 +1052,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
 #[test]
 fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     let (file, config) = made("moe");
-    let layers = |guessing: &str| {
-        let layers = Layers::new()
-            .toml(TUNING)
-            .change(&format!("model.guessing={guessing}"))
-            .unwrap();
-        layers.settings().unwrap()
-    };
+    let (never, always) = (Options::default(), Options::default().with_guessing());
     let guess = |name: &str| name.starts_with("mtp.");
     let part = |of_guess: bool| {
         let mut part = file.clone();
@@ -1082,31 +1069,29 @@ fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     assert!(own.tensors.keys().any(|name| name.ends_with(".scales")));
     mixed.tensors.extend(fused(&own).tensors);
     let whole = folder("qwen4-own", &config, &file);
-    let picked = |dir: &Path, guessing: &str| {
-        run!(Qwen4Moe, Dense, dir, None, layers(guessing), |engine| {
+    let picked = |dir: &Path, options: Options| {
+        run!(Qwen4Moe, Dense, dir, None, options, |engine| {
             picks(engine, &PROMPT, NEW)
         })
     };
-    let want = picked(&whole.0, "false").unwrap();
+    let want = picked(&whole.0, never).unwrap();
     let mixed = folder("qwen4-mixed", &config, &mixed);
-    assert_eq!(picked(&mixed.0, "false").unwrap(), want);
-    assert!(picked(&mixed.0, "true").is_err());
+    assert_eq!(picked(&mixed.0, never).unwrap(), want);
+    assert!(picked(&mixed.0, always).is_err());
     let tensors = Checkpoint::read(&mixed.0).unwrap();
     let opened = Tensors::new(&mixed.0, &tensors);
     let (read, _) = opened.config::<Qwen4Moe>().unwrap();
-    let found = |guessing: &str| {
-        let options = <Qwen4Moe>::options(&mut layers(guessing)).unwrap();
+    let found = |options: Options| {
         find_form::<Qwen4Moe, (Dense,), _, _>(&opened, (&read, &options), None, Name)
     };
-    assert_eq!(found("false").unwrap(), "dense");
-    assert!(found("true").is_err());
+    assert_eq!(found(never).unwrap(), "dense");
+    assert!(found(always).is_err());
     // Whether or not it guesses, a migration takes the layer's experts.
     let tensors = Checkpoint::read(&whole.0).unwrap();
     let opened = Tensors::new(&whole.0, &tensors).stored_as::<Dense>();
     let beside = Folder::new("qwen4-guesses");
-    let manifests = ["true", "false"].map(|guessing| {
-        let options = <Qwen4Moe>::options(&mut layers(guessing)).unwrap();
-        let (to, settings) = (beside.0.join(guessing), MigrateSettings::default());
+    let manifests = [("guessing", always), ("not", never)].map(|(name, options)| {
+        let (to, settings) = (beside.0.join(name), MigrateSettings::default());
         let wrote = <Qwen4Moe>::migrate(&opened, &options, &settings, &to, None).unwrap();
         wrote.experts
     });
@@ -1128,11 +1113,7 @@ fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_
         let tensors = Checkpoint::read(&made.0).unwrap();
         let opened = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
         let (read, _) = opened.config::<Qwen4Moe>().unwrap();
-        let options = Options {
-            model: ModelSettings {
-                guessing: Guessing::Set(false),
-            },
-        };
+        let options = Options::default();
         let (opened, catalog) = cataloged::<Qwen4Moe, Dense, _>(&opened, &options).unwrap();
         assert_eq!(opened.home.prefix, "model.", "{tag}");
         let layers = u16::try_from(read.layers.len()).unwrap();
@@ -1150,11 +1131,7 @@ fn a_migrations_catalog_takes_every_expert_whatever_kind_the_layer_that_guesses_
         );
 
         // Only the model that runs is checked whole: guessing, one of a kind that rheon doesn't run is refused.
-        let guessing = Options {
-            model: ModelSettings {
-                guessing: Guessing::Set(true),
-            },
-        };
+        let guessing = Options::default().with_guessing();
         let running = Qwen4Family::running(read.clone(), &guessing);
         let running = <Qwen4Moe>::spec(&running, &guessing, opened.home, None);
         assert_eq!(running.is_ok(), tag == "indexed", "{tag}");
@@ -1207,7 +1184,7 @@ fn a_folder_of_parts_of_experts_alone_is_refused() {
         let lacks = |name: &str| name.ends_with(".switch_mlp.down_proj.weight");
         file.tensors.retain(|name, _| !lacks(name));
         let part = folder("qwen4-part", &config, &file);
-        let got = run!(Qwen4Moe, Dense, &part.0, None, settings(), |_engine| ());
+        let got = run!(Qwen4Moe, Dense, &part.0, None, guessing(), |_engine| ());
         assert_matches!(
             cause(&got.unwrap_err()),
             RecordError::Incomplete {

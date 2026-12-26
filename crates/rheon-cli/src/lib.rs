@@ -24,7 +24,6 @@ use rheon::{
         detect::{self, Visit},
         guesser::{Lookahead, Routers},
         provider::LinkedTo,
-        sections::{DenseSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
     },
@@ -32,17 +31,15 @@ use rheon::{
     cluster::{Device, InMemory},
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
-        Tensors,
+        OptionsOf, Tensors,
     },
     layers::{
         base::{BestTokens, ChoosingOn},
         moe::RunsExperts,
     },
-    migrate::MigrateSettings,
     quant_mlx::Affine,
     safetensors::{Checkpoint, Mmap},
     sample::Fallback,
-    settings::{Layers, Settings},
     timed::Timing,
 };
 use rheon_arch_glm5::family::{self as glm5, Glm5};
@@ -53,8 +50,10 @@ use rheon_transport_jaccl::{
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
 use rheon_tuning::{
-    guesses, link, placement, presets,
+    agreement, engine, guesses, link, migrate, placement, presets,
+    settings::{Layers, Settings},
     store::{self, AnyCache},
+    tables,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -224,19 +223,40 @@ impl Head {
 }
 
 /// A model whose settings the program reads.
-pub trait Configured: Listed {
+pub trait Configured: Listed + Sized {
+    /// What they say of how it runs, beside its family's options.
+    type Tuning;
+
     /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
     /// link's settings (their defaults for a model that has no link).
-    fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure>;
+    fn read(settings: &mut Settings) -> Result<(Told<Self>, Files, link::Tuning), Failure>;
+}
+
+/// What the settings say of the model `M`.
+pub struct Told<M: Configured> {
+    /// Its family's options.
+    pub options: OptionsOf<M>,
+    /// How it runs.
+    pub tuning: M::Tuning,
+}
+
+/// What the settings say of how a model with routed experts runs.
+pub struct RoutedTuning {
+    engine: engine::Tuning,
+    agreement: agreement::Tuning,
+    /// Of a model whose type may have them.
+    tables: Option<tables::Tuning>,
+    experts: ExpertTuning,
+    migrate: migrate::Tuning,
 }
 
 /// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
-pub trait Commands<B: Platform, Q, K>: Listed {
+pub trait Commands<B: Platform, Q, K>: Configured {
     /// `run`.
     fn run(
         run: &Run,
         tensors: Mapped,
-        settings: Settings,
+        told: Told<Self>,
         device: Target<B>,
         head: &Head,
         io: &mut Io<'_>,
@@ -246,7 +266,7 @@ pub trait Commands<B: Platform, Q, K>: Listed {
     fn serve(
         serve: &Serve,
         tensors: Mapped,
-        settings: Settings,
+        told: Told<Self>,
         device: Target<B>,
         head: &Head,
         io: &mut Io<'_>,
@@ -257,7 +277,7 @@ pub trait Commands<B: Platform, Q, K>: Listed {
         migrate: &Migrate,
         operation: Migration,
         tensors: Mapped,
-        settings: Settings,
+        told: Told<Self>,
         io: &mut Io<'_>,
     ) -> Result<(), Failure>;
 }
@@ -354,7 +374,7 @@ pub struct On<B, K>(PhantomData<fn() -> (B, K)>);
 impl<B: Platform, K: Linking, M> Visit<M> for On<B, K>
 where
     M: Configured,
-    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn<B>>,
+    M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn<B, M>>,
 {
     type Output = Runs;
 
@@ -366,9 +386,9 @@ where
 /// The device selected once for one invocation.
 pub type Target<B> = Device<<B as Platform>::Driver, InMemory>;
 
-/// A command for one model on one backend, its tensors, which are given opened, in one format.
-pub type RunsIn<B> =
-    fn(&Command, Mapped, Settings, Target<B>, &Head, &mut Io<'_>) -> Result<(), Failure>;
+/// A command for the model `M` on one backend, its tensors, which are given opened, in one format.
+pub type RunsIn<B, M> =
+    fn(&Command, Mapped, Told<M>, Target<B>, &Head, &mut Io<'_>) -> Result<(), Failure>;
 
 /// The command of the model `M` on backend `B`, its tensors in the format it visits, its ranks linked as `K` finds.
 pub struct In<B, M, K>(Of<(B, M, K)>);
@@ -377,9 +397,9 @@ pub struct In<B, M, K>(Of<(B, M, K)>);
 type Of<T> = PhantomData<fn() -> T>;
 
 impl<B: Platform, M: Commands<B, Q, K>, Q: FromFiles, K> VisitForm<Q> for In<B, M, K> {
-    type Output = RunsIn<B>;
+    type Output = RunsIn<B, M>;
 
-    fn visit(self) -> RunsIn<B> {
+    fn visit(self) -> RunsIn<B, M> {
         command_in::<B, M, Q, K>
     }
 }
@@ -421,25 +441,25 @@ where
     runs(command, io)
 }
 
-impl<B: Platform, K, M> VisitForm<Dense> for Helper<B, K, M> {
-    type Output = RunsIn<B>;
+impl<B: Platform, K, M: Configured> VisitForm<Dense> for Helper<B, K, M> {
+    type Output = RunsIn<B, M>;
 
-    fn visit(self) -> RunsIn<B> {
+    fn visit(self) -> RunsIn<B, M> {
         |_, _, _, _, _, _| Err(CommandError::ExpertFormat.into())
     }
 }
 
 impl<B, K: Linking, M> VisitForm<Affine> for Helper<B, K, M>
 where
-    M: family::Told<Affine> + Routers<Affine>,
+    M: Configured<Tuning = RoutedTuning> + family::Told<Affine> + Routers<Affine>,
     M::Kind: HasExperts,
     B: Platform + Blocks + ExpertBackend<M::Experts>,
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
 {
-    type Output = RunsIn<B>;
+    type Output = RunsIn<B, M>;
 
-    fn visit(self) -> RunsIn<B> {
-        |command, tensors, settings, device, head, io| {
+    fn visit(self) -> RunsIn<B, M> {
+        |command, tensors, told, device, head, io| {
             let Command::Run(run) = command else {
                 return Err(CommandError::ExpertRole.into());
             };
@@ -448,15 +468,14 @@ where
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
-            let mut settings = settings;
-            let (cache, guesser, _) = ExpertTuning::read(&mut settings)?.chosen();
-            let tensors = tensors.stored_as::<Affine>();
-            let experts = ServedExperts::of_model::<M>(tensors)
+            let Told { options, tuning } = told;
+            let (cache, guesser, _) = tuning.experts.chosen();
+            let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>())
+                .with_options(|_| options)
                 .cached_in(cache)
                 .guessed_by(guesser);
             let served = Worker::on(&device.host())
-                .serving(&device, experts)
-                .with_settings(settings)
+                .serving(&device, tuning.agreement.tune_served(experts))
                 .run_over(link)?;
 
             run::helped(&served, report, head, head.adapter.get().cloned(), io)
@@ -475,6 +494,19 @@ struct ExpertTuning {
 }
 
 impl ExpertTuning {
+    /// The files that it names.
+    fn files(&self) -> Files {
+        let record = self.store.store.record.clone();
+        Files {
+            reads: self.store.store.sources.clone(),
+            routing_reads: self.placement.uses.iter().cloned().collect(),
+            writes: record
+                .map(|path| ("store.record", path))
+                .into_iter()
+                .collect(),
+        }
+    }
+
     fn read(settings: &mut Settings) -> Result<Self, Failure> {
         Ok(Self {
             store: store::Tuning::read(settings)?,
@@ -513,7 +545,7 @@ fn command_on<B: Platform, M, K: Linking, V>(
 ) -> Result<(), Failure>
 where
     M: Configured,
-    M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn<B>>,
+    M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn<B, M>>,
 {
     let model = command.model()?;
     let mut settings = settings_on::<B>(&M::OFFERED, &model.overrides)?;
@@ -525,9 +557,8 @@ where
     }
     let adapter = Arc::new(OnceLock::new());
     let device = B::device(command, &mut settings, &adapter)?;
-    let (mut files, link) = M::read(&mut settings)?;
+    let (said, mut files, link) = M::read(&mut settings)?;
     files.writes.extend(B::writes(device.driver()));
-    let options = M::options(&mut settings)?;
     let role = match command {
         Command::Run(run) => run.role,
         Command::Serve(serve) => serve.role,
@@ -554,28 +585,31 @@ where
     let tensors = mapped_of(model)?;
     let form = model.stored_as.as_deref();
     let (config, _) = tensors.config::<M>()?;
-    let options = match command {
-        Command::Migrate(_) | Command::Verify(_) => M::migrating(&config, &options),
-        Command::Run(_) | Command::Serve(_) | Command::Relay(_) => options,
+    let migrating;
+    let options = if matches!(command, Command::Migrate(_) | Command::Verify(_)) {
+        migrating = M::migrating(&config, &said.options);
+        &migrating
+    } else {
+        &said.options
     };
-    let runs = find_form::<M, M::Forms, _, _>(&tensors, (&config, &options), form, visit)?;
-    runs(command, tensors, settings, device, &head, io)
+    let runs = find_form::<M, M::Forms, _, _>(&tensors, (&config, options), form, visit)?;
+    runs(command, tensors, said, device, &head, io)
 }
 
 /// `command`, for the model `M` on backend `B`, whose `tensors` are stored in format `Q`.
 fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
     command: &Command,
     tensors: Mapped,
-    settings: Settings,
+    told: Told<M>,
     device: Target<B>,
     head: &Head,
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
     match command {
-        Command::Run(run) => M::run(run, tensors, settings, device, head, io),
-        Command::Serve(serve) => M::serve(serve, tensors, settings, device, head, io),
-        Command::Migrate(args) => M::migrate(args, Migration::Write, tensors, settings, io),
-        Command::Verify(args) => M::migrate(args, Migration::Verify, tensors, settings, io),
+        Command::Run(run) => M::run(run, tensors, told, device, head, io),
+        Command::Serve(serve) => M::serve(serve, tensors, told, device, head, io),
+        Command::Migrate(args) => M::migrate(args, Migration::Write, tensors, told, io),
+        Command::Verify(args) => M::migrate(args, Migration::Verify, tensors, told, io),
         Command::Relay(_) => Err(CommandError::Relay.into()),
     }
 }
@@ -651,12 +685,13 @@ fn linked<B: Platform>(link: &link::Tuning, role: Role) -> Result<B::Link, Failu
 }
 
 /// A model with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
-/// backend's ranks connect by a link, leading or helping over it.
+/// backend's ranks connect by a link, leading or helping over it. Its family's options are as the section `$options` says, and it has `$tables`
+/// if any part of it reads them.
 macro_rules! routed {
-    ($model:ty) => {
+    ($model:ty, [$($options:ty)?], [$($tables:ident)?]) => {
         impl<B: Platform, K: Linking> Visit<$model> for Helper<B, K>
         where
-            Helper<B, K, $model>: VisitForm<Affine, Output = RunsIn<B>>,
+            Helper<B, K, $model>: VisitForm<Affine, Output = RunsIn<B, $model>>,
         {
             type Output = Runs;
 
@@ -666,18 +701,20 @@ macro_rules! routed {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure> {
-                RoutedSettings::<Self>::read(settings)?;
-                // Its migration's too, so that one file serves every command.
-                settings.section::<MigrateSettings>()?;
-                let ExpertTuning { store, placement, .. } = ExpertTuning::read(settings)?;
-                let record = store.store.record.map(|path| ("store.record", path));
-                let files = Files {
-                    reads: store.store.sources,
-                    routing_reads: placement.uses.into_iter().collect(),
-                    writes: record.into_iter().collect(),
+            type Tuning = RoutedTuning;
+
+            fn read(settings: &mut Settings) -> Result<(Told<Self>, Files, link::Tuning), Failure> {
+                let options = options!(settings $(, $options)?);
+                let tuning = RoutedTuning {
+                    engine: settings.section()?,
+                    agreement: settings.section()?,
+                    tables: tables!(settings $(, $tables)?),
+                    // Whatever the command, so that one file serves every one.
+                    migrate: settings.section()?,
+                    experts: ExpertTuning::read(settings)?,
                 };
-                Ok((files, settings.section()?))
+                let files = tuning.experts.files();
+                Ok((Told { options, tuning }, files, settings.section()?))
             }
         }
 
@@ -698,48 +735,49 @@ macro_rules! routed {
             fn run(
                 run: &Run,
                 tensors: Mapped,
-                mut settings: Settings,
+                told: Told<Self>,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let tensors = tensors.stored_as::<Q>();
-                let (cache, guesser, placed) = ExpertTuning::read(&mut settings)?.chosen();
-                let builder = |tensors, settings, cache, guesser| {
-                    Engine::for_model::<Self>()
-                        .with_tensors(tensors)
-                        .on(&device)
-                        .with_settings(settings)
-                        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
+                let Told { options, tuning } = told;
+                let (cache, guesser, placed) = tuning.experts.chosen();
+                let worker = |tensors, options, cache, guesser| {
+                    let experts = ServedExperts::of_model::<Self>(tensors)
+                        .with_options(|_| options)
+                        .cached_in(cache)
+                        .guessed_by(guesser);
+                    Worker::on(&device.host()).serving(&device, tuning.agreement.tune_served(experts))
                 };
-                let worker = |tensors, cache, guesser| {
-                    let experts = ServedExperts::of_model::<Self>(tensors).cached_in(cache).guessed_by(guesser);
-                    Worker::on(&device.host()).serving(&device, experts)
+                let builder = |tensors, options, cache, guesser| {
+                    routed!(@engine tensors, device, options, tuning $(, $tables)?)
+                        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
                 };
                 let routed = if run.role == Role::Alone { None } else { routed_by::<K>(&head.link)? };
                 match (run.role, routed) {
-                    (Role::Alone, _) => paths!(builder(tensors, settings, cache, guesser), run, head, io, chat),
+                    (Role::Alone, _) => paths!(builder(tensors, options, cache, guesser), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
                         let links = RoutedRdma::peers_by(routed, opens);
                         let provider = LinkedExperts::over(links).placed_by(placed);
-                        let builder = builder(tensors, settings, cache, guesser).with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(tensors, options, cache, guesser).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
                         let provider = LinkedExperts::over(linked::<B>(&head.link, run.role)?).placed_by(placed);
-                        let builder = builder(tensors, settings, cache, guesser).with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(tensors, options, cache, guesser).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, opens))) => {
                         let link = serving_peer(routed, opens)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker(tensors, cache, guesser).with_settings(settings).run_over(link)?;
+                        let served = worker(tensors, options, cache, guesser).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
                         let link = linked::<B>(&head.link, run.role)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker(tensors, cache, guesser).with_settings(settings).run_over(link)?;
+                        let served = worker(tensors, options, cache, guesser).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                 }
@@ -748,12 +786,13 @@ macro_rules! routed {
             fn serve(
                 serve: &Serve,
                 tensors: Mapped,
-                mut settings: Settings,
+                told: Told<Self>,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                let (cache, guesser, placed) = ExpertTuning::read(&mut settings)?.chosen();
+                let Told { options, tuning } = told;
+                let (cache, guesser, placed) = tuning.experts.chosen();
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let ends = format.defaults().end_ids().to_vec();
@@ -762,10 +801,7 @@ macro_rules! routed {
                     let links = RoutedRdma::peers_by(routed, opens);
                     return serve::serve(serve, head, io, format, move || {
                         serve::made(&ends, &text, || {
-                            Ok(Engine::for_model::<Self>()
-                                .with_tensors(tensors.stored_as::<Q>())
-                                .on(&device)
-                                .with_settings(settings)
+                            Ok(routed!(@engine tensors.stored_as::<Q>(), device, options, tuning $(, $tables)?)
                                 .with_experts(|experts| {
                                     let provider = LinkedExperts::over(links).placed_by(placed);
                                     experts.cached_in(cache).guessed_by(guesser).provided_by(provider)
@@ -778,10 +814,7 @@ macro_rules! routed {
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
                         serve::made(&ends, &text, || {
-                            Ok(Engine::for_model::<Self>()
-                                .with_tensors(tensors.stored_as::<Q>())
-                                .on(&device)
-                                .with_settings(settings)
+                            Ok(routed!(@engine tensors.stored_as::<Q>(), device, options, tuning $(, $tables)?)
                                 .with_experts(|experts| {
                                     let provider = LinkedExperts::over(link).placed_by(placed);
                                     experts.cached_in(cache).guessed_by(guesser).provided_by(provider)
@@ -791,10 +824,7 @@ macro_rules! routed {
                     }),
                     (Role::Alone, _) => serve::serve(serve, head, io, format, move || {
                         serve::made(&ends, &text, || {
-                            Ok(Engine::for_model::<Self>()
-                                .with_tensors(tensors.stored_as::<Q>())
-                                .on(&device)
-                                .with_settings(settings)
+                            Ok(routed!(@engine tensors.stored_as::<Q>(), device, options, tuning $(, $tables)?)
                                 .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
                                 .build()?)
                         })
@@ -807,11 +837,11 @@ macro_rules! routed {
                 migrate: &Migrate,
                 operation: Migration,
                 tensors: Mapped,
-                mut settings: Settings,
+                told: Told<Self>,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                let options = &<Self as family::Model>::options(&mut settings)?;
-                let settings = &settings.section::<MigrateSettings>()?;
+                let options = &told.options;
+                let settings = &told.tuning.migrate.into();
                 let opened = tensors.stored_as::<Q>();
                 let done = if matches!(operation, Migration::Verify) {
                     let manifest = <Self as MigrateExperts<Q>>::verify(&opened, options, settings, &migrate.to)?;
@@ -826,12 +856,41 @@ macro_rules! routed {
             }
         }
     };
+    (@engine $tensors:expr, $device:expr, $options:expr, $tuning:expr $(, $tables:ident)?) => {{
+        let builder = Engine::for_model::<Self>()
+            .with_tensors($tensors)
+            .on(&$device)
+            .with_options(|_| $options);
+        let builder = $tuning.agreement.tune($tuning.engine.tune(builder));
+        $(let builder = builder.with_tables($tuning.$tables.unwrap_or_default().tables());)?
+        builder
+    }};
+}
+
+/// The options that `$settings` say of a model, by the section `$section`, if its family has any.
+macro_rules! options {
+    ($settings:expr, $section:ty) => {
+        $settings.section::<$section>()?.options()
+    };
+    ($settings:expr) => {
+        ()
+    };
+}
+
+/// What `$settings` say of the tables of a model that may have them.
+macro_rules! tables {
+    ($settings:expr, tables) => {
+        Some($settings.section()?)
+    };
+    ($settings:expr) => {
+        None
+    };
 }
 
 /// A dense model, with a chat format (`chat`) or a tokenizer alone (`tokenizer`), on any backend the builder builds it on: alone
-/// only, with no experts to migrate.
+/// only, with no experts to migrate. Its family's options are as the section `$options` says.
 macro_rules! dense {
-    ($model:ty, $text:ident) => {
+    ($model:ty, $text:ident, [$($options:ty)?]) => {
         impl<B, K> Visit<$model> for Helper<B, K> {
             type Output = Runs;
 
@@ -841,9 +900,14 @@ macro_rules! dense {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure> {
-                DenseSettings::<Self>::read(settings)?;
-                Ok((Files::default(), link::Tuning::default()))
+            type Tuning = engine::Tuning;
+
+            fn read(settings: &mut Settings) -> Result<(Told<Self>, Files, link::Tuning), Failure> {
+                let told = Told {
+                    options: options!(settings $(, $options)?),
+                    tuning: settings.section()?,
+                };
+                Ok((told, Files::default(), link::Tuning::default()))
             }
         }
 
@@ -860,7 +924,7 @@ macro_rules! dense {
             fn run(
                 run: &Run,
                 tensors: Mapped,
-                settings: Settings,
+                told: Told<Self>,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
@@ -868,17 +932,14 @@ macro_rules! dense {
                 if run.role != Role::Alone {
                     return Err(dense_alone(Self::NAME, run.role));
                 }
-                let builder = Engine::for_model::<Self>()
-                    .with_tensors(tensors.stored_as::<Q>())
-                    .on(&device)
-                    .with_settings(settings);
+                let builder = dense!(@engine tensors.stored_as::<Q>(), device, told);
                 paths!(builder, run, head, io, $text)
             }
 
             fn serve(
                 serve: &Serve,
                 tensors: Mapped,
-                settings: Settings,
+                told: Told<Self>,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
@@ -886,37 +947,41 @@ macro_rules! dense {
                 if serve.role != Role::Alone {
                     return Err(dense_alone(Self::NAME, serve.role));
                 }
-                dense!(@serve $text, Q, serve, tensors, settings, device, head, io)
+                dense!(@serve $text, Q, serve, tensors, told, device, head, io)
             }
 
             fn migrate(
                 _: &Migrate,
                 _: Migration,
                 _: Mapped,
-                _: Settings,
+                _: Told<Self>,
                 _: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 Err(CommandError::Migrate(Self::NAME).into())
             }
         }
     };
-    (@serve chat, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $device:expr, $head:expr, $io:expr) => {{
+    (@engine $tensors:expr, $device:expr, $told:expr) => {{
+        let Told { options, tuning } = $told;
+        let builder = Engine::for_model::<Self>()
+            .with_tensors($tensors)
+            .on(&$device)
+            .with_options(|_| options);
+        tuning.tune(builder)
+    }};
+    (@serve chat, $q:ty, $serve:expr, $tensors:expr, $told:expr, $device:expr, $head:expr, $io:expr) => {{
         let text = text_of($serve.text.as_ref(), &$serve.model).to_path_buf();
         let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
         let ends = format.defaults().end_ids().to_vec();
-        let (tensors, settings) = ($tensors, $settings);
+        let (tensors, told) = ($tensors, $told);
         serve::serve($serve, $head, $io, format, move || {
             serve::made(&ends, &text, || {
-                Ok(Engine::for_model::<Self>()
-                    .with_tensors(tensors.stored_as::<$q>())
-                    .on(&$device)
-                    .with_settings(settings)
-                    .build()?)
+                Ok(dense!(@engine tensors.stored_as::<$q>(), $device, told).build()?)
             })
         })
     }};
-    (@serve tokenizer, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $device:expr, $head:expr, $io:expr) => {{
-        let _ = ($serve, $tensors, $settings, $device, $head, $io);
+    (@serve tokenizer, $q:ty, $serve:expr, $tensors:expr, $told:expr, $device:expr, $head:expr, $io:expr) => {{
+        let _ = ($serve, $tensors, $told, $device, $head, $io);
         Err(CommandError::Format(Self::NAME).into())
     }};
 }
@@ -926,12 +991,12 @@ fn dense_alone(model: &'static str, role: Role) -> Failure {
     CommandError::Dense(model, role).into()
 }
 
-/// The program's models, named once: for each, how it loads (`routed` or `dense`), its text (`chat`, or `tokenizer` alone),
+/// The program's models, named once: for each, the section of its family's options, if it has any, and `tables` if it reads any; how it loads (`routed` or `dense`), its text (`chat`, or `tokenizer` alone),
 /// `migrates` if it migrates its experts, the formats its tensors are read in, in order, and its preset, if it has one, with what that
 /// adds on Metal. Makes the list detection reads ([`Models`]), what it says of each ([`Listed`]), and each
 /// one's commands on any backend the builder builds it on.
 macro_rules! models {
-    ($($model:ident: $loads:ident, $text:ident $(, $migrates:ident)?, [$($form:ty),+] $(=> $preset:path $(, metal $metal:path)?)?;)+) => {
+    ($($model:ident $(($options:ty $(, $tables:ident)?))?: $loads:ident, $text:ident $(, $migrates:ident)?, [$($form:ty),+] $(=> $preset:path $(, metal $metal:path)?)?;)+) => {
         /// The models the program offers, as detection reads them.
         pub type Models = ($($model,)+);
 
@@ -948,7 +1013,7 @@ macro_rules! models {
                 };
             }
 
-            models!(@commands $model: $loads, $text $(, $migrates)?);
+            models!(@commands $model [$($options)?] [$($($tables)?)?]: $loads, $text $(, $migrates)?);
         )+
     };
     (@loads routed) => { Loads::Routed };
@@ -959,14 +1024,14 @@ macro_rules! models {
     (@migrates) => { false };
     (@preset $preset:path) => { Some($preset) };
     (@preset) => { None };
-    (@commands $model:ident: routed, chat, migrates) => { routed!($model); };
-    (@commands $model:ident: dense, $text:ident) => { dense!($model, $text); };
+    (@commands $model:ident $options:tt $tables:tt: routed, chat, migrates) => { routed!($model, $options, $tables); };
+    (@commands $model:ident $options:tt []: dense, $text:ident) => { dense!($model, $text, $options); };
 }
 
 models! {
-    Glm5: routed, chat, migrates, [Dense, Affine] => glm5::REFERENCE, metal presets::GLM5_FLASH_ON_METAL;
-    Qwen4Moe: routed, chat, migrates, [Dense, Affine] => qwen4::TUNING, metal presets::QWEN4_ON_METAL;
-    Qwen4: dense, chat, [Dense, Affine] => qwen4::DENSE, metal presets::QWEN4_DENSE_ON_METAL;
+    Glm5(rheon_tuning::glm5::Tuning): routed, chat, migrates, [Dense, Affine] => glm5::REFERENCE, metal presets::GLM5_FLASH_ON_METAL;
+    Qwen4Moe(rheon_tuning::qwen4::Tuning, tables): routed, chat, migrates, [Dense, Affine] => qwen4::TUNING, metal presets::QWEN4_ON_METAL;
+    Qwen4(rheon_tuning::qwen4::Tuning): dense, chat, [Dense, Affine] => qwen4::DENSE, metal presets::QWEN4_DENSE_ON_METAL;
     Llama: dense, tokenizer, [Dense, Affine];
 }
 

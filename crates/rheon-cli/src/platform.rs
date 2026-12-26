@@ -11,9 +11,8 @@ use rheon::{
     builder::{MakeRequesting, MakeServing, Opens, Purpose, Unlinked},
     cluster::{Device, Host, InMemory, Local},
     cpu::{self, Cpu},
-    settings::Settings,
 };
-use rheon_tuning::link;
+use rheon_tuning::{link, settings::Settings};
 use serde_json::Value;
 
 use crate::{Command, Failure, Offered};

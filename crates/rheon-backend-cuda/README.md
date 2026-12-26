@@ -20,15 +20,15 @@ In the builder, as `rheon-arch-glm5/tests/backends.rs` builds GLM-5 on it (compi
 `backend-cuda` and `quant-mlx` features and room for its store:
 
 ```rust,ignore
-use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cuda::Cuda, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
-use rheon_arch_glm5::family::{Glm5, REFERENCE};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cuda::Cuda, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint};
+use rheon_arch_glm5::family::{Glm5, Options};
 
 let tensors = Checkpoint::read(&dir)?;
 let gpu = Host::local("desk").device("gpu").driven_by(Cuda::ordinal(0)).own_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
-    .with_settings(Layers::new().toml(REFERENCE).settings()?)
+    .with_options(Options::with_drafts)
     .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .build()?;
 ```

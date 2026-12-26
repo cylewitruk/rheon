@@ -18,7 +18,6 @@ use rheon::{
     family::{Migrate as _, Tensors},
     quant_mlx::{Affine, AffineParams},
     safetensors::{Checkpoint, Safetensors},
-    settings::{Layers, Settings},
     testing::{
         cores,
         forms::{copies, folder, paletted, renamed, stacked},
@@ -27,7 +26,7 @@ use rheon::{
     transport::inproc,
 };
 use rheon_arch_glm5::{
-    family::{Glm5, MigrateSettings, ModelSettings, REFERENCE},
+    family::{Glm5, MigrateSettings, Options},
     testing::{document, folder as glm5_folder},
 };
 use rheon_testing::{folder::Folder, values};
@@ -41,16 +40,6 @@ const PROMPT: [u32; 6] = [1, 7, 3, 2, 8, 4];
 /// Slots for every expert.
 const EVERY: u32 = 20;
 
-/// The reference's tuning, its extra layer not guessing.
-fn layers() -> Layers {
-    let layers = Layers::new().toml(REFERENCE);
-    layers.change("model.drafts=false").unwrap()
-}
-
-fn settings() -> Settings {
-    layers().settings().unwrap()
-}
-
 /// What the model in `$dir`, stored as `$form`, picks.
 macro_rules! says {
     ($dir:expr, $form:ty) => {{
@@ -59,7 +48,7 @@ macro_rules! says {
         let mut ready = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
             .on(&cores())
-            .with_settings(settings())
+            .with_picks_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(slots(EVERY))
@@ -130,7 +119,7 @@ fn a_stacked_folders_experts_are_copied_under_the_familys_names() {
     let tensors = Checkpoint::read(&stacked.0).unwrap();
     let opened = Tensors::new(&stacked.0, &tensors).stored_as::<Dense>();
     let beside = Folder::new("glm5-copy");
-    let (copy, options) = (beside.0.join("copy"), ModelSettings::default());
+    let (copy, options) = (beside.0.join("copy"), Options::default());
     let migrate = MigrateSettings::default();
     <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
     <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
@@ -139,7 +128,7 @@ fn a_stacked_folders_experts_are_copied_under_the_familys_names() {
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(opened)
         .on(&cores())
-        .with_settings(settings())
+        .with_picks_on_device()
         .with_experts(|experts| experts.cached_in(copied).guessed_by(reference_guesses()))
         .build()
         .unwrap();
@@ -181,13 +170,12 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
                     .cached_in(slots(EVERY))
                     .guessed_by(reference_guesses()),
                 )
-                .with_settings(settings())
                 .run_over(answers)
             });
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&lead.0, &lead_tensors).stored_as::<Dense>())
                 .on(&cores())
-                .with_settings(settings())
+                .with_picks_on_device()
                 .with_experts(|experts| {
                     experts
                         .cached_in(slots(EVERY))
@@ -225,13 +213,12 @@ macro_rules! two_say {
                     .cached_in(slots(EVERY))
                     .guessed_by(reference_guesses()),
                 )
-                .with_settings(settings())
                 .run_over(answers)
             });
             let built = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .on(&cores())
-                .with_settings(settings())
+                .with_picks_on_device()
                 .with_experts(|experts| {
                     experts
                         .cached_in(slots(EVERY))
@@ -385,7 +372,7 @@ fn a_copy_with_weights_keeps_every_matrixs_numbers() {
                     encoding: Some(encoding.into()),
                     ..MigrateSettings::default()
                 };
-                let options = ModelSettings::default();
+                let options = Options::default();
                 <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
                 <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
                 let (got, _) = two_say!(Affine, &copy, &whole.0);
@@ -437,7 +424,7 @@ fn what_the_text_model_never_loads_tells_nothing_of_its_form() {
     let (config, _) = opened.config::<Glm5>().unwrap();
     let found = find_form::<Glm5, (Dense, Affine), _, _>(
         &opened,
-        (&config, &ModelSettings::default()),
+        (&config, &Options::default()),
         None,
         Name,
     );
@@ -471,7 +458,7 @@ fn copies_open_wherever_their_folder_keeps_the_model() {
             let tensors = Checkpoint::read(&whole.0).unwrap();
             let opened = Tensors::new(&whole.0, &tensors).stored_as::<Dense>();
             let beside = Folder::new("glm5-elsewhere");
-            let options = ModelSettings::default();
+            let options = Options::default();
             let copied = |weights: bool| {
                 let copy = beside.0.join(format!("copy-{weights}"));
                 let migrate = MigrateSettings {
@@ -491,7 +478,7 @@ fn copies_open_wherever_their_folder_keeps_the_model() {
                 let built = Engine::for_model::<Glm5>()
                     .with_tensors(Tensors::new(&model.0, &tensors).stored_as::<Dense>())
                     .on(&cores())
-                    .with_settings(settings())
+                    .with_picks_on_device()
                     .with_experts(|experts| {
                         experts.cached_in(store).guessed_by(reference_guesses())
                     })
@@ -536,7 +523,7 @@ fn a_copy_of_stacks_with_weights_goes_by_the_configs_entries_for_them() {
             encoding: Some(encoding.into()),
             ..MigrateSettings::default()
         };
-        let options = ModelSettings::default();
+        let options = Options::default();
         <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
         <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
         assert_eq!(says!(&copy, Affine), want, "{encoding}");
@@ -551,20 +538,16 @@ fn options_that_guess_migrate_a_folder_without_a_layer_that_does() {
     let glm5 = glm5_folder();
     let tensors = Checkpoint::read(&glm5.0).unwrap();
     let opened = Tensors::new(&glm5.0, &tensors).stored_as::<Affine>();
-    let options = ModelSettings {
-        drafts: true,
-        ..ModelSettings::default()
-    };
+    let options = Options::default().with_drafts();
     let (beside, migrate) = (Folder::new("glm5-drafted"), MigrateSettings::default());
     let copy = beside.0.join("copy");
     <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
     <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
 
-    let drafting = layers().change("model.drafts=true").unwrap();
     let got = Engine::for_model::<Glm5>()
         .with_tensors(opened)
         .on(&cores())
-        .with_settings(drafting.settings().unwrap())
+        .with_options(|_| options)
         .with_experts(|experts| {
             experts
                 .cached_in(slots(EVERY))

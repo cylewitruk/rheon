@@ -24,7 +24,7 @@ use rheon::{
     Backend, BlockEncoding, DType, Engine, ExpertCatalog, ExpertKey, ExpertStore, Experts, Listed,
     Minifloat, Result, ScaleRule, TensorSource, TensorView,
     builder::{
-        BuildResult,
+        BuildResult, Tables,
         guesser::Lookahead,
         placement::HelperShare,
         store::{EqualSlots, ExpertFiles, Made as MadeStore, MakeStore},
@@ -38,7 +38,6 @@ use rheon::{
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
     testing::given::{
         Configs, holds_given_config, sourced, sourced_experts, stepped, without_config,
     },
@@ -51,14 +50,8 @@ use rheon::{
     testing::forms::{apart, copies, in_groups, said},
 };
 #[cfg(target_os = "macos")]
-use rheon::{
-    builder::sections::RoutedSettings, metal::Metal, migrate::MigrateSettings, testing::driven_by,
-    timed,
-};
-use rheon_arch_deepseek4::{
-    self as deepseek4, Config, Layer, NGramSettings,
-    family::{DeepSeek4, TUNING},
-};
+use rheon::{metal::Metal, testing::driven_by, timed};
+use rheon_arch_deepseek4::{self as deepseek4, Config, Layer, NGramSettings, family::DeepSeek4};
 use rheon_testing::folder::Folder as Made;
 use rheon_testing::values;
 use rheon_tokens::Tokens;
@@ -126,15 +119,6 @@ fn held(room: u32) -> EqualSlots {
 
 /// Slots for every expert.
 const EVERY: u32 = 40;
-
-/// The tuning, and each of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    let mut layers = Layers::new().toml(TUNING);
-    for change in changes {
-        layers = layers.change(change).unwrap();
-    }
-    layers.settings().unwrap()
-}
 
 /// How the tables are read from disk by the engines made without the builder.
 const READING: Reading = Reading {
@@ -234,7 +218,7 @@ macro_rules! built {
         let mut ready = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
             .on(&$device)
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| {
                 let lookahead = Lookahead::ahead(ahead.iter().copied());
                 experts.cached_in($store).guessed_by(lookahead)
@@ -383,7 +367,7 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
             let mut ready = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new($dir, &tensors).stored_as::<$form>())
                 .on(&cores())
-                .with_settings(settings(&[]))
+                .with_choices_on_device()
                 .with_experts(|experts| experts.cached_in(held(EVERY)))
                 .build()
                 .unwrap();
@@ -400,7 +384,7 @@ fn in_affine_it_says_what_its_values_say_without_rounded_inputs() {
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
         .on(&cores())
-        .with_settings(settings(&[]))
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(held(EVERY)))
         .with_config(serde_json::from_str(&config).unwrap())
         .build()
@@ -577,7 +561,7 @@ fn names_checked(dir: &Path) -> (usize, Vec<String>) {
         .with_tensors(Tensors::new(dir, &noted).stored_as::<BlockFloat>())
         .on(&cores())
         .with_experts(|experts| experts.cached_in(FromHere(Arc::clone(&noted.asked))))
-        .with_settings(settings(&[]))
+        .with_choices_on_device()
         .build()
         .unwrap()
         .finish(Ok(()))
@@ -658,7 +642,11 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
-    use rheon_tuning::{guesses, metal::Tuning, placement, presets::DEEPSEEK4_ON_METAL, store};
+    use rheon_arch_deepseek4::family::TUNING;
+    use rheon_tuning::{
+        agreement, engine, guesses, metal::Tuning, migrate, placement, presets::DEEPSEEK4_ON_METAL,
+        settings::Layers, store, tables,
+    };
 
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
     let prompts = env::var_os("DEEPSEEK_V41_PROMPTS").expect("DEEPSEEK_V41_PROMPTS");
@@ -678,20 +666,21 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let cache = store::Tuning::read(&mut settings).unwrap().cache();
     let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
-    RoutedSettings::<DeepSeek4>::read(&mut settings).unwrap();
+    let engine: engine::Tuning = settings.section().unwrap();
+    let agreement: agreement::Tuning = settings.section().unwrap();
+    let tables = settings.section::<tables::Tuning>().unwrap().tables();
     settings.section::<placement::Tuning>().unwrap();
-    settings.section::<MigrateSettings>().unwrap();
+    settings.section::<migrate::Tuning>().unwrap();
     eprintln!("unread settings: {:?}", settings.unread());
 
     // SAFETY: nothing changes the checkpoint's files while the test runs.
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
-    let mut ready = Engine::for_model::<DeepSeek4>()
+    let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
         .on(&gpu)
-        .with_settings(settings)
-        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead))
-        .build()
-        .unwrap();
+        .with_tables(tables)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(lookahead));
+    let mut ready = agreement.tune(engine.tune(builder)).build().unwrap();
     let text = Tokens::from_tokenizer_json(dir.join("tokenizer.json")).unwrap();
     for file in env::split_paths(&prompts) {
         let prompt: Vec<u32> = (fs::read_to_string(&file).unwrap().split_whitespace())
@@ -726,14 +715,13 @@ macro_rules! two_ranks {
                     &cores(),
                     ServedExperts::of_model::<DeepSeek4>(tensors).cached_in(held(EVERY)),
                 )
-                .with_settings(settings(&[]))
                 .run_over(answers)
                 .map(drop)
             });
             let built = Engine::for_model::<DeepSeek4>()
                 .with_tensors(Tensors::new(dir, &tensors).stored_with($lead))
                 .on(&cores())
-                .with_settings(settings(&[]))
+                .with_choices_on_device()
                 .with_experts(|experts| experts.cached_in(held(EVERY)))
                 .with_experts(|experts| {
                     experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
@@ -768,13 +756,12 @@ fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
                 )
                 .cached_in(held(EVERY)),
             )
-            .with_settings(settings(&["tables.on_disk=false"]))
             .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held(EVERY)))
             .with_experts(|experts| {
                 experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
@@ -805,14 +792,13 @@ fn ranks_of(
         let serving = scope.spawn(|| {
             let experts = ServedExperts::of_model::<DeepSeek4>(tensors()).cached_in(held(EVERY));
             worker(&cores(), sourced_experts(experts, helper))
-                .with_settings(settings(&[]))
                 .run_over(answers)
                 .map(drop)
         });
         let builder = Engine::for_model::<DeepSeek4>()
             .with_tensors(tensors())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held(EVERY)));
         let routed = sourced(builder, lead)
             .with_experts(|experts| {
@@ -927,13 +913,12 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
                 )
                 .cached_in(held(EVERY)),
             )
-            .with_settings(settings(&[]))
             .run_over(answers)
         });
         let routed = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&routed.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held(EVERY)))
             .with_experts(|experts| {
                 experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
@@ -954,23 +939,23 @@ fn ranks_whose_files_say_otherwise_how_weights_are_quantized_are_refused() {
 /// its tables from disk. A folder without a tokenizer, or tables left to memory, are refused.
 #[test]
 fn a_rank_that_runs_the_model_reads_its_tokenizer_and_its_tables_from_disk() {
-    let built = |made: &Made, changes: &[&str]| {
+    let built = |made: &Made, tables: Tables| {
         let tensors = Checkpoint::read(&made.0).unwrap();
         let built = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(changes))
+            .with_tables(tables)
             .with_experts(|experts| experts.cached_in(held(EVERY)))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
     };
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
-    let error = built(&bare, &[]).unwrap_err();
+    let error = built(&bare, Tables::on_disk().into()).unwrap_err();
     std::assert_matches!(cause(&error), ModelError::Tokenizer { path, .. } if path.ends_with("tokenizer.json"));
 
     let made = made_up();
-    let why = built(&made, &["tables.on_disk=false"]).unwrap_err();
+    let why = built(&made, Tables::in_memory()).unwrap_err();
     std::assert_matches!(cause(&why), SpecError::Plane { .. });
 }
 
@@ -982,7 +967,7 @@ fn experts_are_stored_in_the_type_the_config_says() {
         let built = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<BlockFloat>())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held(EVERY)))
             .build();
         built.and_then(|ready| ready.finish(Ok(())).map_err(Into::into))
@@ -1005,7 +990,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let builder = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_with(deepseek4::testing::format()))
         .on(&cores())
-        .with_settings(settings(&[]))
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(held(EVERY)));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
@@ -1048,7 +1033,7 @@ fn without_a_config_json_its_blocks_are_said_by_the_call() {
     let got = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&bare.0, &tensors).stored_as::<BlockFloat>())
         .on(&cores())
-        .with_settings(settings(&[]))
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(held(EVERY)))
         .with_config(read())
         .build()
@@ -1101,7 +1086,7 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         let alone = Engine::for_model::<DeepSeek4>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held(EVERY)))
             .override_config(config.clone())
             .build()
@@ -1110,10 +1095,7 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         let experts = ServedExperts::of_model::<DeepSeek4>(tensors)
             .cached_in(held(EVERY))
             .override_config(config);
-        let serving = worker(&cores(), experts)
-            .with_settings(settings(&[]))
-            .run_over(answers)
-            .map(drop);
+        let serving = worker(&cores(), experts).run_over(answers).map(drop);
         for got in [alone, serving] {
             let error = got.unwrap_err();
             match layer {

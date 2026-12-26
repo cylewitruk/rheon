@@ -32,13 +32,12 @@ use rheon::{
     decoder::spec::{InMemory, build_shared},
     experts_ssd::DiskRows,
     experts_store::{Resident, SourceReader, Stacked},
-    family::{ConfigSource, Family as _, Model as _, Specced as _, Tensors},
+    family::{ConfigSource, Family as _, Specced as _, Tensors},
     layers::{attn::Frequencies, base::OnDevice},
     quant_mlx::Affine,
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
     testing::{
         Seen, Watched,
         given::{Configs, holds_given_config, sourced, stepped},
@@ -48,7 +47,7 @@ use rheon::{
 };
 use rheon_arch_qwen4::{
     Config, DenseChoices, FeedKind, Qwen4Choices, catalog,
-    family::{DENSE, Qwen4, Qwen4_35B_A3B, Qwen4Family, Qwen4Moe, TUNING},
+    family::{Options, Qwen4, Qwen4_35B_A3B, Qwen4Family, Qwen4Moe},
     names, spec, stacks,
     testing::{folder as qwen4_folder, folder_of as qwen4_folder_of},
 };
@@ -58,13 +57,6 @@ use rheon_testing::folder::Folder as Made;
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
-
-/// Qwen4's tuning with each of `changes`.
-fn qwen4_settings(changes: &[&str]) -> Settings {
-    let layers = Layers::new().toml(TUNING);
-    let layers = (changes.iter()).fold(layers, |layers, change| layers.change(change).unwrap());
-    layers.settings().unwrap()
-}
 
 /// Room for `room` experts, as many as it has room for loaded first.
 pub fn few(room: u32) -> EqualSlots {
@@ -81,7 +73,7 @@ fn guessing(ahead: &[usize]) -> Lookahead {
     Lookahead::ahead(ahead.iter().copied())
 }
 
-/// The engine's settings as the builder makes them of a family's `engine` section, with the ends of the checkpoint in `dir`.
+/// The engine's settings as the builder makes them, with the ends of the checkpoint in `dir`.
 fn engine_settings(dir: &Path, chunk: usize) -> EngineSettings {
     EngineSettings {
         chunk,
@@ -154,7 +146,8 @@ fn qwen4_alone(
     let mut ready = Engine::for_model::<Qwen4Moe>()
         .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(qwen4_settings(&[]))
+        .with_options(Options::with_guessing_if_present)
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(store).guessed_by(guessing(ahead)))
         .build()
         .unwrap();
@@ -213,16 +206,17 @@ fn two_ranks_reading(
                 ServedExperts::of_model::<Qwen4Moe>(
                     Tensors::new(helper, &helper_tensors).stored_as::<Affine>(),
                 )
+                .with_options(Options::with_guessing_if_present)
                 .cached_in(helper_store)
                 .guessed_by(guessing(helper_ahead)),
             )
-            .with_settings(qwen4_settings(&[]))
             .run_over(server)
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(lead_folder.stored_as::<Affine>())
             .on(&cores())
-            .with_settings(qwen4_settings(&[]))
+            .with_options(Options::with_guessing_if_present)
+            .with_choices_on_device()
             .with_experts(|experts| {
                 let share = HelperShare::of(share);
                 (experts
@@ -295,16 +289,18 @@ fn its_release_over_ranks_is_held_to_its_sizes_on_each() {
         let serving = scope.spawn(|| {
             worker(
                 &cores(),
-                ServedExperts::of_model::<Qwen4_35B_A3B>(tensors()).cached_in(held()),
+                ServedExperts::of_model::<Qwen4_35B_A3B>(tensors())
+                    .with_options(Options::with_guessing_if_present)
+                    .cached_in(held()),
             )
-            .with_settings(qwen4_settings(&[]))
             .run_over(server)
             .map(drop)
         });
         let routing = (Engine::for_model::<Qwen4_35B_A3B>()
             .with_tensors(tensors())
             .on(&cores())
-            .with_settings(qwen4_settings(&[]))
+            .with_options(Options::with_guessing_if_present)
+            .with_choices_on_device()
             .with_experts(|experts| {
                 (experts.cached_in(held())).provided_by(LinkedExperts::over(requester))
             })
@@ -330,7 +326,8 @@ fn a_qwen4_without_experts_builds_from_its_preset() {
     let mut built = Engine::for_model::<Qwen4>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(Layers::new().toml(DENSE).settings().unwrap())
+        .with_options(Options::with_guessing_if_present)
+        .with_choices_on_device()
         .build()
         .unwrap();
     let config: Config =
@@ -387,15 +384,16 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
                 ServedExperts::of_model::<Qwen4Moe>(
                     Tensors::new(helper, &tensors).stored_as::<Affine>(),
                 )
+                .with_options(Options::with_guessing_if_present)
                 .cached_in(held()),
             )
-            .with_settings(qwen4_settings(&[]))
             .run_over(answers)
         });
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(qwen4_settings(&[]))
+            .with_options(Options::with_guessing_if_present)
+            .with_choices_on_device()
             .with_experts(|experts| {
                 let linked = LinkedExperts::over(Watched(asks, Arc::clone(&seen)));
                 experts.cached_in(held()).provided_by(linked)
@@ -521,10 +519,10 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
                         ServedExperts::of_model::<Qwen4Moe>(
                             Tensors::new(&folder.0, &tensors).stored_as::<Affine>(),
                         )
+                        .with_options(Options::with_guessing_if_present)
                         .cached_in(few(room))
                         .guessed_by(guessing(&[4, 2])),
                     )
-                    .with_settings(qwen4_settings(&[]))
                     .run_over(link)
                 })
             })
@@ -533,7 +531,8 @@ fn three_qwen4_ranks_that_hold_parts_are_one() {
         let routing = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&lead.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(qwen4_settings(&[]))
+            .with_options(Options::with_guessing_if_present)
+            .with_choices_on_device()
             .with_experts(|experts| {
                 experts
                     .cached_in(held())
@@ -577,28 +576,27 @@ fn a_qwen4_whose_device_picks_its_heads_best_tokens_reads_what_the_host_picks() 
     let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     // With its layer that guesses: the trunk's head and the guess's are picked alike.
-    let run = |picks: &str| {
-        let changes = [
-            picks,
-            "engine.choose_on_device=false",
-            "model.guessing=true",
-        ];
-        let mut ready = Engine::for_model::<Qwen4Moe>()
+    let run = |on_device: bool| {
+        let builder = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(qwen4_settings(&changes))
-            .with_experts(|experts| experts.cached_in(held()))
-            .build()
-            .unwrap();
+            .with_options(Options::with_guessing)
+            .with_experts(|experts| experts.cached_in(held()));
+        let builder = if on_device {
+            builder.with_picks_on_device()
+        } else {
+            builder
+        };
+        let mut ready = builder.build().unwrap();
         // The model's plans can pick: else both runs would be the host's.
         assert!(ready.engine().model().scoring().picks);
         let got = greedy(ready.engine(), &PROMPT, NEW);
         ready.finish(Ok(())).unwrap();
         got
     };
-    let on_host = run("engine.picks_on_device=false");
+    let on_host = run(false);
     assert!(on_host.len() > 4, "{on_host:?}");
-    assert_eq!(run("engine.picks_on_device=true"), on_host);
+    assert_eq!(run(true), on_host);
 }
 
 /// The configs of the suite of a config given in code, of the folder `dir`.
@@ -623,18 +621,19 @@ fn given_configs(dir: &Path) -> Configs<'static, Config> {
     }
 }
 
-/// Qwen4 `$model` of `$dir` alone, with `$settings`, its config taken as `$source` says: what it scores and keeps of a prompt, and
+/// Qwen4 `$model` of `$dir` alone, with `$options`, its config taken as `$source` says: what it scores and keeps of a prompt, and
 /// decodes after it. `$with` takes any other step of the builder.
 macro_rules! given {
-    ($model:ty, $dir:expr, $settings:expr, $source:expr) => {
-        given!($model, $dir, $settings, $source, |builder| builder)
+    ($model:ty, $dir:expr, $options:expr, $source:expr) => {
+        given!($model, $dir, $options, $source, |builder| builder)
     };
-    ($model:ty, $dir:expr, $settings:expr, $source:expr, |$builder:ident| $with:expr) => {{
+    ($model:ty, $dir:expr, $options:expr, $source:expr, |$builder:ident| $with:expr) => {{
         let tensors = Checkpoint::read($dir)?;
         let $builder = Engine::for_model::<$model>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings($settings);
+            .with_options(|_| $options)
+            .with_choices_on_device();
         let builder = $with;
         let mut ready = sourced(builder, $source).build()?;
         let model = ready.engine().model();
@@ -648,19 +647,16 @@ macro_rules! given {
 #[test]
 fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_options_say() {
     let made = qwen4_folder();
-    let routed = |changes: &'static [&str]| {
-        move |dir: &Path, source| {
-            given!(Qwen4Moe, dir, qwen4_settings(changes), source, |builder| {
-                builder.with_experts(|experts| experts.cached_in(held()))
-            })
-        }
+    let options = Options::default().with_guessing_if_present();
+    let routed = |dir: &Path, source| {
+        given!(Qwen4Moe, dir, options, source, |builder| {
+            builder.with_experts(|experts| experts.cached_in(held()))
+        })
     };
     let configs = given_configs(&made.0);
-    let taken = holds_given_config(&made.0, &configs, routed(&[]));
+    let taken = holds_given_config(&made.0, &configs, routed);
 
     // What it takes is its spec of that config, composed in code.
-    let mut settings = qwen4_settings(&[]);
-    let options = <Qwen4Moe>::options(&mut settings).unwrap();
     let running = Qwen4Family::running(configs.allowed.clone(), &options);
     // Its experts read from the tensors given, which it shares.
     let tensors = Arc::new(Checkpoint::read(&made.0).unwrap());
@@ -673,7 +669,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
     let mut ready = Engine::composed(spec)
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
         .on(&cores())
-        .with_settings(qwen4_settings(&[]))
+        .with_choices_on_device()
         .with_experts(|experts| experts.cached_in(held().read_by(Given)))
         .build()
         .unwrap();
@@ -691,13 +687,12 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
         ..read.clone()
     };
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let drafts = |guessing: &str| {
-        let changes = [format!("model.guessing={guessing}")];
-        let changes: Vec<&str> = changes.iter().map(String::as_str).collect();
+    let drafts = |options: Options| {
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
             .on(&cores())
-            .with_settings(qwen4_settings(&changes))
+            .with_options(|_| options)
+            .with_choices_on_device()
             .with_experts(|experts| experts.cached_in(held()))
             .override_config(insisting.clone())
             .build()
@@ -705,18 +700,13 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
         let draft = ready.engine().model().config().resolved().draft().is_some();
         ready.finish(Ok(draft)).unwrap()
     };
-    assert!(!drafts("false"));
-    assert!(drafts("true"));
+    assert!(!drafts(Options::default()));
+    assert!(drafts(Options::default().with_guessing()));
 
     // A release of other sizes is refused, its config overridden or not.
     let release = |source| {
-        given!(
-            Qwen4_35B_A3B,
-            &made.0,
-            qwen4_settings(&[]),
-            source,
-            |builder| builder.with_experts(|experts| experts.cached_in(held()))
-        )
+        given!(Qwen4_35B_A3B, &made.0, options, source, |builder| builder
+            .with_experts(|experts| experts.cached_in(held())))
     };
     for source in [ConfigSource::Read, ConfigSource::Overridden(read)] {
         std::assert_matches!(
@@ -736,7 +726,7 @@ fn qwen4_without_experts_given_its_config_holds_to_the_tensors_it_reads() {
         given!(
             Qwen4,
             dir,
-            Layers::new().toml(DENSE).settings().unwrap(),
+            Options::default().with_guessing_if_present(),
             source
         )
     };

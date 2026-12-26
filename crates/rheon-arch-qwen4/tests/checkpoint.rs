@@ -11,12 +11,14 @@ use std::{env, iter, path::PathBuf};
 
 use rheon::{
     DType, Engine, TensorDesc, TensorFile, family::Tensors, quant_mlx::Affine,
-    safetensors::Checkpoint, settings::Layers, testing::driven_by,
+    safetensors::Checkpoint, testing::driven_by,
 };
 use rheon_arch_qwen4::family::{Qwen4_35B_A3B, TUNING};
 use rheon_core::Sequence;
 use rheon_testing::steps;
-use rheon_tuning::{guesses, metal::Tuning, presets::QWEN4_ON_METAL, store};
+use rheon_tuning::{
+    engine, guesses, metal::Tuning, presets::QWEN4_ON_METAL, qwen4, settings::Layers, store, tables,
+};
 use rheon_weights_safetensors::save_new;
 
 /// The prompt, then the tokens decoded after it, one a step.
@@ -54,13 +56,16 @@ fn scores_of_each_step_are_written() {
     let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let cache = store::Tuning::read(&mut settings).unwrap().cache();
     let guesser = settings.section::<guesses::Tuning>().unwrap().guesser();
-    let mut ready = Engine::for_model::<Qwen4_35B_A3B>()
+    let options = settings.section::<qwen4::Tuning>().unwrap().options();
+    let tables = settings.section::<tables::Tuning>().unwrap().tables();
+    let builder = Engine::for_model::<Qwen4_35B_A3B>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
         .on(&gpu)
-        .with_settings(settings)
-        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
-        .build()
-        .unwrap();
+        .with_options(|_| options)
+        .with_tables(tables)
+        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser));
+    let builder = settings.section::<engine::Tuning>().unwrap().tune(builder);
+    let mut ready = builder.build().unwrap();
 
     // The prompt, then a token a step, each told the token after its rows.
     let engine = ready.engine();

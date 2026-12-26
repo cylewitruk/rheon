@@ -77,7 +77,7 @@ impl Family for DeepSeek4Family {
 /// DeepSeek-V4.1's text model, of choices `C` alike its own ([`DeepSeekChoices`]).
 pub struct DeepSeek4<C = DeepSeekChoices>(PhantomData<fn() -> C>);
 
-/// Its n-gram tables are read as the builder's `tables` settings say: from disk, which they must be.
+/// Its n-gram tables are read as the builder is told: from disk, which they must be.
 impl<C: Alike<DeepSeekChoices>> family::Model for DeepSeek4<C> {
     type Family = DeepSeek4Family;
     type Kind = Routed;
@@ -121,19 +121,22 @@ mod tests {
     use super::{family::Model as _, *};
 
     #[test]
-    fn the_tuning_is_read_but_for_what_a_program_tunes() {
-        use rheon::{builder::sections::RoutedSettings, settings::Layers};
-        use rheon_tuning::{guesses, placement, store};
+    fn its_tuning_is_read_whole_but_for_the_links() {
+        use rheon::builder::Tables;
+        use rheon_tuning::{
+            engine, guesses, placement, settings::Layers, store, tables::Tuning as TablesTuning,
+        };
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
-        let read = RoutedSettings::<DeepSeek4>::read(&mut settings);
-        let read = read.unwrap();
-        assert_eq!(read.tables.unwrap().on_disk, Some(true));
-
-        store::Tuning::read(&mut settings).unwrap();
-        settings.section::<placement::Tuning>().unwrap();
+        let engine: engine::Tuning = settings.section().unwrap();
+        assert!(engine.choose_on_device && !engine.picks_on_device);
+        let tables: TablesTuning = settings.section().unwrap();
+        assert_eq!(tables.on_disk, Some(true));
+        assert_eq!(tables.tables(), Tables::on_disk().into());
         let guesses: guesses::Tuning = settings.section().unwrap();
         assert_eq!(guesses.ahead, [0; 0]);
+        store::Tuning::read(&mut settings).unwrap();
+        settings.section::<placement::Tuning>().unwrap();
         assert_eq!(settings.unread(), ["link"]);
     }
 

@@ -25,7 +25,7 @@ rheon-arch-llama.workspace = true
 rheon-arch-qwen4.workspace = true
 rheon-serve = { path = "../rheon-serve" }
 rheon-transport-jaccl.workspace = true
-rheon-tuning = { workspace = true, features = ["transport-jaccl"] }
+rheon-tuning = { workspace = true, features = ["arch-glm5", "arch-qwen4", "transport-jaccl"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
