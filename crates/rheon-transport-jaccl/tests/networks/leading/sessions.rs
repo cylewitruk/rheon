@@ -31,8 +31,9 @@ use rheon_cluster::{
     Driver, Forms, NetworkKind, Paths, Topology, Wires,
     join::{Leading, Start},
 };
-use rheon_devices::DevicesError;
+use rheon_devices::{DevicesError, Purpose};
 use rheon_transport::Requests as _;
+use rheon_transport_jaccl::JacclPairCopied;
 
 use super::{
     super::{CopiedPair, wired},
@@ -303,9 +304,7 @@ impl Cluster {
         let begins = Begins { networks, rows: 1 };
         tell(&start, &begins).unwrap();
 
-        let settings = LinkSettings::default();
-        let settings = (settings.clone(), (settings.clone(), settings));
-        let connecting = Connecting::of(start, self.kinds(), settings);
+        let connecting = Connecting::of(start, self.kinds());
         let desk = self.host("desk").description().unwrap();
         let desk = desk.connecting::<Three>();
         let backend = Arc::new(Backend::new());
@@ -571,7 +570,7 @@ struct Beside<S>(S, Arc<Hooks>);
 
 impl<S: Service<Backend>> Service<Backend> for Beside<S> {
     const NAME: &'static str = S::NAME;
-    const EXPERTS: bool = S::EXPERTS;
+    const PURPOSE: Purpose = S::PURPOSE;
     type Settings = S::Settings;
     type Ready = (S::Ready, Arc<Hooks>);
     type Serving = (S::Serving, Arc<Hooks>);
@@ -721,13 +720,14 @@ impl Driver for Counted {
 
 impl Opens for Counted {
     type Backend = Backend;
+    type Hold = <Cpu as Opens>::Hold;
 
-    fn open(&self) -> Result<Backend> {
+    fn open(&self, purpose: Purpose) -> Result<(Arc<Backend>, Self::Hold)> {
         if self.1 {
             return Err(rheon::Error::Abandoned);
         }
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(Backend::new())
+        Cpu.open(purpose)
     }
 }
 
@@ -863,7 +863,7 @@ impl Watched {
     /// One that nobody watches yet, on the fabric of `cluster`.
     fn of(cluster: &Cluster) -> Self {
         Self {
-            pair: CopiedPair(Arc::clone(&cluster.fabric)),
+            pair: CopiedPair::on(&cluster.fabric, JacclPairCopied::new()),
             controls: mpsc::channel().0,
             closes: mpsc::channel().0,
             behind: false,
@@ -902,7 +902,6 @@ impl NetworkKind for Watched {
 }
 
 impl Connects for Watched {
-    type Settings = LinkSettings;
     type Control = WatchedControl;
 
     fn control(&self, member: &Member) -> WatchedControl {
@@ -912,7 +911,7 @@ impl Connects for Watched {
         WatchedControl(control, self.closes.clone(), self.behind)
     }
 
-    fn forward(&self, _: &Member, _: &LinkSettings, _: &WatchedControl) -> Result<()> {
+    fn forward(&self, _: &Member, _: &WatchedControl) -> Result<()> {
         unreachable!("both hosts of a pair talk")
     }
 }
@@ -923,11 +922,10 @@ impl ConnectsOn<Backend> for Watched {
     fn connect(
         &self,
         member: &Member,
-        settings: &LinkSettings,
         control: &WatchedControl,
         backend: &Arc<Backend>,
     ) -> Result<Vec<Self::Link>> {
-        self.pair.connect(member, settings, &control.0, backend)
+        self.pair.connect(member, &control.0, backend)
     }
 }
 

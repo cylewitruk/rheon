@@ -11,11 +11,8 @@ use rheon_cluster::{
     DeviceRef,
     join::{Join, JoinError, Start, Stopper, Stopping},
 };
-use rheon_core::{
-    Error,
-    prepare::{Hold as _, Prepare},
-};
-use rheon_devices::Opens;
+use rheon_core::Error;
+use rheon_devices::{Hold as _, Opens};
 
 use super::{
     Service, ServiceDevice, WorkerError,
@@ -293,7 +290,6 @@ pub struct Works<D: Opens, S: Service<D::Backend>> {
     pub ready: S::Ready,
     pub settings: S::Settings,
     pub device: DeviceRef<D>,
-    pub preparing: <D::Backend as Prepare>::Settings,
 }
 
 impl<D, S, K> Sessions<K> for Works<D, S>
@@ -318,7 +314,7 @@ where
             return passed(begun);
         }
         let id = self.device.id();
-        let (prepared, mut devices) = match opened(&self.device, &self.preparing) {
+        let (prepared, mut devices) = match opened(&self.device, S::PURPOSE) {
             Ok(opened) => opened,
             Err(error) => return Ended::lost(begun.fail(error.into())),
         };

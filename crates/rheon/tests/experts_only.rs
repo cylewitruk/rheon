@@ -589,17 +589,23 @@ impl<B: Backend> Service<B> for Idles {
     const NAME: &'static str = "idles";
     type Settings = ();
     type Ready = ();
+    type Serving = ();
     type Did = ();
 
     fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
+    fn prepare(self, (): &()) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn begin((): &(), _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
         Ok(())
     }
 
     fn serve<L: ServingLink<B>>(
+        (): &(),
         (): &mut (),
         _: &ServiceDevice<'_, B>,
         _: &L,
