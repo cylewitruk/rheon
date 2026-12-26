@@ -853,13 +853,13 @@ mod tests {
         let both = Temporary::new("both");
         let kept = [
             ("store.record", both.0.as_path()),
-            ("host.gpu_times", both.0.as_path()),
+            ("metal.gpu_times", both.0.as_path()),
         ];
         let refused = open_outputs(&[], &[&model.dir], &kept).unwrap_err();
         assert!(
             refused
                 .to_string()
-                .contains("store.record and host.gpu_times are one file"),
+                .contains("store.record and metal.gpu_times are one file"),
             "{refused}"
         );
         // Nothing it made is left behind.

@@ -1,0 +1,20 @@
+[package]
+name = "rheon-tuning"
+description = "What a program's settings say of an engine's parts, and the parts tuned so; and the presets measured for models."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# A backend's section, named for its crate.
+backend-metal = ["rheon/backend-metal"]
+backend-cuda = ["rheon/backend-cuda"]
+backend-vulkan = ["rheon/backend-vulkan"]
+
+[dependencies]
+rheon.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[lints]
+workspace = true

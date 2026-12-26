@@ -61,7 +61,7 @@ use rheon_cluster::DeviceRef;
 use rheon_core::{
     Architecture, Backend, Drive, Error, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey,
     ExpertStore, Experts, FromFiles, Listed, QuantFormat, ReadBack, Result, SequenceState, Set,
-    TensorSource, prepare::Prepare,
+    TensorSource,
 };
 use rheon_decoder::{
     Decoder, DraftJoin, Ends, Feed, NoExperts, Picking, TokenPart,
@@ -72,7 +72,7 @@ use rheon_decoder::{
         Resolved, RouteChoice, RouteOn, RoutedExperts, RoutedKind, Spec, TokenPartOf, Value,
     },
 };
-use rheon_devices::VisitDevices;
+use rheon_devices::{Purpose, VisitDevices};
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::{
     base::{Add, BestTokens, ChoosingOn, Linear},
@@ -166,7 +166,7 @@ where
 impl<V, B, C, T, F, D, E> SpecKind<V, C, T, F, D, E> for DenseKind
 where
     V: Opens<Backend = B>,
-    B: Prepare + BestTokens + ReadBack,
+    B: BestTokens + ReadBack,
     C: Choices,
     Spec<C>: DenseSpec<B, F::Quant, Choices = C>,
     T: Listed,
@@ -186,7 +186,7 @@ where
 {
     type Ready = ReadyOn<B, DenseSpecModel<B, C, F::Quant>>;
 
-    /// Reads the engine's, the tables' (where its choices may have them) and the backend's settings; resolves the spec; makes the
+    /// Reads the engine's settings and, where its choices may have them, the tables'; resolves the spec; makes the
     /// format of the tensors' files and the call, every matrix that the spec loads held against it, its tables not; prepares the
     /// backend; loads the model, its tables read as their settings say; makes the engine, which ends a reply at the spec's stops.
     /// Fails for a folder of experts of their own, which it doesn't read.
@@ -197,7 +197,7 @@ where
         mut settings: Settings,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let own = ComposedSettings::<B>::read(&mut settings, device.id(), has_tables::<C>())?;
+        let own = ComposedSettings::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(&tensors)?;
         let tables = sections::opener(own.tables.as_ref(), tensors.dir.folder())?;
 
@@ -205,11 +205,10 @@ where
         let names = (resolved.names(), resolved.tables());
         let format = tensors.format(&|tensor: &str| reads::<F::Quant>(&names, None, tensor))?;
 
-        let (backend, mut devices) = opened(&device, &own.backend)?;
+        let (backend, mut devices) = opened(&device, Purpose::Model)?;
         let mut with = Loading {
             tables: &tables,
             devices: &mut devices,
-            settings: &mut settings,
         };
         let source = tensors.source;
         let loaded = <Spec<C> as DenseSpec<B, F::Quant>>::load(
@@ -328,7 +327,7 @@ where
         G,
     >;
 
-    /// Reads the engine's, the backend's and its parts' settings; prepares the backend and starts what provides its experts; resolves the
+    /// Reads the engine's and its parts' settings; opens the device and starts what provides its experts; resolves the
     /// spec, and opens the tensors by the names it gives them, every matrix it loads and every record of its experts held against the
     /// format; makes the catalog of its experts, its store and its guesser; loads the model; makes the engine, which ends a reply at the
     /// spec's stops. Fails for a folder of experts of their own, which it doesn't read.
@@ -348,21 +347,21 @@ where
         let provider = reaches.around(provider);
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
-        let read = ComposedRoutedSettings::<B, Own<(S::Settings, G::Settings)>>::read(
+        let read = ComposedRoutedSettings::<Own<(S::Settings, G::Settings)>>::read(
             &mut settings,
             device.id(),
             has_tables::<C>(),
         )?;
         no_folder_of_experts(&tensors)?;
         let tables = sections::opener(read.tables.as_ref(), tensors.dir.folder())?;
-        let made = opened(&device, &read.backend)?;
+        let made = opened(&device, Purpose::Experts)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
             let own = RankFiles::of_spec(spec, &tensors, read.build.validation)?;
             let own = own.with_links(R::Links::default());
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
             let parts = (device.id(), &read.parts, &providing);
-            let parts = (parts, (&read.engine, &tables, &mut settings));
+            let parts = (parts, (&read.engine, &tables));
             let chosen = (store, guesser);
             routing::<B, Spec<C>, F::Quant, T, _, _, R::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
