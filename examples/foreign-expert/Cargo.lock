@@ -954,12 +954,13 @@ name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "thiserror",
 ]
 
@@ -969,12 +970,13 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "half",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "serde",
  "thiserror",
 ]
@@ -987,12 +989,13 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "serde_json",
  "thiserror",
 ]
@@ -1028,7 +1031,6 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
- "rheon-settings",
  "serde",
  "serde_json",
  "thiserror",

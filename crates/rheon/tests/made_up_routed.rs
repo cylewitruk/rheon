@@ -441,22 +441,18 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
 #[test]
 fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
     let mut given = settings(&["store.typo=1", "model.clamp=0.5", "migrate.weights=true"]);
-    let read = RoutedSettings::<Backend, MadeUpRouted>::read(&mut given, cores().reference().id())
-        .unwrap();
+    let read = RoutedSettings::<MadeUpRouted>::read(&mut given, cores().reference().id()).unwrap();
     assert_eq!(read.options.clamp, Some(0.5));
-    assert_eq!(read.backend.keep_freed_mib, 0);
     assert_eq!(given.unread(), ["migrate", "store.typo"]);
-    // Every section, with the defaults of what wasn't given; the store's and the backend's parts of one together.
+    // Every section, with the defaults of what wasn't given.
     let told = given.as_read();
     assert_eq!(told["store"]["slots"], 12);
-    assert_eq!(told["store"]["keep_freed_mib"], 0);
     assert_eq!(told["load"], json!({"preload": false, "stay": false}));
-    for section in ["engine", "guesses", "host", "link", "model", "placement"] {
+    for section in ["engine", "guesses", "link", "model", "placement"] {
         assert!(told[section].is_object(), "{section}: {told}");
     }
     let mut gone = settings(&["migrate.palette=true"]);
-    let gone = RoutedSettings::<Backend, MadeUpRouted>::read(&mut gone, cores().reference().id())
-        .map(drop);
+    let gone = RoutedSettings::<MadeUpRouted>::read(&mut gone, cores().reference().id()).map(drop);
     std::assert_matches!(
         gone,
         Err(BuildError::Settings(SettingsError::Removed {

@@ -121,7 +121,8 @@ data:
 
 - **A device beside the model's** has its backend, a queue, a store and a guesser of its own, on a thread that serves as a rank does, over a
   link in the process. Rows go to it and back through the host's memory, in whole steps' rows as to a rank. Its backend needs the experts'
-  ops alone (`ExpertBackend`). It is opened beside the model's, once, with settings of its own over the host's (`devices.cores.store.gib`).
+  ops alone (`ExpertBackend`). It is opened beside the model's, once, and its store and guesser have settings of their own over the host's
+  (`devices.cores.store.gib`).
 - **The pool numbers targets** and gives each member its part of the placement in the member's own numbers, two members at a time (`And`), so
   that nothing is dispatched at run time. Members can't be pools, and a device is in one once.
 - **Its rule goes by names.** `placement.weights` and `placement.rooms` may be tables by target: `{ "desk.cores" = 0.5 }`, a link by its
@@ -202,7 +203,7 @@ values alone, is written over the same crossing (`examples/composed/tests/elsewh
   published with the model's others, all or none. A checkpoint holds no device, so one that somebody still has keeps no engine from ending.
 - **Layers that share a state** are on one device. A model where one isn't is refused, naming both layers and where each runs.
 - **The builder opens each device that a piece names** (`Named::devices`), beside the model's and before experts are read, once, whoever else uses
-  it: the same device may run experts for a pool. Its settings are at `devices.{its name}`, over the host's.
+  it: the same device may run experts for a pool, and is then opened for those.
 - **Rows of tables that the host gathers** go to the model's device first (`TokenPart::finish`), and cross from there with the streams: a
   value of a step is a buffer of the model's device.
 - **Two halves of ends** (`Apart<E, H>`) are an `Embeds` and a `Scores`, of one vocabulary, each of which loads its own table alone. Tied ones are
@@ -414,7 +415,7 @@ The host that runs the model leads. Others join it, each a [worker](#workers), a
 
 ```rust
 let desk = Host::local("desk").memory_gib(40);
-let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 let shelf = Host::remote("shelf");
 let other = shelf.device("gpu");
 desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);

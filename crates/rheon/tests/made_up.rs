@@ -171,22 +171,10 @@ fn choosing_on_the_device_changes_no_token() {
 }
 
 /// What the build reads of `layers`, and what it leaves unread; or why it fails.
-fn read(layers: Layers) -> BuildResult<(DenseSettings<Backend, MadeUp>, Vec<String>)> {
+fn read(layers: Layers) -> BuildResult<(DenseSettings<MadeUp>, Vec<String>)> {
     let mut settings = layers.settings()?;
-    let read = DenseSettings::read(&mut settings, cores().reference().id())?;
+    let read = DenseSettings::read(&mut settings)?;
     Ok((read, settings.unread()))
-}
-
-/// The device's own settings are over the host's, and another device's aren't read.
-#[test]
-fn a_backend_reads_its_devices_settings_over_the_hosts() {
-    let layers = Layers::new().toml(
-        "[host]\nawake_launch_us = 7\n[devices.cores.host]\nawake = true\n[devices.gpu.host]\nawake = false",
-    );
-    let (read, unread) = read(layers).unwrap();
-    assert!(read.backend.host.awake);
-    assert_eq!(read.backend.host.awake_launch_us, 7);
-    assert_eq!(unread, ["devices.gpu"]);
 }
 
 #[test]

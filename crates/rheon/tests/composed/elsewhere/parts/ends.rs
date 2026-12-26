@@ -638,7 +638,10 @@ fn a_step_whose_ends_or_join_fail_elsewhere_publishes_nothing() {
 mod gpu {
     use std::sync::PoisonError;
 
-    use rheon::{cluster::Metal, decoder::Picking, metal};
+    use rheon::{
+        decoder::Picking,
+        metal::{self, Metal},
+    };
 
     use super::*;
 
@@ -739,17 +742,12 @@ mod gpu {
     fn a_gpu_and_its_hosts_cores_run_ends_and_joins_for_each_other() {
         type OnMetal<P> = Elsewhere<Metal, P>;
         let desk = Host::local("desk");
-        let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+        let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
         let [cores] = of(&desk, ["cores"]);
         let file = guessing_weights();
         let mut devices = Devices::new();
-        let settings = || <metal::Backend as Prepare>::settings(&mut Settings::default(), false);
-        let on_gpu = devices
-            .open(&gpu.reference(), &settings().unwrap())
-            .unwrap();
-        let on_cores = devices
-            .open(&cores.reference(), &settings().unwrap())
-            .unwrap();
+        let on_gpu = devices.open(&gpu.reference(), Purpose::Model).unwrap();
+        let on_cores = devices.open(&cores.reference(), Purpose::Model).unwrap();
         let on_gpu = LoadOn::from(on_gpu).beside(&devices);
         let on_cores = LoadOn::from(on_cores).beside(&devices);
         let stream = || StreamJoinSpec::new(1, 1e-5);
@@ -793,7 +791,7 @@ mod gpu {
 /// The same with an NVIDIA GPU as either device. It compiles; nothing here runs on one.
 #[cfg(feature = "backend-cuda")]
 const _: () = {
-    use rheon::{cluster::Cuda, cuda};
+    use rheon::cuda::{self, Cuda};
 
     const fn embeds<B: rheon::Backend, E: Embeds<B, Dense>>() {}
     const fn scores<B: rheon::Backend, S: Scores<B, Dense>>() {}

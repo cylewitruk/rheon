@@ -5,8 +5,8 @@
 use rheon::{
     DType, Dense, TensorDesc, TensorFile,
     builder::composed::ComposedModel,
-    cluster::{Cpu, Device, Host, InMemory},
-    cpu::Backend,
+    cluster::{Device, Host, InMemory},
+    cpu::{Backend, Cpu},
     decoder::{
         Table,
         spec::{Choices, Name, PlainSpec, Spec, TableSpec},
