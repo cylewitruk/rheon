@@ -7,15 +7,13 @@ use rheon::{
     cluster::{Device, Driver, InMemory},
     vulkan::{Backend, Vulkan},
 };
-use rheon_tuning::{
-    link,
-    settings::{Section as _, Settings},
-    vulkan::Tuning,
-};
 use serde_json::{Map, Value, json};
 
 use super::{Platform, this_host};
-use crate::{Command, Failure};
+use crate::{
+    Command, Failure,
+    settings::{Section as _, Settings, link, vulkan::Tuning},
+};
 
 /// A driver that tells the command which physical GPU it opened.
 #[derive(Clone)]

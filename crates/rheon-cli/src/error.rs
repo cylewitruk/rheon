@@ -4,7 +4,6 @@ use rheon::{
     builder::{BuildError, ModelError},
     chat, safetensors, tokens,
 };
-use rheon_tuning::settings;
 use serde_json::Value;
 use std::{
     io,
@@ -14,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::args::Role;
+use crate::{args::Role, settings};
 
 /// A command that could not complete.
 #[derive(Debug, thiserror::Error)]

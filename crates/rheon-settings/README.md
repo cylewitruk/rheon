@@ -10,8 +10,7 @@ unknown keys are listed, so that a typo is never silently ignored.
 (`Layers::read`), or merged into `Settings` (`Layers::settings`), from which each part reads the `Section` it owns by its name.
 
 It knows nothing of rheon's engine and depends on no other rheon crate, and the engine doesn't depend on it.
-[`rheon-tuning`](../rheon-tuning) has the sections that tune an engine's parts, and `rheon-cli` layers presets, files and the command line's
-changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.
+[`rheon-cli`](../rheon-cli) defines the sections that configure an engine, and layers presets, files and the command line's changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.
 
 ## How it is used
 

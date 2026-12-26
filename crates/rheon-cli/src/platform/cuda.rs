@@ -8,15 +8,13 @@ use rheon::{
     cuda::{Backend, Cuda},
 };
 use rheon_transport_jaccl::builder::CopiedRdma;
-use rheon_tuning::{
-    cuda::Tuning,
-    link,
-    settings::{Section as _, Settings},
-};
 use serde_json::Value;
 
 use super::{Platform, this_host};
-use crate::{Command, Failure};
+use crate::{
+    Command, Failure,
+    settings::{Section as _, Settings, cuda::Tuning, link},
+};
 
 impl Platform for Backend {
     type Link = CopiedRdma;

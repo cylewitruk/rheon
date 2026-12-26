@@ -25,7 +25,7 @@ env:
   # on Linux.
   MACOS_CRATES: >-
     rheon rheon-arch-deepseek4 rheon-arch-glm5 rheon-arch-llama rheon-arch-qwen35 rheon-arch-qwen4 rheon-backend-cpu
-    rheon-backend-metal rheon-cli rheon-experts-ssd rheon-tuning rheon-weights-safetensors
+    rheon-backend-metal rheon-cli rheon-experts-ssd rheon-weights-safetensors
 
 jobs:
   # Whether the jobs below run. A pull request's are skipped if it changes only Markdown that no build or test reads. `main` takes only
@@ -339,10 +339,10 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-nextest
-      - run: cargo clippy -p rheon-cli -p rheon-tuning -p rheon-transport-jaccl --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p rheon-cli -p rheon-transport-jaccl --all-targets --all-features -- -D warnings
       - run: cargo nextest run -p rheon-cli --no-fail-fast
-      - run: cargo nextest run --locked -p rheon-cli --features backend-vulkan -E 'test(vulkan)'
-      - run: cargo nextest run --locked -p rheon-tuning --all-features
+      # What needs a backend's feature, the settings of CUDA and Vulkan included.
+      - run: cargo nextest run --locked -p rheon-cli --all-features -E 'test(vulkan) | test(settings::)'
       # Links over routed sets and a router's CPU kept apart, which only Linux runs.
       - run: cargo nextest run -p rheon-transport-jaccl --all-features --no-fail-fast
 

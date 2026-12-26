@@ -1,7 +1,7 @@
 # Family integration
 
-- **Place the family.** Keep its model and builder adapter (`family` module) in its `rheon-arch-*` crate, and its preset and the section
-  of its options in `rheon-tuning`.
+- **Place the family.** Keep its model and builder adapter (`family` module) in its `rheon-arch-*` crate, and its preset and the
+  settings section for its options in `rheon-cli`.
   It depends on `rheon`, stays generic over formats and names no backend. Register the model, supported formats and
   preset in the program's list. Keep family selection out of `rheon` features and platform code in backends.
 - **Resolve the running configuration.** Implement [`Family`](../../../../crates/rheon/src/builder/family.rs). Apply

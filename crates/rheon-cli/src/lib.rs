@@ -49,12 +49,6 @@ use rheon_transport_jaccl::{
     PeerLink, Routed,
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
-use rheon_tuning::{
-    agreement, engine, glm5, guesses, link, migrate, placement, presets, qwen4,
-    settings::{Layers, Settings},
-    store::{self, AnyCache},
-    tables,
-};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -63,13 +57,20 @@ mod conversation;
 mod error;
 pub use error::{CommandError, Failure, InputError, OutputError, ServeError};
 pub mod platform;
+pub mod presets;
 pub mod run;
 mod serve;
+pub mod settings;
 pub mod tok;
 
 use args::{Command, Migrate, Model, Overrides, Role, Run, Serve};
 use platform::Platform;
 use run::TextPath;
+use settings::{
+    Layers, Settings, agreement, engine, glm5, guesses, link, migrate, placement, qwen4,
+    store::{self, AnyCache},
+    tables,
+};
 
 /// Which operation to apply to the experts in a migration.
 #[derive(Debug, Clone, Copy)]

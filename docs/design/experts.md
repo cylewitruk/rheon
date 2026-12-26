@@ -162,7 +162,7 @@ experts.cached_in(
   when a guess is given up, stay the cache's: another scheduler is a `MakeStore`.
 - **Each part holds its values,** given by its methods, and says its defaults there alone. The cache has what is of none of its parts: whether
   slots are kept ready (`without_ready_slots`), whether experts stay (`with_experts_staying`), and where it records (`with_recording`).
-- **A layout that is known only once a program runs** is a `MakeStore` over the three caches, as `rheon-tuning`'s `AnyCache` is for a file's
+- **A layout that is known only once a program runs** is a `MakeStore` over the three caches, as `rheon-cli`'s `AnyCache` is for a file's
   `store.layout`.
 
 A cache names what the rank holds, makes the store for what the rank runs, and tells a report its room and what it read.

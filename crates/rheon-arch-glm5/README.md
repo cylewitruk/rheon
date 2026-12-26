@@ -9,7 +9,7 @@ on one host or split over several.
 ## Where it fits
 
 - **For the builder** (`family`, on Unix): `Glm5<C>`, a routed model of any size that is its spec (`Specced`), of choices `C` alike
-  its own, and `Glm53Flash`, a `Release` held to GLM-5.3-Flash's sizes. Its preset is [`glm5-flash.toml`](../rheon-tuning/presets/glm5-flash.toml) in `rheon-tuning`. They
+  its own, and `Glm53Flash`, a `Release` held to GLM-5.3-Flash's sizes. Its preset is [`glm5-flash.toml`](../rheon-cli/presets/glm5-flash.toml) in `rheon-cli`. They
   implement the facade's [`rheon::family`](../rheon/src/builder/family.rs) contracts and `HasText`.
 - **Depends on** [`rheon`](../rheon) for its adapters, `rheon-decoder` for what runs it, `rheon-mixers` and `rheon-layers` for its
   op families, and `rheon-chat` and `rheon-tokens` for its text; on no backend. **Used by** [`rheon-cli`](../rheon-cli) (`--family glm5`). Its tests run its made-up model on Metal and

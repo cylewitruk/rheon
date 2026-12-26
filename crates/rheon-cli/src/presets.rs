@@ -1,5 +1,5 @@
-//! The tuning measured for each model, in TOML: the first of a program's layers, then what it says for the backend that runs. A host adds its own
-//! room and paths over them.
+//! The settings measured for each model, in TOML. A preset is a program's first layer, followed by its values for the backend in use. A host
+//! adds its own memory budget and paths.
 
 /// GLM-5.3-Flash's, on two Apple hosts.
 pub const GLM5_FLASH: &str = include_str!("../presets/glm5-flash.toml");

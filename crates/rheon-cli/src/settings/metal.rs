@@ -6,7 +6,7 @@ use rheon::metal::Metal;
 use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
-use crate::Mib;
+use super::Mib;
 
 /// `[metal]`.
 #[derive(Clone, Debug, Deserialize, Serialize)]

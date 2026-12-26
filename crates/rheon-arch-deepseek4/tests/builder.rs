@@ -636,10 +636,10 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 /// The tuning for one Apple host of 48 GB, which the program would layer first: a host adds its own sources and room over it.
 pub const TUNING: &str = include_str!("tuning.toml");
 
-/// `rheon-tuning` can read every section of the preset. `[link]` needs a feature that these tests don't use.
+/// The program can read every section of the preset. `[metal]` has a test of its own.
 #[test]
 fn every_section_of_the_preset_can_be_read() {
-    use rheon_tuning::{engine, guesses, placement, settings::Layers, store, tables};
+    use rheon_cli::settings::{Layers, engine, guesses, link, placement, store, tables};
 
     let mut settings = Layers::new().toml(TUNING).settings().unwrap();
     let engine: engine::Tuning = settings.section().unwrap();
@@ -651,7 +651,8 @@ fn every_section_of_the_preset_can_be_read() {
     assert_eq!(guesses.ahead, [0; 0]);
     store::Tuning::read(&mut settings).unwrap();
     settings.section::<placement::Tuning>().unwrap();
-    assert_eq!(settings.unread(), ["link", "metal"]);
+    settings.section::<link::Tuning>().unwrap();
+    assert_eq!(settings.unread(), ["metal"]);
 }
 
 /// The preset keeps the GPU awake, and a host can turn that off.
@@ -659,7 +660,7 @@ fn every_section_of_the_preset_can_be_read() {
 #[test]
 fn the_preset_keeps_the_gpu_awake() {
     use rheon::metal::Awake;
-    use rheon_tuning::{metal::Tuning, settings::Layers};
+    use rheon_cli::settings::{Layers, metal::Tuning};
 
     let preset = Layers::new().toml(TUNING);
     let mut settings = preset.clone().settings().unwrap();
@@ -689,9 +690,8 @@ fn the_preset_keeps_the_gpu_awake() {
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
-    use rheon_tuning::{
-        agreement, engine, guesses, metal::Tuning, migrate, placement, settings::Layers, store,
-        tables,
+    use rheon_cli::settings::{
+        Layers, agreement, engine, guesses, metal::Tuning, migrate, placement, store, tables,
     };
 
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");

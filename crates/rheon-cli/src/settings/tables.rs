@@ -4,7 +4,7 @@ use rheon::builder::Tables;
 use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
-use crate::{Kib, Memory, Mib};
+use super::{Kib, Memory, Mib};
 
 /// `[tables]`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -56,7 +56,7 @@ mod tests {
     use rheon_settings::{Layers, Settings};
 
     use super::*;
-    use crate::testing::read;
+    use crate::settings::testing::read;
 
     #[test]
     fn tables_are_where_their_section_says() {

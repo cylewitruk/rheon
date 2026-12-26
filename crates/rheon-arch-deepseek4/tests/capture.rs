@@ -17,8 +17,8 @@ use rheon::{
     testing::driven_by,
 };
 use rheon_arch_deepseek4::family::DeepSeek4;
+use rheon_cli::settings::{Layers, engine, guesses, metal::Tuning, store, tables};
 use rheon_testing::{prompts, steps};
-use rheon_tuning::{engine, guesses, metal::Tuning, settings::Layers, store, tables};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;

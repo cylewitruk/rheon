@@ -11,15 +11,13 @@ use rheon::{
     metal::{Backend, Metal},
 };
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::{
-    link,
-    metal::Tuning,
-    settings::{Section as _, Settings},
-};
 use serde_json::Value;
 
 use super::{Platform, this_host};
-use crate::{Command, Failure, Offered};
+use crate::{
+    Command, Failure, Offered,
+    settings::{Section as _, Settings, link, metal::Tuning},
+};
 
 impl Platform for Backend {
     type Link = ThunderboltRdma;

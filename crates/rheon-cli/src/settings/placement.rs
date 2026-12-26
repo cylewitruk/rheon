@@ -93,7 +93,7 @@ mod tests {
     use rheon_settings::Settings;
 
     use super::*;
-    use crate::testing::read;
+    use crate::settings::testing::read;
 
     #[test]
     fn ranks_are_placed_as_their_section_says() {

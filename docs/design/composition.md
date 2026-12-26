@@ -508,9 +508,9 @@ its extra layer guesses, is said by methods of its options (`Family::Options`), 
 
 **Settings files belong to programs.** Nothing that an engine is made of reads one, `rheon` and the families included. `rheon-settings`
 merges layers into one document, of which each section is read strictly, with its defaults, and what nobody read is listed.
-`rheon-tuning` has the sections of an engine's parts (`[engine]`, `[build]`, `[tables]`, `[model]`, `[store]`, `[load]`, `[guesses]`,
-`[placement]`, `[link]`, `[migrate]`, and one for each backend), and the parts tuned so. A preset is a file that a program layers first;
-what it says for a backend is layered only where that runs.
+The `rheon` program (`crates/rheon-cli`) defines the sections that configure an engine's parts (`[engine]`, `[build]`, `[tables]`,
+`[model]`, `[store]`, `[load]`, `[guesses]`, `[placement]`, `[link]`, `[migrate]`, and one for each backend), and has a preset for each
+model that needs one. A preset is the first layer; its values for a backend are used only on that backend.
 
 **Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller
 gives; what is done with the one found is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its models once, in a list

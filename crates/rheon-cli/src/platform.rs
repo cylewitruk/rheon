@@ -12,10 +12,12 @@ use rheon::{
     cluster::{Device, Host, InMemory, Local},
     cpu::{self, Cpu},
 };
-use rheon_tuning::{link, settings::Settings};
 use serde_json::Value;
 
-use crate::{Command, Failure, Offered};
+use crate::{
+    Command, Failure, Offered,
+    settings::{Settings, link},
+};
 
 #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
 pub mod cuda;

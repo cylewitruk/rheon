@@ -4,7 +4,7 @@ use rheon::cuda::{Candidate, Cuda};
 use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
-use crate::Mib;
+use super::Mib;
 
 /// The first device, tuned in no way.
 const FIRST: Cuda = Cuda::ordinal(0);

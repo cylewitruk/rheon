@@ -27,14 +27,12 @@ use rheon::{
     testing::driven_by,
 };
 use rheon_arch_glm5::family::Glm5;
+use rheon_cli::{
+    presets::{GLM5_FLASH, GLM5_FLASH_ON_METAL},
+    settings::{Layers, agreement, engine, glm5, guesses, link, metal, placement, store},
+};
 use rheon_testing::{prompts, steps};
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::{
-    agreement, engine, glm5, guesses, link, metal, placement,
-    presets::{GLM5_FLASH, GLM5_FLASH_ON_METAL},
-    settings::Layers,
-    store,
-};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;

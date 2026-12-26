@@ -1,37 +1,25 @@
-//! What a program's settings say of an engine's parts, a section each, and the parts tuned so; and the [presets] measured for models.
+//! The sections of the program's settings files, and the engine parts that each one configures.
 //!
-//! A program reads its sections here, and gives the builder what they come to. What a section leaves out has its part's default.
-
-#![forbid(unsafe_code)]
+//! Each section's type has a method that returns the configured part. An option that a file doesn't set keeps the part's default.
+//! [`presets`](crate::presets) has the settings measured for each model.
 
 use rheon::budget::bytes;
-pub use rheon_settings as settings;
+pub use rheon_settings::{Error, Layers, Result, Section, Settings};
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
 pub mod agreement;
 #[cfg(feature = "backend-cuda")]
 pub mod cuda;
-#[cfg(unix)]
 pub mod engine;
-#[cfg(all(feature = "arch-glm5", unix))]
 pub mod glm5;
-#[cfg(unix)]
 pub mod guesses;
-#[cfg(all(feature = "transport-jaccl", unix))]
 pub mod link;
-#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub mod metal;
-#[cfg(unix)]
 pub mod migrate;
-#[cfg(unix)]
 pub mod placement;
-pub mod presets;
-#[cfg(all(feature = "arch-qwen4", unix))]
 pub mod qwen4;
-#[cfg(unix)]
 pub mod store;
-#[cfg(unix)]
 pub mod tables;
 #[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
 pub mod vulkan;
@@ -68,9 +56,9 @@ impl<const UNIT: usize> From<Memory<UNIT>> for usize {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod testing {
-    use rheon_settings::{Layers, Result, Settings};
+    use super::{Layers, Result, Settings};
 
     /// What `reads` reads of the settings that `changes` say, all of which it has to.
     #[track_caller]

@@ -48,7 +48,10 @@ mod tests {
     use rheon_settings::{Layers, Settings};
 
     use super::*;
-    use crate::{engine, guesses, migrate, placement, presets::GLM5_FLASH, store, testing::read};
+    use crate::{
+        presets::GLM5_FLASH,
+        settings::{engine, guesses, link, migrate, placement, store, testing::read},
+    };
 
     #[test]
     fn its_options_are_as_its_section_says() {
@@ -84,7 +87,7 @@ mod tests {
         assert_eq!(migrate.encoding.as_deref(), Some("paletted"));
         settings.section::<placement::Tuning>().unwrap();
         store::Tuning::read(&mut settings).unwrap();
-        // The links' section has its feature.
-        assert_eq!(settings.unread(), ["link"]);
+        settings.section::<link::Tuning>().unwrap();
+        assert_eq!(settings.unread(), [""; 0]);
     }
 }

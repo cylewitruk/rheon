@@ -59,7 +59,7 @@ mod tests {
     use rheon_settings::Settings;
 
     use super::*;
-    use crate::testing::read;
+    use crate::settings::testing::read;
 
     #[test]
     fn the_guesser_is_tuned_as_its_section_says() {

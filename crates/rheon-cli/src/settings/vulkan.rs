@@ -4,7 +4,7 @@ use rheon::vulkan::{TilePicks, Vulkan};
 use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
-use crate::Mib;
+use super::Mib;
 
 /// `[vulkan]`.
 #[derive(Clone, Debug, Deserialize, Serialize)]

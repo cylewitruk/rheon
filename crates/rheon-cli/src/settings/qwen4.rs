@@ -59,10 +59,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        engine, guesses, migrate, placement,
         presets::{QWEN4, QWEN4_DENSE},
-        store, tables,
-        testing::read,
+        settings::{engine, guesses, link, migrate, placement, store, tables, testing::read},
     };
 
     #[test]
@@ -101,8 +99,8 @@ mod tests {
         settings.section::<guesses::Tuning>().unwrap();
         settings.section::<placement::Tuning>().unwrap();
         settings.section::<migrate::Tuning>().unwrap();
-        // The links' section has its feature.
-        assert_eq!(settings.unread(), ["link"]);
+        settings.section::<link::Tuning>().unwrap();
+        assert_eq!(settings.unread(), [""; 0]);
 
         let mut dense = Layers::new().toml(QWEN4_DENSE).settings().unwrap();
         assert_eq!(dense.section::<Tuning>().unwrap().options(), guessing);

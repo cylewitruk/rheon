@@ -14,16 +14,12 @@ use rheon::{
     safetensors::Checkpoint, testing::driven_by,
 };
 use rheon_arch_qwen4::family::Qwen4_35B_A3B;
+use rheon_cli::{
+    presets::{QWEN4, QWEN4_ON_METAL},
+    settings::{Layers, engine, guesses, metal::Tuning, qwen4, store, tables},
+};
 use rheon_core::Sequence;
 use rheon_testing::steps;
-use rheon_tuning::{
-    engine, guesses,
-    metal::Tuning,
-    presets::{QWEN4, QWEN4_ON_METAL},
-    qwen4,
-    settings::Layers,
-    store, tables,
-};
 use rheon_weights_safetensors::save_new;
 
 /// The prompt, then the tokens decoded after it, one a step.

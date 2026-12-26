@@ -7,9 +7,11 @@ use std::{
 };
 
 use clap::{ArgAction, Args, Parser, ValueEnum};
-use rheon_tuning::settings::{Layers, Settings};
 
-use crate::Failure;
+use crate::{
+    Failure,
+    settings::{Layers, Settings},
+};
 
 /// Run and serve language models, or prepare their experts.
 #[derive(Debug, Parser)]

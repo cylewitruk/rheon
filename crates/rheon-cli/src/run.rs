@@ -712,13 +712,14 @@ mod tests {
 
     use rheon::chat::Call;
 
+    use super::*;
+    use crate::{
+        args::{Model, Role},
+        settings::link,
+    };
     use rheon::{Dense, builder::ReadyDense, cpu};
     use rheon_arch_llama::family::Llama;
     use rheon_testing::folder::Folder;
-    use rheon_tuning::link;
-
-    use super::*;
-    use crate::args::{Model, Role};
 
     /// A temporary file's path, removed when dropped.
     struct Temporary(PathBuf);
