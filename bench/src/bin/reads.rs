@@ -285,7 +285,7 @@ mod macos {
         let host = Backend::settings(&mut settings, true)?;
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-        let tensors = Tensors::new(&args.model, &checkpoint).stored_as::<Affine>();
+        let tensors = Tensors::new(&args.model, checkpoint).stored_as::<Affine>();
         let (backend, awake) = Backend::new()?.prepare(&host)?;
 
         let read = |path: &PathBuf| -> Result<Vec<Line>, Box<dyn Error>> {
@@ -354,7 +354,7 @@ mod macos {
     fn made<L: MakeLayout<Backend, experts::Faded>>(
         (backend, tensors, options): (
             Arc<Backend>,
-            &Tensors<'_, Checkpoint<Mmap>, impl Form<Quant = Affine>>,
+            &Tensors<Checkpoint<Mmap>, impl Form<Quant = Affine>>,
             &glm5::ModelSettings,
         ),
         (maker, settings): (Cache<L, Faded, Resize>, &CacheSettings<L::Settings>),
