@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeSet,
     env,
+    net::TcpListener,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -14,14 +15,18 @@ use std::{
 };
 
 use jaccl_rs::{
-    Backend, Channel, ChannelSet, Config, FailureDomain, Link as JacclLink, RdmaBackend, RdmaLink,
+    Backend, CancelToken, Channel, ChannelSet, Config, FailureDomain, Link as JacclLink, RdmaLink,
     RoutedChannels, RoutedLink, SetupContext,
     wire::{MAX_POSTED_FRAMES, MAX_RECV_WR},
 };
 use rheon_core::{Error, Result, TransportError, error::Cause};
 use rheon_transport::once_free;
 
-use crate::{Copies, Holds, Link, lost, options};
+use crate::{
+    Copies, Holds, Link, SETUP,
+    builder::{OpensRdma, Rdma},
+    lost, options,
+};
 
 use std::num::ParseIntError;
 
@@ -108,8 +113,6 @@ fn slots(frames: usize) -> usize {
 /// Receive slots of a routed link, in frames of 4 KiB: one decoded row's request or reply of the presets in one segment, and every
 /// hop still keeping 32 slots posted.
 const FRAMES: usize = 17;
-/// How long setting a set up may take, by default.
-const SETUP: Duration = Duration::from_secs(300);
 /// Tags of the messages that measure a pair, apart from the link's own, which are used only once links are handed out.
 const PROBE: u64 = u64::MAX - 2;
 const BULK: u64 = u64::MAX - 1;
@@ -130,6 +133,30 @@ pub struct Routed {
     measuring: Option<Measuring>,
     mapped: [bool; 2],
     router_cpu: Option<usize>,
+    listener: Option<Arc<TcpListener>>,
+    ends: Option<Ends>,
+}
+
+/// What ends a set from outside, whether it is connected or not.
+#[derive(Clone, Debug, Default)]
+pub struct Ends {
+    /// The failure domain of everything in it.
+    pub domain: FailureDomain,
+    /// Interrupts its setup.
+    pub cancel: CancelToken,
+}
+
+impl Ends {
+    /// Ends it for `why`.
+    pub fn abort(&self, why: &str) {
+        self.domain.abort(why);
+        self.cancel.cancel();
+    }
+
+    /// Why it failed, if it has.
+    pub fn lost(&self) -> Option<Error> {
+        self.domain.check().err().map(lost)
+    }
 }
 
 impl Routed {
@@ -145,6 +172,8 @@ impl Routed {
             measuring: None,
             mapped: [false; 2],
             router_cpu: None,
+            listener: None,
+            ends: None,
         }
     }
 
@@ -227,13 +256,29 @@ impl Routed {
         self
     }
 
+    /// On the first rank, hosts the set's coordinator on `listener`, which the config's address leads to, from this rank too, instead of
+    /// binding that address.
+    #[must_use]
+    pub fn listener(mut self, listener: TcpListener) -> Self {
+        self.listener = Some(Arc::new(listener));
+        self
+    }
+
+    /// Lets `ends` end the set, from before it is connected.
+    #[must_use]
+    pub fn ended_by(mut self, ends: &Ends) -> Self {
+        self.ends = Some(ends.clone());
+        self
+    }
+
     /// Connects over Thunderbolt RDMA, with every other rank of the graph.
     pub fn connect(self) -> Result<Set<RdmaLink>> {
-        let [receives, staging] = self.mapped;
-        let backend = RdmaBackend::new().map_err(Error::backend)?;
-        let mut backend = backend
-            .with_mapped_buffers(receives)
-            .with_mapped_staging(staging);
+        self.connect_over(&Rdma)
+    }
+
+    /// Connects over what `opens` its devices, with every other rank of the graph.
+    pub fn connect_over<O: OpensRdma>(self, opens: &O) -> Result<Set<O::Link>> {
+        let mut backend = opens.backend(self.mapped)?;
         self.connect_on(&mut backend)
     }
 
@@ -245,13 +290,16 @@ impl Routed {
     {
         let until = Instant::now() + self.setup;
         let rank = self.config.rank();
-        let domain = FailureDomain::new();
+        let Ends { domain, cancel } = self.ends.unwrap_or_default();
         let mut builder =
             ChannelSet::from_config(&self.config, self.generation).failure_domain(&domain);
+        if let Some(listener) = self.listener {
+            builder = builder.listener(listener.try_clone().map_err(Error::backend)?);
+        }
         for &peer in &self.peers {
             builder = builder.peer(peer as u64, options(self.frames, slots(self.frames))?);
         }
-        let cx = SetupContext::new(Some(until), None);
+        let cx = SetupContext::new(Some(until), Some(cancel));
         // The CPUs the router runs on, as it reads them back once set.
         let router = Arc::new(Mutex::new(None));
         let set = match self.router_cpu {
@@ -505,6 +553,28 @@ impl<P: JacclLink + 'static> Drop for Set<P> {
     }
 }
 
+/// Closes `set` with every other rank, by `until`, once every link taken from it has been closed or dropped. Gives it back if one is still
+/// held then.
+pub fn close_whole<P: JacclLink + 'static>(
+    mut set: Box<Set<P>>,
+    until: Instant,
+) -> std::result::Result<Result<()>, Box<Set<P>>> {
+    let Some(shared) = set.shared.take() else {
+        return Ok(Ok(()));
+    };
+    match once_free(shared, Some(until)) {
+        // One that has failed is let go of as it drops.
+        Ok(Shared { set, domain, .. }) => Ok(match domain.check() {
+            Ok(()) => set.close(Some(until)).map_err(lost),
+            Err(error) => Err(lost(error)),
+        }),
+        Err(held) => {
+            set.shared = Some(held);
+            Err(set)
+        }
+    }
+}
+
 /// A logical peer's channel in a routed set, as a link holds it.
 pub struct Peer<P: JacclLink> {
     shared: Option<Arc<Shared<P>>>,
@@ -540,7 +610,8 @@ impl<P: JacclLink + 'static> Holds<RoutedLink> for Peer<P> {
             .expect("a link's peer is one of its set's")
     }
 
-    fn close(mut self, until: Option<Instant>) -> Result<()> {
+    /// A routed link has no small channel.
+    fn close(mut self, _: Option<Channel<RoutedLink>>, until: Option<Instant>) -> Result<()> {
         self.shared
             .take()
             .map_or(Ok(()), |shared| shared.release(until))

@@ -60,7 +60,7 @@ pub use error::JoinError;
 pub use host::Join;
 pub use listen::{Leading, Listen};
 pub use meet::Meets;
-pub use start::Start;
+pub use start::{Start, StartHandle};
 pub use state::Patience;
 
 /// What joining comes to.

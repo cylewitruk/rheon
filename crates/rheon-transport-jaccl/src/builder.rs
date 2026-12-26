@@ -32,7 +32,7 @@ use crate::{
 pub type RdmaZero<B> = Link<RdmaLink, Zero<B, RdmaLink>>;
 
 /// The link's slots, as `settings` say.
-const fn slots(settings: &LinkSettings) -> Slots {
+pub const fn slots(settings: &LinkSettings) -> Slots {
     Slots {
         large: settings.large_frames,
         small: settings.small_frames,
@@ -209,24 +209,31 @@ impl<B: Backend, L: JacclLink + 'static> ServingLink<B> for Link<L> {
     }
 }
 
-/// How a rank's routed set is connected: over Thunderbolt RDMA ([`Rdma`]), or on another `jaccl-rs` backend.
-pub trait Connects: Send + 'static {
-    /// The physical links it opens.
+/// What opens RDMA devices for links and sets: those of Thunderbolt ports ([`Rdma`]), or `jaccl-rs`'s in-process fabric.
+pub trait OpensRdma: Clone + Send + Sync + 'static {
+    /// The physical links that it opens.
     type Link: JacclLink + 'static;
 
-    /// Connects the set `routed` describes, with every other rank of its graph.
-    fn connect(&mut self, routed: Routed) -> Result<Set<Self::Link>>;
+    /// What opens one device after another.
+    type Backend: jaccl_rs::Backend<Link = Self::Link>;
+
+    /// Gives it. On Linux, receives go into memory that the driver maps, and sends are staged in it, as `mapped` says.
+    fn backend(&self, mapped: [bool; 2]) -> Result<Self::Backend>;
 }
 
 /// Over Thunderbolt RDMA.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rdma;
 
-impl Connects for Rdma {
+impl OpensRdma for Rdma {
     type Link = RdmaLink;
+    type Backend = RdmaBackend;
 
-    fn connect(&mut self, routed: Routed) -> Result<Set<RdmaLink>> {
-        routed.connect()
+    fn backend(&self, [receives, staging]: [bool; 2]) -> Result<RdmaBackend> {
+        let backend = RdmaBackend::new().map_err(Error::backend)?;
+        Ok(backend
+            .with_mapped_buffers(receives)
+            .with_mapped_staging(staging))
     }
 }
 
@@ -236,26 +243,45 @@ impl Connects for Rdma {
 pub struct OnFabric(pub Arc<jaccl_rs::fake::Fabric>);
 
 #[cfg(feature = "fake")]
-impl Connects for OnFabric {
+impl OpensRdma for OnFabric {
     type Link = jaccl_rs::fake::FakeLink;
+    type Backend = jaccl_rs::fake::FakeBackend;
 
-    fn connect(&mut self, routed: Routed) -> Result<Set<jaccl_rs::fake::FakeLink>> {
-        routed.connect_on(&mut self.0.backend())
+    fn backend(&self, _: [bool; 2]) -> Result<jaccl_rs::fake::FakeBackend> {
+        Ok(self.0.backend())
+    }
+}
+
+impl Routed {
+    /// Its slots, whether it is measured, and on Linux its memory and its router's CPU, as `settings` say.
+    #[must_use]
+    pub fn tuned(self, settings: &LinkSettings) -> Self {
+        let [receives, staging] = settings.mapped;
+        let mut tuned = self
+            .frames(settings.routed_frames)
+            .mapped(receives, staging);
+        if settings.measure {
+            tuned = tuned.measured(Measuring::default());
+        }
+        if let Some(cpu) = settings.router_cpu {
+            tuned = tuned.router_cpu(cpu);
+        }
+        tuned
     }
 }
 
 /// What a rank's values share: the set, once the first of them connects it, and how many of them haven't been made or dropped.
-struct Connection<C: Connects> {
-    unconnected: Option<(Routed, C)>,
-    set: Option<Set<C::Link>>,
+struct Connection<O: OpensRdma> {
+    unconnected: Option<(Routed, O)>,
+    set: Option<Set<O::Link>>,
     left: usize,
 }
 
 /// Makes one of a rank's links over its routed set, at either end, on any backend: [`RoutedRdma::peers`] gives one for each of the
 /// rank's logical peers, in the order the builder numbers ranks. The first that the builder makes connects the set, with the link
 /// settings it is given; each takes its own link from it; the set's handle is closed once every one is made or dropped.
-pub struct RoutedRdma<C: Connects = Rdma> {
-    connection: Arc<Mutex<Connection<C>>>,
+pub struct RoutedRdma<O: OpensRdma = Rdma> {
+    connection: Arc<Mutex<Connection<O>>>,
     peer: usize,
 }
 
@@ -266,12 +292,12 @@ impl RoutedRdma {
     }
 }
 
-impl<C: Connects> RoutedRdma<C> {
-    /// One for each of `routed`'s logical peers, in its order, connected by `connects`.
-    pub fn peers_by(routed: Routed, connects: C) -> Vec<Self> {
+impl<O: OpensRdma> RoutedRdma<O> {
+    /// One for each of `routed`'s logical peers, in its order, over what `opens` its devices.
+    pub fn peers_by(routed: Routed, opens: O) -> Vec<Self> {
         let peers = routed.peers().to_vec();
         let connection = Arc::new(Mutex::new(Connection {
-            unconnected: Some((routed, connects)),
+            unconnected: Some((routed, opens)),
             set: None,
             left: peers.len(),
         }));
@@ -283,23 +309,15 @@ impl<C: Connects> RoutedRdma<C> {
     }
 
     /// The link to its peer, connecting the set first if no other has, as `settings` say.
-    fn link(self, settings: &LinkSettings) -> Result<PeerLink<C::Link>> {
+    fn link(self, settings: &LinkSettings) -> Result<PeerLink<O::Link>> {
         let mut connection = self
             .connection
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if connection.set.is_none() {
-            let (routed, mut connects) = (connection.unconnected.take())
+            let (routed, opens) = (connection.unconnected.take())
                 .ok_or_else(|| Error::link_lost(RoutedError::ConnectionFailed))?;
-            let mut routed = (routed.frames(settings.routed_frames))
-                .mapped(settings.mapped[0], settings.mapped[1]);
-            if settings.measure {
-                routed = routed.measured(Measuring::default());
-            }
-            if let Some(cpu) = settings.router_cpu {
-                routed = routed.router_cpu(cpu);
-            }
-            connection.set = Some(connects.connect(routed)?);
+            connection.set = Some(routed.tuned(settings).connect_over(&opens)?);
         }
         let set = connection
             .set
@@ -310,7 +328,7 @@ impl<C: Connects> RoutedRdma<C> {
 }
 
 /// Its set's handle closes with the last of a rank's values, made or not.
-impl<C: Connects> Drop for RoutedRdma<C> {
+impl<O: OpensRdma> Drop for RoutedRdma<O> {
     fn drop(&mut self) {
         let mut connection = self
             .connection
@@ -327,20 +345,20 @@ impl<C: Connects> Drop for RoutedRdma<C> {
     }
 }
 
-impl<C: Connects> MakeLink for RoutedRdma<C> {
+impl<O: OpensRdma> MakeLink for RoutedRdma<O> {
     type Settings = LinkSettings;
 }
 
-impl<B: Backend, C: Connects> MakeRequesting<B> for RoutedRdma<C> {
-    type Link = PeerLink<C::Link>;
+impl<B: Backend, O: OpensRdma> MakeRequesting<B> for RoutedRdma<O> {
+    type Link = PeerLink<O::Link>;
 
     fn requesting(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
         self.link(settings)
     }
 }
 
-impl<B: Backend, C: Connects> MakeServing<B> for RoutedRdma<C> {
-    type Link = PeerLink<C::Link>;
+impl<B: Backend, O: OpensRdma> MakeServing<B> for RoutedRdma<O> {
+    type Link = PeerLink<O::Link>;
 
     fn serving(self, _: &Arc<B>, settings: &LinkSettings) -> Result<Self::Link> {
         self.link(settings)

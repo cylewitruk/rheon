@@ -1127,9 +1127,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jaccl-rs"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2761f2daa6c572dd11f6b984ef01b49e5846727a1eb89db798829acb44bbe4de"
+checksum = "8c55e6b6fe9cfd640347ada8e81559b58fb3694ace70381f92aaaa42a5546ee9"
 dependencies = [
  "bytemuck",
  "half",

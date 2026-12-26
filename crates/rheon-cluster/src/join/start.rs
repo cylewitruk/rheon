@@ -1,6 +1,11 @@
 //! A start, on each of its hosts.
 
-use std::{fmt, net::IpAddr, sync::Arc, time::Instant};
+use std::{
+    fmt,
+    net::IpAddr,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 use serde_json::Value;
 
@@ -91,6 +96,11 @@ impl Start {
         }
     }
 
+    /// What ends it from any thread, for as long as it goes on.
+    pub fn handle(&self) -> StartHandle {
+        StartHandle(Arc::downgrade(&self.shared))
+    }
+
     /// How two of its hosts meet, to be used from any thread.
     pub fn meets(&self) -> Meets {
         meet::among(Arc::clone(&self.shared))
@@ -112,11 +122,10 @@ impl Start {
         }
     }
 
-    /// Loses the start for `why`, on every host: each hears it soon, whatever it waits for. Does nothing to one that is lost.
-    pub fn abort(&self, why: &str) {
-        let host = self.shared.own.clone();
-        let why = why.to_owned();
-        self.shared.fail(JoinError::Failed { host, why }, None);
+    /// Loses the start for `why`, on every host: each hears it soon, whatever it waits for. Does nothing to one that is lost. Whether it is
+    /// this that it was lost for.
+    pub fn abort(&self, why: &str) -> bool {
+        aborted(&self.shared, why)
     }
 
     /// Ends the start in order: says that this host is done, and waits until those that it is connected to are too, until `until`. Fails if the
@@ -157,6 +166,31 @@ impl Start {
             state = woken;
         }
     }
+}
+
+/// Ends a start from any thread, also one that is finishing. It keeps nothing of it.
+#[derive(Clone)]
+pub struct StartHandle(Weak<Shared>);
+
+impl StartHandle {
+    /// Loses the start for `why`, on every host, as [`Start::abort`] does. Does nothing to one that has ended.
+    pub fn abort(&self, why: &str) {
+        if let Some(shared) = self.0.upgrade() {
+            aborted(&shared, why);
+        }
+    }
+
+    /// Why the start is lost, if it is, and hasn't been let go of.
+    pub fn lost(&self) -> Option<JoinError> {
+        self.0.upgrade()?.lock().lost.clone()
+    }
+}
+
+/// Loses the start that `shared` is of for `why`, as this host's failure. Whether it is this that it was lost for.
+fn aborted(shared: &Shared, why: &str) -> bool {
+    let host = shared.own.clone();
+    let why = why.to_owned();
+    shared.fail(JoinError::Failed { host, why }, None)
 }
 
 /// Fails if the start is lost.

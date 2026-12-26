@@ -188,6 +188,7 @@ pub mod family;
 pub mod guesser;
 pub mod link;
 pub mod local;
+pub mod network;
 pub mod parts;
 pub mod placement;
 pub mod pool;
