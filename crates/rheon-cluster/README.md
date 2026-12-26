@@ -25,7 +25,8 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 - What is refused is a typed **`Error`**, which names the host, port or network. A transport's own reason stays in its source chain.
 - **`join`** brings hosts together over plain TCP ([an example](src/join.rs)): a leader `Listen`s, and each other host `Join`s it with its
   description. Each gets a `Start`, by which the leader and another host tell each other plain data, hear when one is lost, and get a
-  `TcpStream` between any two of them (`Meets`), such as for setting up another network.
+  `TcpStream` between any two of them (`Meets`), such as for setting up another network. A `Stopper`
+  ends a host's wait, or the start that it is in, from another thread.
 - It builds on every target and depends on no crate of rheon's, but for its tests and fixtures. The facade's builder has an engine
   [use the devices of hosts that joined it](../../docs/design/cluster.md#an-engine-over-several-hosts). [Cluster](../../docs/design/cluster.md#hosts-and-networks) owns the
   subject.
@@ -111,7 +112,7 @@ and in code, with their legs and first routes written out; and, in `rheon-transp
 `jaccl-rs` takes on its in-process fabric. No cost in it has been measured, and nothing runs from it yet.
 
 Joining is built, and tested on threads over loopback: orders of joining, hosts that never come, come twice, go or fall silent, one that
-stops reading, and an end at any point. Not tried between real hosts, and nothing of rheon's uses it yet.
+stops reading, one that is stopped, and an end at any point. Not tried between real hosts.
 
 ## To know
 

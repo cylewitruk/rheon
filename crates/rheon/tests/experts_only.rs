@@ -502,24 +502,30 @@ struct Leaves(Arc<AtomicBool>);
 impl Service<ExpertsOnly> for Leaves {
     const NAME: &'static str = "leaves";
     type Settings = ();
-    type Ready = ();
+    type Ready = Self;
+    type Serving = ();
     type Did = ();
 
     fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, on: &ServiceDevice<'_, ExpertsOnly>, (): &()) -> BuildResult<()> {
-        let backend = Arc::clone(on.backend);
+    fn prepare(self, (): &()) -> BuildResult<Self> {
+        Ok(self)
+    }
+
+    fn begin(ready: &Self, on: &ServiceDevice<'_, ExpertsOnly>, (): &()) -> BuildResult<()> {
+        let (left, backend) = (Arc::clone(&ready.0), Arc::clone(on.backend));
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(200));
-            self.0.store(true, Ordering::Release);
+            left.store(true, Ordering::Release);
             drop(backend);
         });
         Ok(())
     }
 
     fn serve<L: ServingLink<ExpertsOnly>>(
+        _: &Self,
         (): &mut (),
         _: &ServiceDevice<'_, ExpertsOnly>,
         _: &L,
@@ -583,17 +589,23 @@ impl<B: Backend> Service<B> for Idles {
     const NAME: &'static str = "idles";
     type Settings = ();
     type Ready = ();
+    type Serving = ();
     type Did = ();
 
     fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
         Ok(())
     }
 
-    fn prepare(self, _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
+    fn prepare(self, (): &()) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn begin((): &(), _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
         Ok(())
     }
 
     fn serve<L: ServingLink<B>>(
+        (): &(),
         (): &mut (),
         _: &ServiceDevice<'_, B>,
         _: &L,

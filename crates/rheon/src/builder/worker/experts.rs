@@ -29,7 +29,7 @@ use crate::{
         sections::{BuildSettings, EngineSettings, Own, Parts as _, TableSettings, Validation},
         store::{BySource, EqualSlots, Given, Made, MakeStore, layout},
     },
-    ranks::serving,
+    ranks,
 };
 
 /// A model's experts, for a [`Worker`](super::Worker) to serve: `O` is what opens the model's files. Which of them it runs it is told by the
@@ -174,16 +174,23 @@ pub struct ServedSettings<O, S, G> {
     guesser: G,
 }
 
-/// Experts that are ready to be served, by files `E`, on a backend whose queues are `Q`, from what the store that `S` makes opened.
-pub struct ReadyExperts<E: OwnExperts, O, S, G, U, Q> {
+/// Experts that are ready to be served: their files `E`, and what makes the store and the guesser, `S` and `G`, each time that they are.
+pub struct ReadyExperts<E: OwnExperts, S, G> {
     files: E,
     catalog: Arc<ExpertCatalog<E::Experts>>,
-    /// What the files describe, as hosts compare it, and what the store reads from holds of it.
+    /// What the files describe, as hosts compare it.
     quantized: Quantized,
+    store: S,
+    guesser: G,
+}
+
+/// Experts that are served, on a backend whose queues are `Q`: what `S` opened to read them from, `O`, and once the host is told which it runs, its
+/// store `S`.
+pub struct ServingExperts<O, S, U, Q> {
+    /// What the store reads from holds of them.
     has: Has,
     /// Until the store is made.
     opened: RefCell<Option<O>>,
-    guesser: Option<G>,
     queue: Q,
     marks: Marks,
     /// Once it is told which experts it runs.
@@ -236,15 +243,16 @@ where
     B: ExpertBackend<E::Experts>,
     O: ServedModel<Files = E>,
     E: StoredExperts + SharedExperts,
-    S: MakeStore<B, E::Experts, E::Tensors>,
-    G: MakeGuesser<B, S::Store, E::Model, E::Format>,
+    S: MakeStore<B, E::Experts, E::Tensors> + Clone,
+    G: MakeGuesser<B, S::Store, E::Model, E::Format> + Clone,
     <E::Experts as Experts>::By: RunsExperts<B, E::Experts>,
 {
     const NAME: &'static str = EXPERTS;
     const PURPOSE: Purpose = Purpose::Experts;
 
     type Settings = ServedSettings<O::Options, S::Settings, G::Settings>;
-    type Ready = ReadyExperts<E, S::Opened, S::Store, G, G::Guesses, B::Queue>;
+    type Ready = ReadyExperts<E, S, G>;
+    type Serving = ServingExperts<S::Opened, S::Store, G::Guesses, B::Queue>;
     type Did = Served;
 
     fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<Self::Settings> {
@@ -264,21 +272,30 @@ where
         })
     }
 
-    fn prepare(
-        self,
-        on: &ServiceDevice<'_, B>,
-        settings: &Self::Settings,
-    ) -> BuildResult<Self::Ready> {
+    /// Opens the model's files, and what its store will read from, to see that it can.
+    fn prepare(self, settings: &Self::Settings) -> BuildResult<Self::Ready> {
         let files = self.model.open(&settings.options, settings.validation)?;
         let catalog = Arc::new(files.catalog()?);
-        let opened = files.open::<B, S>(&catalog, self.store, &settings.store)?;
+        drop(files.open::<B, S>(&catalog, self.store.clone(), &settings.store)?);
         Ok(ReadyExperts {
-            has: Has::of(&catalog, |key| S::has(&opened, key))?,
             quantized: parallel::quantized(&catalog)?,
             files,
             catalog,
+            store: self.store,
+            guesser: self.guesser,
+        })
+    }
+
+    fn begin(
+        ready: &Self::Ready,
+        on: &ServiceDevice<'_, B>,
+        settings: &Self::Settings,
+    ) -> BuildResult<Self::Serving> {
+        let (files, catalog) = (&ready.files, &ready.catalog);
+        let opened = files.open::<B, S>(catalog, ready.store.clone(), &settings.store)?;
+        Ok(ServingExperts {
+            has: Has::of(catalog, |key| S::has(&opened, key))?,
             opened: RefCell::new(Some(opened)),
-            guesser: Some(self.guesser),
             queue: on.backend.new_queue()?,
             marks: Marks::default(),
             made: None,
@@ -288,7 +305,8 @@ where
 
     /// Answers the host that runs the model, makes the store of the experts that it is told to run, and runs them.
     fn serve<L: ServingLink<B>>(
-        ready: &mut Self::Ready,
+        ready: &Self::Ready,
+        serving: &mut Self::Serving,
         on: &ServiceDevice<'_, B>,
         link: &L,
         settings: &Self::Settings,
@@ -297,15 +315,18 @@ where
             files,
             catalog,
             quantized,
+            guesser,
+            ..
+        } = ready;
+        let ServingExperts {
             has,
             opened,
-            guesser,
             queue,
             marks,
             made: kept,
             answered,
-        } = ready;
-        let (files, catalog, opened) = (&*files, &*catalog, &*opened);
+        } = serving;
+        let opened = &*opened;
 
         let offer = || {
             let opened = opened.borrow();
@@ -328,8 +349,8 @@ where
 
         // Its store and its guesser, once it hears which experts it runs.
         let make = |told: &Told| {
-            let taken = opened.borrow_mut().take().zip(guesser.take());
-            let (opened, guesser) = taken.ok_or_else(|| Error::contract(OrderError::Told))?;
+            let taken = opened.borrow_mut().take();
+            let opened = taken.ok_or_else(|| Error::contract(OrderError::Told))?;
             let runs = (&told.placement, told.rank);
             // Before the store takes its room.
             let owned: Vec<ExpertKey> = told.placement.keys_of(told.rank).collect();
@@ -353,10 +374,10 @@ where
                 .map_err(error::serving_failure)?;
             // Kept from now on, so that what it records is saved whatever comes next.
             let made = kept.insert(made);
-            let guessing = files.guesser(made, guesser, runs, &settings.guesser)?;
+            let guessing = files.guesser(made, guesser.clone(), runs, &settings.guesser)?;
             Ok((Arc::clone(&made.store), guessing))
         };
-        let (requests, guesses) = serving::<L::Reads, _, _, _, _, _>(
+        let (requests, guesses) = ranks::serving::<L::Reads, _, _, _, _, _>(
             link,
             (&**on.backend, queue),
             catalog,
@@ -374,13 +395,13 @@ where
     }
 
     /// Saves what the store recorded, once the guesser has let go of what it guessed.
-    fn finish(ready: Self::Ready) -> BuildResult<Served> {
-        let ReadyExperts {
+    fn finish(serving: Self::Serving) -> BuildResult<Served> {
+        let ServingExperts {
             marks,
             made,
             answered,
             ..
-        } = ready;
+        } = serving;
         let answered = answered.map(|answered| {
             let guessed = answered.guesses.as_deref().map(G::counts);
             (answered.requests, guessed, answered.in_place, answered.link)

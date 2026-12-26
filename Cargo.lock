@@ -2398,6 +2398,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-testing",
  "rheon-transport",
  "rheon-transport-jaccl",

@@ -5,7 +5,7 @@ use rheon_cluster::description::Host;
 
 use crate::builder::{
     BuildError, BuildResult,
-    network::{Connected, Control, Networks},
+    network::{Connected, Control, Networks, StartError},
     provider,
 };
 
@@ -27,6 +27,15 @@ pub fn within_memory<L, C: Control>(
 /// Loses the start of `networks` for `error`, and says whether it is this that it was lost for ([`Networks::lose`]).
 pub fn lose<C: Control>(networks: &Networks<C>, error: &BuildError) -> bool {
     networks.lose(&error.to_string(), error.is_lost())
+}
+
+/// What the start of `networks` was lost for, where a link failed with `why`: the host at its other end says that of itself. None if nobody
+/// says so soon: then the start is lost for `why`.
+pub fn behind<C: Control>(networks: &Networks<C>, why: &str) -> Option<StartError> {
+    if networks.lose(why, true) {
+        return None;
+    }
+    networks.lost().map(StartError::of)
 }
 
 /// Lets go of `networks`, whose links are closed or dropped, and gives what this host fails with: `error`, if it is what the start was lost for,

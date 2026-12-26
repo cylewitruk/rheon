@@ -4,7 +4,10 @@
 use std::{
     assert_matches,
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +28,7 @@ use rheon::{
     family::Tensors,
     parallel_expert::{self as parallel, Offer, Placement},
     safetensors::Checkpoint,
-    settings::{Section, Settings},
+    settings::{Layers, Section, Settings},
     testing::{Config, MadeUpRouted, cores, picks, routed_settings, worker},
     transport::{
         Request as _, Requests as _,
@@ -88,20 +91,34 @@ struct Answering(Log, usize);
 impl Service<Backend> for Echo {
     const NAME: &'static str = "echo";
     type Settings = EchoSettings;
-    type Ready = Answering;
+    type Ready = Log;
+    type Serving = Answering;
     type Did = usize;
 
     fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<EchoSettings> {
         Ok(settings.over("devices", &device.name(), Settings::section)?)
     }
 
-    fn prepare(self, _: &ServiceDevice<'_, Backend>, _: &EchoSettings) -> BuildResult<Answering> {
+    fn prepare(self, _: &EchoSettings) -> BuildResult<Log> {
         note(&self.0, "prepared");
-        Ok(Answering(self.0, 0))
+        Ok(self.0)
+    }
+
+    fn begin(
+        log: &Log,
+        _: &ServiceDevice<'_, Backend>,
+        settings: &EchoSettings,
+    ) -> BuildResult<Answering> {
+        if settings.times == 0 {
+            return Err(Error::request(std::io::Error::other("nothing to repeat")).into());
+        }
+        note(log, "begun");
+        Ok(Answering(Arc::clone(log), 0))
     }
 
     fn serve<L: ServingLink<Backend>>(
-        ready: &mut Answering,
+        _: &Log,
+        serving: &mut Answering,
         _: &ServiceDevice<'_, Backend>,
         link: &L,
         settings: &EchoSettings,
@@ -112,7 +129,7 @@ impl Service<Backend> for Echo {
             }
             let reply = request.bytes().repeat(settings.times);
             link.reply(request, &reply)?;
-            ready.1 += 1;
+            serving.1 += 1;
         }
         Ok(())
     }
@@ -124,11 +141,14 @@ impl Service<Backend> for Echo {
 }
 
 /// `Echo` on this host's cores, whose own settings are over the host's: what came of it, what it did, and what `asks` gives.
-fn echoing<T>(asks: impl FnOnce(Requester) -> T) -> (BuildResult<usize>, Vec<&'static str>, T) {
+fn echoing<T>(
+    times: usize,
+    asks: impl FnOnce(Requester) -> T,
+) -> (BuildResult<usize>, Vec<&'static str>, T) {
     let (requester, answers) = inproc::link();
-    let layers =
-        rheon::settings::Layers::new().toml("[echo]\ntimes = 1\n[devices.cores.echo]\ntimes = 3");
-    let settings = layers.settings().unwrap();
+    let layers = Layers::new().toml("[echo]\ntimes = 1");
+    let layers = layers.change(&format!("devices.cores.echo.times={times}"));
+    let settings = layers.unwrap().settings().unwrap();
     let echo = Echo::default();
     let log = Arc::clone(&echo.0);
     let (served, asked) = thread::scope(|scope| {
@@ -147,7 +167,7 @@ fn echoing<T>(asks: impl FnOnce(Requester) -> T) -> (BuildResult<usize>, Vec<&'s
 /// Through the public API alone.
 #[test]
 fn a_service_made_outside_rheon_is_served() {
-    let (served, log, said) = echoing(|asks| {
+    let (served, log, said) = echoing(3, |asks| {
         let ticket = asks.submit(1, b"ha", 16, Some(soon())).unwrap();
         let mut reply = [0; 16];
         let len = asks.wait(ticket, &mut reply, Some(soon())).unwrap();
@@ -156,31 +176,118 @@ fn a_service_made_outside_rheon_is_served() {
     });
     assert_eq!(said, b"hahaha");
     assert_eq!(served.unwrap(), 1);
-    assert_eq!(log, ["prepared", "finished"]);
+    assert_eq!(log, ["prepared", "begun", "finished"]);
 }
 
 /// Whoever asks hears why at once, and the service still lets go of what it has.
 #[test]
 fn a_service_that_fails_lets_whoever_asks_go() {
     let began = Instant::now();
-    let (served, log, why) = echoing(|asks| {
+    let (served, log, why) = echoing(3, |asks| {
         // The request is dropped, and whatever comes after it finds the link lost.
         let ticket = asks.submit(1, b"", 16, Some(soon())).unwrap();
         asks.wait(ticket, &mut [0; 16], Some(soon())).unwrap_err();
-        let until = soon();
-        loop {
-            if let Some(lost) = asks.lost() {
-                return lost.to_string();
-            }
-            assert!(Instant::now() < until, "it is never let go of");
-            thread::sleep(Duration::from_millis(1));
-        }
+        why_lost(&asks)
     });
     assert!(why.contains("nothing to say"), "{why}");
     assert!(began.elapsed() < SOON);
     assert_matches!(served, Err(BuildError::Component(Error::Request(why)))
         if why.to_string().contains("nothing to say"));
-    assert_eq!(log, ["prepared", "finished"]);
+    assert_eq!(log, ["prepared", "begun", "finished"]);
+}
+
+/// Why the link of `asks` was lost, once it is.
+fn why_lost(asks: &Requester) -> String {
+    let until = soon();
+    loop {
+        if let Some(lost) = asks.lost() {
+            return lost.to_string();
+        }
+        assert!(Instant::now() < until, "it is never let go of");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whoever asks hears why, and nothing is let go of that wasn't begun.
+#[test]
+fn a_service_that_cant_begin_lets_whoever_asks_go() {
+    let (served, log, why) = echoing(0, |asks| why_lost(&asks));
+    assert!(why.contains("nothing to repeat"), "{why}");
+    assert_matches!(served, Err(BuildError::Component(Error::Request(why)))
+        if why.to_string().contains("nothing to repeat"));
+    assert_eq!(log, ["prepared"]);
+}
+
+/// Panics as it serves, and lets go of what it began only once whoever asks has heard that the link is lost.
+struct Panics(Receiver<()>, Log);
+
+struct LetsGo(Arc<Mutex<Receiver<()>>>, Log);
+
+impl Drop for LetsGo {
+    fn drop(&mut self) {
+        let heard = self.0.lock().unwrap().recv_timeout(SOON);
+        note(
+            &self.1,
+            if heard.is_ok() {
+                "in order"
+            } else {
+                "too soon"
+            },
+        );
+    }
+}
+
+impl Service<Backend> for Panics {
+    const NAME: &'static str = "panics";
+    type Settings = ();
+    type Ready = (Arc<Mutex<Receiver<()>>>, Log);
+    type Serving = LetsGo;
+    type Did = ();
+
+    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn prepare(self, (): &()) -> BuildResult<Self::Ready> {
+        Ok((Arc::new(Mutex::new(self.0)), self.1))
+    }
+
+    fn begin(
+        (heard, log): &Self::Ready,
+        _: &ServiceDevice<'_, Backend>,
+        (): &(),
+    ) -> BuildResult<LetsGo> {
+        Ok(LetsGo(Arc::clone(heard), Arc::clone(log)))
+    }
+
+    fn serve<L: ServingLink<Backend>>(
+        _: &Self::Ready,
+        _: &mut LetsGo,
+        _: &ServiceDevice<'_, Backend>,
+        _: &L,
+        (): &(),
+    ) -> BuildResult<()> {
+        panic!("out of ink")
+    }
+
+    fn finish(_: LetsGo) -> BuildResult<()> {
+        unreachable!("it panicked")
+    }
+}
+
+/// The link goes first, so nobody waits for a service that panicked while that lets go.
+#[test]
+fn a_service_that_panics_loses_its_link_before_it_lets_go() {
+    let (requester, answers) = inproc::link();
+    let (tells, told) = mpsc::channel();
+    let log = Log::default();
+    let service = Panics(told, Arc::clone(&log));
+    let serving = thread::spawn(|| worker(&cores(), service).run_over(answers));
+    why_lost(&requester);
+    tells.send(()).unwrap();
+    let panicked = serving.join().map(drop).unwrap_err();
+    assert_eq!(panicked.downcast_ref::<&str>(), Some(&"out of ink"));
+    assert_eq!(*log.lock().unwrap(), ["in order"]);
 }
 
 /// What the experts of the made-up model, served with `changes` to the settings, say to `asks`, the other host by hand, which then has them run
@@ -307,14 +414,13 @@ impl MakeServing<Backend> for NoLink {
     }
 }
 
-/// A service that got ready lets go of what it has also if there is no link then.
 #[test]
-fn a_service_without_a_link_still_finishes() {
+fn a_service_without_a_link_begins_nothing() {
     let echo = Echo::default();
     let log = Arc::clone(&echo.0);
     let error = worker(&cores(), echo).run_over(NoLink).unwrap_err();
     assert!(error.to_string().contains("no cable"), "{error}");
-    assert_eq!(*log.lock().unwrap(), ["prepared", "finished"]);
+    assert_eq!(*log.lock().unwrap(), ["prepared"]);
 }
 
 /// An end of a pair without copies on its small channel, made already.
