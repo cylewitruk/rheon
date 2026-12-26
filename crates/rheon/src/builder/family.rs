@@ -189,7 +189,7 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
     /// The catalog of every expert that `tensors` hold, whose folder's `config.json` is `config`, those it runs or not as `options` say;
     /// with no other rank's descriptions.
     fn every_expert<T: TensorSource>(
-        tensors: &Opened<T, Q>,
+        tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
     ) -> Result<ExpertCatalog<Self::Experts>>;
@@ -197,7 +197,7 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
     /// Migrates the experts of `tensors`, which must hold every expert, to `dest` as `settings` say, telling `progress` how it
     /// goes. With `settings.weights`, refused for experts in a folder of their own.
     fn migrate<T: Listed>(
-        tensors: &Tensors<T, impl Form<Quant = Q>>,
+        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
         options: &OptionsOf<Self>,
         settings: &MigrateSettings,
         dest: &Path,
@@ -214,7 +214,7 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
 
     /// Reads a migration in `dest` against its manifest and the experts of `tensors`.
     fn verify<T: Listed>(
-        tensors: &Tensors<T, impl Form<Quant = Q>>,
+        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
         options: &OptionsOf<Self>,
         settings: &MigrateSettings,
         dest: &Path,
@@ -226,13 +226,26 @@ pub trait Migrate<Q: FromFiles>: Model + Sized {
 }
 
 /// Tensors of model `M`, opened, and the catalog of every expert they hold.
-pub type Cataloged<M, T, Q> = (Opened<T, Q>, Arc<ExpertCatalog<<M as Migrate<Q>>::Experts>>);
+pub type Cataloged<'a, M, T, Q> = (
+    Opened<'a, T, Q>,
+    Arc<ExpertCatalog<<M as Migrate<Q>>::Experts>>,
+);
 
-/// `tensors` of model `M`, opened, and the catalog of every expert they hold, run as `options` say.
-pub fn cataloged<M: Migrate<Q>, Q: FromFiles, T: Listed>(
-    tensors: &Tensors<T, impl Form<Quant = Q>>,
+/// `tensors` of model `M`, opened, and the catalog of every expert they hold, run as `options` say: fails if they lack any of a layer's.
+pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
+    tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
     options: &OptionsOf<M>,
-) -> Result<Cataloged<M, T, Q>> {
+) -> Result<Cataloged<'a, M, T, Q>> {
+    let (opened, catalog) = cataloged_in_part::<M, Q, T>(tensors, options)?;
+    catalog.whole()?;
+    Ok((opened, catalog))
+}
+
+/// The same of tensors that may lack some, as a rank's folder that has only those it runs.
+pub fn cataloged_in_part<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
+    tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+    options: &OptionsOf<M>,
+) -> Result<Cataloged<'a, M, T, Q>> {
     tensors.read_by::<M>()?;
     let (config, whole) = tensors.config::<M>().map_err(Error::request)?;
     let reading = M::migrating(&config, options);
@@ -240,7 +253,6 @@ pub fn cataloged<M: Migrate<Q>, Q: FromFiles, T: Listed>(
     let running = M::Family::running(config.clone(), &reading);
     let opened = Opened::of::<M>(tensors, (&running, &whole), &reading, true)?;
     let catalog = M::every_expert(&opened, config, options)?;
-    catalog.whole()?;
     Ok((opened, Arc::new(catalog)))
 }
 
@@ -397,7 +409,7 @@ pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
     /// devices that its pieces name opened by `with`.
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        tensors: &Opened<T, Q>,
+        tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
         with: &mut Loading<'_>,
@@ -415,28 +427,30 @@ pub trait ExpertSource<Q: FromFiles>: 'static {
     /// Its routed experts.
     type Experts: Experts<Quant = Q>;
     /// Its tensors read once.
-    type Prepared<T: TensorSource>;
+    type Prepared<'a, T: TensorSource + 'a>;
 
     /// The tensors it was prepared of.
-    fn opened<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Opened<T, Q>;
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q>;
 
     /// The catalog of the experts that `source` holds or describes, with gaps for the others
     /// ([`ExpertCatalog::add_held`]).
-    fn catalog<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>>;
 
     /// Whether the model runs the expert `key`.
-    fn runs<T: TensorSource>(prepared: &Self::Prepared<T>, key: ExpertKey) -> bool;
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool;
 
     /// The weights its experts may run with, a record's for each layer.
-    fn arithmetic<'p, T: TensorSource + 'p>(
-        prepared: &'p Self::Prepared<T>,
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts>;
 
     /// Experts each token picks.
-    fn top<T: TensorSource>(prepared: &Self::Prepared<T>) -> usize;
+    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize;
 }
 
 /// A family's model with routed experts, prepared of its folder: of its tensors, and of its config as it runs and its `config.json`. What
@@ -447,24 +461,24 @@ pub trait ExpertSource<Q: FromFiles>: 'static {
 )]
 pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
     /// Reads `tensors` once, of `config`: the config that runs ([`Family::running`]), and the folder's `config.json` (null without one).
-    fn prepare<T: TensorSource>(
-        tensors: Opened<T, Q>,
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
         config: (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<T>>;
+    ) -> Result<Self::Prepared<'a, T>>;
 
     /// Reads `tensors` once, as [`prepare`](Self::prepare) does, on a rank that serves its experts to the rank that routes, which needs
     /// of the model only what runs them and what ranks share. By default as `prepare` does.
-    fn prepare_serving<T: TensorSource>(
-        tensors: Opened<T, Q>,
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
         config: (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<T>> {
+    ) -> Result<Self::Prepared<'a, T>> {
         Self::prepare(tensors, config, options)
     }
 
     /// The values that ranks must share beside the model they run ([`Told`]) and how their experts are quantized.
-    fn shared<T: TensorSource>(prepared: &Self::Prepared<T>) -> Value;
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
 }
 
 /// What the rank that routes tells each rank that serves of a family's model with routed experts, stored in format `Q`, and how one that
@@ -513,8 +527,8 @@ pub trait FromFolder<Q: FromFiles>: Model + ExpertSource<Q> {
 pub trait Told<Q: FromFiles>: FromFolder<Q> {
     /// What the rank that routes tells of the model it prepared as `prepared`, of the config `chosen`, as `options` say. By default its
     /// folder's `config.json`: of a config given in code, only where it reads as it.
-    fn told<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         (chosen, options): (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
     ) -> Result<Value> {
         let _ = (prepared, options);
@@ -537,8 +551,8 @@ pub trait Told<Q: FromFiles>: FromFolder<Q> {
 
     /// Fails unless `theirs`, what the rank that routes told, is the model this rank prepared as `prepared`, of the config `chosen`,
     /// naming what differs. By default `theirs` must read as the config this rank selected.
-    fn agrees<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         chosen: &Chosen<ConfigOf<Self>>,
         theirs: &Value,
     ) -> Result<()> {
@@ -554,8 +568,8 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
     type Model<S: ExpertStore<B> + 'static>: Drive<B, Experts = Self::Experts>;
 
     /// Has `visit` ask of each device that its pieces run on beside `B`'s, before its experts' store is made. By default there is none.
-    fn devices<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         visit: &mut impl VisitDevices,
     ) -> Result<()> {
         let _ = (prepared, visit);
@@ -564,9 +578,9 @@ pub trait LoadRouted<B: Backend, Q: FromFiles>: ExpertSource<Q> {
 
     /// Its model over `parts`, a catalog and the store of its experts, its tables opened by `with`, which has opened its
     /// [devices](Self::devices).
-    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Self::Prepared<T>,
+        prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>>;
@@ -667,7 +681,8 @@ impl<P> SpeccedSource<P> {
 }
 
 /// What a family's model `M` that is its spec prepares of tensors `T`, its matrices stored in format `Q`.
-type SpecPrepared<M, T, Q> = <Spec<<M as Specced>::Choices> as ExpertSource<Q>>::Prepared<T>;
+type SpecPrepared<'a, M, T, Q> =
+    <Spec<<M as Specced>::Choices> as ExpertSource<Q>>::Prepared<'a, T>;
 
 /// Its spec of its config, of the tensors of its folder, its experts' names its spec's; on a rank that serves, the spec it serves by
 /// ([`Specced::served`]). Ranks share its rows' type and what it says of its options and its folder's `config.json` (under `settings`)
@@ -676,38 +691,38 @@ impl<Q: FromFiles, M: Specced> FromFolder<Q> for M
 where
     Spec<M::Choices>: FromSpec<Q>,
 {
-    fn prepare<T: TensorSource>(
-        tensors: Opened<T, Q>,
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
         (config, document): (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<T>> {
+    ) -> Result<Self::Prepared<'a, T>> {
         let tokenizer = tokenizer::<M, _, _>(&tensors)?;
         let spec = M::spec(&config, options, tensors.home, tokenizer.as_ref())?;
         prepared::<M, _, _>(spec, tensors, options, document)
     }
 
-    fn prepare_serving<T: TensorSource>(
-        tensors: Opened<T, Q>,
+    fn prepare_serving<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
         (config, document): (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<T>> {
+    ) -> Result<Self::Prepared<'a, T>> {
         let spec = M::served(&config, options, tensors.home)?;
         prepared::<M, _, _>(spec, tensors, options, document)
     }
 
-    fn shared<T: TensorSource>(prepared: &Self::Prepared<T>) -> Value {
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
         prepared.shared.clone()
     }
 }
 
 /// `spec`, `M`'s, prepared of `tensors`, and what ranks share beside the spec they serve: its rows' type, and what `M` says of `options`
 /// and its folder's `config.json`, `document`.
-fn prepared<M: Specced, Q: FromFiles, T: TensorSource>(
+fn prepared<'a, M: Specced, Q: FromFiles, T: TensorSource + 'a>(
     spec: Spec<M::Choices>,
-    tensors: Opened<T, Q>,
+    tensors: Opened<'a, T, Q>,
     options: &OptionsOf<M>,
     document: &Value,
-) -> Result<SpeccedSource<SpecPrepared<M, T, Q>>>
+) -> Result<SpeccedSource<SpecPrepared<'a, M, T, Q>>>
 where
     Spec<M::Choices>: FromSpec<Q>,
 {
@@ -721,7 +736,7 @@ where
 
 /// The tokenizer of the folder of `tensors`, where `M`'s spec reads one ([`Specced::TOKENIZER`]). Fails for tensors without a folder,
 /// and for a folder without one.
-fn tokenizer<M: Specced, T, Q>(tensors: &Opened<T, Q>) -> Result<Option<Tokens>> {
+fn tokenizer<M: Specced, T, Q>(tensors: &Opened<'_, T, Q>) -> Result<Option<Tokens>> {
     if !M::TOKENIZER {
         return Ok(None);
     }
@@ -742,30 +757,32 @@ where
     Spec<M::Choices>: FromSpec<Q>,
 {
     type Experts = <Spec<M::Choices> as ExpertSource<Q>>::Experts;
-    type Prepared<T: TensorSource> = SpeccedSource<SpecPrepared<M, T, Q>>;
+    type Prepared<'a, T: TensorSource + 'a> = SpeccedSource<SpecPrepared<'a, M, T, Q>>;
 
-    fn opened<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Opened<T, Q> {
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q> {
         <Spec<M::Choices> as ExpertSource<Q>>::opened(&prepared.spec)
     }
 
-    fn catalog<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>> {
         <Spec<M::Choices> as ExpertSource<Q>>::catalog(&prepared.spec, source)
     }
 
-    fn runs<T: TensorSource>(prepared: &Self::Prepared<T>, key: ExpertKey) -> bool {
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
         <Spec<M::Choices> as ExpertSource<Q>>::runs(&prepared.spec, key)
     }
 
-    fn arithmetic<'p, T: TensorSource + 'p>(
-        prepared: &'p Self::Prepared<T>,
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts> {
         <Spec<M::Choices> as ExpertSource<Q>>::arithmetic(&prepared.spec)
     }
 
-    fn top<T: TensorSource>(prepared: &Self::Prepared<T>) -> usize {
+    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
         <Spec<M::Choices> as ExpertSource<Q>>::top(&prepared.spec)
     }
 }
@@ -778,13 +795,13 @@ where
     type Score = <Spec<M::Choices> as Routers<Q>>::Score;
     type Pick = <Spec<M::Choices> as Routers<Q>>::Pick;
 
-    fn routers<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
         <Spec<M::Choices> as Routers<Q>>::routers(&prepared.spec)
     }
 
-    fn order<T: TensorSource>(prepared: &Self::Prepared<T>) -> Order {
+    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
         <Spec<M::Choices> as Routers<Q>>::order(&prepared.spec)
     }
 }
@@ -796,8 +813,8 @@ impl<Q: FromFiles, M: Specced<Choices: ComparedChoices>> Told<Q> for M
 where
     Spec<M::Choices>: FromSpec<Q, Choices = M::Choices>,
 {
-    fn told<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn told<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         (chosen, options): (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
     ) -> Result<Value> {
         let own = <Spec<M::Choices> as FromSpec<Q>>::resolved(&prepared.spec);
@@ -808,8 +825,8 @@ where
         Ok(M::Choices::compared(&served.resolve()?))
     }
 
-    fn agrees<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn agrees<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         _: &Chosen<ConfigOf<Self>>,
         theirs: &Value,
     ) -> Result<()> {
@@ -827,7 +844,7 @@ where
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        tensors: &Opened<T, Q>,
+        tensors: &Opened<'_, T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
         with: &mut Loading<'_>,
@@ -846,16 +863,16 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = <Spec<M::Choices> as LoadRouted<B, Q>>::Model<S>;
 
-    fn devices<T: TensorSource>(
-        prepared: &Self::Prepared<T>,
+    fn devices<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
         visit: &mut impl VisitDevices,
     ) -> Result<()> {
         <Spec<M::Choices> as LoadRouted<B, Q>>::devices(&prepared.spec, visit)
     }
 
-    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Self::Prepared<T>,
+        prepared: &Self::Prepared<'a, T>,
         parts: ExpertParts<Self::Experts, S>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
