@@ -32,7 +32,7 @@ rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend 
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
@@ -79,6 +79,23 @@ that serves only its experts.
 ### Linux Vulkan
 
 Build with `cargo build --locked --release -p rheon-cli --features backend-vulkan`.
+
+For standalone inference, set `MODEL` to a checkpoint folder and `SETTINGS` to the
+model's settings file, including the expert budget where applicable. Use Native
+arithmetic. The HTTP server needs a model with chat support.
+
+```sh
+target/release/rheon run --backend vulkan --model "$MODEL" --settings "$SETTINGS" --input-tokens prompt.tok --greedy --report run.json
+target/release/rheon serve --backend vulkan --model "$MODEL" --settings "$SETTINGS" --vulkan-device 0
+```
+
+The [forward checks](../rheon-backend-vulkan/README.md) run before loading weights.
+The run report and the server's startup event on stderr identify the adapter in
+`device`. The listening address can appear before the engine is ready. The GPU can
+select greedy tokens. Sampled or penalized choices stay on the host even with
+`engine.choose_on_device`. The report records this in `device.sampled_tokens`. Hardware qualification is pending.
+
+A Vulkan rank can run alone or serve experts. Use another backend for a lead.
 On a helper of a routed set (`JACCL_RS_ROUTED`), set `MODEL` to the checkpoint folder and
 `SETTINGS` to a settings file with the helper's `store.gib` budget. Then run
 

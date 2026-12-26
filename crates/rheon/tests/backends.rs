@@ -6,6 +6,7 @@
     any(
         feature = "backend-cpu",
         feature = "backend-cuda",
+        all(feature = "backend-vulkan", target_os = "linux"),
         all(feature = "backend-metal", target_os = "macos")
     )
 ))]
@@ -80,6 +81,10 @@ macro_rules! builds_on {
 builds_on!(rheon::cpu::Backend, Dense);
 #[cfg(feature = "backend-cuda")]
 builds_on!(rheon::cuda::Backend, Dense);
+#[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
+builds_on!(rheon::vulkan::Backend, Dense);
+#[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
+builds_on!(rheon::vulkan::Backend, rheon::quant_mlx::Affine);
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 builds_on!(rheon::metal::Backend, Dense);
 

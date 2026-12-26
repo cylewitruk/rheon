@@ -55,5 +55,8 @@ rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 [[test]]
 name = "suite"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rheon-backend-vulkan.workspace = true
+
 [lints]
 workspace = true
