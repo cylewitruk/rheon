@@ -390,7 +390,7 @@ knows nothing of what is told.
 - **Which networks** follows from who asks whom (`Wiring::of`): those that some leg goes over, in the order of the resolved hosts. All hosts
   are told the same: each network's kind, its hosts, which ports join them, and who talks to whom. A host opens only its own ports. One that
   talks to nobody over a network passes on what others say, and needs no device if that holds for all of them.
-- **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend). It sets up over streams between the network's hosts,
+- **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend), tuned as its value was told to. It sets up over streams between the network's hosts,
   so nothing but the leader's address is ever given. What its hosts have to have in common, its first host says to the others over such a
   stream, rather than that they compare it: a routed set's coordinator, number and whether it is measured, a pair's slots. Several kinds are
   one, as a tuple, whose links are of a sum of theirs (`Either`).
@@ -424,7 +424,7 @@ let mut ready = Engine::for_model::<M>()
     .with_tensors(tensors.stored_as::<Affine>())
     .on(&gpu)
     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
-    .connecting(JacclRouted)
+    .connecting(JacclRouted::new())
     .joined_at(Listen::tcp("0.0.0.0:7000"))
     .build()?;
 ```
@@ -464,7 +464,7 @@ one start:
 
 ```rust
 let served = Worker::on(&shelf)
-    .connecting(JacclRouted)
+    .connecting(JacclRouted::new())
     .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
     .with_settings(settings)
     .run_once(Join::to("192.168.1.10:7000"))?;

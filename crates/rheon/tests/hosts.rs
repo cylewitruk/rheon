@@ -21,7 +21,7 @@ use rheon::{
     Dense, Engine, Error, ExpertKey, PickId, Result, Routing, TransportError,
     builder::{
         BuildError, BuildResult, LinkedExperts, Ready, RoutedEngine, ServedExperts,
-        provider::LinkedTo, sections::LinkSettings, store::EqualSlots,
+        provider::LinkedTo, store::EqualSlots,
     },
     cpu,
     family::Tensors,
@@ -59,8 +59,6 @@ const ROUTING: usize = 0;
 const SERVING: [usize; 3] = [1, 2, 3];
 /// The graph: the routing rank between two, the third beyond the second.
 const EDGES: [(usize, usize); 3] = [(0, 1), (0, 2), (2, 3)];
-/// The change that has a rank's links, on Linux, receive and stage in memory the driver maps.
-const MAPPED: &str = "link.mapped=[true,true]";
 /// How long a run of ranks may take, in one process, before the test gives up on it.
 const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -228,17 +226,16 @@ macro_rules! rank {
         (|| -> BuildResult<Came> {
             let (on, routed, connects, dir, role, mapped): (On, Routed, _, &Path, Role, bool) =
                 ($on, $routed, $connects, $dir, $role, $mapped);
+            let routed = routed.mapped(mapped, mapped);
             if let Role::Forwards = role {
                 routed.forwards_only()?;
-                let routed = routed.mapped(mapped, mapped);
                 routed.connect_over(connects)?.relay()?;
                 return Ok(Came::Forwarded);
             }
             let tensors = Checkpoint::read(dir)?;
-            let changes: &[&str] = if mapped { &[MAPPED] } else { &[] };
             on!(on, backend => {
                 let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
-                let (device, settings) = (device_of(backend), settings(changes));
+                let (device, settings) = (device_of(backend), settings(&[]));
                 match role {
                     Role::Routes(steps) => {
                         let (links, records): (Vec<_>, Vec<_>) = RoutedRdma::peers_by(routed, connects.clone())
@@ -500,12 +497,6 @@ fn every_exchange_is_checked_with_ranks_on_metal_and_the_cpu() {
         &model.0,
         |rank| if rank % 2 == 0 { On::Metal } else { On::Cpu },
     );
-}
-
-#[test]
-fn a_mapped_run_maps_both_ends_of_its_links() {
-    let link = settings(&[MAPPED]).section::<LinkSettings>().unwrap();
-    assert_eq!(link.mapped, [true, true]);
 }
 
 #[test]

@@ -93,15 +93,13 @@ impl<M> Recording<M> {
     }
 }
 
-impl<M: MakeLink> MakeLink for Recording<M> {
-    type Settings = M::Settings;
-}
+impl<M: MakeLink> MakeLink for Recording<M> {}
 
 impl<B: Backend, M: MakeRequesting<B>> MakeRequesting<B> for Recording<M> {
     type Link = Recorded<M::Link>;
 
-    fn requesting(self, backend: &Arc<B>, settings: &M::Settings) -> Result<Self::Link> {
-        let link = self.inner.requesting(backend, settings)?;
+    fn requesting(self, backend: &Arc<B>) -> Result<Self::Link> {
+        let link = self.inner.requesting(backend)?;
         Ok(Recorded::new(link, self.record, self.refusing))
     }
 }
@@ -109,8 +107,8 @@ impl<B: Backend, M: MakeRequesting<B>> MakeRequesting<B> for Recording<M> {
 impl<B: Backend, M: MakeServing<B>> MakeServing<B> for Recording<M> {
     type Link = Recorded<M::Link>;
 
-    fn serving(self, backend: &Arc<B>, settings: &M::Settings) -> Result<Self::Link> {
-        let link = self.inner.serving(backend, settings)?;
+    fn serving(self, backend: &Arc<B>) -> Result<Self::Link> {
+        let link = self.inner.serving(backend)?;
         Ok(Recorded::new(link, self.record, self.refusing))
     }
 }

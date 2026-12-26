@@ -450,8 +450,8 @@ Worker::on(&shelf)
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `EqualSlots`, a [cache](experts.md#a-caches-parts) that evicts by `Faded`, reads `Disks` and loads `OnDemand`, each of them replaceable, as is its layout; the program's is `FromSettings` | `store`, `load`, and its loading strategy's |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
-| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its links' and its placement's, a device's are at `devices.{its name}` |
-| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | `link` |
+| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its placement's, a device's are at `devices.{its name}` |
+| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | None: a link holds its own values, given by its methods |
 | Which rank or device runs which expert | `placement::AssignExperts`, of `LinkedExperts` and `ExpertPool` | `HelperShare` | `placement` |
 
 **A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
@@ -505,8 +505,9 @@ experts, its own (`build`) (`builder::sections`), all
 before any work. A caller who
 gives none gets one plain rank, but must give what has no default, the room of a routed model's store (`store.gib`). What no part
 reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
-a model names the one it layers first. A backend reads none: `rheon-tuning` has a section for each (`[metal]`, `[cuda]`, `[vulkan]`),
-which a program tunes the driver by, and what a preset says for each, which is layered only where that runs.
+a model names the one it layers first. Backends and links read none, and are tuned by methods of their own: `rheon-tuning` has the sections
+(`[metal]`, `[cuda]`, `[vulkan]`, `[link]`) that a program tunes them by, and what a preset says for each backend, which is layered only
+where that runs.
 
 **Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller
 gives; what is done with the one found is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its models once, in a list

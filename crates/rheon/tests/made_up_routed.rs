@@ -448,7 +448,7 @@ fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
     let told = given.as_read();
     assert_eq!(told["store"]["slots"], 12);
     assert_eq!(told["load"], json!({"preload": false, "stay": false}));
-    for section in ["engine", "guesses", "link", "model", "placement"] {
+    for section in ["engine", "guesses", "model", "placement"] {
         assert!(told[section].is_object(), "{section}: {told}");
     }
     let mut gone = settings(&["migrate.palette=true"]);

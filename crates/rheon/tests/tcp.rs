@@ -1,4 +1,4 @@
-//! A link written from scratch, with what any crate has: over TCP, between two ranks that the builder makes, with settings of its own.
+//! A link written from scratch, with what any crate has: over TCP, between two ranks that the builder makes, tuned by values of its own.
 //! They give one rank's tokens and log probabilities; and whichever end goes away, and when, the other one ends soon, saying so.
 
 #![cfg(unix)]
@@ -28,11 +28,10 @@ use rheon::{
     family::Tensors,
     parallel_expert::Copied,
     safetensors::Checkpoint,
-    settings::{Layers, Section, Settings},
+    settings::{Layers, Settings},
     testing::{MadeUpRouted, ROUTED_PRESET, cores, picks, worker},
     transport::{Request, Requests, Serves, TransportError, testing},
 };
-use serde::{Deserialize, Serialize};
 
 /// A test TCP frame or connection could not be used.
 #[derive(Debug, thiserror::Error)]
@@ -76,17 +75,25 @@ pub enum FrameError {
     Invalid,
 }
 
-/// What a link over TCP reads of the settings.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct TcpSettings {
-    /// How long the ends wait for each other at first.
-    patience_ms: u64,
+/// How an end of a link over TCP is tuned.
+#[derive(Clone, Copy, Debug)]
+struct Tuned {
+    /// How long it waits for the other end at first.
+    patience: Duration,
     /// The most bytes of a message.
     most: usize,
+    /// For a test: after how many uses its connection goes away, as a host that stops would.
+    dies: Option<usize>,
 }
 
-impl Section for TcpSettings {
-    const NAME: &'static str = "tcp";
+impl Default for Tuned {
+    fn default() -> Self {
+        Self {
+            patience: Duration::from_secs(5),
+            most: 1 << 20,
+            dies: None,
+        }
+    }
 }
 
 /// What a message is. A request, with its tag before its bytes, is answered by a reply or why there is none, under its number.
@@ -133,13 +140,12 @@ impl Connection {
     /// `ended` if that is a loss.
     fn new(
         stream: TcpStream,
-        settings: &TcpSettings,
-        dies: Option<usize>,
+        Tuned { most, dies, .. }: Tuned,
         ended: Ended,
         mut took: impl FnMut(io::Result<Message>) + Send + 'static,
     ) -> Result<Arc<Self>> {
         stream.set_nodelay(true)?;
-        let (mut from, ends, most) = (stream.try_clone()?, stream.try_clone()?, settings.most);
+        let (mut from, ends) = (stream.try_clone()?, stream.try_clone()?);
         thread::spawn(move || {
             loop {
                 let message = receive(&mut from, most);
@@ -438,19 +444,16 @@ impl<B: Backend> ServingLink<B> for Answers {
     }
 }
 
-/// Connects to a rank that serves at an address. For a test, the connection goes away at the use named.
-struct To(SocketAddr, Option<usize>);
+/// Connects to a rank that serves at an address.
+struct To(SocketAddr, Tuned);
 
-impl MakeLink for To {
-    type Settings = TcpSettings;
-}
+impl MakeLink for To {}
 
 impl<B: Backend> MakeRequesting<B> for To {
     type Link = Asks;
 
-    fn requesting(self, _: &Arc<B>, settings: &TcpSettings) -> Result<Asks> {
-        let patience = Duration::from_millis(settings.patience_ms);
-        let stream = TcpStream::connect_timeout(&self.0, patience)?;
+    fn requesting(self, _: &Arc<B>) -> Result<Asks> {
+        let stream = TcpStream::connect_timeout(&self.0, self.1.patience)?;
         let waiting = Waiting::new(Mutex::new(Some(HashMap::new())));
         let (stopped, ended) = (Arc::<AtomicBool>::default(), Ended::default());
         let (told, over, lost) = (
@@ -479,7 +482,7 @@ impl<B: Backend> MakeRequesting<B> for To {
             }
         };
         Ok(Asks {
-            connection: Connection::new(stream, settings, self.1, ended, took)?,
+            connection: Connection::new(stream, self.1, ended, took)?,
             waiting,
             next: AtomicUsize::new(0),
             stopped,
@@ -487,18 +490,16 @@ impl<B: Backend> MakeRequesting<B> for To {
     }
 }
 
-/// Serves who connects to a listener first. For a test, the connection goes away at the use named.
-struct At(TcpListener, Option<usize>);
+/// Serves who connects to a listener first.
+struct At(TcpListener, Tuned);
 
-impl MakeLink for At {
-    type Settings = TcpSettings;
-}
+impl MakeLink for At {}
 
 impl<B: Backend> MakeServing<B> for At {
     type Link = Answers;
 
-    fn serving(self, _: &Arc<B>, settings: &TcpSettings) -> Result<Answers> {
-        let until = Instant::now() + Duration::from_millis(settings.patience_ms);
+    fn serving(self, _: &Arc<B>) -> Result<Answers> {
+        let until = Instant::now() + self.1.patience;
         self.0.set_nonblocking(true)?;
         let stream = loop {
             match self.0.accept() {
@@ -525,7 +526,7 @@ impl<B: Backend> MakeServing<B> for At {
             drop(come.send(message));
         };
         Ok(Answers {
-            connection: Connection::new(stream, settings, self.1, ended, took)?,
+            connection: Connection::new(stream, self.1, ended, took)?,
             requests: Mutex::new(requests),
         })
     }
@@ -539,20 +540,18 @@ const NEW: usize = 12;
 const SOON: Duration = Duration::from_secs(9);
 
 fn settings(changes: &[&str]) -> Settings {
-    let own = ["tcp.patience_ms=5000", "tcp.most=1048576"];
-    let layers = (own.iter().chain(changes))
-        .try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
-            layers.change(change)
-        });
+    let layers = (changes.iter()).try_fold(Layers::new().toml(ROUTED_PRESET), |layers, change| {
+        layers.change(change)
+    });
     layers.unwrap().settings().unwrap()
 }
 
-/// Two ranks over the model in `dir`, each with `changes` and its end of the link going away at the use that `dies` names: what the
+/// Two ranks over the model in `dir`, each with `changes` and its end of the link tuned as `ends` says: what the
 /// routing rank picks, or why it failed, and whether it then runs again; and what the serving rank did.
 fn two_ranks(
     dir: &Path,
     changes: &[&str],
-    dies: [Option<usize>; 2],
+    ends: [Tuned; 2],
 ) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -565,17 +564,17 @@ fn two_ranks(
                 ServedExperts::of_model::<MadeUpRouted>(tensors.clone()),
             )
             .with_settings(settings(changes))
-            .run_over(At(listener, dies[1]))
+            .run_over(At(listener, ends[1]))
         });
         let routing = Engine::for_model::<MadeUpRouted>()
             .with_tensors(tensors.clone())
             .on(&cores())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, dies[0]))))
+            .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, ends[0]))))
             .with_settings(settings(changes))
             .build()
             .and_then(|mut ready| {
                 let engine = ready.engine();
-                if dies == [None; 2] {
+                if ends.iter().all(|end| end.dies.is_none()) {
                     let got = picks(engine, &PROMPT, NEW);
                     return ready.finish(Ok(got)).map_err(Into::into);
                 }
@@ -610,12 +609,16 @@ fn ranks_over_tcp_give_one_ranks_tokens() {
     let want = alone(&made.0);
     for share in ["0.5", "1.0"] {
         let share = format!("placement.helper_share={share}");
-        let (got, served) = two_ranks(&made.0, &[&share], [None; 2]);
+        let (got, served) = two_ranks(&made.0, &[&share], [Tuned::default(); 2]);
         assert_eq!(got.unwrap(), want, "{share}");
         assert!(served.unwrap().answered > 0);
     }
-    // Its settings are its own: without them neither end is made, nor when they are too small for what is sent.
-    let (got, served) = two_ranks(&made.0, &["tcp.most=40"], [None; 2]);
+    // Neither end is made when its messages may not be as long as what is sent.
+    let short = Tuned {
+        most: 40,
+        ..Tuned::default()
+    };
+    let (got, served) = two_ranks(&made.0, &[], [short; 2]);
     assert!(got.is_err() && served.is_err());
 }
 
@@ -627,7 +630,11 @@ fn an_end_that_goes_away_ends_the_other_soon() {
     for at in (0..12).chain([20, 30]) {
         for (dies, other) in [([Some(at), None], "serving"), ([None, Some(at)], "routing")] {
             let begun = Instant::now();
-            let (got, served) = two_ranks(&made.0, &all, dies);
+            let ends = dies.map(|dies| Tuned {
+                dies,
+                ..Tuned::default()
+            });
+            let (got, served) = two_ranks(&made.0, &all, ends);
             let (got, served) = (got.map(drop), served.map(drop));
             let took = begun.elapsed();
             assert!(took < SOON, "{took:?}");
@@ -645,13 +652,10 @@ fn an_end_that_goes_away_ends_the_other_soon() {
 fn both_ends() -> (Asks, Answers) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let settings = settings(&[]).section::<TcpSettings>().unwrap();
+    let tuned = Tuned::default();
     let backend = Arc::new(cpu::Backend::new());
-    let asks = To(address, None).requesting(&backend, &settings).unwrap();
-    (
-        asks,
-        At(listener, None).serving(&backend, &settings).unwrap(),
-    )
+    let asks = To(address, tuned).requesting(&backend).unwrap();
+    (asks, At(listener, tuned).serving(&backend).unwrap())
 }
 
 #[test]
@@ -665,9 +669,9 @@ fn a_link_ends_as_every_link_does() {
 fn a_stopped_link_takes_no_further_request() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let settings = settings(&[]).section::<TcpSettings>().unwrap();
+    let tuned = Tuned::default();
     let backend = Arc::new(cpu::Backend::new());
-    let asks = To(address, None).requesting(&backend, &settings).unwrap();
+    let asks = To(address, tuned).requesting(&backend).unwrap();
     let before = asks.submit(1, &[1], 1, None);
     asks.stop(None).unwrap();
     let late = asks.submit(2, &[2], 1, None).map(drop);
@@ -675,6 +679,6 @@ fn a_stopped_link_takes_no_further_request() {
     // What was sent before is still there to be served.
     assert!(before.is_ok());
     let (mut from, _) = listener.accept().unwrap();
-    let kinds = [(); 2].map(|()| receive(&mut from, settings.most).unwrap().0 as u8);
+    let kinds = [(); 2].map(|()| receive(&mut from, tuned.most).unwrap().0 as u8);
     assert_eq!(kinds, [Kind::Request as u8, Kind::Stop as u8]);
 }

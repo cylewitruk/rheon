@@ -1,6 +1,6 @@
 //! The sections of the settings, each with its defaults and read by the part it belongs to: how an engine reads and picks, its store
-//! of experts, what reads them and what is kept, what is loaded before a host starts, guessed experts, n-gram tables, the link between
-//! hosts, who runs which expert and how ranks are held to each other; and those that a build reads, together.
+//! of experts, what reads them and what is kept, what is loaded before a host starts, guessed experts, n-gram tables,
+//! who runs which expert and how ranks are held to each other; and those that a build reads, together.
 
 use std::{
     path::{Path, PathBuf},
@@ -167,8 +167,6 @@ pub struct EveryPart<S = CacheSettings> {
     pub store: S,
     /// What makes the guesser.
     pub guesses: GuessSettings,
-    /// The link between the hosts.
-    pub link: LinkSettings,
     /// What assigns experts.
     pub placement: PlacementSettings,
 }
@@ -179,7 +177,6 @@ impl<S: Sections> Parts for EveryPart<S> {
         Ok(Self {
             store,
             guesses,
-            link: settings.section()?,
             placement: settings.section()?,
         })
     }
@@ -596,41 +593,6 @@ impl TableSettings {
 /// none, read into memory, without them, as for a model whose type has no tables.
 pub fn opener(tables: Option<&TableSettings>, dir: Option<&Path>) -> BuildResult<DiskTables> {
     tables.map_or_else(|| Ok(DiskTables::in_memory()), |tables| tables.opener(dir))
-}
-
-/// The link between the hosts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-pub struct LinkSettings {
-    /// Frames of 4 KiB in each slot of the link for everything.
-    pub large_frames: usize,
-    /// The small link's, for requests and for replies, if there is one.
-    pub small_frames: Option<[usize; 2]>,
-    /// Frames of 4 KiB in each receive slot of a link over a routed set.
-    pub routed_frames: usize,
-    /// Whether a routed set measures every pair of its logical peers when it starts; every rank must say the same.
-    pub measure: bool,
-    /// On Linux, whether a routed set receives into memory the driver maps, and stages its sends there.
-    pub mapped: [bool; 2],
-    /// On Linux, the CPU a routed set's router runs on, if chosen.
-    pub router_cpu: Option<usize>,
-}
-
-impl Default for LinkSettings {
-    fn default() -> Self {
-        Self {
-            large_frames: 33,
-            small_frames: Some([5, 9]),
-            routed_frames: 17,
-            measure: false,
-            mapped: [false; 2],
-            router_cpu: None,
-        }
-    }
-}
-
-impl Section for LinkSettings {
-    const NAME: &'static str = "link";
 }
 
 /// How long hosts are waited for as an engine starts over several.

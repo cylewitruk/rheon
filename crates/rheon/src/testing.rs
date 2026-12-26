@@ -792,14 +792,12 @@ pub struct Seen {
 /// A link to a rank in the same process that tells what was done with it, and makes itself.
 pub struct Watched(pub inproc::Requester, pub Arc<Seen>);
 
-impl MakeLink for Watched {
-    type Settings = ();
-}
+impl MakeLink for Watched {}
 
 impl<B: Backend> MakeRequesting<B> for Watched {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         self.1.made.store(true, Ordering::Relaxed);
         Ok(self)
     }

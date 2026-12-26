@@ -705,7 +705,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
     let file = Arc::new(weights(&c));
     let every = c.layers * c.experts;
     let fabric = Arc::new(Fabric::default());
-    let pair = || Over::new(JacclPair, OnFabric(Arc::clone(&fabric)));
+    let pair = || Over::new(JacclPair::new(), OnFabric(Arc::clone(&fabric)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap().to_string();
 

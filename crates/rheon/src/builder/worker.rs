@@ -20,7 +20,7 @@
 //! shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
 //!
 //! let served = Worker::on(&shelf)
-//!     .connecting(JacclRouted)
+//!     .connecting(JacclRouted::new())
 //!     .serving(&gpu, experts)
 //!     .with_settings(settings)
 //!     .run_once(Join::to("192.168.1.10:7000"))?;
@@ -58,7 +58,7 @@ use std::{sync::Arc, time::Instant};
 use rheon_cluster::{Device, DeviceId, DeviceRef, Host, InMemory, Local, join::Join};
 use rheon_core::{Backend, Error};
 use rheon_devices::{Devices, Hold as _, Opens, Purpose};
-use rheon_settings::{Sections as _, Settings};
+use rheon_settings::Settings;
 
 use self::joining::{Part, closed, finished};
 use super::{
@@ -233,14 +233,13 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
         check_own(&self.host, id)?;
         migrate::check_replaced(&settings)?;
         let own = service.settings(&mut settings, id)?;
-        let linking = L::Settings::read(&mut settings)?;
 
         let (prepared, mut devices) = opened(&device, S::PURPOSE)?;
         // A read that a store issued may still be there when the service has gone.
         devices.outlast(id);
         // Let go of before them, also if serving panics.
         let backend = prepared;
-        let did = served::<_, S, L>(&backend, id, (service, &own), (link, &linking));
+        let did = served::<_, S, L>(&backend, id, (service, &own), link);
         drop(backend);
         let ended = devices.finish();
         let did = did?;
@@ -249,12 +248,12 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
     }
 }
 
-/// What `service` did on `backend`, that of the device `id`, over the link that `link` makes, each with its settings.
+/// What `service` did on `backend`, that of the device `id`, over the link that `link` makes.
 fn served<B: Backend, S: Service<B>, L: MakeServing<B>>(
     backend: &Arc<B>,
     id: &DeviceId,
     (service, settings): (S, &S::Settings),
-    (link, linking): (L, &L::Settings),
+    link: L,
 ) -> BuildResult<S::Did> {
     let on = ServiceDevice {
         backend,
@@ -264,7 +263,7 @@ fn served<B: Backend, S: Service<B>, L: MakeServing<B>>(
     };
     let mut ready = service.prepare(&on, settings)?;
     // It goes before what is ready, also if serving panics, so that nobody waits while that lets go.
-    let link = match link.serving(backend, linking) {
+    let link = match link.serving(backend) {
         Ok(link) => link,
         Err(error) => {
             drop(S::finish(ready));
@@ -313,10 +312,7 @@ impl<K: Connects> Worker<Idle, K> {
     #[expect(clippy::needless_pass_by_value, reason = "a step's value")]
     pub fn run_once(mut self, join: Join) -> BuildResult<()> {
         migrate::check_replaced(&self.settings)?;
-        let settings = &mut self.settings;
-        let read = (K::Settings::read(settings)?, settings.section()?);
-
-        let part = Part::of(&self.host, self.kinds, read)?;
+        let part = Part::of(&self.host, self.kinds, self.settings.section()?)?;
         let begun = part.join(&join, &Says::default(), Arc::default())?;
         let networks = begun.forward()?;
         finished(closed(networks, None)?, Ok(()))
@@ -338,8 +334,7 @@ impl<D: Opens, S, K> Worker<Serves<D, S>, K> {
         check_own(&self.host, id)?;
         migrate::check_replaced(&settings)?;
         let own = service.settings(&mut settings, id)?;
-        let read = (K::Settings::read(&mut settings)?, settings.section()?);
-        let part = Part::of(&self.host, self.kinds, read)?;
+        let part = Part::of(&self.host, self.kinds, settings.section()?)?;
 
         let mut made = opened(&device, S::PURPOSE)?;
         made.1.outlast(id);

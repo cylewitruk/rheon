@@ -26,10 +26,9 @@ use crate::{
     ranks::SHUTDOWN,
 };
 
-/// What a host takes to a start: its kinds of network, `K`, with their settings.
+/// What a host takes to a start: its kinds of network, `K`, among them.
 pub struct Part<K: Connects> {
     pub kinds: K,
-    pub settings: K::Settings,
     pub cluster: ClusterSettings,
     pub own: Described,
 }
@@ -46,15 +45,10 @@ pub struct Begun<K: Connects> {
 
 impl<K: Connects> Part<K> {
     /// That of `host`, as it describes itself.
-    pub fn of(
-        host: &Host<Local>,
-        kinds: K,
-        (settings, cluster): (K::Settings, ClusterSettings),
-    ) -> BuildResult<Self> {
+    pub fn of(host: &Host<Local>, kinds: K, cluster: ClusterSettings) -> BuildResult<Self> {
         let own = host.description().map_err(Error::request)?;
         Ok(Self {
             kinds,
-            settings,
             cluster,
             own: own.connecting::<K>(),
         })
@@ -77,7 +71,7 @@ impl<K: Connects> Part<K> {
             StartError::of(error)
         })?;
         Ok(Begun {
-            connecting: Connecting::of(start, self.kinds, self.settings).as_work(work),
+            connecting: Connecting::of(start, self.kinds).as_work(work),
             own: self.own,
             networks,
             until,
