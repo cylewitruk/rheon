@@ -1,6 +1,6 @@
-//! GLM-5's spec held to its hand-written loader, on the CPU: the tensors it names and reads, its layout and states, its experts' keys,
-//! settings and weights, and catalogs of whole, partial and stacked checkpoints are the hand loader's, with or without layers that guess,
-//! guessing or not; it refuses what the hand loader refuses; and ranks compare it by what it computes, not by where its tensors are.
+//! GLM-5's spec on the CPU: the tensors it names and reads; its experts' keys, names, settings and weights, and catalogs of whole,
+//! partial and stacked checkpoints, with or without layers that guess, guessing or not; what it refuses; and ranks compare it by what it
+//! computes, not by where its tensors are.
 
 use std::{
     assert_matches,
@@ -12,27 +12,27 @@ use std::{
 
 use rheon_arch_glm5::{
     AttentionKind::{self, Delta, Latent},
-    Checkpoint, Config, ConfigError,
+    Choices, Config, ConfigError,
     FeedForwardKind::{self, Dense as DenseFeed, Experts},
-    Glm, HOME, LayoutError, Preset, catalog as hand_catalog, expert_names, load,
+    HOME, LayoutError,
     spec::{self, Glm5Choices},
     testing::{
-        HIDDEN, add, lacks,
-        loaded::{Routed, SLOTS, Store, config, drafting, hand::Model as HandModel},
+        EXPERTS, HIDDEN, add, lacks,
+        loaded::{Routed, SLOTS, Store, config, drafting},
         weights,
     },
 };
 use rheon_backend_cpu::Backend;
 use rheon_core::records::RecordError;
 use rheon_core::{
-    DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, Profile, Result, SequenceState as _,
-    TensorFile, TensorSource, TensorView,
+    DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, LayerNames, Profile,
+    RecordArithmetic, Result, TensorFile, TensorSource, TensorView,
 };
-use rheon_decoder::{
-    Model as _,
-    spec::{self as described, ComparedChoices as _, Difference, InMemory, Resolved, agree},
+use rheon_decoder::spec::{
+    self as described, ComparedChoices as _, Difference, InMemory, Resolved, agree,
 };
 use rheon_experts::{Home, OnDemand, SourceReader};
+use rheon_layers::ffn::SwigluParams;
 use rheon_testing::cause;
 
 /// The prefix of the text model's tensors, as [`HOME`] has it, without its last dot.
@@ -108,29 +108,13 @@ fn weights_of(config: &Config) -> TensorFile {
     w
 }
 
-/// The routed experts of `weights`, a model of `config`'s, as the hand loader catalogs them, and a store that loads them as they are
+/// The routed experts of `weights`, a model of `config`'s, as its spec's records catalog them, and a store that loads them as they are
 /// asked for.
 fn experts(config: &Config, weights: &TensorFile) -> (Arc<ExpertCatalog<Routed>>, Store<Backend>) {
-    let catalog = Arc::new(hand_catalog(config, &Dense, weights).unwrap());
+    let catalog = Arc::new(spec::catalog(config, &Dense, weights).unwrap());
     let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
     let store = OnDemand::new(Arc::new(Backend::new()), SLOTS, reader).unwrap();
     (catalog, store)
-}
-
-/// The model of `config`, loaded by hand from `weights` on the CPU, and the names it read of them.
-fn by_hand(
-    config: &Config,
-    weights: &TensorFile,
-) -> Result<(HandModel<Backend>, BTreeSet<String>)> {
-    let noted = Noted::new(weights);
-    let source = Checkpoint {
-        format: &Dense,
-        tensors: &noted,
-    };
-    let experts = experts(config, weights);
-    let model =
-        load::<_, Preset<Dense>, _>(Arc::new(Backend::new()), config.clone(), source, experts)?;
-    Ok((model, noted.asked()))
 }
 
 /// The model of `config`, built of its spec from `weights` on the CPU.
@@ -180,25 +164,23 @@ fn matrix(name: &str) -> &str {
 }
 
 #[test]
-fn it_names_the_matrices_the_hand_loader_reads_and_reads_what_it_reads() {
+fn loading_reads_the_matrices_it_names_and_raw_tensors_alone() {
     for (what, config) in configs() {
         let weights = weights_of(&config);
-        let (_, asked) = by_hand(&config, &weights).unwrap();
         let resolved = spec::spec(&config, HOME).unwrap().resolve().unwrap();
 
-        // Every matrix and norm it names, the hand loader reads; and it reads nothing else that isn't raw.
-        let matrices: BTreeSet<String> = (asked.iter())
-            .filter(|name| !RAW.iter().any(|raw| name.ends_with(raw)))
-            .map(|name| matrix(name).to_owned())
-            .collect();
-        assert_eq!(resolved.names(), matrices, "{what}");
-
-        // Loading it reads each tensor that the hand loader does, the routers' among them, and no other.
+        // Loading it, the routers too, reads each matrix and norm it names, and nothing else but raw tensors.
         let noted = Noted::new(&weights);
         let on = Arc::new(Backend::new()).into();
         described::load(&resolved, &on, &Dense, &noted, &InMemory).unwrap();
         resolved.each_router(&Dense, &noted, |_, _| Ok(())).unwrap();
-        assert_eq!(noted.asked(), asked, "{what}");
+        let (raw, matrices): (BTreeSet<String>, BTreeSet<String>) =
+            (noted.asked().into_iter()).partition(|name| RAW.iter().any(|raw| name.ends_with(raw)));
+        let matrices: BTreeSet<String> = (matrices.iter())
+            .map(|name| matrix(name).to_owned())
+            .collect();
+        assert_eq!(resolved.names(), matrices, "{what}");
+        assert!(!raw.is_empty(), "{what}");
 
         // From a home without a prefix, its names are the same from the root, the head's as it is.
         let root = Home::new("", HOME.head);
@@ -220,56 +202,61 @@ fn it_names_the_matrices_the_hand_loader_reads_and_reads_what_it_reads() {
 }
 
 #[test]
-fn its_layout_and_states_are_the_hand_models() {
-    type Hand = Glm<Preset<Dense>>;
-
-    for (what, config) in configs() {
-        let resolved = spec::spec(&config, HOME).unwrap().resolve().unwrap();
-        assert_eq!(*resolved.layout(), Hand::layout(&config).unwrap(), "{what}");
-        let draft = resolved.draft().map(|draft| draft.layout().clone());
-        assert_eq!(draft, Hand::draft(&config).unwrap(), "{what}");
-
-        // Built of its spec, a sequence keeps what the hand model's does: each state's settings, the layer that guesses' and the waiting
-        // row's among them, by number.
-        let weights = weights_of(&config);
-        let (hand, _) = by_hand(&config, &weights).unwrap();
-        let built = built(&config, &weights).unwrap();
-        assert_eq!(
-            built.state().unwrap().model(),
-            hand.state().unwrap().model(),
-            "{what}"
-        );
-    }
-}
-
-#[test]
 fn a_layer_that_guesses_may_lack_its_experts_unless_it_guesses() {
     let weights = without(|name| name.contains("layers.3.mlp.experts."));
 
-    // Not guessing, both build without them.
+    // Not guessing, it builds without them.
     let config = drafting(DType::F32);
-    by_hand(&config, &weights).unwrap();
     built(&config, &weights).unwrap();
 
-    // Guessing, both refuse alike.
+    // Guessing, it refuses.
     let config = Config {
         guessing: true,
         ..config
     };
-    let hand = by_hand(&config, &weights).map(drop).unwrap_err();
-    let got = built(&config, &weights).map(drop).unwrap_err();
-    assert_eq!(got.to_string(), hand.to_string());
-    for refused in [&got, &hand] {
-        assert_matches!(cause(refused), RecordError::MissingLayer { layer: 3 });
-    }
+    let refused = built(&config, &weights).map(drop).unwrap_err();
+    assert_matches!(cause(&refused), RecordError::MissingLayer { layer: 3 });
 }
 
-/// Experts' keys and settings, the weights their records use, and whether they run are the hand model's: those of `records` whatever
-/// the model guesses, and of `spec`, which runs the layer that guesses' only where it guesses.
+/// The matrices of each layer's routed experts, as the authors name them: each layer with experts, of the trunk and the layers that
+/// guess after it, numbered as the layer is, those of the layers that guess optional.
+fn expert_names(config: &Config) -> Vec<LayerNames> {
+    let trunk = config.layers.iter().map(|&(_, feed)| (feed, false));
+    let drafts = config.drafts.iter().map(|&(_, feed)| (feed, true));
+    let numbered = (0u16..).zip(trunk.chain(drafts));
+    numbered
+        .filter(|(_, (feed, _))| *feed == Experts)
+        .map(|(layer, (_, optional))| {
+            let experts = (0..EXPERTS)
+                .map(|e| {
+                    let name = format!("{PREFIX}.layers.{layer}.mlp.experts.{e}");
+                    ["gate", "up", "down"]
+                        .map(|p| format!("{name}.{p}_proj"))
+                        .into()
+                })
+                .collect();
+            let inner = config.expert_intermediate;
+            LayerNames {
+                layer,
+                experts,
+                shapes: vec![
+                    [inner, config.hidden],
+                    [inner, config.hidden],
+                    [config.hidden, inner],
+                ],
+                optional,
+            }
+        })
+        .collect()
+}
+
+/// Experts' keys, names and settings, the weights their records use, and whether they run: those of `records` whatever the model
+/// guesses, and of `spec`, which runs the layer that guesses' only where it guesses.
 fn same_experts(what: &str, config: &Config) {
     let records = spec::records(config, HOME).unwrap().resolve().unwrap();
     let running = spec::spec(config, HOME).unwrap().resolve().unwrap();
-    let want = expert_names::<Routed>(config).unwrap();
+    let want = expert_names(config);
+    let weights = [RecordArithmetic::from(Choices::new(config).swiglu())];
 
     for resolved in [&records, &running] {
         assert_eq!(resolved.layer_names().unwrap(), want, "{what}");
@@ -278,8 +265,7 @@ fn same_experts(what: &str, config: &Config) {
             assert_eq!(names, want, "{what}");
             assert_eq!(*params, config.swiglu(config.expert_intermediate), "{what}");
             let got = ExpertArithmetic::<Routed>::expert_arithmetic(resolved, want.layer);
-            let hand = ExpertArithmetic::<Routed>::expert_arithmetic(config, want.layer);
-            assert_eq!(got, hand, "{what}");
+            assert_eq!(got, weights, "{what}");
         }
     }
 
@@ -297,7 +283,7 @@ fn same_experts(what: &str, config: &Config) {
 }
 
 #[test]
-fn its_experts_are_the_hand_models() {
+fn its_experts_are_named_and_set_as_the_authors_have_them() {
     for (what, config) in configs() {
         same_experts(what, &config);
     }
@@ -326,23 +312,13 @@ fn its_experts_are_the_hand_models() {
 }
 
 #[test]
-fn it_refuses_what_the_hand_model_refuses() {
-    type Hand = Glm<Preset<Dense>>;
-
+fn it_refuses_layers_that_guess_that_it_cannot_run() {
     let guessing = |drafts: Vec<(AttentionKind, FeedForwardKind)>| Config {
         drafts,
         guessing: true,
         ..drafting(DType::F32)
     };
-    let refused = |config: &Config| {
-        let hand = (config.validate().map_err(ConfigError::into_execution))
-            .and_then(|()| Hand::draft(config))
-            .map(drop)
-            .unwrap_err();
-        let got = spec::spec(config, HOME).map(drop).unwrap_err();
-        assert_eq!(got.to_string(), hand.to_string());
-        got
-    };
+    let refused = |config: &Config| spec::spec(config, HOME).map(drop).unwrap_err();
 
     // None, one of delta attention, and two.
     let none = guessing(vec![]);
@@ -358,34 +334,61 @@ fn it_refuses_what_the_hand_model_refuses() {
     }
 }
 
-/// Whether two catalogs have the same layers, each of the same settings, and the same experts, each laid out alike and of the same
-/// tensors.
-fn same(got: &ExpertCatalog<Routed>, want: &ExpertCatalog<Routed>) -> bool {
-    let layers = |c: &ExpertCatalog<Routed>| {
-        (c.layers())
-            .map(|(layer, experts)| (layer, experts.count(), *experts.params()))
-            .collect::<Vec<_>>()
-    };
-    let keys = |c: &ExpertCatalog<Routed>| c.keys().collect::<Vec<ExpertKey>>();
-    layers(got) == layers(want)
-        && keys(got) == keys(want)
-        && keys(want).into_iter().all(|key| {
-            got.layout(key).unwrap() == want.layout(key).unwrap()
-                && got.tensors(key).unwrap() == want.tensors(key).unwrap()
+/// The keys of the experts of layers 1 to 3 that `held` holds: all of a layer's where it names none for it, else those it names.
+fn keys(held: [Option<&[u16]>; 3]) -> Vec<ExpertKey> {
+    let layers = (1..).zip(held);
+    let experts =
+        |held: Option<&[u16]>| held.map_or_else(|| (0..EXPERTS).collect(), <[u16]>::to_vec);
+    layers
+        .flat_map(|(layer, held)| {
+            experts(held)
+                .into_iter()
+                .map(move |expert| ExpertKey { layer, expert })
         })
+        .collect()
 }
 
-/// The spec's catalog of `source` and the hand loader's: both, or why both failed alike.
-fn catalogs(config: &Config, source: &impl TensorSource) -> Result<[ExpertCatalog<Routed>; 2]> {
-    let got = spec::catalog(config, &Dense, source);
-    let want = hand_catalog::<Routed>(config, &Dense, source);
-    match (got, want) {
-        (Ok(got), Ok(want)) => Ok([got, want]),
-        (Err(got), Err(want)) => {
-            assert_eq!(got.to_string(), want.to_string());
-            Err(got)
-        }
-        (got, want) => panic!("{:?} against {:?}", got.map(drop), want.map(drop)),
+/// The layers of a catalog, each with its count of experts, as declared, and its settings.
+fn layers(catalog: &ExpertCatalog<Routed>) -> Vec<(u16, usize, SwigluParams)> {
+    (catalog.layers())
+        .map(|(layer, experts)| (layer, experts.count(), *experts.params()))
+        .collect()
+}
+
+/// Fails unless `catalog`, of a checkpoint that holds what `held` says, has the layers of `whole`, the catalog of the whole
+/// checkpoint, but layer 3 where it holds none of it, and only the experts `held` holds, each of its three matrices and laid out as in
+/// `whole`.
+fn holds(
+    what: &str,
+    catalog: &ExpertCatalog<Routed>,
+    whole: &ExpertCatalog<Routed>,
+    config: &Config,
+    held: [Option<&[u16]>; 3],
+) {
+    let absent = held[2] == Some(&[][..]);
+    let want: Vec<_> = (layers(whole).into_iter())
+        .filter(|&(layer, ..)| !(absent && layer == 3))
+        .collect();
+    assert_eq!(layers(catalog), want, "{what}");
+
+    let names = expert_names(config);
+    let tensors = |key: ExpertKey| {
+        let layer = names.iter().find(|names| names.layer == key.layer).unwrap();
+        let matrices = &layer.experts[usize::from(key.expert)];
+        (matrices.iter())
+            .map(|matrix| format!("{matrix}.weight"))
+            .collect::<Vec<_>>()
+    };
+    let keys = keys(held);
+    assert_eq!(catalog.keys().collect::<Vec<_>>(), keys, "{what}");
+    for key in keys {
+        assert_eq!(
+            catalog.tensors(key).unwrap(),
+            tensors(key),
+            "{what}: {key:?}"
+        );
+        let laid = catalog.layout(key).unwrap();
+        assert!(laid == whole.layout(key).unwrap(), "{what}: {key:?}");
     }
 }
 
@@ -397,32 +400,69 @@ fn without(lacks: impl Fn(&str) -> bool) -> TensorFile {
 }
 
 #[test]
-fn its_catalogs_are_the_hand_ones_of_whole_and_partial_checkpoints() {
+fn its_catalogs_hold_the_experts_of_whole_and_partial_checkpoints() {
     let config = drafting(DType::F32);
+    let lacking = |layer: usize, held: &[u16]| {
+        let held: Vec<usize> = held.iter().copied().map(usize::from).collect();
+        move |name: &str| lacks(name, layer, &held)
+    };
 
     // Whole, and as ranks that split the experts hold them: the layer that guesses' too, or all of it, or none, or a part of it.
-    let parts = [
-        without(|_| false),
-        without(|name| lacks(name, 1, &[0, 4]) || lacks(name, 2, &[]) || lacks(name, 3, &[2])),
-        without(|name| lacks(name, 1, &[1, 2, 3]) || lacks(name, 3, &[0, 1])),
-        without(|name| lacks(name, 1, &[]) || lacks(name, 2, &[0, 3]) || lacks(name, 3, &[3, 4])),
-        without(|name| name.contains("layers.3.") || lacks(name, 1, &[0])),
-        without(|name| lacks(name, 3, &[1, 2, 4])),
+    let parts: [(TensorFile, [Option<&[u16]>; 3]); 6] = [
+        (without(|_| false), [None, None, None]),
+        (
+            without(|name| {
+                lacking(1, &[0, 4])(name) || lacking(2, &[])(name) || lacking(3, &[2])(name)
+            }),
+            [Some(&[0, 4]), Some(&[]), Some(&[2])],
+        ),
+        (
+            without(|name| lacking(1, &[1, 2, 3])(name) || lacking(3, &[0, 1])(name)),
+            [Some(&[1, 2, 3]), None, Some(&[0, 1])],
+        ),
+        (
+            without(|name| {
+                lacking(1, &[])(name) || lacking(2, &[0, 3])(name) || lacking(3, &[3, 4])(name)
+            }),
+            [Some(&[]), Some(&[0, 3]), Some(&[3, 4])],
+        ),
+        (
+            without(|name| name.contains("layers.3.") || lacking(1, &[0])(name)),
+            [Some(&[0]), None, Some(&[])],
+        ),
+        (
+            without(|name| lacking(3, &[1, 2, 4])(name)),
+            [None, None, Some(&[1, 2, 4])],
+        ),
     ];
-    for (at, source) in parts.iter().enumerate() {
+    let whole = spec::catalog(&config, &Dense, &parts[0].0).unwrap();
+    assert_eq!(
+        layers(&whole),
+        [1, 2, 3].map(|layer| {
+            let params = config.swiglu(config.expert_intermediate);
+            (layer, usize::from(EXPERTS), params)
+        })
+    );
+    for (at, (source, held)) in parts.iter().enumerate() {
         for guessing in [false, true] {
             let config = Config {
                 guessing,
                 ..config.clone()
             };
-            let [got, want] = catalogs(&config, source).unwrap();
-            assert!(same(&got, &want), "part {at}, guessing {guessing}");
+            let catalog = spec::catalog(&config, &Dense, source).unwrap();
+            holds(
+                &format!("part {at}, guessing {guessing}"),
+                &catalog,
+                &whole,
+                &config,
+                *held,
+            );
         }
     }
-    // The layer that guesses is there whole, or isn't at all.
-    let [whole, _] = catalogs(&config, &parts[0]).unwrap();
+
+    // The layer that guesses is there, or isn't at all.
     assert!(whole.layer(3).is_ok());
-    let [absent, _] = catalogs(&config, &parts[4]).unwrap();
+    let absent = spec::catalog(&config, &Dense, &parts[4].0).unwrap();
     let lacking = absent.layer(3).map(drop).unwrap_err();
     assert_matches!(cause(&lacking), RecordError::MissingLayer { layer: 3 });
 
@@ -432,7 +472,9 @@ fn its_catalogs_are_the_hand_ones_of_whole_and_partial_checkpoints() {
         "layers.3.mlp.experts.1.up_proj",
     ] {
         let source = without(|name| name.ends_with(&format!("{partial}.weight")));
-        let why = catalogs(&config, &source).map(drop).unwrap_err();
+        let why = spec::catalog(&config, &Dense, &source)
+            .map(drop)
+            .unwrap_err();
         assert_matches!(
             cause(&why),
             RecordError::Incomplete {
@@ -446,7 +488,7 @@ fn its_catalogs_are_the_hand_ones_of_whole_and_partial_checkpoints() {
 
 #[cfg(unix)]
 #[test]
-fn its_catalogs_are_the_hand_ones_of_experts_stacked_as_mlx_stacks_them() {
+fn its_catalogs_hold_the_experts_stacked_as_mlx_stacks_them() {
     use rheon::testing::forms::stacked;
     use rheon_experts::{Stacked, Stacks};
 
@@ -455,9 +497,20 @@ fn its_catalogs_are_the_hand_ones_of_experts_stacked_as_mlx_stacks_them() {
         source: stacked(&weights()),
         stacks: Stacks::new("experts", "switch_mlp"),
     };
-    let [got, want] = catalogs(&config, &source).unwrap();
-    assert!(same(&got, &want));
+    let got = spec::catalog(&config, &Dense, &source).unwrap();
+    let want = spec::catalog(&config, &Dense, &weights()).unwrap();
+    assert_eq!(layers(&got), layers(&want));
     assert_eq!(got.layers().count(), 3);
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        want.keys().collect::<Vec<_>>()
+    );
+    for key in want.keys() {
+        assert!(
+            got.layout(key).unwrap() == want.layout(key).unwrap(),
+            "{key:?}"
+        );
+    }
 }
 
 #[test]

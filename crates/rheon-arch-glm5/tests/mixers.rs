@@ -4,10 +4,11 @@
 use std::{assert_matches, collections::BTreeSet, sync::Arc};
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, DeltaSpec, LatentSpec, Preset,
+    AttentionKind, Choices, Config, DeltaSpec, LatentSpec,
     mixers::{self, Delta, DeltaLayer, Latent, LatentLayer},
+    spec::Route,
     testing::{
-        self as made, HIDDEN,
+        self as made, HIDDEN, built,
         loaded::{self, TOKENS, catalog, config, drafting},
         steps,
     },
@@ -30,6 +31,7 @@ use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::{Chunk, PooledIndex, Rounding},
     base::load::Loader,
+    moe::OnHost,
     residual::NormRounding,
 };
 use rheon_mixers::{Either, Or};
@@ -217,17 +219,9 @@ fn delta_ranks_are_read_apart() {
             made::add(&mut weights, &format!("{under}.g_b_proj.weight"), &[6, 4]);
             made::add(&mut weights, &format!("{under}.f_b_proj.weight"), &f_b);
         }
-        let checkpoint = Checkpoint {
-            format: &Dense,
-            tensors: &weights,
-        };
         let experts = (catalog(), loaded::experts::<Backend>());
-        rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            Arc::new(Backend::new()),
-            config(DType::F32),
-            checkpoint,
-            experts,
-        )
+        let backend = Arc::new(Backend::new());
+        built::<Route, OnHost, _, _, _>(backend, &config(DType::F32), (&Dense, &weights), experts)
     };
 
     let model = load([6, 2]).unwrap();

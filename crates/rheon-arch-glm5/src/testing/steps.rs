@@ -1,5 +1,5 @@
-//! A GLM-5 of four small layers with made-up weights, dense or 4-bit, and a fifth that guesses further ahead, built of its spec or by
-//! its hand loader; and steps of either on any backend.
+//! A GLM-5 of four small layers with made-up weights, dense or 4-bit, and a fifth that guesses further ahead, built of its spec; and
+//! its steps on any backend.
 
 use std::{
     borrow::Cow,
@@ -15,13 +15,13 @@ use std::{
 };
 
 use crate::{
-    AttentionKind, Checkpoint, Config, FeedForwardKind, Glm5, Glm5Ops, GlmRoute, Parts, Preset,
-    State, catalog,
+    AttentionKind, Config, FeedForwardKind, Glm5Ops, State,
     spec::{self, Glm5Choices, Route},
 };
 use rheon_core::{
     Architecture, Backend, CacheRows, Commit, Cut, DType, Drive, Error, ExpertCatalog, ExpertKey,
-    ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc, TensorFile, TensorView,
+    ExpertStore, Priority, ReadBack, Result, Sequence, Set, Step, TensorDesc, TensorFile,
+    TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
@@ -33,8 +33,8 @@ use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
 use rheon_layers::{
     base::{CopyRows, load},
     moe::{
-        Best, MakeRouted, MoeBlock, MoeRouter, OfScores, OnHost, Parted, RouteSteps, RunsRouted,
-        Sigmoid, Swiglu,
+        Best, MakeRouted, MoeBlock, MoeRouter, OfScores, OnHost, Own, Parted, RouteSteps, Sigmoid,
+        Swiglu,
     },
 };
 use rheon_quant_mlx::{Affine, AffineParams};
@@ -267,12 +267,6 @@ impl Made {
         Arc::new(spec::catalog(config, &self.format.affine(), &*self.tensors).unwrap())
     }
 
-    /// The same, as the hand loader names them.
-    pub fn hand_catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
-        assert_eq!(config.dtype, self.dtype);
-        Arc::new(catalog(config, &self.format.affine(), &*self.tensors).unwrap())
-    }
-
     /// A store of `slots` experts that loads them as they are asked for, as its spec's records name them.
     pub fn on_demand<B: Backend>(
         &self,
@@ -281,16 +275,6 @@ impl Made {
         slots: u32,
     ) -> OnDemandStore<B> {
         OnDemand::new(backend, slots, self.reader(config)).unwrap()
-    }
-
-    /// The same, as the hand loader names them.
-    pub fn hand_on_demand<B: Backend>(
-        &self,
-        backend: Arc<B>,
-        config: &Config,
-        slots: u32,
-    ) -> OnDemandStore<B> {
-        OnDemand::new(backend, slots, self.hand_reader(config)).unwrap()
     }
 
     /// Writes every tensor into one checkpoint file in `dir`.
@@ -307,11 +291,6 @@ impl Made {
         SourceReader::new(self.catalog(config), Arc::clone(&self.tensors))
     }
 
-    /// The same, of the hand loader's catalog.
-    pub fn hand_reader(&self, config: &Config) -> Source {
-        SourceReader::new(self.hand_catalog(config), Arc::clone(&self.tensors))
-    }
-
     /// A store of `slots` experts that means to keep those below a number, as its spec's records name them.
     pub fn keeping<B: Backend>(
         &self,
@@ -321,17 +300,6 @@ impl Made {
         slots: u32,
     ) -> OnDemand<B, Source, Below> {
         OnDemand::with_rule(backend, slots, self.reader(config), Below(below)).unwrap()
-    }
-
-    /// The same, as the hand loader names them.
-    pub fn hand_keeping<B: Backend>(
-        &self,
-        backend: Arc<B>,
-        config: &Config,
-        below: u16,
-        slots: u32,
-    ) -> OnDemand<B, Source, Below> {
-        OnDemand::with_rule(backend, slots, self.hand_reader(config), Below(below)).unwrap()
     }
 
     /// A store whose loads fail while `fails` says so.
@@ -348,7 +316,7 @@ impl Made {
 }
 
 /// The model's routed experts.
-pub type Packed = <Preset<Affine> as Parts>::Experts;
+pub type Packed = Set<Swiglu, Affine, Own>;
 /// What reads them, from memory.
 pub type Source = SourceReader<Packed, Arc<TensorFile>>;
 /// A store that loads them as they are asked for.
@@ -591,20 +559,8 @@ pub const fn shape(tokens: usize) -> StepShape {
 /// The model built of its spec on `B`, of choices `C`, its experts from store `S`.
 pub type Spec<B, S = OnDemandStore<B>, C = Glm5Choices> = spec::Glm5<B, Affine, S, C>;
 
-/// The model of the hand loader on `B`, made of parts `P`, its experts from store `S` and run from routes on the device by `D`.
-pub type Hand<B, S = OnDemandStore<B>, D = OnHost, P = Preset<Affine>> = Glm5<B, P, S, D>;
-
-/// How the hand-loaded model routes in parts, as its spec's [`Parted`] does.
+/// A route in parts, alike the fused one: [`Parted`] of a sigmoid, the best picks, weighed by their scores.
 pub type PartedRoute = Parted<Sigmoid, Best, OfScores>;
-
-/// The model's own parts, but for its route, in parts: for the hand loader beside its spec of [`PartedRoute`].
-#[derive(Debug)]
-pub struct Apart;
-
-impl Parts for Apart {
-    type Experts = Packed;
-    type Route = PartedRoute;
-}
 
 /// A backend that runs the model, its matrices four-bit, routed by either of its routes.
 pub trait Runs:
@@ -619,7 +575,7 @@ pub type Seq<B> = Sequence<State<B>, B>;
 /// Outputs of a step's blocks, each with its tag: an attention layer's, its sublayer.
 pub type Outputs = Vec<(u16, Vec<u8>)>;
 
-/// A model `A`, built of its spec or by hand, its settings beside it, and a queue that its steps run on.
+/// A model `A`, built of its spec, its settings beside it, and a queue that its steps run on.
 pub struct Engine<B: Runs, A> {
     backend: Arc<B>,
     queue: B::Queue,
@@ -644,18 +600,6 @@ impl<B: Runs> Engine<B, Spec<B>> {
     pub fn on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
         let store = made.on_demand(Arc::clone(&backend), &config, slots);
         let model = of_spec::<Route, OnHost, _, _>(&backend, &config, made, store);
-        Self::of(backend, config, model.unwrap())
-    }
-}
-
-impl<B: Runs> Engine<B, Hand<B>> {
-    /// The model of the hand loader, with a store of `slots` experts.
-    pub fn hand_on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
-        let store = made.hand_on_demand(Arc::clone(&backend), &config, slots);
-        let model =
-            by_hand::<Preset<Affine>, _, _, _>(&backend, &config, made, store, |_, _, _| {
-                Ok(OnHost)
-            });
         Self::of(backend, config, model.unwrap())
     }
 }
@@ -705,24 +649,6 @@ where
     Engine::of(backend, config, model)
 }
 
-/// [`by_hand`]'s model, with its settings beside it.
-pub fn hand_engine<P, B, S, D>(
-    backend: Arc<B>,
-    config: Config,
-    made: &Made,
-    store: S,
-    routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
-) -> Engine<B, Hand<B, S, D, P>>
-where
-    P: Parts<Experts = Packed, Route: GlmRoute<B>>,
-    B: Runs,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, Packed, P::Route>,
-{
-    let model = by_hand::<P, _, _, _>(&backend, &config, made, store, routed).unwrap();
-    Engine::of(backend, config, model)
-}
-
 /// The model of `config` built of its spec of choices `Glm5Choices<R, W>` on `backend`, with `store`, of its own catalog; with its
 /// layer that guesses if `config` turns guessing on.
 pub fn of_spec<R, W, B, S>(
@@ -741,35 +667,6 @@ where
     let format = made.format.affine();
     let held = (made.catalog(config), store);
     built::<R, W, _, _, _>(Arc::clone(backend), config, (&format, &*made.tensors), held)
-}
-
-/// The model of `config` loaded by the hand loader, made of parts `P`, on `backend`, with `store`, its routed experts run as `routed`
-/// gives, of the hand loader's catalog; with its layer that guesses if `config` turns guessing on.
-pub fn by_hand<P, B, S, D>(
-    backend: &Arc<B>,
-    config: &Config,
-    made: &Made,
-    store: S,
-    routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
-) -> Result<Hand<B, S, D, P>>
-where
-    P: Parts<Experts = Packed, Route: GlmRoute<B>>,
-    B: Runs,
-    S: ExpertStore<B> + Send + Sync + 'static,
-    D: RunsRouted<B, Packed, P::Route>,
-{
-    let format = made.format.affine();
-    let source = Checkpoint {
-        format: &format,
-        tensors: &*made.tensors,
-    };
-    crate::load_routed(
-        Arc::clone(backend),
-        config.clone(),
-        (source, source),
-        (made.hand_catalog(config), store),
-        routed,
-    )
 }
 
 impl<B, A> Engine<B, A>

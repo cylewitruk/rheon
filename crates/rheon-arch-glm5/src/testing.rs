@@ -33,7 +33,7 @@ use crate::{
 pub mod loaded;
 pub mod steps;
 
-/// A GLM-5, built of its spec or by hand, as steps drive it: its settings, its layout, and a sequence's state that holds nothing yet.
+/// A GLM-5 as steps drive it: its settings, its layout, and a sequence's state that holds nothing yet.
 pub trait Decoded<B: Backend>: Drive<B, State = State<B>> {
     /// Its settings.
     fn settings(&self) -> &Self::Config;
@@ -72,18 +72,10 @@ where
     }
 }
 
-/// What steps of a GLM-5 ask of its settings, whether it is built of its spec or by hand: the state of the row that waits for the
-/// token after it, where it guesses.
+/// What steps of a GLM-5 ask of its settings: the state of the row that waits for the token after it, where it guesses.
 pub trait Waiting {
     /// That state's number, if it guesses.
     fn waiting(&self) -> Option<usize>;
-}
-
-/// After its layers' states and the one of its layer that guesses.
-impl Waiting for Config {
-    fn waiting(&self) -> Option<usize> {
-        self.guessing.then(|| self.layers.len() + 1)
-    }
 }
 
 /// As its layer that guesses' layout says.

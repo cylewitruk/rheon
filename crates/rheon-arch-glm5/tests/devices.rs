@@ -706,7 +706,7 @@ mod recordings {
     use std::{ops::Range, sync::Arc};
 
     use rheon_arch_glm5::{
-        Config, Glm5, Preset,
+        Config,
         spec::Glm5 as Specced,
         testing::{
             loaded,
@@ -803,7 +803,7 @@ mod recordings {
         guesses(|| Arc::new(Cpu::new()), on_cpu);
     }
 
-    /// The model is exact on the CPU and CUDA, in each format, built of its spec or by hand.
+    /// The model is exact on the CPU and CUDA, in each format.
     #[test]
     fn the_model_is_exact_on_the_cpu_and_cuda() {
         fn exact<B: Backend, A: ExactOn<B>>() {}
@@ -811,10 +811,6 @@ mod recordings {
         exact::<Cpu, Specced<Cpu, Affine, OnDemandStore<Cpu>>>();
         exact::<Cuda, Specced<Cuda, Dense, Resident<Cuda>>>();
         exact::<Cuda, Specced<Cuda, Affine, OnDemandStore<Cuda>>>();
-        exact::<Cpu, Glm5<Cpu, Preset<Dense>, Resident<Cpu>>>();
-        exact::<Cpu, Glm5<Cpu, Preset<Affine>, OnDemandStore<Cpu>>>();
-        exact::<Cuda, Glm5<Cuda, Preset<Dense>, Resident<Cuda>>>();
-        exact::<Cuda, Glm5<Cuda, Preset<Affine>, OnDemandStore<Cuda>>>();
     }
 
     /// The model of `made` with `config` on `backend`.
@@ -858,7 +854,7 @@ mod recordings {
 
 #[cfg(target_os = "macos")]
 mod metal {
-    use rheon_arch_glm5::{Glm5, Preset, spec::Glm5 as Specced};
+    use rheon_arch_glm5::spec::Glm5 as Specced;
     use rheon_backend_metal::Backend;
     use rheon_core::{
         Dense,
@@ -905,7 +901,6 @@ mod metal {
     fn the_model_is_exact_in_dense() {
         fn exact<A: ExactOn<Backend>>() {}
         exact::<Specced<Backend, Dense, Resident<Backend>>>();
-        exact::<Glm5<Backend, Preset<Dense>, Resident<Backend>>>();
     }
 
     #[test]

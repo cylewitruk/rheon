@@ -49,7 +49,7 @@ Everything is static by default:
 | ---- | ---- |
 | `Backend` | Generic parameter with associated types. No `dyn Backend` |
 | Op families | Trait bounds on the backend, so fused overrides inline |
-| Model | Generic parameter that carries its weight format: a composed model's `Decoder<M, B, E>`, every family's among them, through `M::Quant`; GLM-5's hand loader, which its tests hold its spec to, through its `P: Parts` |
+| Model | Generic parameter that carries its weight format: a composed model's `Decoder<M, B, E>`, every family's among them, through `M::Quant` |
 | Expert stores | Generic types: `OnDemand<B, R, K>` over a reader and a keep rule. A model loads over any (`LoadRouted::Model<S>`) |
 | Plan passes | A type parameter of the engine; tuples compose them, `()` is none |
 | Observer | Generic. `()` is the no-op implementation, so a disabled observer compiles to nothing |
@@ -204,8 +204,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
   (`spec::spec`) declares them, its hyper-connections' entries (`spec::hyper`: each sublayer's norm named apart) and its dense layers
   and shared experts (`spec::feed`: their gate and up stacked as laid out, as the authors' code stacks them, their products of the
   profile's weights); its routed experts are gated feeds apart, routed by its fused route. Where it doesn't guess, its layers that
-  guess have their experts declared for their records alone, which a checkpoint may lack. Its hand loader, which loads by the same
-  descriptions, stays as the model its tests hold the spec's bytes to.
+  guess have their experts declared for their records alone, which a checkpoint may lack.
 - **Routed experts** are one choice for the model (`Choices::Experts`, an `ExpertsChoice`): `NoExperts`, or `RoutedExperts<K, R, W, E>`,
   their kind (`Swiglu`, described as a gated feed is, or one's own: `DescribesExpert`), their route, the way they run where routes
   stay on the device (`MakeRouted`: `OnHost`, `Listed`, which makes `Lists` of the backend, the catalog and the store, or `Early`, which

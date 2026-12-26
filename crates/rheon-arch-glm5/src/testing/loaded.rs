@@ -1,5 +1,4 @@
-//! The tiny GLM-5 built of its spec on a backend that `Default` makes, unquantized, with a store that evicts ([`hand`] keeps the
-//! model of its hand loader); and steps of either.
+//! The tiny GLM-5 built of its spec on a backend that `Default` makes, unquantized, with a store that evicts; and its steps.
 
 use std::sync::Arc;
 
@@ -174,79 +173,7 @@ pub fn guessing_config() -> Config {
     }
 }
 
-/// The same models, loaded by the hand loader.
-pub mod hand {
-    use std::sync::Arc;
-
-    use rheon_core::{DType, Dense, ExpertCatalog, Result, TensorFile};
-    use rheon_layers::{base::NoTerm, moe::OnHost};
-
-    use super::{Loads, Routed, SLOTS, Store, config, guessing_config, store};
-    use crate::{Checkpoint, Config, Glm5, Preset, testing::weights};
-
-    /// The model with terms `T`.
-    pub type Termed<B, T> = Glm5<B, Preset<Dense>, Store<B>, OnHost, T>;
-    /// The model.
-    pub type Model<B> = Termed<B, NoTerm>;
-
-    /// The catalog of the model's routed experts for `config`, as the hand loader names them.
-    pub fn catalog_of(config: &Config) -> Arc<ExpertCatalog<Routed>> {
-        Arc::new(crate::catalog(config, &Dense, &weights()).unwrap())
-    }
-
-    /// The model, its activations of type `t`.
-    pub fn model<B: Loads>(t: DType) -> Model<B> {
-        model_of(config(t))
-    }
-
-    /// The model, of `config`.
-    pub fn model_of<B: Loads>(config: Config) -> Model<B> {
-        let catalog = catalog_of(&config);
-        let (dense, weights) = (Dense, weights());
-        let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-        let source = Checkpoint {
-            format: &dense,
-            tensors: &weights,
-        };
-        crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
-    }
-
-    /// The model of `config` with guessing on, its own layers from the made-up weights and its layer that guesses from `drafts`.
-    pub fn guessing_with<B: Loads>(mut config: Config, drafts: &TensorFile) -> Result<Model<B>> {
-        config.guessing = true;
-        let weights = weights();
-        let catalog = Arc::new(crate::catalog(&config, &Dense, &weights)?);
-        let store = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-        let checkpoint = |tensors| Checkpoint {
-            format: &Dense,
-            tensors,
-        };
-        let sources = (checkpoint(&weights), checkpoint(drafts));
-        let routed = |_: &B, _: &ExpertCatalog<Routed>, _: &Store<B>| Ok(OnHost);
-        crate::load_routed(
-            Arc::new(B::default()),
-            config,
-            sources,
-            (catalog, store),
-            routed,
-        )
-    }
-
-    /// A model whose layer 3 guesses further ahead, with guessing on.
-    pub fn guessing_model<B: Loads>() -> Model<B> {
-        let config = guessing_config();
-        let catalog = catalog_of(&config);
-        let weights = weights();
-        let experts = store(Arc::clone(&catalog), weights.clone(), SLOTS);
-        let source = Checkpoint {
-            format: &Dense,
-            tensors: &weights,
-        };
-        crate::load(Arc::new(B::default()), config, source, (catalog, experts)).unwrap()
-    }
-}
-
-/// The plan of a step of `shape` of `model`, built of its spec or by hand, every row scored.
+/// The plan of a step of `shape` of `model`, every row scored.
 pub fn plan<B: Loads, A: Decoded<B>>(model: &A, shape: StepShape) -> StepPlan<B> {
     plan_scoring(model, shape, Scored::Every)
 }
@@ -385,7 +312,7 @@ pub fn latent_of<'a, B: CopyRows>(
     }
 }
 
-/// The settings of the dense layer or shared experts of layer `layer` of a model loaded as `loaded`, built of its spec or by hand, of
+/// The settings of the dense layer or shared experts of layer `layer` of a model loaded as `loaded`, of
 /// its own or its layer that guesses, if it has either.
 pub fn feed_forward<M, B>(loaded: &Loaded<M, B>, layer: u16) -> Option<SwigluParams>
 where
