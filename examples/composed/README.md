@@ -38,7 +38,7 @@ let spec = Spec::<Composed<Shift>>::new(hidden)
     });
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::composed(spec)
-    .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+    .with_tensors(Tensors::of(file).stored_as::<Dense>())
     .on(&cores)
     .build()?;
 ```

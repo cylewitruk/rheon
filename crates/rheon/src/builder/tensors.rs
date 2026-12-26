@@ -1,7 +1,7 @@
 //! A model's tensors, as its folders store them and as its family reads them.
 //!
-//! The caller opens them ([`Tensors`]), of a folder or without one ([`Tensors::of`]), and says what format they are stored in
-//! ([`Tensors::stored_as`]). The builder makes that format from the folders' files, finds under which of its names each folder keeps
+//! The caller opens them and gives them away ([`Tensors`]), of a folder or without one ([`Tensors::of`]), and says what format they are stored
+//! in ([`Tensors::stored_as`]). The builder makes that format from the folders' files, finds under which of its names each folder keeps
 //! the family's tensors ([`Names`]), and holds every matrix against the format before it reads a value ([`Opened`]; for a model
 //! composed in code, [`Tensors::format`]). [`find_form`] tells which of a list of formats a folder is in.
 //!
@@ -9,7 +9,7 @@
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
-//! # fn unsaid(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! # fn unsaid(tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let builder = Engine::for_model::<MadeUp>().with_tensors(tensors);
 //! # }
 //! ```
@@ -19,6 +19,7 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use rheon_core::{Error, Files, FromFiles, LayerNames, Listed, QuantFormat, Result, TensorSource};
@@ -120,54 +121,64 @@ pub enum FormatError {
 
 /// A model's tensors, which the caller has opened: mapping them is a promise that they don't change, which only the caller can
 /// make. With `F`, the form they are stored in, once it is said; and `D`, their folder, or [`NoFolder`].
-pub struct Tensors<'a, T, F = Unsaid, D = &'a Path> {
+///
+/// They own what was opened, `T`: it goes once the engine is built, unless that reads experts from it ([`Given`](super::store::Given)). A clone
+/// shares it, for another engine or a worker. It may be borrowed instead, if no store holds it (`Given` does), and then has to outlive
+/// an engine with routed experts, whose type names `T`:
+///
+/// ```no_run
+/// # use std::path::Path;
+/// # use rheon::{family::Tensors, safetensors::Checkpoint};
+/// # fn main() -> Result<(), rheon::safetensors::Error> {
+/// # let dir = Path::new("model");
+/// let tensors = Tensors::new(dir, Checkpoint::read(dir)?);
+/// let shared = tensors.clone();
+///
+/// let checkpoint = Checkpoint::read(dir)?;
+/// let lent = Tensors::new(dir, &checkpoint);
+/// # Ok(())
+/// # }
+/// ```
+pub struct Tensors<T, F = Unsaid, D = PathBuf> {
     /// The model's folder, with `config.json` and the checkpoint's files.
     pub dir: D,
     /// Its tensors, as stored. One rank's of several may lack experts that another has.
-    pub source: &'a T,
+    pub source: Arc<T>,
     /// A folder of the routed experts, read in place of the checkpoint's, and its tensors, for a model that reads one.
-    pub experts: Option<(&'a Path, &'a T)>,
+    pub experts: Option<(PathBuf, Arc<T>)>,
     /// The form they are stored in.
     pub form: F,
 }
 
-impl<T, F: Clone, D: Copy> Clone for Tensors<'_, T, F, D> {
+impl<T, F: Clone, D: Clone> Clone for Tensors<T, F, D> {
     fn clone(&self) -> Self {
         Self {
+            dir: self.dir.clone(),
+            source: Arc::clone(&self.source),
+            experts: self.experts.clone(),
             form: self.form.clone(),
-            ..*self
         }
     }
 }
-
-impl<T, F: Copy, D: Copy> Copy for Tensors<'_, T, F, D> {}
 
 /// No folder: tensors given alone ([`Tensors::of`]).
 #[derive(Clone, Copy, Debug)]
 pub struct NoFolder;
 
-/// Where tensors are kept: in a folder, `&Path`, or in none, [`NoFolder`].
-pub trait Dir: Copy {
+/// Where tensors are kept: in a folder, `PathBuf`, or in none, [`NoFolder`].
+pub trait Dir {
     /// The folder, if they have one.
-    fn folder<'d>(self) -> Option<&'d Path>
-    where
-        Self: 'd;
+    fn folder(&self) -> Option<&Path>;
 }
 
-impl Dir for &Path {
-    fn folder<'d>(self) -> Option<&'d Path>
-    where
-        Self: 'd,
-    {
+impl Dir for PathBuf {
+    fn folder(&self) -> Option<&Path> {
         Some(self)
     }
 }
 
 impl Dir for NoFolder {
-    fn folder<'d>(self) -> Option<&'d Path>
-    where
-        Self: 'd,
-    {
+    fn folder(&self) -> Option<&Path> {
         None
     }
 }
@@ -202,42 +213,42 @@ impl<Q: FromFiles> Form for StoredAs<Q> {
     }
 }
 
-impl<'a, T> Tensors<'a, T> {
+impl<T> Tensors<T> {
     /// Those of the folder `dir`, `source`, its experts among them.
-    pub const fn new(dir: &'a Path, source: &'a T) -> Self {
+    pub fn new(dir: impl Into<PathBuf>, source: T) -> Self {
         Self {
-            dir,
-            source,
+            dir: dir.into(),
+            source: Arc::new(source),
             experts: None,
             form: Unsaid,
         }
     }
 }
 
-impl<'a, T> Tensors<'a, T, Unsaid, NoFolder> {
+impl<T> Tensors<T, Unsaid, NoFolder> {
     /// `source` alone, without a folder, for a model composed in code: one in memory, or the files of a folder that it doesn't read.
-    pub const fn of(source: &'a T) -> Self {
+    pub fn of(source: T) -> Self {
         Self {
             dir: NoFolder,
-            source,
+            source: Arc::new(source),
             experts: None,
             form: Unsaid,
         }
     }
 }
 
-impl<'a, T, D> Tensors<'a, T, Unsaid, D> {
+impl<T, D> Tensors<T, Unsaid, D> {
     /// They are stored in format `Q`, whose numbers, if it has any, the files say.
-    pub fn stored_as<Q: FromFiles>(self) -> Tensors<'a, T, StoredAs<Q>, D> {
+    pub fn stored_as<Q: FromFiles>(self) -> Tensors<T, StoredAs<Q>, D> {
         self.formed(StoredAs(None))
     }
 
     /// They are stored in the format of `numbers`, which the files must not say otherwise.
-    pub fn stored_with<Q: FromFiles>(self, numbers: Q) -> Tensors<'a, T, StoredAs<Q>, D> {
+    pub fn stored_with<Q: FromFiles>(self, numbers: Q) -> Tensors<T, StoredAs<Q>, D> {
         self.formed(StoredAs(Some(numbers)))
     }
 
-    fn formed<F>(self, form: F) -> Tensors<'a, T, F, D> {
+    fn formed<F>(self, form: F) -> Tensors<T, F, D> {
         Tensors {
             dir: self.dir,
             source: self.source,
@@ -247,18 +258,18 @@ impl<'a, T, D> Tensors<'a, T, Unsaid, D> {
     }
 }
 
-impl<'a, T, F, D> Tensors<'a, T, F, D> {
+impl<T, F, D> Tensors<T, F, D> {
     /// With the routed experts read from a folder of their own, `dir`, whose tensors are `source`.
     #[must_use]
-    pub fn experts_from(self, dir: &'a Path, source: &'a T) -> Self {
+    pub fn experts_from(self, dir: impl Into<PathBuf>, source: T) -> Self {
         Self {
-            experts: Some((dir, source)),
+            experts: Some((dir.into(), Arc::new(source))),
             ..self
         }
     }
 }
 
-impl<T: Listed, F: Form, D: Dir> Tensors<'_, T, F, D> {
+impl<T: Listed, F: Form, D: Dir> Tensors<T, F, D> {
     /// The format they are stored in, as their files and the call say, every matrix that `read_as` reads as one held against it: it
     /// holds the matrix, which is stored as its files and the call say, and if their folder's `config.json` describes a quantization,
     /// some matrix is quantized. Fails naming the matrix. Reads descriptors alone.
@@ -271,15 +282,15 @@ impl<T: Listed, F: Form, D: Dir> Tensors<'_, T, F, D> {
         let folder = Folder {
             dir,
             config: config.flatten().unwrap_or_default(),
-            source: self.source,
-            view: self.source,
+            source: &*self.source,
+            view: &*self.source,
             read_as,
         };
         folder.format(self.form.said(), |reads| reads == Reads::Matrix, true)
     }
 }
 
-impl<T, F> Tensors<'_, T, F> {
+impl<T, F> Tensors<T, F> {
     /// Fails for a folder of experts given to model `M`, if it reads none.
     pub fn read_by<M: Model>(&self) -> Result<()> {
         if self.experts.is_some() && !M::OWN_EXPERTS {
@@ -290,7 +301,7 @@ impl<T, F> Tensors<'_, T, F> {
 
     /// The folder's `config.json`, as model `M`'s family reads it and as it is. Fails unless `M` is of the sizes it says.
     pub fn config<M: Model>(&self) -> Result<(ConfigOf<M>, Value), ModelError> {
-        let whole = settings(self.dir, "config.json")?.ok_or_else(|| self.no_config())?;
+        let whole = settings(&self.dir, "config.json")?.ok_or_else(|| self.no_config())?;
         let config = self.parse_config::<M>(&whole)?;
         M::check(&config).map_err(|source| ModelError::Validation {
             model: M::NAME,
@@ -307,7 +318,7 @@ impl<T, F> Tensors<'_, T, F> {
         source: ConfigSource<ConfigOf<M>>,
         options: &OptionsOf<M>,
     ) -> Result<Chosen<ConfigOf<M>>, ModelError> {
-        let document = settings(self.dir, "config.json")?;
+        let document = settings(&self.dir, "config.json")?;
         let (selected, file) = match (source, &document) {
             (ConfigSource::Read, Some(whole)) => (self.parse_config::<M>(whole)?, true),
             (ConfigSource::Read, None) => return Err(self.no_config()),
@@ -316,7 +327,7 @@ impl<T, F> Tensors<'_, T, F> {
                     .parse_config::<M>(whole)
                     .map_err(|source| ModelError::Given(Box::new(source)))?;
                 if read != given {
-                    return Err(ModelError::Conflict(self.dir.into()));
+                    return Err(ModelError::Conflict(self.dir.clone()));
                 }
                 (given, true)
             }
@@ -353,7 +364,7 @@ impl<T, F> Tensors<'_, T, F> {
 
     /// The folder has no configuration document.
     fn no_config(&self) -> ModelError {
-        ModelError::Missing(self.dir.into())
+        ModelError::Missing(self.dir.clone())
     }
 }
 
@@ -476,25 +487,25 @@ impl Names {
 
 /// A model's folders opened: each one's tensors by the family's own names, and the format they are stored in, every matrix of them held
 /// against it. Or tensors without a folder, of a model composed in code, by the names its spec gives them.
-pub struct Opened<'a, T, Q> {
+pub struct Opened<T, Q> {
     /// The model's folder, if it has one.
-    pub dir: Option<&'a Path>,
+    pub dir: Option<PathBuf>,
     /// Where the family's own names are: none of a model composed in code, whose spec names its tensors in full.
     pub home: Home,
     /// The model folder's tensors.
-    pub tensors: Stacked<&'a T>,
+    pub tensors: Stacked<Arc<T>>,
     /// How their matrices are stored.
     pub format: Q,
     /// The routed experts, of the model's folder or of one of their own.
-    pub experts: OpenedExperts<'a, T, Q>,
+    pub experts: OpenedExperts<T, Q>,
 }
 
 /// The folder that routed experts are read from, as [`Opened`] has the model's.
-pub struct OpenedExperts<'a, T, Q> {
+pub struct OpenedExperts<T, Q> {
     /// The folder, if they have one.
-    pub dir: Option<&'a Path>,
+    pub dir: Option<PathBuf>,
     /// Its tensors.
-    pub tensors: Stacked<&'a T>,
+    pub tensors: Stacked<Arc<T>>,
     /// The experts that the model loads, by layer, as the family names them.
     pub names: Vec<LayerNames>,
     /// Every way in which this folder, or another of the same experts, may keep them.
@@ -506,12 +517,12 @@ pub struct OpenedExperts<'a, T, Q> {
     pub said: Q,
 }
 
-impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
+impl<T: Listed, Q: FromFiles> Opened<T, Q> {
     /// `tensors`, of model `M` of `config`, the config that runs, as `options` say, whose folder's `config.json` is `whole` (null without
     /// one); its experts among them if `routed`. Fails, naming the matrix, if one that the model reads lacks a part, or isn't stored as the format holds it, or as the
     /// files or the call say; and if a config describes a quantization that none of its folder's matrices is in. Reads descriptors alone.
     pub fn of<M: Model>(
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         (config, whole): (&ConfigOf<M>, &Value),
         options: &OptionsOf<M>,
         routed: bool,
@@ -521,7 +532,7 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
         let apart = tensors.experts.is_some();
         let model = Folder {
             config: whole.clone(),
-            ..Folder::of(tensors.dir, tensors.source, &names, &read_as)
+            ..Folder::of(&tensors.dir, &*tensors.source, &names, &read_as)
         };
         let reads = |reads| reads == Reads::Matrix || (reads == Reads::Expert && !apart);
         let format = model.format::<Q>(said, reads, !routed)?;
@@ -545,9 +556,9 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             kept = model.kept(&ways, &experts, &format);
         }
         let mut experts = OpenedExperts {
-            dir: Some(tensors.dir),
+            dir: Some(tensors.dir.clone()),
             tensors: Stacked {
-                source: tensors.source,
+                source: Arc::clone(&tensors.source),
                 stacks: kept.unwrap_or_else(|| ways.each_in(home)),
             },
             names: experts,
@@ -555,19 +566,19 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             said: model.said(said)?,
             ways: ways.clone(),
         };
-        if let Some((dir, source)) = tensors.experts {
+        if let Some((dir, source)) = &tensors.experts {
             let folder = Folder {
                 config: settings(dir, "config.json")
                     .map_err(Error::request)?
                     .unwrap_or_default(),
-                ..Folder::of(dir, source, &names, &read_as)
+                ..Folder::of(dir, &**source, &names, &read_as)
             };
             let format = folder.format::<Q>(said, |reads| reads == Reads::Expert, false)?;
             let kept = folder.kept(&ways, &experts.names, &format);
             experts = OpenedExperts {
-                dir: Some(dir),
+                dir: Some(dir.clone()),
                 tensors: Stacked {
-                    source,
+                    source: Arc::clone(source),
                     stacks: kept.unwrap_or_else(|| ways.each_in(home)),
                 },
                 format,
@@ -576,10 +587,10 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             };
         }
         Ok(Self {
-            dir: Some(tensors.dir),
+            dir: Some(tensors.dir.clone()),
             home: own,
             tensors: Stacked {
-                source: model.source,
+                source: Arc::clone(&tensors.source),
                 stacks: ways.each_in(home),
             },
             format,
@@ -591,9 +602,9 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
     /// what it says of quantization alone; its routed experts' matrices, by layer, as `experts` names them of the format and of the
     /// tensors, beside what else it gives. Fails as [`of`](Self::of) does. Reads descriptors alone.
     pub fn described<E>(
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
+        tensors: &Tensors<T, impl Form<Quant = Q>, impl Dir>,
         read_as: &impl Fn(&str) -> Reads,
-        experts: impl FnOnce(&Q, &Stacked<&'a T>) -> Result<(Vec<LayerNames>, E)>,
+        experts: impl FnOnce(&Q, &Stacked<Arc<T>>) -> Result<(Vec<LayerNames>, E)>,
     ) -> Result<(Self, E)> {
         let dir = tensors.dir.folder();
         let config = dir
@@ -604,9 +615,9 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
         let folder = Folder {
             dir,
             config: config.flatten().unwrap_or_default(),
-            source: tensors.source,
+            source: &*tensors.source,
             view: Stacked {
-                source: tensors.source,
+                source: &*tensors.source,
                 stacks: ways.each(),
             },
             read_as,
@@ -617,15 +628,15 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
 
         // Named in full, as the spec names them.
         let view = Stacked {
-            source: tensors.source,
+            source: Arc::clone(&tensors.source),
             stacks: Stacks::default(),
         };
         let (names, given) = experts(&format, &view)?;
         let kept = folder.kept(&ways, &names, &format);
         let experts = OpenedExperts {
-            dir,
+            dir: dir.map(Path::to_owned),
             tensors: Stacked {
-                source: tensors.source,
+                source: Arc::clone(&tensors.source),
                 stacks: kept.unwrap_or_default(),
             },
             names,
@@ -634,7 +645,7 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
             said: folder.said(said)?,
         };
         let opened = Self {
-            dir,
+            dir: dir.map(Path::to_owned),
             home: Home::new("", ""),
             tensors: view,
             format,
@@ -644,17 +655,17 @@ impl<'a, T: Listed, Q: FromFiles> Opened<'a, T, Q> {
     }
 }
 
-impl<'a, T, Q> Opened<'a, T, Q> {
+impl<T, Q> Opened<T, Q> {
     /// The model's folder. Fails for tensors without one.
-    pub fn folder(&self) -> Result<&'a Path> {
-        self.dir.ok_or_else(no_folder)
+    pub fn folder(&self) -> Result<&Path> {
+        self.dir.as_deref().ok_or_else(no_folder)
     }
 }
 
-impl<'a, T, Q> OpenedExperts<'a, T, Q> {
+impl<T, Q> OpenedExperts<T, Q> {
     /// Their folder. Fails for tensors without one.
-    pub fn folder(&self) -> Result<&'a Path> {
-        self.dir.ok_or_else(no_folder)
+    pub fn folder(&self) -> Result<&Path> {
+        self.dir.as_deref().ok_or_else(no_folder)
     }
 }
 
@@ -946,7 +957,7 @@ impl_forms_tuple!(A, B, C, D);
 /// `given`; else the first that holds each of the matrices that the model reads, and some of them quantized, if any is. Fails if none does, or if a folder of
 /// experts of their own holds none and no other matrix is quantized, which tells nothing of how they are stored.
 pub fn find_form<M, L, V, T>(
-    tensors: &Tensors<'_, T>,
+    tensors: &Tensors<T>,
     (config, options): (&ConfigOf<M>, &OptionsOf<M>),
     given: Option<&str>,
     visit: V,
@@ -978,12 +989,12 @@ where
     let running = M::Family::running(config.clone(), options);
     let (names, read_as) = (M::Family::names(), M::Family::reads(&running, options));
     let mut folders = vec![(
-        Folder::of(tensors.dir, tensors.source, &names, &read_as),
+        Folder::of(&tensors.dir, &*tensors.source, &names, &read_as),
         vec![Reads::Matrix],
     )];
-    match tensors.experts {
+    match &tensors.experts {
         Some((dir, source)) => {
-            let folder = Folder::of(dir, source, &names, &read_as);
+            let folder = Folder::of(dir, &**source, &names, &read_as);
             folders.push((folder, vec![Reads::Expert]));
         }
         None => folders[0].1.push(Reads::Expert),
@@ -1012,7 +1023,7 @@ where
         }
     }
     let quantized = fitting.iter().position(|fits| *fits == Some(true));
-    if let (None, Some((dir, _))) = (quantized, tensors.experts)
+    if let (None, Some((dir, _))) = (quantized, &tensors.experts)
         && !folders[1].0.has_experts()
     {
         return Err(Error::request(FormatError::NoExpert {

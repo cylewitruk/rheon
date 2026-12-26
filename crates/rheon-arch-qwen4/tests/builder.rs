@@ -181,10 +181,10 @@ fn two_ranks_reading(
         Checkpoint::read(lead).unwrap(),
         Checkpoint::read(helper).unwrap(),
     );
-    let experts = experts.map(|dir| (dir, Checkpoint::read(dir).unwrap()));
-    let lead_folder = Tensors {
-        experts: experts.as_ref().map(|(dir, tensors)| (*dir, tensors)),
-        ..Tensors::new(lead, &lead_tensors)
+    let lead_folder = Tensors::new(lead, lead_tensors);
+    let lead_folder = match experts {
+        Some(dir) => lead_folder.experts_from(dir, Checkpoint::read(dir).unwrap()),
+        None => lead_folder,
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
@@ -642,7 +642,7 @@ fn qwen4_given_its_config_holds_to_the_tensors_it_reads_and_guesses_as_its_optio
     let home = names::<Affine>(&stacked).unwrap();
     let spec = <Qwen4Moe>::spec(&running, &options, home, None).unwrap();
     let mut ready = Engine::composed(spec)
-        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(qwen4_settings(&[]))
         .build()

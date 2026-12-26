@@ -40,16 +40,14 @@ pub struct ServedExperts<O, S = OnDemand, G = Lookahead> {
 }
 
 /// The files of a family's model `M`, which its folder's `config.json` describes unless told otherwise.
-pub struct ModelFiles<'a, M: Model, T, F> {
+pub struct ModelFiles<M: Model, T, F> {
     config: ConfigSource<ConfigOf<M>>,
-    tensors: Tensors<'a, T, F>,
+    tensors: Tensors<T, F>,
 }
 
-impl<'a, T, F> ServedExperts<Tensors<'a, T, F>> {
+impl<T, F> ServedExperts<Tensors<T, F>> {
     /// Of the family's model `M`, among `tensors`, which say the format they are stored in ([`Tensors::stored_as`]).
-    pub const fn of_model<M: Model>(
-        tensors: Tensors<'a, T, F>,
-    ) -> ServedExperts<ModelFiles<'a, M, T, F>>
+    pub const fn of_model<M: Model>(tensors: Tensors<T, F>) -> ServedExperts<ModelFiles<M, T, F>>
     where
         M::Kind: HasExperts,
     {
@@ -64,9 +62,9 @@ impl<'a, T, F> ServedExperts<Tensors<'a, T, F>> {
     }
 }
 
-impl<'a, C: Choices, T, F, D> ServedExperts<SpecFiles<'a, C, T, F, D>, GivenStore> {
+impl<C: Choices, T, F, D> ServedExperts<SpecFiles<C, T, F, D>, GivenStore> {
     /// Of the model that `spec` describes, read from `tensors` unless its store says otherwise.
-    pub fn of_spec(spec: Spec<C>, tensors: Tensors<'a, T, F, D>) -> Self {
+    pub fn of_spec(spec: Spec<C>, tensors: Tensors<T, F, D>) -> Self {
         Self {
             model: SpecFiles::new(spec, tensors),
             store: OnDemand::keeping(Faded).reading(Given),
@@ -75,7 +73,7 @@ impl<'a, C: Choices, T, F, D> ServedExperts<SpecFiles<'a, C, T, F, D>, GivenStor
     }
 }
 
-impl<M: Model, T, F, S, G> ServedExperts<ModelFiles<'_, M, T, F>, S, G> {
+impl<M: Model, T, F, S, G> ServedExperts<ModelFiles<M, T, F>, S, G> {
     /// Of the model of `config`, which its folder's `config.json`, if it has one, must read as: else it fails, and `override_config` takes
     /// it.
     #[must_use]
@@ -138,14 +136,14 @@ pub trait ServedModel {
     fn open(self, options: &Self::Options, level: Validation) -> BuildResult<Self::Files>;
 }
 
-impl<'a, M, T, F> ServedModel for ModelFiles<'a, M, T, F>
+impl<M, T, F> ServedModel for ModelFiles<M, T, F>
 where
     M: family::Told<F::Quant>,
-    T: Listed + 'a,
+    T: Listed,
     F: Form,
 {
     type Options = OptionsOf<M>;
-    type Files = RankFiles<'a, M, F::Quant, T, OfFolder<M>>;
+    type Files = RankFiles<M, F::Quant, T, OfFolder<M>>;
 
     fn has_tables(&self) -> bool {
         M::TABLES

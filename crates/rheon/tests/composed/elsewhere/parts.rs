@@ -178,15 +178,19 @@ fn a_feed_beside_experts_runs_there() {
 
     for weigh in [true, false] {
         let plain = beside_experts::<Gated>(weigh, |_| gated());
-        let want = said!(on!(&gpu, plain, &file, room()));
+        let want = said!(on!(&gpu, plain, file.clone(), room()));
 
         let all = beside_experts::<FeedThere>(weigh, |_| gated().on(&cores));
-        assert_eq!(said!(on!(&gpu, all, &file, room())), want, "{weigh}");
+        assert_eq!(said!(on!(&gpu, all, file.clone(), room())), want, "{weigh}");
         let some = beside_experts::<Either<Gated, FeedThere>>(weigh, |layer| match layer {
             0 => Or::Second(gated().on(&cores)),
             _ => Or::First(gated()),
         });
-        assert_eq!(said!(on!(&gpu, some, &file, room())), want, "{weigh}");
+        assert_eq!(
+            said!(on!(&gpu, some, file.clone(), room())),
+            want,
+            "{weigh}"
+        );
     }
 }
 

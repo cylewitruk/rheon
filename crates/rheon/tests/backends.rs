@@ -28,37 +28,37 @@ type Source = Checkpoint<Vec<u8>>;
 /// taking ids and conversations, and as each rank of two over a link in one process. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty, $form:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
+        const _: fn($backend, Tensors<Source>) -> BuildResult<()> = |backend, folder| {
             loads_dense::<$backend, MadeUp, $form>();
             let ids = Engine::for_model::<MadeUp>()
-                .with_tensors(folder.stored_as::<$form>())
+                .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<MadeUp>()
-                .with_tensors(folder.stored_as::<$form>())
+                .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(())).map_err(Into::into)
         };
 
-        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
+        const _: fn($backend, Tensors<Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, MadeUpRouted, $form>();
             let ids = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(folder.stored_as::<$form>())
+                .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
                 .build()?;
             ids.finish(Ok(()))?;
             let chat = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(folder.stored_as::<$form>())
+                .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
             let (asks, answers) = inproc::link();
             let routing = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(folder.stored_as::<$form>())
+                .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
@@ -66,7 +66,7 @@ macro_rules! builds_on {
             routing.finish(Ok(()))?;
             worker(
                 &device_of(backend),
-                ServedExperts::of_model::<MadeUpRouted>(folder.stored_as::<$form>())
+                ServedExperts::of_model::<MadeUpRouted>(folder.clone().stored_as::<$form>())
                     .cached_in(OnDemand::keeping(Recent::default()))
                     .without_guesses(),
             )
@@ -101,10 +101,10 @@ mod staying {
 
     macro_rules! stays_on {
         ($backend:ty, $form:ty) => {
-            const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
+            const _: fn($backend, Tensors<Source>) -> BuildResult<()> = |backend, folder| {
                 loads_routed::<$backend, MadeUpStaying, $form>();
                 let ids = Engine::for_model::<MadeUpStaying>()
-                    .with_tensors(folder.stored_as::<$form>())
+                    .with_tensors(folder.clone().stored_as::<$form>())
                     .on(&device_of(backend))
                     .build()?;
                 ids.finish(Ok(())).map_err(Into::into)

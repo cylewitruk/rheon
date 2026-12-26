@@ -208,7 +208,7 @@ impl<Q: FromFiles, C: Alike<Glm5Choices>> Migrate<Q> for Glm5<C> {
 
     /// Its spec's records: the extra layer's too, where the folder has it.
     fn every_expert<T: TensorSource>(
-        tensors: &Opened<'_, T, Q>,
+        tensors: &Opened<T, Q>,
         config: Config,
         options: &ModelSettings,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
@@ -239,7 +239,7 @@ pub struct Stored<B: Backend, Q: FromFiles, S> {
 /// `settings` say, for a rank that runs every one of them.
 pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T>>(
     backend: Arc<B>,
-    tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+    tensors: &Tensors<T, impl Form<Quant = Q>>,
     options: &ModelSettings,
     (store, settings): (S, &S::Settings),
 ) -> Result<Stored<B, Q, S::Store>> {
@@ -247,7 +247,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
     let (opened, catalog) = cataloged::<Glm5, Q, T>(tensors, options)?;
     let files = ExpertFiles {
         catalog: Arc::clone(&catalog),
-        dir: opened.experts.dir,
+        dir: opened.experts.dir.as_deref(),
         ways: &opened.experts.ways,
         view: &opened.experts.tensors,
     };

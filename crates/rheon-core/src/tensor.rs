@@ -347,6 +347,18 @@ macro_rules! forward {
                 (**self).tensor(name)
             }
 
+            fn require(&self, name: &str) -> Result<TensorView<'_>> {
+                (**self).require(name)
+            }
+
+            fn any(&self, name: &str) -> Option<TensorView<'_>> {
+                (**self).any(name)
+            }
+
+            fn require_any(&self, name: &str) -> Result<TensorView<'_>> {
+                (**self).require_any(name)
+            }
+
             fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
                 (**self).stored(name)
             }
@@ -621,6 +633,49 @@ mod tests {
                 Cow::Owned(format!("also.{name}")),
             ]
         }
+    }
+
+    /// A source that finds its one tensor its own way in each method but [`tensor`](TensorSource::tensor).
+    struct OwnWay;
+
+    impl OwnWay {
+        fn marked(mark: &'static [u8]) -> TensorView<'static> {
+            TensorView::new(TensorDesc::new(DType::U8, [1]), mark).unwrap()
+        }
+    }
+
+    impl TensorSource for OwnWay {
+        fn tensor(&self, _: &str) -> Option<TensorView<'_>> {
+            None
+        }
+
+        fn require(&self, _: &str) -> Result<TensorView<'_>> {
+            Ok(Self::marked(&[1]))
+        }
+
+        fn any(&self, _: &str) -> Option<TensorView<'_>> {
+            Some(Self::marked(&[2]))
+        }
+
+        fn require_any(&self, _: &str) -> Result<TensorView<'_>> {
+            Ok(Self::marked(&[3]))
+        }
+    }
+
+    #[test]
+    fn a_source_that_another_holds_finds_tensors_as_it_does_alone() {
+        fn marks(source: &impl TensorSource) -> [u8; 3] {
+            [
+                source.require("a").unwrap(),
+                source.any("a").unwrap(),
+                source.require_any("a").unwrap(),
+            ]
+            .map(|view| view.bytes()[0])
+        }
+
+        assert_eq!(marks(&OwnWay), [1, 2, 3]);
+        assert_eq!(marks(&&OwnWay), [1, 2, 3]);
+        assert_eq!(marks(&Arc::new(OwnWay)), [1, 2, 3]);
     }
 
     #[test]

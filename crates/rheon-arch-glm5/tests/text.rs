@@ -148,7 +148,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
 /// GLM-5 made up with every text file, through the chat path.
 fn chatting(
     made: &Made,
-    tensors: &Checkpoint<Vec<u8>>,
+    tensors: Checkpoint<Vec<u8>>,
 ) -> ReadyAlone<Backend, Glm5, Affine, Checkpoint<Vec<u8>>, Chat<chat::Glm5>> {
     Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
@@ -163,7 +163,7 @@ fn chatting(
 fn a_reply_comes_apart_as_glm5s_reader_reads_it() {
     let made = folder(&ALL);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let ready = chatting(&made, &tensors);
+    let ready = chatting(&made, tensors);
     let text = ready.text();
     let tokens = text.format().tokens();
     let written = "Let me check.</think>Sure.<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
@@ -211,7 +211,7 @@ fn a_reply_comes_apart_as_glm5s_reader_reads_it() {
 fn chat_reply(name: &str) -> (Vec<u32>, Vec<u32>) {
     let made = folder(&ALL);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = chatting(&made, &tensors);
+    let mut ready = chatting(&made, tensors);
     let (conversation, settings) = case(name);
     let report = ready.run(&request(conversation, settings), |_| {}).unwrap();
     assert_eq!(report.reply.len(), NEW);
@@ -354,7 +354,7 @@ fn ends_from_generation_settings_override_the_models() {
     let made = folder(&ALL);
     ending(&made, &[id("<|endoftext|>")]);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = chatting(&made, &tensors);
+    let mut ready = chatting(&made, tensors);
     let mut ends = ready.engine().ends().to_vec();
     ends.sort_unstable();
     let generation = read(&text_fixture("generation_config.json"));
@@ -369,7 +369,7 @@ fn ends_from_the_text_models_config_are_the_formats_too() {
     let want = [id("<|endoftext|>"), id("<|user|>")];
     ending(&made, &want);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = chatting(&made, &tensors);
+    let mut ready = chatting(&made, tensors);
     assert_eq!(ready.engine().ends(), want);
     assert_eq!(ready.text().format().defaults().end_ids(), want);
 }

@@ -72,7 +72,7 @@ fn by_hand(dir: &Path) -> Vec<u8> {
     let spec = spec::<Mine>(&running, home).unwrap();
 
     let mut ready = Engine::composed(spec)
-        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Affine>())
+        .with_tensors(Tensors::new(dir, tensors.clone()).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
         .build()

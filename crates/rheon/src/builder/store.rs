@@ -25,7 +25,7 @@
 //! #     fn room(_: &Resident<B>) -> [usize; 2] { [0; 2] }
 //! }
 //!
-//! # fn unpinned<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+//! # fn unpinned<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
 //! # where D: Opens<Backend: RoutedBackend<testing::Experts> + RoutedOps + ChooseTokens> {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
@@ -74,7 +74,7 @@ pub struct ExpertFiles<'a, X: Experts, T> {
     /// Every way in which it, or another folder of them, may keep them.
     pub ways: &'a Ways,
     /// The tensors of that folder, as the model reads its experts' of them: each expert's slice of a stack named as its own.
-    pub view: &'a Stacked<&'a T>,
+    pub view: &'a Stacked<Arc<T>>,
 }
 
 /// What makes a rank's store of experts `X` among tensors `T` on backend `B`: first it opens what the experts are read from, which says those the rank
@@ -170,7 +170,7 @@ pub struct BySource {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't open a reader of the experts `{X}` of the tensors `{T}`",
     label = "chosen with `OnDemand::reading`",
-    note = "a reader's maker implements `rheon::builder::store::MakeReader`, as `Disks` and `Given` do; `Given` reads tensors that it can hold, such as an `Arc` of them"
+    note = "a reader's maker implements `rheon::builder::store::MakeReader`, as `Disks` and `Given` do; `Given` holds the tensors it reads, so they must be the builder's own, not borrowed"
 )]
 pub trait MakeReader<X: Experts, T>: Sized {
     /// What it reads of the settings.
@@ -275,27 +275,22 @@ impl<X: Experts, T> MakeReader<X, T> for Disks {
 }
 
 /// Reads experts from the tensors the builder is given, as the model reads them, in place of their folder's files: one that holds them in
-/// memory, or that has mapped them. A store holds what it reads from for as long as it lives, so it holds a clone of the tensors: an
-/// `Arc` of them shares them, where a bare `TensorFile` would be copied whole.
+/// memory, or that has mapped them. The store shares them, and holds them for as long as it lives.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Given;
 
 impl<X, T> MakeReader<X, T> for Given
 where
     X: Experts,
-    T: TensorSource + Clone + Send + Sync + 'static,
+    T: TensorSource + Send + Sync + 'static,
 {
     type Settings = ();
-    type Reader = SourceReader<X, Stacked<T>>;
+    type Reader = SourceReader<X, Stacked<Arc<T>>>;
 
     /// What `files` view, held: each expert's tensors as the model reads them, a slice of a stack among them. It has an expert of the
     /// catalog if they hold every tensor of its record.
     fn open(self, files: ExpertFiles<'_, X, T>, (): &()) -> Result<Self::Reader> {
-        let view = Stacked {
-            source: files.view.source.clone(),
-            stacks: files.view.stacks.clone(),
-        };
-        Ok(SourceReader::new(files.catalog, view))
+        Ok(SourceReader::new(files.catalog, files.view.clone()))
     }
 }
 
@@ -551,7 +546,7 @@ mod tests {
         settings: &SourceSettings,
     ) -> Result<ssd::Disks<X>> {
         let view = Stacked {
-            source: &TensorFile::default(),
+            source: Arc::new(TensorFile::default()),
             stacks: Stacks::default(),
         };
         let files = ExpertFiles {

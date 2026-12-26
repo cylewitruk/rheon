@@ -30,9 +30,9 @@ pub fn sourced<M: Model, T, Bk, X, E>(
 
 /// `experts`, their model's config taken as `source` says, as [`sourced`] takes it.
 pub fn sourced_experts<M: Model, T, F, S, G>(
-    experts: ServedExperts<ModelFiles<'_, M, T, F>, S, G>,
+    experts: ServedExperts<ModelFiles<M, T, F>, S, G>,
     source: ConfigSource<ConfigOf<M>>,
-) -> ServedExperts<ModelFiles<'_, M, T, F>, S, G> {
+) -> ServedExperts<ModelFiles<M, T, F>, S, G> {
     match source {
         ConfigSource::Read => experts,
         ConfigSource::Given(config) => experts.with_config(config),

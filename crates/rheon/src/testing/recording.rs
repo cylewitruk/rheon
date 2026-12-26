@@ -417,10 +417,10 @@ where
     type Settings = ();
     type Guesses = RecordedRoutes;
 
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
-        _: &M::Prepared<'a, T>,
+        _: &M::Prepared<T>,
         (): &(),
     ) -> Result<Option<RecordedRoutes>> {
         Ok(Some(RecordedRoutes(self.0)))

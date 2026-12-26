@@ -286,7 +286,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 
 ## Builder
 
-`rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens and says the
+`rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens, gives away and says the
 format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), its
 text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids), its config if not its folder's
 (`with_config`, `override_config`) and settings (`with_settings`), in any order that no step's bound forbids. A host that serves a model's
@@ -298,7 +298,7 @@ let desk = Host::local("desk");
 let gpu = desk.device("gpu").driven_by(Metal).host_memory();
 
 let mut ready = Engine::for_model::<Glm53Flash>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
     .with_text()
     .with_settings(Layers::new().toml(REFERENCE).file(&host).settings()?)
@@ -395,6 +395,12 @@ share, before what it has and the placement; ranks whose levels differ are refus
 What keeps tensors safe is checked at every level: each tensor held to its shape and the format where it is read, and the experts
 another rank describes to the catalog.
 
+**The tensors belong to what uses them** (`rheon::family::Tensors`). A checkpoint is moved into its `Tensors`, and those into the builder: they
+go once the engine is built, unless its store reads experts from them (`Given`), which then holds them. A clone shares them, for another
+engine, or a worker beside it. They may be borrowed instead (`Tensors::new(&dir, &checkpoint)`), but not where `Given` holds them; and an engine
+with routed experts names its tensors' type in its own, so what it borrows has to outlive it, where a dense one's need last only until it is
+built.
+
 **The form tensors are stored in** (`rheon::builder::tensors`). A call names the format's type, as kernels are chosen by it:
 `stored_as::<Q>()`, with `Dense` for unquantized weights, or `stored_with(numbers)`. The format makes itself from the folder's files
 (`FromFiles`): `Affine` from the config's `quantization` or its twin `quantization_config`, or the files' metadata, or a matrix's
@@ -461,7 +467,7 @@ store is made for the experts the rank runs: those to be loaded first are, and w
 must know its experts up front, such as `Resident`, can be one. What a store reads from is opened of the experts' folder, if they have
 one, and of their tensors as the model reads them (`ExpertFiles`): `Disks` reads the folder's files, refused without one, and `Given` the
 tensors the builder is given, slices of
-stacks among them, which it holds for as long as the store lives (an `Arc` of them shares them, where a bare `TensorFile` is copied whole); it has an
+stacks among them, which it holds for as long as the store lives; it has an
 expert if they hold its record, and its slots are as large as the largest of those. A rank that serves makes its store and its guesser when it hears its
 number and the placement, before it answers, and acknowledges what its guesser, as made, observes (below). What assigns experts is given the catalog and what each target
 [offers](cluster.md#what-a-target-offers), and gives each expert an owner; the builder refuses a placement that leaves an expert out, names a rank

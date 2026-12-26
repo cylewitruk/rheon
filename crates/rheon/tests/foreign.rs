@@ -118,32 +118,30 @@ where
     MadeUpRouted: ExpertSource<Q>,
 {
     type Experts = <MadeUpRouted as ExpertSource<Q>>::Experts;
-    type Prepared<'a, T: TensorSource + 'a> = <MadeUpRouted as ExpertSource<Q>>::Prepared<'a, T>;
+    type Prepared<T: TensorSource> = <MadeUpRouted as ExpertSource<Q>>::Prepared<T>;
 
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
-    ) -> &'p Opened<'a, T, Q> {
+    fn opened<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Opened<T, Q> {
         <MadeUpRouted as ExpertSource<Q>>::opened(prepared)
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn catalog<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>> {
         <MadeUpRouted as ExpertSource<Q>>::catalog(prepared, source)
     }
 
-    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+    fn runs<T: TensorSource>(prepared: &Self::Prepared<T>, key: ExpertKey) -> bool {
         <MadeUpRouted as ExpertSource<Q>>::runs(prepared, key)
     }
 
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
+    fn arithmetic<'p, T: TensorSource + 'p>(
+        prepared: &'p Self::Prepared<T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts> {
         <MadeUpRouted as ExpertSource<Q>>::arithmetic(prepared)
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+    fn top<T: TensorSource>(prepared: &Self::Prepared<T>) -> usize {
         <MadeUpRouted as ExpertSource<Q>>::top(prepared)
     }
 }
@@ -152,16 +150,16 @@ impl<Q: FromFiles> FromFolder<Q> for NestedRouted
 where
     MadeUpRouted: FromFolder<Q>,
 {
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
+    fn prepare<T: TensorSource>(
+        tensors: Opened<T, Q>,
         config: (Config, &Value),
         options: &Options,
-    ) -> Result<Self::Prepared<'a, T>> {
+    ) -> Result<Self::Prepared<T>> {
         <MadeUpRouted as FromFolder<Q>>::prepare(tensors, config, options)
     }
 
     /// What the made-up model shares, by a name that a format's might have too.
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+    fn shared<T: TensorSource>(prepared: &Self::Prepared<T>) -> Value {
         json!({"arithmetic": <MadeUpRouted as FromFolder<Q>>::shared(prepared)})
     }
 }
@@ -175,8 +173,8 @@ where
     type Score = <MadeUpRouted as Routers<Q>>::Score;
     type Pick = <MadeUpRouted as Routers<Q>>::Pick;
 
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn routers<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
         <MadeUpRouted as Routers<Q>>::routers(prepared)
     }
@@ -188,9 +186,9 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = <MadeUpRouted as LoadRouted<B, Q>>::Model<S>;
 
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Self::Prepared<'a, T>,
+        prepared: &Self::Prepared<T>,
         parts: ExpertParts<Self::Experts, S>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
@@ -232,12 +230,15 @@ fn ranks_read_each_others_config_as_their_family_reads_its_own() {
     let (asks, answers) = inproc::link();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            worker(&cores(), ServedExperts::of_model::<NestedRouted>(tensors))
-                .with_settings(settings())
-                .run_over(answers)
+            worker(
+                &cores(),
+                ServedExperts::of_model::<NestedRouted>(tensors.clone()),
+            )
+            .with_settings(settings())
+            .run_over(answers)
         });
         let built = Engine::for_model::<NestedRouted>()
-            .with_tensors(tensors)
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_settings(settings())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
@@ -265,13 +266,16 @@ fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
     let (asks, answers) = inproc::link();
     let (routed, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            worker(&cores(), ServedExperts::of_model::<NestedRouted>(tensors))
-                .with_settings(settings("model.clamp=2.5"))
-                .run_over(answers)
-                .map(drop)
+            worker(
+                &cores(),
+                ServedExperts::of_model::<NestedRouted>(tensors.clone()),
+            )
+            .with_settings(settings("model.clamp=2.5"))
+            .run_over(answers)
+            .map(drop)
         });
         let built = Engine::for_model::<NestedRouted>()
-            .with_tensors(tensors)
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_settings(settings("model.clamp=1.5"))
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)));
@@ -461,7 +465,7 @@ impl Migrate<Dense> for Odd {
     type Experts = testing::Experts;
 
     fn every_expert<T: TensorSource>(
-        _: &Opened<'_, T, Dense>,
+        _: &Opened<T, Dense>,
         _: Config,
         _: &Options,
     ) -> Result<ExpertCatalog<testing::Experts>> {
@@ -469,7 +473,7 @@ impl Migrate<Dense> for Odd {
     }
 
     fn migrate<T: Listed>(
-        _: &Tensors<'_, T, impl Form<Quant = Dense>>,
+        _: &Tensors<T, impl Form<Quant = Dense>>,
         _: &Options,
         _: &MigrateSettings,
         _: &Path,
@@ -479,7 +483,7 @@ impl Migrate<Dense> for Odd {
     }
 
     fn verify<T: Listed>(
-        _: &Tensors<'_, T, impl Form<Quant = Dense>>,
+        _: &Tensors<T, impl Form<Quant = Dense>>,
         _: &Options,
         _: &MigrateSettings,
         _: &Path,

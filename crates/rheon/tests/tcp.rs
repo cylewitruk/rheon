@@ -560,12 +560,15 @@ fn two_ranks(
     let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            worker(&cores(), ServedExperts::of_model::<MadeUpRouted>(tensors))
-                .with_settings(settings(changes))
-                .run_over(At(listener, dies[1]))
+            worker(
+                &cores(),
+                ServedExperts::of_model::<MadeUpRouted>(tensors.clone()),
+            )
+            .with_settings(settings(changes))
+            .run_over(At(listener, dies[1]))
         });
         let routing = Engine::for_model::<MadeUpRouted>()
-            .with_tensors(tensors)
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(To(address, dies[0]))))
             .with_settings(settings(changes))

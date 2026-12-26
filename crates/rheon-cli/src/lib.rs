@@ -309,7 +309,7 @@ pub trait Commands<B: Platform, Q, K>: Listed {
     /// `run`.
     fn run(
         run: &Run,
-        tensors: &Mapped,
+        tensors: Mapped,
         settings: Settings,
         device: Target<B>,
         head: &Head,
@@ -330,7 +330,7 @@ pub trait Commands<B: Platform, Q, K>: Listed {
     fn migrate(
         migrate: &Migrate,
         operation: Migration,
-        tensors: &Mapped,
+        tensors: Mapped,
         settings: Settings,
         io: &mut Io<'_>,
     ) -> Result<(), Failure>;
@@ -510,7 +510,7 @@ where
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
-            let tensors = opened(&run.model, &tensors).stored_as::<Affine>();
+            let tensors = tensors.stored_as::<Affine>();
             let served = Worker::on(&device.host())
                 .serving(&device, ServedExperts::of_model::<M>(tensors))
                 .with_settings(settings)
@@ -571,13 +571,12 @@ where
     };
     let tensors = mapped_of(model)?;
     let form = model.stored_as.as_deref();
-    let opened = opened(model, &tensors);
-    let (config, _) = opened.config::<M>()?;
+    let (config, _) = tensors.config::<M>()?;
     let options = match command {
         Command::Migrate(_) | Command::Verify(_) => M::migrating(&config, &options),
         Command::Run(_) | Command::Serve(_) | Command::Relay(_) => options,
     };
-    let runs = find_form::<M, M::Forms, _, _>(&opened, (&config, &options), form, visit)?;
+    let runs = find_form::<M, M::Forms, _, _>(&tensors, (&config, &options), form, visit)?;
     runs(command, tensors, settings, device, &head, io)
 }
 
@@ -591,10 +590,10 @@ fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
     match command {
-        Command::Run(run) => M::run(run, &tensors, settings, device, head, io),
+        Command::Run(run) => M::run(run, tensors, settings, device, head, io),
         Command::Serve(serve) => M::serve(serve, tensors, settings, device, head, io),
-        Command::Migrate(args) => M::migrate(args, Migration::Write, &tensors, settings, io),
-        Command::Verify(args) => M::migrate(args, Migration::Verify, &tensors, settings, io),
+        Command::Migrate(args) => M::migrate(args, Migration::Write, tensors, settings, io),
+        Command::Verify(args) => M::migrate(args, Migration::Verify, tensors, settings, io),
         Command::Relay(_) => Err(CommandError::Relay.into()),
     }
 }
@@ -620,7 +619,7 @@ pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failu
 }
 
 /// A model's tensors, mapped: its folder's, and its folder of experts' if it names one.
-pub type Mapped = (Checkpoint<Mmap>, Option<Checkpoint<Mmap>>);
+pub type Mapped = Tensors<Checkpoint<Mmap>>;
 
 /// The tensors of `dir`, mapped.
 fn mapped(dir: &Path) -> Result<Checkpoint<Mmap>, Failure> {
@@ -631,33 +630,16 @@ fn mapped(dir: &Path) -> Result<Checkpoint<Mmap>, Failure> {
 
 /// The tensors of `model`'s folder, and of its folder of experts if it names one.
 fn mapped_of(model: &Model) -> Result<Mapped, Failure> {
-    Ok((
-        mapped(&model.dir)?,
-        model.experts.as_deref().map(mapped).transpose()?,
-    ))
-}
-
-/// `model`'s tensors, those `mapped`, as the builder takes them.
-fn opened<'a>(model: &'a Model, mapped: &'a Mapped) -> Tensors<'a, Checkpoint<Mmap>> {
-    let (tensors, experts) = mapped;
-    Tensors {
-        experts: model.experts.as_deref().zip(experts.as_ref()),
-        ..Tensors::new(&model.dir, tensors)
-    }
+    let tensors = Tensors::new(&model.dir, mapped(&model.dir)?);
+    Ok(match &model.experts {
+        Some(dir) => tensors.experts_from(dir, mapped(dir)?),
+        None => tensors,
+    })
 }
 
 /// The folder of a run's text files.
 fn text_of<'a>(text: Option<&'a PathBuf>, model: &'a Model) -> &'a Path {
     text.map_or(&model.dir, PathBuf::as_path)
-}
-
-/// `model`'s folders, for an engine made on a thread of its own.
-fn owned(model: &Model) -> Model {
-    Model {
-        dir: model.dir.clone(),
-        experts: model.experts.clone(),
-        ..Model::default()
-    }
 }
 
 /// Runs `$run` from `$builder`, on the path its input takes; `chat` if the model has a chat format, else `tokenizer`.
@@ -738,39 +720,39 @@ macro_rules! routed {
         {
             fn run(
                 run: &Run,
-                tensors: &Mapped,
+                tensors: Mapped,
                 settings: Settings,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                let tensors = || opened(&run.model, tensors).stored_as::<Q>();
-                let builder = |settings| Engine::for_model::<Self>().with_tensors(tensors()).on(&device).with_settings(settings);
-                let worker = Worker::on(&device.host()).serving(&device, ServedExperts::of_model::<Self>(tensors()));
+                let tensors = tensors.stored_as::<Q>();
+                let builder = |tensors, settings| Engine::for_model::<Self>().with_tensors(tensors).on(&device).with_settings(settings);
+                let worker = |tensors| Worker::on(&device.host()).serving(&device, ServedExperts::of_model::<Self>(tensors));
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
-                    (Role::Alone, _) => paths!(builder(settings), run, head, io, chat),
+                    (Role::Alone, _) => paths!(builder(tensors, settings), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
                         let links = RoutedRdma::peers_by(routed, opens);
                         let provider = LinkedExperts::over(links).placed_by(ByUse);
-                        let builder = builder(settings).with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
                         let provider = LinkedExperts::over(linked::<B>(run.role)?).placed_by(ByUse);
-                        let builder = builder(settings).with_experts(|experts| experts.provided_by(provider));
+                        let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, opens))) => {
                         let link = serving_peer(routed, opens)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker.with_settings(settings).run_over(link)?;
+                        let served = worker(tensors).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
                         let link = linked::<B>(run.role)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker.with_settings(settings).run_over(link)?;
+                        let served = worker(tensors).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                 }
@@ -786,14 +768,14 @@ macro_rules! routed {
             ) -> Result<(), Failure> {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
-                let (model, ends) = (owned(&serve.model), format.defaults().end_ids().to_vec());
+                let ends = format.defaults().end_ids().to_vec();
                 let routed = if serve.role == Role::Lead { K::routed()? } else { None };
                 if let Some((routed, opens)) = routed {
                     let links = RoutedRdma::peers_by(routed, opens);
                     return serve::serve(serve, head, io, format, move || {
-                        serve::made(tensors, &ends, &text, |tensors| {
+                        serve::made(&ends, &text, || {
                             Ok(Engine::for_model::<Self>()
-                                .with_tensors(opened(&model, tensors).stored_as::<Q>())
+                                .with_tensors(tensors.stored_as::<Q>())
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
@@ -806,9 +788,9 @@ macro_rules! routed {
                 let link = (serve.role == Role::Lead).then(B::link).flatten();
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
-                        serve::made(tensors, &ends, &text, |tensors| {
+                        serve::made(&ends, &text, || {
                             Ok(Engine::for_model::<Self>()
-                                .with_tensors(opened(&model, tensors).stored_as::<Q>())
+                                .with_tensors(tensors.stored_as::<Q>())
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
@@ -818,9 +800,9 @@ macro_rules! routed {
                         })
                     }),
                     (Role::Alone, _) => serve::serve(serve, head, io, format, move || {
-                        serve::made(tensors, &ends, &text, |tensors| {
+                        serve::made(&ends, &text, || {
                             Ok(Engine::for_model::<Self>()
-                                .with_tensors(opened(&model, tensors).stored_as::<Q>())
+                                .with_tensors(tensors.stored_as::<Q>())
                                 .on(&device)
                                 .with_settings(settings)
                                 .build()?)
@@ -833,13 +815,13 @@ macro_rules! routed {
             fn migrate(
                 migrate: &Migrate,
                 operation: Migration,
-                tensors: &Mapped,
+                tensors: Mapped,
                 mut settings: Settings,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let options = &<Self as family::Model>::options(&mut settings)?;
                 let settings = &settings.section::<MigrateSettings>()?;
-                let opened = opened(&migrate.model, tensors).stored_as::<Q>();
+                let opened = tensors.stored_as::<Q>();
                 let done = if matches!(operation, Migration::Verify) {
                     let manifest = <Self as MigrateExperts<Q>>::verify(&opened, options, settings, &migrate.to)?;
                     json!({"verified": manifest.experts.len()})
@@ -891,7 +873,7 @@ macro_rules! dense {
         {
             fn run(
                 run: &Run,
-                tensors: &Mapped,
+                tensors: Mapped,
                 settings: Settings,
                 device: Target<B>,
                 head: &Head,
@@ -901,7 +883,7 @@ macro_rules! dense {
                     return Err(dense_alone(Self::NAME, run.role));
                 }
                 let builder = Engine::for_model::<Self>()
-                    .with_tensors(opened(&run.model, tensors).stored_as::<Q>())
+                    .with_tensors(tensors.stored_as::<Q>())
                     .on(&device)
                     .with_settings(settings);
                 paths!(builder, run, head, io, $text)
@@ -924,7 +906,7 @@ macro_rules! dense {
             fn migrate(
                 _: &Migrate,
                 _: Migration,
-                _: &Mapped,
+                _: Mapped,
                 _: Settings,
                 _: &mut Io<'_>,
             ) -> Result<(), Failure> {
@@ -935,12 +917,12 @@ macro_rules! dense {
     (@serve chat, $q:ty, $serve:expr, $tensors:expr, $settings:expr, $device:expr, $head:expr, $io:expr) => {{
         let text = text_of($serve.text.as_ref(), &$serve.model).to_path_buf();
         let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
-        let (model, ends) = (owned(&$serve.model), format.defaults().end_ids().to_vec());
+        let ends = format.defaults().end_ids().to_vec();
         let (tensors, settings) = ($tensors, $settings);
         serve::serve($serve, $head, $io, format, move || {
-            serve::made(tensors, &ends, &text, |tensors| {
+            serve::made(&ends, &text, || {
                 Ok(Engine::for_model::<Self>()
-                    .with_tensors(opened(&model, tensors).stored_as::<$q>())
+                    .with_tensors(tensors.stored_as::<$q>())
                     .on(&$device)
                     .with_settings(settings)
                     .build()?)

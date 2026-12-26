@@ -300,7 +300,7 @@ impl<Q: FromFiles, C: Alike<Qwen4Choices>> Migrate<Q> for Qwen4Moe<C> {
     /// Its spec's records: the layer that guesses' too, where the checkpoint has one, whether or not the engine guesses or runs a layer of
     /// its kind.
     fn every_expert<T: TensorSource>(
-        tensors: &Opened<'_, T, Q>,
+        tensors: &Opened<T, Q>,
         read: Config,
         options: &Options,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
@@ -682,7 +682,7 @@ mod tests {
     fn opened<'a>(
         checkpoint: &'a TensorFile,
         experts: Option<&'a TensorFile>,
-    ) -> Result<Opened<'a, TensorFile, Affine>> {
+    ) -> Result<Opened<&'a TensorFile, Affine>> {
         let tensors = Tensors::new(Path::new("checkpoint"), checkpoint).stored_as::<Affine>();
         let tensors = match experts {
             Some(experts) => tensors.experts_from(Path::new("experts"), experts),
@@ -721,7 +721,7 @@ mod tests {
             (&stack("down"), DType::F32, &[8, 32, 16]),
         ]);
         let read = opened(&checkpoint, Some(&apart)).unwrap();
-        assert_eq!(read.experts.dir, Some(Path::new("experts")));
+        assert_eq!(read.experts.dir.as_deref(), Some(Path::new("experts")));
         // By the model folder's names, whatever the experts' own folder calls them.
         let found = read.experts.tensors.tensor(expert).unwrap();
         assert_eq!(found.desc().dtype, DType::F32);
@@ -732,7 +732,7 @@ mod tests {
                 .is_none()
         );
         let alone = opened(&checkpoint, None).unwrap();
-        assert_eq!(alone.experts.dir, Some(Path::new("checkpoint")));
+        assert_eq!(alone.experts.dir.as_deref(), Some(Path::new("checkpoint")));
         let found = alone.experts.tensors.tensor(expert).unwrap();
         assert_eq!(found.desc().dtype, DType::BF16);
     }

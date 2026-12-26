@@ -22,7 +22,7 @@ use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
 
 use crate::{
-    Failure, Head, Io, Mapped, OutputError, ServeError,
+    Failure, Head, Io, OutputError, ServeError,
     args::Serve,
     error::Aborted,
     run::{context_of, open_outputs},
@@ -98,24 +98,23 @@ fn sealing_key(file: &Path) -> Result<SealingKey, Failure> {
     Ok(SealingKey(key))
 }
 
-/// The engine `build` makes of `tensors`, which it keeps; finished and refused unless it ends at `ends`, the format's from `text`.
+/// The engine that `build` makes; finished and refused unless it ends at `ends`, the format's from `text`.
 pub fn made<R: Ready>(
-    tensors: Mapped,
     ends: &[u32],
     text: &Path,
-    build: impl FnOnce(&Mapped) -> Result<R, Failure>,
-) -> Result<(R, Mapped), Failure> {
-    let mut ready = build(&tensors)?;
+    build: impl FnOnce() -> Result<R, Failure>,
+) -> Result<R, Failure> {
+    let mut ready = build()?;
     let agreed = ends_agree(ready.engine().ends(), ends, text);
     if let Err(error) = agreed {
         // Finished as failed, so that other ranks are let go at once; this failure is what it returns.
         drop(ready.finish(Err::<(), _>(Error::request(Aborted))));
         return Err(error.into());
     }
-    Ok((ready, tensors))
+    Ok(ready)
 }
 
-/// Serves `format` at the given address over the engine `make` builds on the engine thread, with the tensors it keeps, until `io.stop` (else Ctrl-C); then lets
+/// Serves `format` at the given address over the engine `make` builds on the engine thread, until `io.stop` (else Ctrl-C); then lets
 /// running requests end and waits for the engine to finish, or, on Ctrl-C, ends at once on a second. Fails if the engine couldn't be
 /// made, failed to finish or panicked.
 pub fn serve<F, R, M>(
@@ -129,7 +128,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     R: Ready + 'static,
-    M: FnOnce() -> Result<(R, Mapped), Failure> + Send + 'static,
+    M: FnOnce() -> Result<R, Failure> + Send + 'static,
 {
     let text = args.text.as_deref().unwrap_or(&args.model.dir);
     let mut config = args.config(text)?;
@@ -166,12 +165,11 @@ where
         config,
         format,
         move || match make() {
-            Ok((mut ready, tensors)) => Ok(Served {
+            Ok(mut ready) => Ok(Served {
                 ends: ready.engine().ends().to_vec(),
                 health: ready.engine().health().clone(),
                 ready: Some(ready),
                 finished,
-                _tensors: tensors,
             }),
             Err(error) => {
                 let error = Arc::new(error);
@@ -227,14 +225,12 @@ where
     Ok(())
 }
 
-/// The engine as the server runs it, and the tensors it reads; finished when the server lets go of it, which `finished` is told,
-/// before its tensors go.
+/// The engine as the server runs it; finished when the server lets go of it, which `finished` is told.
 struct Served<R: Ready> {
     ready: Option<R>,
     health: Health,
     ends: Vec<u32>,
     finished: mpsc::Sender<Result<Value, Failure>>,
-    _tensors: Mapped,
 }
 
 impl<R: Ready> Served<R> {
