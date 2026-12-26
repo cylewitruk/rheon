@@ -24,6 +24,7 @@ libc.workspace = true
 fake = ["jaccl-rs/fake"]
 
 [target.'cfg(unix)'.dev-dependencies]
+rheon = { workspace = true, features = ["backend-cpu", "testing"] }
 rheon-backend-cpu.workspace = true
 rheon-testing.workspace = true
 rheon-cluster = { workspace = true, features = ["testing"] }

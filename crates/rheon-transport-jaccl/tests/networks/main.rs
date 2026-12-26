@@ -3,6 +3,8 @@
 
 #![cfg(all(unix, feature = "fake"))]
 
+mod engine;
+
 use std::{
     assert_matches,
     collections::BTreeMap,
@@ -55,13 +57,65 @@ fn kinds(fabric: &Arc<Fabric>) -> Kinds {
     (Over::new(JacclRouted, on()), Over::new(JacclPair, on()))
 }
 
+/// A pair whose replies are copied, as a kind of its own: one that a tuple may have beside [`JacclPair`].
+#[derive(Clone)]
+struct CopiedPair(Arc<Fabric>);
+
+impl CopiedPair {
+    fn pair(&self) -> Copied {
+        Over::new(JacclPairCopied, OnFabric(Arc::clone(&self.0)))
+    }
+}
+
+impl NetworkKind for CopiedPair {
+    const NAME: &'static str = "copied-pair";
+    const FORMS: Forms = JacclPairCopied::FORMS;
+    type Interface = Rdma;
+
+    fn paths(wires: &Wires<'_>) -> rheon_cluster::Result<Paths> {
+        JacclPairCopied::paths(wires)
+    }
+}
+
+impl Connects for CopiedPair {
+    type Settings = LinkSettings;
+    type Control = PairControl<FakeLink>;
+
+    fn control(&self, member: &Member) -> PairControl<FakeLink> {
+        self.pair().control(member)
+    }
+
+    fn forward(
+        &self,
+        member: &Member,
+        settings: &LinkSettings,
+        control: &PairControl<FakeLink>,
+    ) -> Result<()> {
+        self.pair().forward(member, settings, control)
+    }
+}
+
+impl ConnectsOn<Backend> for CopiedPair {
+    type Link = <Copied as ConnectsOn<Backend>>::Link;
+
+    fn connect(
+        &self,
+        member: &Member,
+        settings: &LinkSettings,
+        control: &PairControl<FakeLink>,
+        backend: &Arc<Backend>,
+    ) -> Result<Vec<Self::Link>> {
+        self.pair().connect(member, settings, control, backend)
+    }
+}
+
 /// The same settings for each kind.
 fn both(settings: LinkSettings) -> (LinkSettings, LinkSettings) {
     (settings.clone(), settings)
 }
 
 /// Cables between two of `names`, each for a network of its name: `(network, from, to)`. A network whose name begins with `set` is a routed
-/// set, any other a pair.
+/// set, one whose name begins with `copied` a pair of [`CopiedPair`]'s, any other a pair.
 fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Host> {
     let hosts: Vec<_> = names
         .iter()
@@ -73,6 +127,8 @@ fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Hos
             let of_its_name = Network::new().named(*network);
             let of_its_name = if network.starts_with("set") {
                 of_its_name.of::<JacclRouted>()
+            } else if network.starts_with("copied") {
+                of_its_name.of::<CopiedPair>()
             } else {
                 of_its_name.of::<JacclPair>()
             };
@@ -86,7 +142,7 @@ fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Hos
     }
     let described = hosts.iter().map(|host| host.description().unwrap());
     described
-        .map(description::Host::connecting::<(JacclRouted, JacclPair)>)
+        .map(description::Host::connecting::<(JacclRouted, JacclPair, CopiedPair)>)
         .collect()
 }
 
@@ -163,7 +219,7 @@ fn on_each<T: Send + 'static>(
 }
 
 fn wired(topology: &Topology, asks: &[(&str, &str, &str)]) -> Vec<Wiring> {
-    let resolved = topology.resolve::<(JacclRouted, JacclPair)>(&Profile::default());
+    let resolved = topology.resolve::<(JacclRouted, JacclPair, CopiedPair)>(&Profile::default());
     let resolved = resolved.unwrap();
     Wiring::of(&resolved, asks.iter().map(|&asks| leg(&resolved, asks)))
 }
@@ -188,7 +244,7 @@ fn use_all(own: &str, links: Vec<Linked<AnyLink>>) -> Vec<(String, String)> {
         let each: Vec<_> = (links.iter())
             .map(|linked| {
                 scope.spawn(|| {
-                    let said = match &linked.link {
+                    let said = match linked.link.link() {
                         Either::First(link) => exchange(link, own, linked.asks),
                         Either::Second(link) => exchange(link, own, linked.asks),
                     };
@@ -199,7 +255,7 @@ fn use_all(own: &str, links: Vec<Linked<AnyLink>>) -> Vec<(String, String)> {
         each.into_iter().map(|each| each.join().unwrap()).collect()
     });
     for linked in links.into_iter().rev() {
-        match linked.link {
+        match linked.link.into_link() {
             Either::First(link) => link.close(Some(soon())).unwrap(),
             Either::Second(link) => link.close(Some(soon())).unwrap(),
         }
@@ -247,6 +303,12 @@ fn sets_and_pairs_are_connected_at_once_from_one_address() {
         cabled(&THREE, &CABLES),
         &ASKS,
         move |start, own, wirings| {
+            // As much as either kind carries, which every host is told.
+            assert!(
+                wirings
+                    .iter()
+                    .all(|wiring| wiring.largest == Some(256 << 20))
+            );
             let settings = LinkSettings {
                 measure: own.name == "desk",
                 small_frames: (own.name != "shelf").then_some([5, 9]),
@@ -522,7 +584,7 @@ fn replies_land_over_a_pair_that_its_network_holds() {
                     networks,
                     mut links,
                 } = connected;
-                let link = links.remove(0).link;
+                let link = links.remove(0).link.into_link();
                 let pack = |into: &mut [u8]| {
                     into.fill(3);
                     Ok(())
@@ -555,7 +617,7 @@ fn serve_one<L: Serves, C: Control>(
         networks,
         mut links,
     } = connected;
-    let link = links.remove(0).link;
+    let link = links.remove(0).link.into_link();
     let request = link.next(Some(soon())).unwrap().unwrap();
     assert_eq!(request.bytes(), [3; 16]);
     let in_place = in_place(&link, &request);

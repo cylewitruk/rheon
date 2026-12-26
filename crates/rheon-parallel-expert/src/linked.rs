@@ -280,10 +280,12 @@ where
             reply,
             value: share.activations.dtype.size_bytes(),
         };
+        // Before the rows are read, which a copied exchange does itself.
+        if !M::fits(&peer.link, lengths) {
+            return Ok(None);
+        }
         if !first {
-            if M::fits(&peer.link, lengths) {
-                self.policy.fetch_add(1, Ordering::Relaxed);
-            }
+            self.policy.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
 

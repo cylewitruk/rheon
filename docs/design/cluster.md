@@ -392,7 +392,11 @@ knows nothing of what is told.
 - **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend). It sets up over streams between the network's hosts,
   so nothing but the leader's address is ever given. What its hosts have to have in common, its first host says to the others over such a
   stream, rather than that they compare it: a routed set's coordinator, number and whether it is measured, a pair's slots. Several kinds are
-  one, as a tuple, whose links are of a sum of theirs.
+  one, as a tuple, whose links are of a sum of theirs (`Either`).
+- **An engine and a worker take these links as they are,** of whichever kinds: `LinkedExperts::over(links)`, `run_over(link)`. Each exchanges as
+  its own kind does (`AsItsKind`), so in one engine replies land over a pair and are copied over a routed set.
+- **A link is held to the largest message that its network carries** (`Limited`), at both ends, as its kind says it and every host is told. A
+  request that is larger, or whose reply is, fails before that is sent, naming the network. It fails its step alone.
 - **Networks are connected one after another,** in one order on every host, each before the next begins. So hosts of different networks can't
   wait for each other in a ring. They close in the same order: a link that is closed goes back to its network.
 - **A start and its networks have one owner on a host** (`Networks`), and are lost together. A start that is lost aborts every network; a

@@ -24,8 +24,8 @@ use rheon::{
 use serde_json::{Value, json};
 
 use crate::{
-    Config, Counts, Holds, Link, Measuring, PeerLink, PeerTimes, RdmaBackend, RdmaLink, Routed,
-    RoutedError, Set, Slots, Traffic, Zero,
+    Config, Copies, Counts, Holds, Link, Measuring, Own, PeerLink, PeerTimes, RdmaBackend,
+    RdmaLink, Returned, Routed, RoutedError, Set, Slots, Traffic, Zero,
 };
 
 /// A link to the other host over Thunderbolt RDMA, its small channel without copies landing in backend `B`'s memory.
@@ -178,7 +178,17 @@ impl<B: Backend> MakeServing<B> for CopiedRdma {
     }
 }
 
-impl<B: Backend, L: JacclLink + 'static> Requesting<B> for Link<L> {
+/// What holds the channel of a link between two ranks, which it shares with links to no other: unlike a routed set's.
+trait OfPair {}
+
+impl<L: JacclLink> OfPair for Own<L> {}
+
+impl<L: JacclLink + 'static> OfPair for Returned<L> {}
+
+/// Whatever opened its devices, and whichever of the two holds it.
+impl<B: Backend, L: JacclLink + 'static, H: Holds<L> + OfPair> Requesting<B>
+    for Link<L, Copies, H>
+{
     type Exchange = Copied;
     type Counts = Traffic;
 
@@ -195,7 +205,9 @@ impl<B: Backend, L: JacclLink + 'static> Requesting<B> for Link<L> {
     }
 }
 
-impl<B: Backend, L: JacclLink + 'static> ServingLink<B> for Link<L> {
+impl<B: Backend, L: JacclLink + 'static, H: Holds<L> + OfPair> ServingLink<B>
+    for Link<L, Copies, H>
+{
     type Reads = Copied;
 
     fn in_place(&self) -> u64 {

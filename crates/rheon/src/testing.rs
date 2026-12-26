@@ -742,15 +742,24 @@ pub fn folder_of(config: &Config, tag: &str, drop: impl Fn(&str) -> bool) -> Mad
 
 /// Each pick of a greedy run of `engine` that reads `prompt` and decodes at most `new` tokens, with its log probability and its
 /// four most likely tokens', as bytes: what a run must give whatever built its engine.
+///
+/// # Panics
+///
+/// If a step fails.
 pub fn picks(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Vec<u8> {
+    try_picks(engine, prompt, new).unwrap()
+}
+
+/// [`picks`], or why a step failed.
+pub fn try_picks(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Result<Vec<u8>> {
     let chooser = Chooser {
         logprobs: Some(4),
         ..Chooser::greedy()
     };
     let mut bytes = Vec::new();
-    engine.read(prompt, &chooser, &Limit::None).unwrap();
+    engine.read(prompt, &chooser, &Limit::None)?;
     for _ in 0..new {
-        let pick = engine.decode(&chooser, &Limit::None).unwrap();
+        let pick = engine.decode(&chooser, &Limit::None)?;
         bytes.extend(pick.token.to_le_bytes());
         let logprobs = pick.logprobs.expect("log probabilities");
         bytes.extend(logprobs.chosen.to_bits().to_le_bytes());
@@ -762,7 +771,7 @@ pub fn picks(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Vec<u
             break;
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 /// What was done with a [`Watched`] link.

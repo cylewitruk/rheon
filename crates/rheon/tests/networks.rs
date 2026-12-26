@@ -15,17 +15,23 @@ use std::{
 };
 
 use rheon::{
-    Error, Result,
+    Error, Result, TransportError,
     builder::network::{
-        Closed, Connected, Connecting, Connects, ConnectsOn, Control, Either, FirstFailure, Linked,
-        Member, StartError, Talk, Wiring,
+        Closed, Connected, Connecting, Connects, ConnectsOn, Control, Either, FirstFailure,
+        Limited, LinkError, Linked, Member, StartError, Talk, Wiring,
     },
     cluster::{
         Forms, Host, NetworkKind, NoPort, Paths, Wires, description,
         join::{Join, JoinError, Listen, Start},
     },
+    transport::{
+        Request as _, Requests as _, Serves as _,
+        inproc::{self, Requester, Server},
+        testing::{aborting_ends_both_ends, stopping_is_no_loss},
+    },
 };
 use rheon_backend_cpu::Backend;
+use rheon_testing::cause;
 use serde_json::{Value, json};
 
 /// How soon everything has to end.
@@ -181,6 +187,7 @@ fn wirings(networks: &[(&str, &str)]) -> Vec<Wiring> {
         hosts: vec!["desk".into(), "tower".into()],
         joints: Vec::new(),
         talks: vec![Talk { asks: 0, serves: 1 }],
+        largest: None,
     };
     networks.iter().map(wiring).collect()
 }
@@ -254,7 +261,7 @@ fn networks_are_connected_and_closed_in_one_order() {
         let Connected { networks, links } = connected.unwrap();
         for linked in &links {
             let (Either::First((mut stream, _)) | Either::Second((mut stream, _))) =
-                match &linked.link {
+                match linked.link.link() {
                     Either::First((stream, ends)) => Either::First((stream, ends)),
                     Either::Second((stream, ends)) => Either::Second((stream, ends)),
                 };
@@ -332,7 +339,7 @@ fn a_loss_goes_from_a_network_to_every_other() {
             mut links,
         } = connected.unwrap();
         if own.name == "tower" {
-            let Either::Second((_, ends)) = links.remove(1).link else {
+            let Either::Second((_, ends)) = links.remove(1).link.into_link() else {
                 panic!("the second network is of the second kind");
             };
             ends.abort("the cable was pulled");
@@ -367,7 +374,7 @@ fn a_network_that_never_closes_is_left_behind_by_name() {
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         if own.name == "tower" {
-            let Either::First((_, ends)) = &links[0].link else {
+            let Either::First((_, ends)) = links[0].link.link() else {
                 panic!("the first network is of the first kind");
             };
             ends.stuck.store(true, Ordering::Release);
@@ -400,7 +407,7 @@ fn a_kind_that_a_host_doesnt_connect_is_named() {
 
 /// What ends each network of this host.
 fn ends(links: &[Linked<Either<End, End>>]) -> Vec<Ends> {
-    let ends = links.iter().map(|linked| match &linked.link {
+    let ends = links.iter().map(|linked| match linked.link.link() {
         Either::First((_, ends)) | Either::Second((_, ends)) => ends.clone(),
     });
     ends.collect()
@@ -537,4 +544,111 @@ fn nothing_is_connected_that_is_late_or_not_wanted() {
         });
         assert_eq!(logs, [Vec::<String>::new(), Vec::new()]);
     }
+}
+
+/// An end of a link as a network of either kind gives it.
+type Given<L> = Limited<Either<L, L>>;
+
+/// A link of the second kind, or of the first, which carries `largest` bytes a message at most.
+fn given(second: bool, largest: u64) -> (Given<Requester>, Given<Server>) {
+    fn of<L>(second: bool, link: L) -> Either<L, L> {
+        if second {
+            Either::Second(link)
+        } else {
+            Either::First(link)
+        }
+    }
+    let (asks, serves) = inproc::link();
+    (
+        Limited::new(of(second, asks), "left", Some(largest)),
+        Limited::new(of(second, serves), "left", Some(largest)),
+    )
+}
+
+#[test]
+fn a_link_of_either_kind_ends_as_its_own_does() {
+    for second in [false, true] {
+        aborting_ends_both_ends(|| given(second, 1 << 10));
+        stopping_is_no_loss(|| given(second, 1 << 10));
+    }
+}
+
+/// A request that is too large, or asks for a reply that is, isn't sent, and the link goes on. As large as the network carries is not too large.
+#[test]
+fn a_link_refuses_what_is_too_large_before_it_is_sent() {
+    let (asks, serves) = given(false, 8);
+    for (request, reply) in [(9, 0), (0, 9)] {
+        let refused = asks.submit(1, &vec![1; request], reply, Some(soon()));
+        let refused = refused.expect_err("it is too large");
+        let expected = LinkError::TooLarge {
+            network: "left".into(),
+            bytes: 9,
+            largest: 8,
+        };
+        assert_eq!(cause::<LinkError>(&refused), &expected);
+        assert!(!refused.is_lost() && asks.lost().is_none());
+    }
+
+    let ticket = asks.submit(2, &[2; 8], 8, Some(soon())).unwrap();
+    let request = serves.next(Some(soon())).unwrap().unwrap();
+    assert_eq!((request.tag(), request.bytes()), (2, &[2; 8][..]));
+    serves.reply(request, &[3; 8]).unwrap();
+    let mut reply = [0; 8];
+    assert_eq!(asks.wait(ticket, &mut reply, Some(soon())).unwrap(), 8);
+    assert_eq!(reply, [3; 8]);
+}
+
+/// Whoever serves may answer more than it was asked for, or fail with a long reason: whoever asked hears of either within what the network
+/// carries, and the link goes on.
+#[test]
+fn a_link_answers_within_what_its_network_carries() {
+    let (asks, serves) = given(false, 60);
+    let answered = |answer: &dyn Fn(_)| {
+        let ticket = asks.submit(1, b"ask", 60, Some(soon())).unwrap();
+        answer(serves.next(Some(soon())).unwrap().unwrap());
+        let failed = asks.wait(ticket, &mut [0; 60], Some(soon())).unwrap_err();
+        assert!(!failed.is_lost() && asks.lost().is_none(), "{failed}");
+        let Error::Transport(TransportError::Rejected(why)) = failed else {
+            panic!("{failed}");
+        };
+        why
+    };
+
+    let why = answered(&|request| serves.reply(request, &[3; 61]).unwrap());
+    assert!(why.contains("61 bytes") && why.len() <= 60, "{why}");
+
+    // Cut between two characters.
+    let why = answered(&|request| serves.fail(request, &"é".repeat(40)).unwrap());
+    assert_eq!(why, "é".repeat(30));
+    let long = format!("e{}", "é".repeat(40));
+    let why = answered(&|request| serves.fail(request, &long).unwrap());
+    assert_eq!(why, format!("e{}", "é".repeat(29)));
+}
+
+/// What one kind of link sent or took is no other's.
+#[test]
+fn a_link_takes_only_its_own_kinds_requests() {
+    let [(asks, serves), (other_asks, other_serves)] =
+        [false, true].map(|second| given(second, 1 << 10));
+    let send = || asks.submit(1, b"ask", 8, Some(soon())).unwrap();
+    let take = || serves.next(Some(soon())).unwrap().unwrap();
+
+    let ticket = send();
+    let refused = other_asks.wait(ticket, &mut [0; 8], Some(soon()));
+    assert_eq!(
+        cause::<LinkError>(&refused.unwrap_err()),
+        &LinkError::Another
+    );
+    let refused = other_serves.reply(take(), b"answer");
+    assert_eq!(
+        cause::<LinkError>(&refused.unwrap_err()),
+        &LinkError::Another
+    );
+
+    drop(send());
+    let refused = other_serves.fail(take(), "why");
+    assert_eq!(
+        cause::<LinkError>(&refused.unwrap_err()),
+        &LinkError::Another
+    );
 }
