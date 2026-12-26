@@ -1,6 +1,7 @@
 //! Shared memory and the uses of it.
 
 use std::{
+    iter,
     ops::Range,
     ptr, slice,
     sync::{
@@ -560,7 +561,11 @@ fn padded(len: usize) -> Option<usize> {
 
 /// A memory that its user divides into allocations: [`Blocks`](rheon_core::Blocks)' on Metal.
 #[derive(Debug)]
-pub struct Block(Arc<Memory>);
+pub struct Block {
+    memory: Arc<Memory>,
+    /// Whether it wishes the memory ready, beside its parts.
+    is_ready: AtomicBool,
+}
 
 impl Block {
     /// The bytes of the largest there can be.
@@ -581,14 +586,40 @@ impl Block {
         let start = memory.raw.0.contents().addr().get();
         memory.base = start.next_multiple_of(COPY_BLOCK) - start;
         memory.reach = Reach::new(len);
-        Ok(Self(Arc::new(memory)))
+        Ok(Self {
+            memory: Arc::new(memory),
+            is_ready: AtomicBool::default(),
+        })
     }
 
     /// Bytes `range` of it, if no other allocation has any of them.
     pub fn take(&self, range: &Range<usize>) -> Result<Allocation> {
-        let counted = self.0.reach.take(range)?;
+        let counted = self.memory.reach.take(range)?;
         let bytes = (range.start, range.len());
-        Ok(Allocation::counted(Arc::clone(&self.0), bytes, counted))
+        Ok(Allocation::counted(
+            Arc::clone(&self.memory),
+            bytes,
+            counted,
+        ))
+    }
+
+    /// Wishes it kept ready for the GPU, or no longer, as [`Allocation::keep_ready`] does for a part. The wish goes with the block.
+    pub fn keep_ready(&self, ready: bool) {
+        let wish = Wish {
+            buffer: &self.memory.raw.0,
+            all: &self.memory.wishes,
+            own: &self.is_ready,
+            ready,
+        };
+        self.memory.ready.change(iter::once(wish));
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if *self.is_ready.get_mut() {
+            self.keep_ready(false);
+        }
     }
 }
 
@@ -1017,6 +1048,41 @@ mod tests {
         is(1);
         drop(last);
         is(0);
+    }
+
+    /// A block's own wish holds while its parts come and go, and theirs once it has gone.
+    #[test]
+    fn a_block_that_wishes_it_is_ready_whatever_its_parts_do() {
+        let backend = Backend::new().unwrap();
+        // Unless it's a virtual GPU, which has no set.
+        let is = |ready: usize| {
+            let count = backend.ready.count();
+            assert!(count.is_none_or(|count| count == ready), "{count:?}");
+        };
+        let block = Block::new(&backend, 1 << 16).unwrap();
+        block.keep_ready(true);
+        block.keep_ready(true);
+        is(1);
+
+        let part = block.take(&(0..64)).unwrap();
+        Allocation::keep_ready(&[(&part, true)]);
+        Allocation::keep_ready(&[(&part, false)]);
+        is(1);
+        Allocation::keep_ready(&[(&part, true)]);
+        block.keep_ready(false);
+        is(1);
+        drop(part);
+        is(0);
+
+        // Each may outlive the other.
+        block.keep_ready(true);
+        let [quiet, wishing] = [0..64, 64..128].map(|range| block.take(&range).unwrap());
+        Allocation::keep_ready(&[(&wishing, true)]);
+        drop(block);
+        is(1);
+        drop(wishing);
+        is(0);
+        drop(quiet);
     }
 
     /// While a queue reads a part, the host loads those beside it, and not that one.

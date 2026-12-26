@@ -15,21 +15,23 @@ use std::{
 };
 
 use rheon::{
-    Engine, ExpertCatalog, Experts, Result,
+    Completion as _, Engine, ExpertCatalog, ExpertKey, ExpertStore as _, Experts, Priority, Result,
     builder::{
         BuildError, BuildResult, ExpertPool, LinkedExperts, ModelError, Ready, Served,
         ServedExperts, TextError,
         placement::{AssignExperts, CannotRun, Offer, Owners},
         provider::ProviderError,
+        sections::CacheSettings,
+        store::EqualSlots,
     },
     cluster::{Cpu, Host},
     cpu::Backend,
     decoder::spec::Difference,
-    family::{ConfigSource, Tensors},
+    family::{ConfigSource, Model as _, Tensors, cataloged},
     quant_mlx::Affine,
     records::RecordError,
     safetensors::{Checkpoint, Safetensors, write},
-    settings::{Layers, Settings},
+    settings::{Layers, Sections as _, Settings},
     testing::{
         Seen, Watched, cores,
         given::{Configs, holds_given_config, sourced, stepped, without_config},
@@ -39,7 +41,7 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     Config,
-    family::{Glm5, REFERENCE},
+    family::{Glm5, REFERENCE, stored},
     testing::{
         TEXT_FILES, folder as glm5_folder, guessing_folder, lacks, text_folder as glm5_text_folder,
     },
@@ -291,6 +293,48 @@ fn ranks_that_hold_parts_are_one_and_have_the_extra_layer_between_them() {
     for served in served {
         let_go(served);
     }
+}
+
+/// The store of a folder that has some of the experts has those, each loaded whole; whoever needs every one of them still refuses it.
+#[test]
+fn a_store_of_part_of_the_experts_has_those() {
+    let held = [1, 2, 3];
+    let folder = part(|name| lacks(name, 1, &held) || lacks(name, 3, &[]));
+    let checkpoint = Checkpoint::read(&folder.0).unwrap();
+    let tensors = Tensors::new(&folder.0, &checkpoint).stored_as::<Affine>();
+    let mut settings = Layers::new()
+        .toml(REFERENCE)
+        .change("store.gib=1")
+        .and_then(|layers| layers.change("store.slots=15")?.settings())
+        .unwrap();
+    let options = <Glm5>::options(&mut settings).unwrap();
+    let on_demand = <CacheSettings>::read(&mut settings).unwrap();
+
+    let backend = Arc::new(Backend);
+    let stored = stored(
+        backend,
+        &tensors,
+        &options,
+        (EqualSlots::default(), &on_demand),
+    )
+    .unwrap();
+
+    let keys: Vec<ExpertKey> = stored.catalog.keys().collect();
+    let of = |layer: u16| keys.iter().filter(move |key| key.layer == layer);
+    assert!(of(1).map(|key| usize::from(key.expert)).eq(held));
+    assert_eq!(of(3).count(), 0);
+    for key in &keys {
+        let request = stored
+            .store
+            .request(key.layer, &[key.expert], Priority::Demand);
+        request.unwrap()[0].loaded().wait_host().unwrap();
+    }
+
+    let whole = cataloged::<Glm5, Affine, _>(&tensors, &options);
+    std::assert_matches!(
+        cause(&whole.err().unwrap()),
+        RecordError::Gap { layer: 1, .. }
+    );
 }
 
 /// Two devices of one host that share its experts, the extra layer's among them where it guesses, give one device's bytes.

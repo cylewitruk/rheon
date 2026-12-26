@@ -193,12 +193,12 @@ impl<P: Sections> Parts for Own<P> {
     }
 }
 
-/// What the parts that a builder takes unless told otherwise read, whatever a rank's role: for who reads one file of settings that
-/// serves every role.
+/// What the parts that a builder takes unless told otherwise read, whatever a rank's role, but for a store whose maker reads `S`: for who
+/// reads one file of settings that serves every role.
 #[derive(Clone, Debug)]
-pub struct EveryPart {
+pub struct EveryPart<S = CacheSettings> {
     /// What makes the store.
-    pub store: OnDemandSettings,
+    pub store: S,
     /// What makes the guesser.
     pub guesses: GuessSettings,
     /// The link between the hosts.
@@ -207,7 +207,7 @@ pub struct EveryPart {
     pub placement: PlacementSettings,
 }
 
-impl Parts for EveryPart {
+impl<S: Sections> Parts for EveryPart<S> {
     fn read(settings: &mut Settings, device: &DeviceId) -> settings::Result<Self> {
         let Own((store, guesses)) = Parts::read(settings, device)?;
         Ok(Self {
@@ -219,25 +219,55 @@ impl Parts for EveryPart {
     }
 }
 
-/// What a store that loads experts when they are asked for reads, over a reader that reads `R` and a rule that reads `K`.
+/// What a [`Cache`](super::store::Cache) reads, whose layout reads `L`, whose eviction reads `E`, whose reader reads `R`, and whose loading
+/// strategy reads `S`.
 #[derive(Clone, Debug)]
-pub struct OnDemandSettings<K = FadingSettings, R = SourceSettings> {
-    /// The store's own.
+pub struct CacheSettings<
+    L = RoomSettings,
+    E = FadingSettings,
+    R = SourceSettings,
+    S = OnDemandSettings,
+> {
+    /// The room of its slots.
+    pub layout: L,
+    /// Its own.
     pub store: StoreSettings,
     /// What reads the experts.
     pub reader: R,
-    /// What is kept.
-    pub rule: K,
+    /// What is evicted.
+    pub eviction: E,
+    /// Whether its experts stay.
+    pub stay: StaySettings,
+    /// How they are loaded.
+    pub loading: S,
+}
+
+impl<L: Sections, E: Sections, R: Sections, S: Sections> Sections for CacheSettings<L, E, R, S> {
+    fn read(settings: &mut Settings) -> settings::Result<Self> {
+        Ok(Self {
+            layout: L::read(settings)?,
+            store: settings.section()?,
+            reader: R::read(settings)?,
+            eviction: E::read(settings)?,
+            stay: settings.section()?,
+            loading: S::read(settings)?,
+        })
+    }
+}
+
+/// What [`OnDemand`](super::store::OnDemand) reads.
+#[derive(Clone, Debug)]
+pub struct OnDemandSettings {
+    /// How its threads read.
+    pub reads: ReadSettings,
     /// What is loaded first.
     pub load: LoadSettings,
 }
 
-impl<K: Sections, R: Sections> Sections for OnDemandSettings<K, R> {
+impl Sections for OnDemandSettings {
     fn read(settings: &mut Settings) -> settings::Result<Self> {
         Ok(Self {
-            store: settings.section()?,
-            reader: R::read(settings)?,
-            rule: K::read(settings)?,
+            reads: settings.section()?,
             load: settings.section()?,
         })
     }
@@ -293,26 +323,26 @@ pub enum Validation {
     Trust,
 }
 
-/// The store of experts, but for what reads them ([`SourceSettings`]) and what it keeps ([`FadingSettings`]), which are beside it.
+/// The room of a store of experts, for slots that a budget is divided into.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct StoreSettings {
+pub struct RoomSettings {
     /// GiB of slots: the host's, so it has no default.
     pub gib: usize,
-    /// Slots, exactly, in place of those `gib` holds: for measurements that compare stores of equal room. None unless set.
+    /// Slots, exactly, in place of those `gib` holds: for measurements that compare stores of equal room. An arena gets as many bytes.
+    /// None unless set.
     #[serde(default)]
     pub slots: Option<u32>,
-    /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
-    #[serde(default = "piece_kb")]
-    pub piece_kb: usize,
-    /// Whether threads read the guess needed soonest first, rather than the oldest.
-    #[serde(default)]
-    pub soonest: bool,
-    /// The most threads that read guesses at a time; 0 lets them all.
-    #[serde(default)]
-    pub guess_readers: usize,
-    /// Threads that read.
-    #[serde(default = "readers")]
-    pub readers: usize,
+}
+
+/// Beside the store's own.
+impl Section for RoomSettings {
+    const NAME: &'static str = "store";
+}
+
+/// The store of experts, but for its room ([`RoomSettings`]), what reads them ([`SourceSettings`], [`ReadSettings`]) and what it evicts
+/// ([`FadingSettings`]), which are beside it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StoreSettings {
     /// Whether every slot is kept ready.
     #[serde(default = "all_ready")]
     pub all_ready: bool,
@@ -335,6 +365,93 @@ const fn all_ready() -> bool {
 
 impl Section for StoreSettings {
     const NAME: &'static str = "store";
+}
+
+/// How threads read experts that are loaded on demand.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReadSettings {
+    /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
+    #[serde(default = "piece_kb")]
+    pub piece_kb: usize,
+    /// Whether threads read the guess needed soonest first, rather than the oldest.
+    #[serde(default)]
+    pub soonest: bool,
+    /// The most threads that read guesses at a time; 0 lets them all.
+    #[serde(default)]
+    pub guess_readers: usize,
+    /// Threads that read.
+    #[serde(default = "readers")]
+    pub readers: usize,
+}
+
+/// Beside the store's own.
+impl Section for ReadSettings {
+    const NAME: &'static str = "store";
+}
+
+/// Where the slots of a cache lie, for one made [as the settings say](super::store::FromSettings), as `store.layout` names it, and what that
+/// layout reads: `store.gib` is no more read for slots of a few sizes than `store.sizes` is for others.
+#[derive(Clone, Debug)]
+pub enum LayoutSettings {
+    /// `equal`, as by default: each as large as the largest expert.
+    Equal(RoomSettings),
+    /// `arena`: each as large as its expert, for experts of unlike sizes.
+    Arena(RoomSettings),
+    /// `sized`: each of one of a few sizes, for experts of a few sizes.
+    Sized(SizesSettings),
+}
+
+/// The names of the layouts.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Layout {
+    #[default]
+    Equal,
+    Arena,
+    Sized,
+}
+
+/// Beside the store's own.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct Named {
+    layout: Layout,
+}
+
+impl Section for Named {
+    const NAME: &'static str = "store";
+}
+
+impl Sections for LayoutSettings {
+    fn read(settings: &mut Settings) -> settings::Result<Self> {
+        Ok(match settings.section::<Named>()?.layout {
+            Layout::Equal => Self::Equal(settings.section()?),
+            Layout::Arena => Self::Arena(settings.section()?),
+            Layout::Sized => Self::Sized(settings.section()?),
+        })
+    }
+}
+
+/// How many slots there are of each of a few sizes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SizesSettings {
+    /// Each size, and how many: the host's, so it has no default.
+    pub sizes: Vec<SlotsOf>,
+}
+
+/// Beside the store's own.
+impl Section for SizesSettings {
+    const NAME: &'static str = "store";
+}
+
+/// So many slots of one size.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotsOf {
+    /// KiB of each.
+    pub kib: usize,
+    /// How many there are.
+    pub slots: usize,
 }
 
 /// Where experts are read from.
@@ -393,12 +510,23 @@ impl Section for FadingSettings {
 pub struct LoadSettings {
     /// Whether the experts this host runs are loaded first, as many as its store has room for, layer by layer.
     pub preload: bool,
+}
+
+impl Section for LoadSettings {
+    const NAME: &'static str = "load";
+}
+
+/// Whether what is loaded stays.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StaySettings {
     /// Whether layers whose experts are all loaded run from the route on the device, without landing, where the store has room for
     /// every expert the host runs, so that none of them is dropped; then it holds them for good. Elsewhere they land.
     pub stay: bool,
 }
 
-impl Section for LoadSettings {
+/// Beside what is loaded first.
+impl Section for StaySettings {
     const NAME: &'static str = "load";
 }
 

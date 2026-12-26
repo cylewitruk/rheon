@@ -565,6 +565,10 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
   matrix against its layout and lease, including the extent and alignment of every shader load. Validate
   index arithmetic and scratch ranges before recording. Tile large requests to fit scratch, buffer and
   dispatch limits, keeping output positions global. Dimensions, picks and layouts come from the request and catalog.
+- **Blocks.** A store may divide its own memory (`Blocks`), as for an [arena](experts.md#packed-slots). A block is one mapped buffer,
+  as large as the device allows less what aligns it to 16 KiB on the host, all of it cleared by several threads when it is made, so that
+  first loads don't wait for its pages, unless the system has taken them since. Shaders read parts by address, so a part costs a call nothing to bind. Memory of another coherent type
+  serves where the preferred one has no room.
 - **Execution.** Prepare the row terms, project gate and up, apply the activation and prepare its terms,
   then project down. One submission can run all four stages, with dependencies between stages and a final
   dependency for host reads. The result is a vector per pick in the requested order. The first path reads

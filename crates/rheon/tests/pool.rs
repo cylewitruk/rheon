@@ -24,11 +24,13 @@ use rheon::{
         placement::{ByUse, CannotRun, HelperShare, PlacementError},
         provider::ProviderError,
         sections::SourceSettings,
-        store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
+        store::{
+            Arena, Disks, EqualSlots, ExpertFiles, LoadingStrategy, Made, MakeReader, MakeStore,
+        },
     },
     cluster::{Cpu, Device, Host, InMemory, Local},
     experts_ssd as ssd,
-    experts_store::{Reader, Recent},
+    experts_store::{self as experts, Keep, Reader, Recent, Room},
     family::Tensors,
     safetensors::Checkpoint,
     settings::{Error as SettingsError, Layers, Section, Settings},
@@ -210,7 +212,8 @@ fn a_device_has_a_store_and_a_guesser_of_its_own() {
     assert_eq!(cores_did["read_bytes"].as_array().unwrap().len(), 2);
     assert!(cores_did["guessed_new"].is_array() && cores_did["answered"].as_u64() > Some(0));
 
-    let local = || LocalExperts::on(&cores).cached_in(OnDemand::keeping(Recent::default()));
+    let local =
+        || LocalExperts::on(&cores).cached_in(EqualSlots::default().evicted_by(Recent::default()));
     let (got, report) = said!(built!(dir, &gpu, settings(), |experts| {
         experts.provided_by(ExpertPool::over(&gpu).and(local().without_guesses()))
     }));
@@ -490,6 +493,87 @@ fn a_pool_gives_each_device_as_many_of_the_most_used_as_it_has_slots() {
     }
 }
 
+/// Loads as the cache does by itself, and says that one of its slots is its own.
+#[derive(Default)]
+struct KeepsOne;
+
+impl<B: Backend> LoadingStrategy<B> for KeepsOne {
+    type Settings = ();
+    type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> =
+        experts::OnDemand<B, R, K, L>;
+
+    fn slots(&self, slots: usize, (): &()) -> Option<usize> {
+        slots.checked_sub(1)
+    }
+
+    fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        self,
+        cache: experts::OnDemand<B, R, K, L>,
+        _: &[ExpertKey],
+        (): &(),
+    ) -> Result<Self::Store<R, K, L>> {
+        Ok(cache)
+    }
+
+    fn cache<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        store: &Self::Store<R, K, L>,
+    ) -> &experts::OnDemand<B, R, K, L> {
+        store
+    }
+}
+
+/// A pool counts on the slots that a device's cache leaves for any expert. One with others says of none, so that it is refused nothing for
+/// them, and is given the most used only as the settings say.
+#[test]
+fn a_pool_counts_on_what_a_cache_offers() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores] = of(&desk, ["gpu", "cores"]);
+
+    // Four experts of a layer on the cores, whose four slots are enough unless one is its loading's own.
+    let placed = || Written(vec![vec![0, 1, 0, 1, 0, 1], vec![1, 1, 0, 1, 0, 1]]);
+    let keeps = EqualSlots::default().loaded_using::<KeepsOne>();
+    let refused = built!(dir, &gpu, slots([6, 4], &[]), |experts| {
+        let beside = LocalExperts::on(&cores).cached_in(keeps);
+        experts.provided_by(ExpertPool::over(&gpu).and(beside).placed_by(placed()))
+    });
+    let error = refused.map(drop).unwrap_err();
+    assert_matches!(
+        cause::<ProviderError>(&error),
+        ProviderError::CannotRun {
+            target,
+            source: CannotRun::Slots {
+                experts: 4,
+                slots: 3,
+                ..
+            }
+        } if target == "desk.cores"
+    );
+    let arena = built!(dir, &gpu, slots([6, 3], &[]), |experts| {
+        let beside = LocalExperts::on(&cores).cached_using::<Arena>();
+        experts.provided_by(ExpertPool::over(&gpu).and(beside).placed_by(placed()))
+    });
+    arena.unwrap().finish(Ok(())).unwrap();
+
+    // The model's device offers no slots of its arena, so the cores run all, unless the settings say what room it has.
+    let (want, _) = said!(built!(dir, &gpu, routed_settings(&[]), |experts| experts));
+    let path = made.0.join("uses.json");
+    let uses = (0..2).flat_map(|layer| (0..6).map(move |expert| [layer, expert, 1 + layer]));
+    fs::write(&path, json!(uses.collect::<Vec<_>>()).to_string()).unwrap();
+    let uses = format!("placement.uses={path:?}");
+    for (rooms, layers) in [(&[][..], 2), (&["placement.rooms={\"desk.gpu\": 6}"], 1)] {
+        let changes = [&["placement.helper_share=1.0", uses.as_str()], rooms].concat();
+        let (got, report) = said!(built!(dir, &gpu, slots([6, 12], &changes), |experts| {
+            let pool = ExpertPool::over(&gpu).and(&cores).placed_by(ByUse);
+            experts.cached_using::<Arena>().provided_by(pool)
+        }));
+        assert_eq!(got, want, "{rooms:?}");
+        let asked = &report["exchanges"]["desk.cores"]["layers_asked_ready_late"];
+        assert_eq!(asked.as_array().unwrap().len(), layers, "{rooms:?}");
+    }
+}
+
 /// Makes the store that a builder makes unless told otherwise, and says that it will take what `sized.bytes` says.
 struct Sized(Arc<AtomicBool>);
 
@@ -502,20 +586,20 @@ impl Section for SizedSettings {
     const NAME: &'static str = "sized";
 }
 
-type Plain<B, X, T> = <OnDemand as MakeStore<B, X, T>>::Settings;
+type Plain<B, X, T> = <EqualSlots as MakeStore<B, X, T>>::Settings;
 
 impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Sized {
     type Settings = (Plain<B, X, T>, SizedSettings);
-    type Opened = (<OnDemand as MakeStore<B, X, T>>::Opened, Arc<AtomicBool>);
-    type Store = <OnDemand as MakeStore<B, X, T>>::Store;
+    type Opened = (<EqualSlots as MakeStore<B, X, T>>::Opened, Arc<AtomicBool>);
+    type Store = <EqualSlots as MakeStore<B, X, T>>::Store;
 
     fn open(self, files: ExpertFiles<'_, X, T>, settings: &Self::Settings) -> Result<Self::Opened> {
-        let opened = MakeStore::<B, X, T>::open(OnDemand::default(), files, &settings.0)?;
+        let opened = MakeStore::<B, X, T>::open(EqualSlots::default(), files, &settings.0)?;
         Ok((opened, self.0))
     }
 
     fn has((opened, _): &Self::Opened, key: ExpertKey) -> bool {
-        <OnDemand as MakeStore<B, X, T>>::has(opened, key)
+        <EqualSlots as MakeStore<B, X, T>>::has(opened, key)
     }
 
     fn size(_: &Self::Opened, _: &[ExpertKey], settings: &Self::Settings) -> Result<[usize; 2]> {
@@ -529,11 +613,11 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Sized {
         settings: &Self::Settings,
     ) -> Result<Made<Self::Store>> {
         made.store(true, Ordering::Relaxed);
-        <OnDemand as MakeStore<B, X, T>>::make(opened, backend, owned, &settings.0)
+        <EqualSlots as MakeStore<B, X, T>>::make(opened, backend, owned, &settings.0)
     }
 
     fn room(store: &Self::Store) -> [usize; 2] {
-        <OnDemand as MakeStore<B, X, T>>::room(store)
+        <EqualSlots as MakeStore<B, X, T>>::room(store)
     }
 }
 
@@ -756,7 +840,7 @@ fn a_device_beside_may_be_slow_or_fail() {
     let gate = Gate::default();
     let pool = || {
         let beside = LocalExperts::on(&cores).without_guesses();
-        let beside = beside.cached_in(OnDemand::keeping(Faded).reading(Gated(gate.clone())));
+        let beside = beside.cached_in(EqualSlots::default().read_by(Gated(gate.clone())));
         ExpertPool::over(&gpu).and(beside)
     };
     let settings = || routed_settings(&["placement.helper_share=0.5", "load.preload=false"]);
@@ -796,7 +880,7 @@ fn an_engine_ends_after_a_device_that_is_still_busy() {
     shut.shut(true);
     fails.1.store(true, Ordering::Relaxed);
     let on = |device, gate: &Gate| {
-        let store = OnDemand::keeping(Faded).reading(Gated(gate.clone()));
+        let store = EqualSlots::default().read_by(Gated(gate.clone()));
         LocalExperts::on(device).cached_in(store).without_guesses()
     };
     let settings = routed_settings(&["placement.helper_share=0.8", "load.preload=false"]);

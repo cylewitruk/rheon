@@ -32,7 +32,7 @@ use rheon::{
     builder::{
         BuildResult, Ready, Served,
         sections::RoutedSettings,
-        store::{Faded, Given, OnDemand},
+        store::{EqualSlots, Given},
     },
     chat::{
         Choosing, Content, Conversation, Finish, Format as _, Message, Request,
@@ -99,7 +99,7 @@ fn given(
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, Arc::clone(tensors)).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+        .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
         .with_settings(settings)
         .build()
         .unwrap();
@@ -220,7 +220,7 @@ fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
     let mut held = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, tensors.clone()).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+        .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
         .with_settings(room())
         .build()
         .unwrap();

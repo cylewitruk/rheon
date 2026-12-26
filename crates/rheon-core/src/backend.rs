@@ -139,6 +139,10 @@ pub trait Blocks: Backend {
     /// Fails with [`Error::Pinned`] while any of them are another buffer's, and with [`Error::Mismatch`] if there can't be such a part:
     /// one that is empty, doesn't start at a multiple of `RECORD_ALIGN`, or isn't within the block.
     fn take(block: &Self::Block, range: Range<usize>) -> Result<Self::Buffer>;
+
+    /// Asks for all of `block` to be [kept ready](Backend::keep_ready), or no longer, whatever its parts ask, until the block goes: once
+    /// for all parts, those to come too.
+    fn keep_block_ready(&self, _block: &Self::Block, _ready: bool) {}
 }
 
 /// A buffer that is only read from now on.

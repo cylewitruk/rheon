@@ -1,13 +1,14 @@
 //! A store written from scratch, with what any crate has: an arena, which puts experts of unlike sizes into a few blocks of memory,
 //! each where it first fits, and clears neighbours for one that fits nowhere. Through the builder, alone and over two ranks, on
 //! the CPU and on Metal, and over three on the CPU, it gives the tokens and log probabilities of the builder's own store, though it has
-//! room for two experts of twelve and leaves gaps.
+//! room for two experts of twelve and leaves gaps. So does the builder's store whose slots are packed, on each rank as its settings say.
 
 #![cfg(unix)]
 
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fs,
     ops::Range,
     path::Path,
     sync::{
@@ -25,10 +26,12 @@ use rheon::{
         LinkedExperts, ServedExperts,
         placement::{AssignExperts, Offer, Owners},
         sections::SourceSettings,
-        store::{Disks, ExpertFiles, Made, MakeReader as _, MakeStore},
+        store::{
+            Arena as InTheArena, Disks, ExpertFiles, FromSettings, Made, MakeReader as _, MakeStore,
+        },
     },
     cpu, experts_ssd as ssd,
-    experts_store::Reader,
+    experts_store::{Clearing, Reader},
     family::Tensors,
     quant_mlx::{Affine, AffineParams},
     records::RECORD_ALIGN,
@@ -447,6 +450,36 @@ macro_rules! says_the_same {
     }};
 }
 
+/// Checks that the builder's store on `$backend` with its slots packed, in the bytes of two of the largest, says what it does with room
+/// for all of them, whichever experts leave.
+macro_rules! packed_says_the_same {
+    ($backend:expr) => {{
+        let made = unlike();
+        let want = alone!($backend, &made.0, settings(None), |experts| experts);
+        for clearing in [Clearing::default(), Clearing::Least] {
+            let settings = Layers::new()
+                .toml(ROUTED_PRESET)
+                .change("store.slots=2")
+                .and_then(|layers| layers.change("engine.chunk=1"));
+            let settings = settings.unwrap().settings().unwrap();
+            let got = alone!($backend, &made.0, settings, |experts| experts
+                .cached_in(InTheArena::default().clearing(clearing)));
+            assert_eq!(got, want, "{clearing:?}");
+        }
+    }};
+}
+
+#[test]
+fn packed_slots_say_what_equal_ones_do() {
+    packed_says_the_same!(cpu::Backend::new());
+}
+
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[test]
+fn packed_slots_on_metal_say_what_equal_ones_do() {
+    packed_says_the_same!(rheon::metal::Backend::new().unwrap());
+}
+
 #[test]
 fn an_arena_says_what_the_builders_store_does() {
     says_the_same!(cpu::Backend::new());
@@ -554,4 +587,90 @@ fn arenas_of_two_ranks_on_metal_say_what_one_rank_does() {
         rheon::metal::Backend::new().unwrap(),
         [[0, 0, 0, 1, 1, 1], [[1, 130], [1, 130]]]
     );
+}
+
+/// The settings of a rank whose slots take the room of two of the largest experts, laid out as `layout` changes say, that loads what it
+/// can first and records.
+fn laid_out(layout: &[&str], record: &Path) -> Settings {
+    let record = format!("store.record={:?}", record.to_str().unwrap());
+    let changes = ["store.slots=2", "engine.chunk=1", "load.preload=true"];
+    let changes = changes.iter().chain(layout).copied().chain([&*record]);
+    let layers = Layers::new().toml(ROUTED_PRESET);
+    changes
+        .fold(layers, |layers, change| layers.change(change).unwrap())
+        .settings()
+        .unwrap()
+}
+
+/// Checks that two ranks on `$backend`, the slots of each laid out as its settings say, say what one rank does, and that each has the room
+/// of its layout, and records.
+macro_rules! layouts_say_the_same {
+    ($backend:expr) => {{
+        let made = unlike();
+        let dir: &Path = &made.0;
+        let want = alone!($backend, dir, settings(None), |experts| experts);
+        let tensors = Checkpoint::read(dir).unwrap();
+
+        // The other rank's device is packed by its own settings alone.
+        let (equal, packed) = (&["store.layout=equal"][..], &["store.layout=arena"][..]);
+        let own = &["devices.given.store.layout=arena"][..];
+        let largest = SIZES[2];
+        let rooms = |layout: &[&str]| match layout == equal {
+            true => [2, largest],
+            false => [1, 2 * largest],
+        };
+        for [first, other] in [[equal, own], [packed, equal], [packed, packed]] {
+            let records = [0, 1].map(|rank| dir.join(format!("rank{rank}.jsonl")));
+            let (ask, answer) = inproc::link();
+            let got = thread::scope(|scope| {
+                let (tensors, record) = (&tensors, &records[1]);
+                scope.spawn(move || {
+                    let tensors = Tensors::new(dir, tensors).stored_as::<Affine>();
+                    let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+                    let experts = experts.cached_in(FromSettings::default());
+                    let served = worker(&device_of($backend), experts)
+                        .with_settings(laid_out(other, record))
+                        .run_over(answer)
+                        .unwrap();
+                    assert!(served.answered > 0, "{served:?}");
+                    assert_eq!(served.room, rooms(other), "{other:?}");
+                });
+
+                let provider = LinkedExperts::over(vec![ask]);
+                let provider = provider.placed_by(Written(vec![0, 0, 0, 1, 1, 1]));
+                let mut ready = Engine::for_model::<MadeUpRouted>()
+                    .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
+                    .on(&device_of($backend))
+                    .with_experts(|experts| {
+                        experts
+                            .cached_in(FromSettings::default())
+                            .provided_by(provider)
+                    })
+                    .with_settings(laid_out(first, &records[0]))
+                    .build()
+                    .unwrap();
+                let got = said(ready.engine(), &PROMPT, NEW);
+                ready.finish(Ok(got)).unwrap()
+            });
+            assert_eq!(got, want, "{first:?} {other:?}");
+            for record in &records {
+                // More loads than there are experts on a rank: they left, and came back.
+                let lines = fs::read_to_string(record).unwrap();
+                let loads = lines.matches(r#""e":"committed""#).count();
+                assert!(loads > 6, "{first:?} {other:?}: {loads}");
+                fs::remove_file(record).unwrap();
+            }
+        }
+    }};
+}
+
+#[test]
+fn ranks_of_unlike_layouts_say_what_one_rank_does() {
+    layouts_say_the_same!(cpu::Backend::new());
+}
+
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+#[test]
+fn ranks_of_unlike_layouts_on_metal_say_what_one_rank_does() {
+    layouts_say_the_same!(rheon::metal::Backend::new().unwrap());
 }

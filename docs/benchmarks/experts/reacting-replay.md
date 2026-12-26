@@ -46,5 +46,26 @@ An emulated engine on the CPU, whose reads (3 ms) and work (2 ms a layer) take s
 change's way, within half of it, a bound loose enough for a busy runner. Tokens whose requests all hit are predicted at their recorded
 intervals exactly.
 
-Not measured: a real checkpoint, where waits are a larger share of a token; candidates other than slots (copies, sources, reads);
-several ranks.
+## On a real checkpoint
+
+**What was measured.** Whether the replay finds what more slots were worth live, where that is known: GLM-5.3-Flash's routing rank reading
+[paletted copies](paletted-two-hosts.md) with 3,034 slots (B there) and 3,268 (C). Each arm's one recording from then, a 283-token prompt
+and 3,181 needed requests of decoding, was replayed in both rooms, four pairs each, every other in turned order, from the same files on an
+Apple M4 Max (64 GB) otherwise idle. Decoding is from its mark to the last needed request. The rule, written before: calibrated if the
+pooled 90% interval, and each recording's mean, lie within a quarter of live, −8.9 to −5.3%. Program sha256 `93baadb0…`, on `e828c5e`.
+
+| 3,268 slots against 3,034 | Decoding | Waits, summed | Loads |
+| ---- | ---- | ---- | ---- |
+| Live, the two recordings | −7.4% | −14.5% | −9.8% |
+| Live, 12 other runs, ms a token | −7.1% | | |
+| Replays of B's recording | −6.7% | −13.3% | −9.9% |
+| Replays of C's | −8.2% | −16.2% | −10.0% |
+| Both | −7.4% (90%: −8.1 to −6.7) | −14.8% | −10.0% |
+
+- **It holds, by the rule, for this change,** the two recordings 1.5 points apart. In its own room each recording is replayed within 0.4% of its live decoding and 0.7% of its waits.
+- **It is a small change of one rank's room.** Live, the serving rank had 7.7% more slots too, though the wait for its reply didn't fall.
+  Nothing here speaks for other models, or for changes much larger.
+- **Smaller records are predicted less well:** the plain arm's recording, replayed on the paletted files with as many slots, gives −6.7%
+  where live gave −9.4%, as the replay keeps the GPU's times, which paletted experts shortened.
+
+Not measured: candidates other than slots and records' sizes (copies, sources); several ranks.

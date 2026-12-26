@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    mem::MaybeUninit,
     ops::Range,
     os::fd::{FromRawFd as _, OwnedFd},
     ptr::{self, NonNull},
@@ -10,12 +11,14 @@ use std::{
         Arc, Mutex, PoisonError, Weak,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
+    thread,
 };
 
 use ash::vk;
 use rheon_core::{
     Error, Result,
     backend::BufferError,
+    host::Reach,
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
 use rheon_queue::{
@@ -42,6 +45,35 @@ fn export_error(error: vk::Result) -> Error {
     } else {
         Error::capability(error)
     }
+}
+
+/// Bytes that a thread clears at a time: fewer aren't worth another thread.
+const CLEARED: usize = 64 << 20;
+
+/// Fill `memory` with zeros on up to `threads` threads, or as many as can be started. Every page is touched, so that first
+/// loads don't wait for them.
+fn clear(memory: &mut [MaybeUninit<u8>], threads: usize) {
+    let others = (memory.len() / CLEARED).min(threads).saturating_sub(1);
+    let chunks = Mutex::new(memory.chunks_mut(CLEARED));
+    let work = || {
+        loop {
+            let next = chunks.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some(chunk) = next else {
+                return;
+            };
+            chunk.fill(MaybeUninit::new(0));
+        }
+    };
+
+    thread::scope(|scope| {
+        for _ in 0..others {
+            // This one does what those that can't be started would have.
+            if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                break;
+            }
+        }
+        work();
+    });
 }
 
 /// Free byte ranges, keyed by their starts. Neighbours are coalesced on return.
@@ -74,6 +106,40 @@ impl Space {
     }
 }
 
+/// What `allocate` gives of the first of `types` that has room, once `let_go` has let go of what is kept, if it kept any. Fails with the first
+/// type's failure if none has, and at once with one that isn't for want of room.
+fn first_with_room<T>(
+    types: &[u32],
+    allocate: impl Fn(u32) -> Result<T, vk::Result>,
+    let_go: impl FnOnce() -> bool,
+) -> Result<T, vk::Result> {
+    let full = |error: &vk::Result| {
+        matches!(
+            *error,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_TOO_MANY_OBJECTS
+        )
+    };
+    let (&best, others) = types.split_first().ok_or(vk::Result::ERROR_UNKNOWN)?;
+    let mut first = match allocate(best) {
+        Err(error) if full(&error) => error,
+        result => return result,
+    };
+    // What is kept may be all that is in the way of the best.
+    if let_go() {
+        first = match allocate(best) {
+            Err(error) if full(&error) => error,
+            result => return result,
+        };
+    }
+    for &other in others {
+        match allocate(other) {
+            Err(error) if full(&error) => {}
+            result => return result,
+        }
+    }
+    Err(first)
+}
+
 /// One Vulkan allocation, including partially constructed states for cleanup.
 #[derive(Debug)]
 struct Raw {
@@ -93,14 +159,13 @@ unsafe impl Send for Raw {}
 unsafe impl Sync for Raw {}
 
 impl Raw {
-    /// Prefer cached memory for readback among coherent types supported by this buffer.
-    fn memory_type(device: &Device, req: vk::MemoryRequirements) -> Result<u32> {
+    /// The coherent types supported by this buffer, cached memory first, for readback.
+    fn memory_types(device: &Device, req: vk::MemoryRequirements) -> Result<Vec<u32>> {
         let visible =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let types = &device.memory.memory_types[..device.memory.memory_type_count as usize];
-        types
-            .iter()
-            .enumerate()
+        let mut usable: Vec<_> = (0..)
+            .zip(types)
             .filter(|(i, t)| {
                 req.memory_type_bits & (1 << i) != 0
                     && t.property_flags.contains(visible)
@@ -109,12 +174,13 @@ impl Raw {
                         .contains(vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD)
                     && req.size <= device.memory.memory_heaps[t.heap_index as usize].size
             })
-            .max_by_key(|(_, t)| {
-                t.property_flags
-                    .contains(vk::MemoryPropertyFlags::HOST_CACHED)
-            })
-            .and_then(|(i, _)| u32::try_from(i).ok())
-            .ok_or_else(|| Error::capability(VulkanError::MemoryType))
+            .collect();
+        if usable.is_empty() {
+            return Err(Error::capability(VulkanError::MemoryType));
+        }
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
+        usable.sort_by_key(|(_, t)| !t.property_flags.contains(cached));
+        Ok(usable.into_iter().map(|(i, _)| i).collect())
     }
 
     /// Allocate and map one host-visible buffer.
@@ -149,7 +215,7 @@ impl Raw {
         raw.buffer = unsafe { driver.create_buffer(&desc, None) }.map_err(map_error)?;
         // SAFETY: this buffer belongs to the device.
         let req = unsafe { driver.get_buffer_memory_requirements(raw.buffer) };
-        let index = Self::memory_type(device, req)?;
+        let types = Self::memory_types(device, req)?;
         raw.cost = usize::try_from(req.size)
             .map_err(|_| Error::capability(VulkanError::AllocationSize))?;
         if pool.count.load(Ordering::Relaxed) >= device.limits.allocations {
@@ -170,23 +236,22 @@ impl Raw {
         let mut exported = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
         let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
-            .memory_type_index(index)
             .push_next(&mut flags)
             .push_next(&mut dedicated);
         if export {
             info = info.push_next(&mut exported);
         }
-        // SAFETY: allocation is serialized by the pool, with the type and size required by this buffer.
-        let allocate = || unsafe { driver.allocate_memory(&info, None) };
-        raw.memory = match allocate() {
-            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_TOO_MANY_OBJECTS)
-                if pool.freed.cost() != 0 =>
-            {
-                pool.freed.clear();
-                allocate().map_err(map_error)?
-            }
-            result => result.map_err(map_error)?,
+        let allocate = |index: u32| {
+            let info = info.memory_type_index(index);
+            // SAFETY: allocation is serialized by the pool, with a type and the size required by this buffer.
+            unsafe { driver.allocate_memory(&info, None) }
         };
+        raw.memory = first_with_room(&types, allocate, || {
+            let kept = pool.freed.cost() != 0;
+            pool.freed.clear();
+            kept
+        })
+        .map_err(map_error)?;
         pool.count.fetch_add(1, Ordering::Relaxed);
         // SAFETY: one binding at offset zero, one coherent mapping, valid until the last reservation is gone.
         unsafe {
@@ -231,6 +296,39 @@ impl Drop for Raw {
     }
 }
 
+/// How the ranges of a page are given out.
+#[derive(Debug)]
+enum Room {
+    /// Wherever they fit, by the pool.
+    Pooled(Mutex<Space>),
+    /// Where the user of a [`Block`] says, from byte `base` on.
+    Divided { base: usize, reach: Reach },
+}
+
+impl Room {
+    /// Reserve `size` bytes where the pool finds them first.
+    fn first(&self, size: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Pooled(space) => {
+                let mut space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                space.take(size)
+            }
+            Self::Divided { .. } => None,
+        }
+    }
+
+    /// Return a reservation.
+    fn release(&self, range: Range<usize>) {
+        match self {
+            Self::Pooled(space) => {
+                let mut space = space.lock().unwrap_or_else(PoisonError::into_inner);
+                space.release(range);
+            }
+            Self::Divided { base, reach } => reach.release(&(range.start - base..range.end - base)),
+        }
+    }
+}
+
 /// Active reservations share one mapping and one range tracker.
 #[derive(Debug)]
 struct Page {
@@ -238,7 +336,7 @@ struct Page {
     access: Access,
     /// Highest reserved end on this page. First-fit always takes the start of a free range.
     initialized: AtomicUsize,
-    space: Mutex<Space>,
+    room: Room,
     raw: Option<Raw>,
     freed: Option<Arc<Freed<Raw>>>,
 }
@@ -251,11 +349,15 @@ impl Page {
         if size < bytes {
             space.release(size..bytes);
         }
+        Self::of(raw, Room::Pooled(Mutex::new(space)), freed)
+    }
+
+    fn of(raw: Raw, room: Room, freed: Option<Arc<Freed<Raw>>>) -> Arc<Self> {
         Arc::new(Self {
             id: access::unique_id(),
             access: Access::default(),
             initialized: AtomicUsize::new(0),
-            space: Mutex::new(space),
+            room,
             raw: Some(raw),
             freed,
         })
@@ -335,6 +437,36 @@ impl Pool {
         Ok(Hint::import(file, table, &shared))
     }
 
+    /// Allocate a block of `len` bytes, all zero, for its user to divide.
+    pub fn block(&self, device: &Arc<Device>, len: usize) -> Result<Block> {
+        device.health.check()?;
+        let bytes = (len.checked_add(COPY_BLOCK))
+            .and_then(|n| n.checked_next_multiple_of(RECORD_ALIGN))
+            .filter(|&n| n <= device.limits.buffer)
+            .ok_or_else(|| Error::backend(VulkanError::BufferSize))?;
+        let raw = {
+            let _held = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+            Raw::new(device, bytes, self, false).map_err(|e| device.health.observe(e))?
+        };
+
+        // Records are read straight to where the host has them. The device needs them at multiples of `RECORD_ALIGN` only.
+        let host = raw.host.expect("mapped block").as_ptr();
+        let base = host.align_offset(COPY_BLOCK);
+        // SAFETY: the fresh mapping has `bytes` writable bytes and no aliases.
+        let mapped = unsafe { slice::from_raw_parts_mut(host.cast::<MaybeUninit<u8>>(), bytes) };
+        // No uninitialized bytes may become visible to Rust.
+        clear(
+            mapped,
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(8),
+        );
+
+        let reach = Reach::new(len);
+        // It is too large to keep for other allocations.
+        Ok(Block(Page::of(raw, Room::Divided { base, reach }, None)))
+    }
+
     /// Suballocate a slot. Unset slots may keep initialized bytes from an earlier use.
     pub fn allocate(
         &self,
@@ -362,12 +494,7 @@ impl Pool {
         pages.retain(|page| page.strong_count() != 0);
         let mut slot = None;
         for page in pages.iter().rev().filter_map(Weak::upgrade) {
-            let available = page
-                .space
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(size);
-            if let Some(range) = available {
+            if let Some(range) = page.room.first(size) {
                 slot = Some((page, range));
                 break;
             }
@@ -417,6 +544,35 @@ impl Pool {
             }
         }
         Ok(slot)
+    }
+}
+
+/// Memory that its user divides into allocations.
+#[derive(Debug)]
+pub struct Block(Arc<Page>);
+
+impl Block {
+    /// The most bytes that one can have on `device`, less what it may take to align it: a multiple of what drivers round sizes up to, so
+    /// that they stay within its limits.
+    pub fn largest(device: &Device) -> usize {
+        const ROUNDED: usize = 2 << 20;
+        (device.limits.buffer / ROUNDED * ROUNDED).saturating_sub(COPY_BLOCK)
+    }
+
+    /// Bytes `range` of it, if no other allocation has any of them.
+    pub fn take(&self, range: &Range<usize>) -> Result<Allocation> {
+        let page = &self.0;
+        page.raw().device.health.check()?;
+        let Room::Divided { base, reach } = &page.room else {
+            unreachable!("the user divides a block's page")
+        };
+        let counted = reach.take(range)?;
+        Ok(Allocation {
+            page: Arc::clone(page),
+            range: base + counted.start..base + counted.end,
+            len: range.len(),
+            id: access::unique_id(),
+        })
     }
 }
 
@@ -491,11 +647,7 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.page
-            .space
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(self.range.clone());
+        self.page.room.release(self.range.clone());
     }
 }
 
@@ -517,9 +669,9 @@ impl Claimed for Allocation {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, cell::RefCell};
 
-    use super::{Error, Space, export_error, vk};
+    use super::{CLEARED, Error, MaybeUninit, Space, clear, export_error, first_with_room, vk};
 
     /// Missing support permits fallback. Device loss must reach the caller.
     #[test]
@@ -548,5 +700,44 @@ mod tests {
         free.release(48..80);
         assert_eq!(free.take(96), Some(0..96));
         assert_eq!(free.take(1), None);
+    }
+
+    /// A type without room gives way to the next, once what is kept has gone; any other failure ends it.
+    #[test]
+    fn memory_comes_from_the_first_type_with_room() {
+        let full = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        let lost = vk::Result::ERROR_DEVICE_LOST;
+        let tried = RefCell::new(Vec::new());
+        let run = |answers: &[Result<u8, vk::Result>], kept: bool| {
+            tried.borrow_mut().clear();
+            let answer = |index: u32| {
+                let mut tried = tried.borrow_mut();
+                tried.push(index);
+                answers[tried.len() - 1]
+            };
+            let got = first_with_room(&[4, 1, 2], answer, || kept);
+            (got, tried.borrow().clone())
+        };
+        assert_eq!(run(&[Ok(7)], true), (Ok(7), vec![4]));
+        assert_eq!(run(&[Err(full), Ok(7)], true), (Ok(7), vec![4, 4]));
+        assert_eq!(run(&[Err(full), Ok(7)], false), (Ok(7), vec![4, 1]));
+        assert_eq!(run(&[Err(full); 4], true), (Err(full), vec![4, 4, 1, 2]));
+        assert_eq!(run(&[Err(lost)], true), (Err(lost), vec![4]));
+        assert_eq!(run(&[Err(full), Err(lost)], false), (Err(lost), vec![4, 1]));
+    }
+
+    /// All of a memory is cleared, whatever its size and however many threads there are.
+    #[test]
+    fn all_is_cleared() {
+        let sizes = [0, 1, CLEARED, CLEARED + 1, 3 * CLEARED - 5];
+        for (len, threads) in sizes
+            .into_iter()
+            .flat_map(|len| [(len, 0), (len, 1), (len, 5)])
+        {
+            let mut memory = vec![MaybeUninit::new(7_u8); len];
+            clear(&mut memory, threads);
+            // SAFETY: made of values.
+            assert!(memory.iter().all(|byte| unsafe { byte.assume_init() } == 0));
+        }
     }
 }

@@ -40,7 +40,7 @@ use rheon::{
         composed::FromSpec,
         guesser::Routers,
         parts::ExpertError,
-        store::{Faded, Given, OnDemand},
+        store::{EqualSlots, Faded, Given},
     },
     cpu::Backend,
     decoder::{
@@ -807,7 +807,9 @@ fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_bu
     let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
         .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(OnDemand::keeping(KeepAll).reading(Given)))
+        .with_experts(|experts| {
+            experts.cached_in(EqualSlots::default().evicted_by(KeepAll).read_by(Given))
+        })
         .with_settings(settings(every, &[]))
         .build()
         .unwrap();
@@ -828,7 +830,7 @@ fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
         ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
     let _alone = EARLY.lock().unwrap_or_else(PoisonError::into_inner);
     let run = |room, layers: Vec<Vec<u16>>| {
-        let store = || OnDemand::keeping(KeepAll).reading(Given);
+        let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
         let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&gpu)
@@ -864,7 +866,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
     let got = Engine::composed(spec::<Landing, _, _, _>(&c))
         .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded)))
+        .with_experts(|experts| experts.cached_in(EqualSlots::default().evicted_by(Faded)))
         .with_settings(settings(c.layers * c.experts, &[]))
         .build()
         .map(drop);
@@ -1723,7 +1725,7 @@ fn records_alone_need_a_device_that_holds_them_and_no_more() {
     let run = |name, layers: [Vec<u16>; 3]| {
         let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16));
         let narrow = desk.device(name).driven_by(driver).own_memory();
-        let store = || OnDemand::keeping(KeepAll).reading(Given);
+        let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
         let slots = format!("devices.{name}.store.slots=3");
         let built = Engine::composed(with_records(&c))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())

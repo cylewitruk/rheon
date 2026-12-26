@@ -350,6 +350,10 @@ impl Blocks for Backend {
     fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
         Ok(Buffer(Arc::new(block.take(&range)?)))
     }
+
+    fn keep_block_ready(&self, block: &Block, ready: bool) {
+        block.keep_ready(ready);
+    }
 }
 
 /// A buffer of memory of its own, pinned for another device's driver: [`Pins`]' memory on Metal.

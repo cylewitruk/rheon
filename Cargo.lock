@@ -2149,6 +2149,7 @@ name = "rheon-experts"
 version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
+ "rheon-bench",
  "rheon-core",
  "rheon-testing",
  "serde",

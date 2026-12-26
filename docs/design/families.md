@@ -80,7 +80,7 @@ family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run
 
 | Lean | What would fix it |
 | ---- | ---- |
-| `OnDemand`'s slots have the size of its largest record | A store that lays records out in `Blocks`, when one model mixes experts of different sizes: shown by an arena in the tests, and not measured |
+| `OnDemand`'s slots have the size of its largest record, unless asked otherwise | [Packed slots](experts.md#packed-slots), for a model that mixes experts of different sizes: built, chosen by `store.layout`, and [replayed](../benchmarks/experts/packed-slots.md); no real model has run on it |
 | Metal runs only SwiGLU experts | Metal's steps for experts written in steps, as the CPU and CUDA have |
 | Latent attention has no positions, and isn't a choice of `Attention` | Latent keys as a `Keys` choice, with a rotated part |
 | A residual has one norm, before | A second, optional one, with the first model that has it |

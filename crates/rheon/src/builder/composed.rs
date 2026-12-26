@@ -97,7 +97,7 @@ use super::{
     parts::{self, Ending},
     routing,
     sections::{self, ComposedRoutedSettings, ComposedSettings, Own, Validation},
-    store::{Faded, Given, MakeStore, OnDemand},
+    store::{EqualSlots, Faded, Given, MakeStore},
     tensors::Dir,
     with_provider,
     worker::ServedModel,
@@ -120,7 +120,7 @@ pub type ReadyComposedRouted<B, C, Q, T, S = GivenStore, G = super::Lookahead> =
 
 /// What makes the store of a model composed in code unless told otherwise: experts loaded when they are asked for, read from the tensors
 /// it is given, kept as uses fade.
-pub type GivenStore = OnDemand<Faded, Given>;
+pub type GivenStore = EqualSlots<Faded, Given>;
 
 /// What is chosen about a model composed in code's experts unless told otherwise: [`GivenStore`], and guessing ahead.
 pub type ComposedChoices = ExpertChoices<GivenStore>;

@@ -28,7 +28,7 @@ use rheon::{
         parts::{AgreementError, ExpertError},
         placement::{AssignExperts, ByUse, CannotRun, HelperShare, Offer, Owners, PlacementError},
         sections::PlacementSettings,
-        store::{Faded, Given, OnDemand},
+        store::{EqualSlots, Given},
     },
     experts_ssd::contiguous::{self, Writing},
     experts_store::{PolicyError, Ways},
@@ -688,7 +688,7 @@ fn given_ranks(
         HelperShare,
         |asks: Vec<inproc::Requester>| asks,
         |dir: &Path| Arc::new(Checkpoint::read(dir).unwrap()),
-        |experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)),
+        |experts| experts.cached_in(EqualSlots::default().read_by(Given)),
         |ready| (said(ready.engine(), &PROMPT, NEW), ready.room())
     )
 }

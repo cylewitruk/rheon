@@ -17,6 +17,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+rheon-bench = { path = "../rheon-bench" }
 rheon-testing.workspace = true
 rheon-backend-cpu.workspace = true
 

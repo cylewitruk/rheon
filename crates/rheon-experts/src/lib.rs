@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arena;
 mod by_worth;
 mod counts;
 mod hosted;
@@ -9,6 +10,7 @@ mod keep;
 mod reader;
 pub mod recording;
 mod resident;
+mod slots;
 mod stacked;
 mod store;
 pub use store::PlacementError;
@@ -17,9 +19,9 @@ pub mod testing;
 
 pub use counts::Fading;
 pub use hosted::Hosted;
-pub use keep::{Faded, Keep, Most, PolicyError, Popular, Popularity, Recent};
+pub use keep::{Faded, Keep, Most, PolicyError, Popular, Popularity, Ranked, Recent};
 pub use reader::{AccessError, MemoryReader, Reader, SourceReader};
 pub use recording::Recording;
 pub use resident::Resident;
 pub use stacked::{Home, Part, Slice, Stacked, Stacks, Ways};
-pub use store::OnDemand;
+pub use store::{ArenaSlots, Clearing, EqualSlots, OnDemand, Room, SizedSlots, SlotSize};
