@@ -19,7 +19,7 @@ use rheon::{
 use rheon_settings::{self as settings, Section, Settings};
 use serde::{Deserialize, Serialize};
 
-use crate::{Kib, Memory};
+use super::{Kib, Memory};
 
 /// What `[store]` and `[load]` say.
 #[derive(Clone, Debug)]
@@ -414,7 +414,7 @@ mod tests {
     use rheon_settings::Layers;
 
     use super::*;
-    use crate::testing::read;
+    use crate::settings::testing::read;
 
     #[test]
     fn the_cache_is_tuned_as_its_sections_say() {

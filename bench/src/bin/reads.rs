@@ -190,10 +190,12 @@ mod macos {
     };
     use rheon_arch_glm5::family as glm5;
     use rheon_bench::stats::Draws;
-    use rheon_tuning::{
-        glm5 as glm5_tuning, metal, presets,
-        settings::Layers,
-        store::{Load, Room, Store},
+    use rheon_cli::{
+        presets,
+        settings::{
+            Layers, glm5 as glm5_settings, metal,
+            store::{Load, Room, Store},
+        },
     };
     use serde_json::{Value, json};
 
@@ -262,7 +264,7 @@ mod macos {
     /// Prepare the store only after checking all arguments.
     pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         let mut layers = Layers::new()
-            .toml(glm5::REFERENCE)
+            .toml(presets::GLM5_FLASH)
             .toml(presets::GLM5_FLASH_ON_METAL);
         if let Some(file) = &args.settings {
             layers = layers.file(file);
@@ -271,7 +273,7 @@ mod macos {
             layers = layers.change(change)?;
         }
         let mut settings = layers.settings()?;
-        let options = settings.section::<glm5_tuning::Tuning>()?.options();
+        let options = settings.section::<glm5_settings::Tuning>()?.options();
         let (room, store): (Room, Store) = (settings.section()?, settings.section()?);
         // Read, so that a wrong value is refused, and set aside: the replay asks for what it loads.
         settings.section::<Load>()?;

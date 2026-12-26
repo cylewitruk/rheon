@@ -11,8 +11,8 @@ models for the builder. Use it to run Qwen4-35B-A3B, in memory or with its exper
   `Qwen4Choices` with experts and `DenseChoices` without, which say what differs (`Follows`); `records` is the same of its experts'
   records alone, the layer that guesses' too, for a migration. `catalog` makes the catalog of a checkpoint's experts of it.
 - **For the builder** (`family`, on Unix): `Qwen4Moe`, with routed experts, which may be read from a folder of their own;
-  `Qwen4`, dense; and `Qwen4_35B_A3B`, a `Release` held to that checkpoint's sizes. Presets: `TUNING` (`presets/qwen4.toml`)
-  and `DENSE` (`presets/qwen4-dense.toml`). Each is its spec (`Specced`), so its loading is the facade's
+  `Qwen4`, dense; and `Qwen4_35B_A3B`, a `Release` held to that checkpoint's sizes. Their presets are
+  [`qwen4.toml`](../rheon-cli/presets/qwen4.toml) and [`qwen4-dense.toml`](../rheon-cli/presets/qwen4-dense.toml) in `rheon-cli`. Each is its spec (`Specced`), so its loading is the facade's
   [`rheon::family`](../rheon/src/builder/family.rs) contracts'; the family is its names, what a folder's tensors are read as, its
   options, tags, release, migration and `HasText`.
 - **Shares code with Qwen3.5:** it depends on [`rheon-arch-qwen35`](../rheon-arch-qwen35) for the layers the two have in common

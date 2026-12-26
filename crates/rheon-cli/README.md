@@ -7,13 +7,13 @@
 
 The top of the stack: it builds every engine with the facade's builder (`rheon::Engine::for_model`), serves through
 [`rheon-serve`](../rheon-serve), and names its models once, in a list in `src/lib.rs` that says how each loads, its text,
-whether it migrates, the formats it is read in and its preset, to which [`rheon-tuning`](../rheon-tuning) adds what is Metal's:
+whether it migrates, the formats it is read in and its preset (in [`presets/`](presets), with the values for Metal in a file of their own):
 
 | `--family` | Model | Loads | Text | Migrates | Formats | Preset |
 | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| `glm5` | [`rheon-arch-glm5`](../rheon-arch-glm5)'s `Glm5` | Routed | Chat | Yes | `dense`, `affine` | `glm5::REFERENCE` |
-| `qwen4` | [`rheon-arch-qwen4`](../rheon-arch-qwen4)'s `Qwen4Moe` | Routed | Chat | Yes | `dense`, `affine` | `qwen4::TUNING` |
-| `qwen4` | `rheon-arch-qwen4`'s `Qwen4` | Dense | Chat | No | `dense`, `affine` | `qwen4::DENSE` |
+| `glm5` | [`rheon-arch-glm5`](../rheon-arch-glm5)'s `Glm5` | Routed | Chat | Yes | `dense`, `affine` | `GLM5_FLASH` |
+| `qwen4` | [`rheon-arch-qwen4`](../rheon-arch-qwen4)'s `Qwen4Moe` | Routed | Chat | Yes | `dense`, `affine` | `QWEN4` |
+| `qwen4` | `rheon-arch-qwen4`'s `Qwen4` | Dense | Chat | No | `dense`, `affine` | `QWEN4_DENSE` |
 | `llama` | [`rheon-arch-llama`](../rheon-arch-llama)'s `Llama` | Dense | Tokenizer | No | `dense`, `affine` | None |
 
 A folder's model is detected from its `config.json`'s tags, or its family named with `--family`; its format from its tensors, or
@@ -111,6 +111,41 @@ use the routed configuration above. Otherwise a direct pair uses the existing JA
 environment. A CUDA rank copies both channels through host memory. A Metal peer can still
 receive directly on the small channel. Use matching JACCL versions.
 Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the hardware link await testing.
+
+### Settings from Rust
+
+The library reads the same settings files as the program. Each section of a file is a type in `rheon_cli::settings`, with a method that
+returns the configured engine part. [`bench`](../../bench)'s replay of a store and the families' tests on real checkpoints use it:
+
+```rust,ignore
+use rheon_cli::{
+    presets,
+    settings::{Layers, metal, store},
+};
+
+let mut settings = Layers::new()
+    .toml(presets::QWEN4)
+    .toml(presets::QWEN4_ON_METAL)
+    .change("store.gib=24")?
+    .settings()?;
+let gpu = settings.section::<metal::Tuning>()?.driver();
+let cache = store::Tuning::read(&mut settings)?.cache();
+```
+
+| Section | Configures |
+| ---- | ---- |
+| `[model]` | The model's options (GLM-5 and Qwen4) |
+| `[engine]`, `[build]` | The engine's builder |
+| `[tables]` | Where a model's tables are kept |
+| `[store]`, `[load]` | The cache that keeps experts, in the layout named by `store.layout` |
+| `[guesses]` | Which experts are loaded ahead |
+| `[placement]` | Which rank runs which experts |
+| `[link]` | The links between hosts |
+| `[migrate]` | `migrate` and `verify` |
+| `[metal]`, `[cuda]`, `[vulkan]` | The backend's driver |
+
+An option that a file leaves out keeps the engine's default. To support another family, add its preset and, if it has options, a module for
+its `[model]` section.
 
 ## State
 

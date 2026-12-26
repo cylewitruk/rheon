@@ -45,11 +45,13 @@ impl Tuning {
 
 #[cfg(test)]
 mod tests {
-    use rheon_arch_glm5::family::REFERENCE;
     use rheon_settings::{Layers, Settings};
 
     use super::*;
-    use crate::{engine, guesses, migrate, placement, store, testing::read};
+    use crate::{
+        presets::GLM5_FLASH,
+        settings::{engine, guesses, link, migrate, placement, store, testing::read},
+    };
 
     #[test]
     fn its_options_are_as_its_section_says() {
@@ -66,7 +68,7 @@ mod tests {
 
     #[test]
     fn its_preset_is_read_whole_with_a_hosts_room() {
-        let layers = Layers::new().toml(REFERENCE);
+        let layers = Layers::new().toml(GLM5_FLASH);
         let layers = layers.change("store.gib=40").unwrap();
         let mut settings = layers.settings().unwrap();
 
@@ -85,7 +87,7 @@ mod tests {
         assert_eq!(migrate.encoding.as_deref(), Some("paletted"));
         settings.section::<placement::Tuning>().unwrap();
         store::Tuning::read(&mut settings).unwrap();
-        // The links' section has its feature.
-        assert_eq!(settings.unread(), ["link"]);
+        settings.section::<link::Tuning>().unwrap();
+        assert_eq!(settings.unread(), [""; 0]);
     }
 }

@@ -72,7 +72,7 @@ mod tests {
     use rheon_settings::Settings;
 
     use super::*;
-    use crate::testing;
+    use crate::settings::testing;
 
     fn read(changes: &[&str]) -> Tuning {
         testing::read(changes, Settings::section)

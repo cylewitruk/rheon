@@ -1,18 +1,16 @@
 # rheon-settings
 
-Settings in layers, read strictly: files, the environment, `path=value` changes and settings built into a program, merged into one
-document of which each part reads its own section. Use it to configure an engine, or any program, so that a typo or a value of the
-wrong type is an error, never a silent default.
+Settings in layers, read strictly: files, `path=value` changes and settings built into a program, merged into one
+document of which each part reads its own section. Use it to configure a program. A value of the wrong type is an error, and
+unknown keys are listed, so that a typo is never silently ignored.
 
 ## Where it fits
 
 `Layers` collects the layers; a later one wins, tables are merged and other values replaced. They are read whole into one struct
 (`Layers::read`), or merged into `Settings` (`Layers::settings`), from which each part reads the `Section` it owns by its name.
-`Sections` lets a part read several sections, or none.
 
 It knows nothing of rheon's engine and depends on no other rheon crate, and the engine doesn't depend on it.
-[`rheon-tuning`](../rheon-tuning) has the sections that tune an engine's parts, and `rheon-cli` layers presets, files and the command line's
-changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.
+[`rheon-cli`](../rheon-cli) defines the sections that configure an engine, and layers presets, files and the command line's changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.
 
 ## How it is used
 
@@ -33,13 +31,12 @@ let room: Room = settings.section()?;
 assert_eq!(settings.unread(), ["other", "store.typo"]);
 ```
 
-`Layers::file` adds a JSON or TOML file by its extension, and `Layers::environment` the variables under a prefix (`__` between a
-path's steps). The rest is in [the crate's documentation](src/lib.rs).
+`Layers::file` adds a JSON or TOML file by its extension. The rest is in [the crate's documentation](src/lib.rs).
 
 ## State
 
-Built and used by the builder, the program and the benchmark driver. Tested on the CPU, in CI, by the crate's own unit tests: the
-order of layers, changes into lists, the environment, nothing converted, what nobody read, sections with their defaults, and parts
+Built and used by the program and the benchmark driver. Tested on the CPU, in CI, by the crate's own unit tests: the
+order of layers, changes into lists, nothing converted, what nobody read, sections with their defaults, and parts
 that share a section. Nothing is measured.
 
 ## To know

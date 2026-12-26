@@ -16,11 +16,9 @@ use rheon::{
     safetensors::{Checkpoint, save_new},
     testing::driven_by,
 };
-use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
+use rheon_arch_deepseek4::family::DeepSeek4;
+use rheon_cli::settings::{Layers, engine, guesses, metal::Tuning, store, tables};
 use rheon_testing::{prompts, steps};
-use rheon_tuning::{
-    engine, guesses, metal::Tuning, presets::DEEPSEEK4_ON_METAL, settings::Layers, store, tables,
-};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -55,8 +53,7 @@ fn logits_of_each_step_are_written() {
 
     // The tuning, then the host's own, then the tables on disk, whatever those say.
     let layers = Layers::new()
-        .toml(TUNING)
-        .toml(DEEPSEEK4_ON_METAL)
+        .toml(super::builder::TUNING)
         .file(&host)
         .change("tables.on_disk=true")
         .unwrap();

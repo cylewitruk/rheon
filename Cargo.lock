@@ -1800,6 +1800,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-cli",
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
@@ -1810,7 +1811,6 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1828,6 +1828,7 @@ dependencies = [
  "rheon-backend-cuda",
  "rheon-backend-metal",
  "rheon-chat",
+ "rheon-cli",
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
@@ -1844,7 +1845,6 @@ dependencies = [
  "rheon-tokens",
  "rheon-transport",
  "rheon-transport-jaccl",
- "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1915,6 +1915,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-metal",
  "rheon-chat",
+ "rheon-cli",
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
@@ -1928,7 +1929,6 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2070,9 +2070,10 @@ dependencies = [
  "rheon-arch-llama",
  "rheon-arch-qwen4",
  "rheon-serve",
+ "rheon-settings",
  "rheon-testing",
  "rheon-transport-jaccl",
- "rheon-tuning",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -2403,18 +2404,6 @@ dependencies = [
  "rheon-transport-jaccl",
  "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "rheon-tuning"
-version = "0.1.0"
-dependencies = [
- "rheon",
- "rheon-arch-glm5",
- "rheon-arch-qwen4",
- "rheon-settings",
- "rheon-transport-jaccl",
- "serde",
 ]
 
 [[package]]

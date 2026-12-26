@@ -178,7 +178,7 @@ let mut ready = Engine::composed(spec)
   that contradicts itself or the call is refused, naming the matrix. A composed model's are exactly those its spec loads; other
   tensors are left alone, and of a folder only what its `config.json` says of quantization is read. It ends a reply at its spec's
   stops.
-- **It reads no settings.** A program that is told how to run by a file reads it with [`rheon-tuning`](../rheon-tuning).
+- **It reads no settings files.** The [`rheon`](../rheon-cli) program does, and its library can be used to read the same files.
 - **Tables' rows** of a model whose type may have them (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) are read from the files of its
   folder, or into memory if there is none, unless `with_tables` says otherwise.
 - **A routed model's store is said,** with its room: `cached_in(EqualSlots::with_room(gib(40)))`. Without one it doesn't compile. Nothing is

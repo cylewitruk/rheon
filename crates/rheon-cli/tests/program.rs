@@ -32,7 +32,10 @@ use rheon::{
 };
 use rheon_arch_glm5::{
     family::Glm5,
-    testing::{TEXT_FILES, fixtures as glm5_fixtures, steps, text_folder as glm5_text_folder},
+    testing::{
+        TEXT_FILES, fixtures as glm5_fixtures, guessing_folder, steps,
+        text_folder as glm5_text_folder,
+    },
 };
 use rheon_arch_qwen4::{
     family::{Qwen4, Qwen4Moe},
@@ -228,6 +231,23 @@ fn reported(model: &Made, args: &[&str]) -> Value {
     let ran = program(&[&base[..], &rest, args].concat(), "");
     ran.outcome.unwrap();
     report(&written)
+}
+
+/// Reports list every setting of a run, with the values of its preset and the defaults for the rest. Only the size of the store is set here.
+#[test]
+fn a_report_lists_every_setting_with_its_default() {
+    let glm5 = guessing_folder();
+    retag(&glm5, Some("glm5_next"), Some("glm5_next_text"));
+    let room = ["--set", "store.gib=1"];
+    let glm5 = reported(&glm5, &room);
+    let qwen4 = reported(&qwen4_folder_of("moe", |_| false), &room);
+    let dense = reported(&qwen4_folder_of("dense", |_| false), &[]);
+
+    let expected: Value = serde_json::from_str(include_str!("settings.json")).unwrap();
+    for (name, report) in [("glm5", glm5), ("qwen4", qwen4), ("qwen4-dense", dense)] {
+        let settings = &report["settings"];
+        assert_eq!(settings, &expected[name], "{name}: {settings}");
+    }
 }
 
 #[test]

@@ -1,7 +1,6 @@
 //! Qwen4 for the builder: its family, and its models, [`Qwen4Moe`], with experts as the authors store them read from the checkpoint's
 //! files past the system's cache as routes pick them, its n-gram tables read as the builder is told, alone or split over
-//! ranks; and [`Qwen4`], without experts. Each is its spec ([`Specced`]): its loading contract is its spec's. [`TUNING`] and [`DENSE`]
-//! are their tuning, to which each host adds its own paths and room. [`Qwen4_35B_A3B`] is a release. Their matrices are in any format,
+//! ranks; and [`Qwen4`], without experts. Each is its spec ([`Specced`]): its loading contract is its spec's. [`Qwen4_35B_A3B`] is a release. Their matrices are in any format,
 //! the experts' too, which may be read from a folder of their own.
 //!
 //! The rank that serves runs a share of every layer's experts, spread evenly; the rank that routes runs the rest and everything else.
@@ -32,12 +31,6 @@ use crate::{
     spec::{self, held},
     stacks,
 };
-
-/// The tuning of Qwen4 with experts on Apple hosts, in TOML: the first of the settings' layers.
-pub const TUNING: &str = include_str!("../presets/qwen4.toml");
-
-/// The same of Qwen4 without experts.
-pub const DENSE: &str = include_str!("../presets/qwen4-dense.toml");
 
 /// Qwen4's family.
 pub struct Qwen4Family;

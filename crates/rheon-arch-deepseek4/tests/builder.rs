@@ -633,6 +633,54 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
     assert_eq!(unasked, [""; 0]);
 }
 
+/// The tuning for one Apple host of 48 GB, which the program would layer first: a host adds its own sources and room over it.
+pub const TUNING: &str = include_str!("tuning.toml");
+
+/// The program can read every section of the preset. `[metal]` has a test of its own.
+#[test]
+fn every_section_of_the_preset_can_be_read() {
+    use rheon_cli::settings::{Layers, engine, guesses, link, placement, store, tables};
+
+    let mut settings = Layers::new().toml(TUNING).settings().unwrap();
+    let engine: engine::Tuning = settings.section().unwrap();
+    assert!(engine.choose_on_device && !engine.picks_on_device);
+    let tables: tables::Tuning = settings.section().unwrap();
+    assert_eq!(tables.on_disk, Some(true));
+    assert_eq!(tables.tables(), Tables::on_disk().into());
+    let guesses: guesses::Tuning = settings.section().unwrap();
+    assert_eq!(guesses.ahead, [0; 0]);
+    store::Tuning::read(&mut settings).unwrap();
+    settings.section::<placement::Tuning>().unwrap();
+    settings.section::<link::Tuning>().unwrap();
+    assert_eq!(settings.unread(), ["metal"]);
+}
+
+/// The preset keeps the GPU awake, and a host can turn that off.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_preset_keeps_the_gpu_awake() {
+    use rheon::metal::Awake;
+    use rheon_cli::settings::{Layers, metal::Tuning};
+
+    let preset = Layers::new().toml(TUNING);
+    let mut settings = preset.clone().settings().unwrap();
+    let metal = settings.section::<Tuning>().unwrap().driver();
+    assert_eq!(metal.keepalive(), Some(Awake::LAUNCH));
+    assert!(
+        !settings
+            .unread()
+            .iter()
+            .any(|name| name.starts_with("metal"))
+    );
+
+    let off = preset.change("metal.keepalive_us=0").unwrap();
+    let mut settings = off.settings().unwrap();
+    assert_eq!(
+        settings.section::<Tuning>().unwrap().driver().keepalive(),
+        None
+    );
+}
+
 /// Greedy tokens of the real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names, after each prompt of `DEEPSEEK_V41_PROMPTS`
 /// (`.tok` files, as `PATH` lists them), on Metal, each with its timings: an observation, as no reference runs the whole checkpoint
 /// here. Its settings are layered as the `rheon` program's are: the tuning, then the file `DEEPSEEK_V41_SETTINGS` names, as
@@ -642,10 +690,8 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
-    use rheon_arch_deepseek4::family::TUNING;
-    use rheon_tuning::{
-        agreement, engine, guesses, metal::Tuning, migrate, placement, presets::DEEPSEEK4_ON_METAL,
-        settings::Layers, store, tables,
+    use rheon_cli::settings::{
+        Layers, agreement, engine, guesses, metal::Tuning, migrate, placement, store, tables,
     };
 
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
@@ -653,7 +699,7 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let dir = Path::new(&dir);
 
     // Layered and read as the program does, before the checkpoint is opened.
-    let mut layers = Layers::new().toml(TUNING).toml(DEEPSEEK4_ON_METAL);
+    let mut layers = Layers::new().toml(TUNING);
     if let Some(file) = env::var_os("DEEPSEEK_V41_SETTINGS") {
         layers = layers.file(Path::new(&file));
     }
