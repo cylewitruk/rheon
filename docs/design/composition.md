@@ -289,7 +289,7 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 `rheon::Engine::for_model::<M>()` starts a builder for a model, whose steps collect its tensors, which the caller opens, gives away and says the
 format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), its
 text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids), its config if not its folder's
-(`with_config`, `override_config`) and settings (`with_settings`), in any order that no step's bound forbids. A host that serves a model's
+(`with_config`, `override_config`), its family's options (`with_options`) and how the engine runs (below), in any order that no step's bound forbids. A host that serves a model's
 experts to another builds no engine: it is a [worker](cluster.md#workers). An engine that uses other hosts' devices says which networks it
 connects and where those hosts join it ([`connecting`, `joined_at`](cluster.md#an-engine-over-several-hosts)). `build` does the work, in order:
 
@@ -301,7 +301,9 @@ let mut ready = Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
     .with_text()
-    .with_settings(Layers::new().toml(REFERENCE).file(&host).settings()?)
+    .with_options(|glm| glm.with_drafts())
+    .with_picks_on_device()
+    .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(40))))
     .build()?;
 ```
 
@@ -390,8 +392,8 @@ checked by each rank that serves against its own, which names the first differen
 quantized are checked beside it. A rank whose tensors hold neither end says its rows' type (`Spec::rows`), which is compared.
 
 **Validation** is the builder's and the tensor loader's, by levels; the engine checks nothing. Of a config, `with_config` is the strict
-level and `override_config` the trusting one. Of ranks, the builder's setting `build.validation` says: `strict`, by default, agrees as
-above; `trust` compares nothing of the model, whoever runs the ranks answering for it. Each rank says its level first, in what both must
+level and `override_config` the trusting one. Ranks agree as
+above unless each is told not to: `without_model_agreement` compares nothing of the model, whoever runs the ranks answering for it. Each rank says its level first, in what both must
 share, before what it has and the placement; ranks whose levels differ are refused there, and where both trust, nothing else is compared.
 What keeps tensors safe is checked at every level: each tensor held to its shape and the format where it is read, and the experts
 another rank describes to the catalog.
@@ -423,12 +425,11 @@ are quantized, so that a copy of experts alone is read by itself; a copy with th
 own files, which go with it, don't.
 
 **Tables.** A model whose type may have parts that read tables (its choices say, `TokensChoice::TABLES`, or its family's model,
-`Model::TABLES`) reads the `tables` section before its config is read, as the program reads and reports settings then, and its
-loading is handed what opens them (`DiskTables`, of `TableSettings::opener`): their rows read from the files of the model's folder,
-each table counted for the run's report (`family::Tables`), or none, read into memory. Where `on_disk` isn't said, in a whole or
-partial section, rows are read from the files where there is a folder, and into memory where there is none; said `true` without a
-folder, it is refused; `false` is memory. A family may ask for disk, as DeepSeek-V4.1 does. A model whose type has no tables leaves
-the section unread.
+`Model::TABLES`) may be told where they are (`with_tables`), and another's builder doesn't compile with that. Its loading is handed what
+opens them (`DiskTables`): their rows read from the files of the model's folder (`Tables::on_disk()`, with how many threads read, how much
+around a row, and what is kept in memory), each table counted for the run's report (`family::OpenedTables`), or none, read whole into
+memory (`Tables::in_memory()`). Untold, rows are read from the files where there is a folder, and into memory where there is none; on disk
+without a folder is refused. A family may ask for disk, as DeepSeek-V4.1 does.
 
 **Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and it holds the part's numbers, given by methods
 of its own. So two devices' stores are told apart by being described apart. Nothing in a choice fails, and whether the backend and the model
@@ -500,13 +501,16 @@ What a driver keeps while an engine runs (`Opens::Hold`, a `Hold`: nothing on th
 GPU awake) is finished where the engine ends, by its `finish`, or by a worker once it has served, after the engine and its store
 are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure.
 
-**Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
-defaults: a family its options, and the builder the engine's, the tables' and, with routed experts, its own (`build`) and those of joining
-hosts (`cluster`) (`builder::sections`), all before any work. A caller who gives none gets the defaults. What no part
-reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
-a model names the one it layers first. Backends, links, stores, guessers and placements read none, and are tuned by methods of their own: `rheon-tuning` has the sections
-(`[metal]`, `[cuda]`, `[vulkan]`, `[link]`, `[store]`, `[load]`, `[guesses]`, `[placement]`) that a program tunes them by, and what a preset says for each backend, which is layered only
-where that runs.
+**How the engine runs.** What is no part's own is said by steps of the builder: how many tokens of a prompt a step reads at most (`with_prompt_chunk`, 512 unless
+told), whether the device picks each row's best token (`with_picks_on_device`) and chooses sampled and penalized ones
+(`with_choices_on_device`), where tables are, and whether ranks compare their models. What a model of a family may be told, such as whether
+its extra layer guesses, is said by methods of its options (`Family::Options`), which `with_options` is given: each has a default.
+
+**Settings files belong to programs.** Nothing that an engine is made of reads one, `rheon` and the families included. `rheon-settings`
+merges layers into one document, of which each section is read strictly, with its defaults, and what nobody read is listed.
+`rheon-tuning` has the sections of an engine's parts (`[engine]`, `[build]`, `[tables]`, `[model]`, `[store]`, `[load]`, `[guesses]`,
+`[placement]`, `[link]`, `[migrate]`, and one for each backend), and the parts tuned so. A preset is a file that a program layers first;
+what it says for a backend is layered only where that runs.
 
 **Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller
 gives; what is done with the one found is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its models once, in a list

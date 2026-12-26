@@ -467,7 +467,7 @@ let mut ready = Engine::for_model::<M>()
 - **It ends on every host.** `finish` closes the links, then tells each host that the start ends. Each closes its networks. A worker saves
   what its store recorded and ends its device before it says that it is done, so the leader's `finish` fails if that did. A failure anywhere
   ends the start on every host, and each says the first that it saw.
-- **How long it waits:** `cluster.join_s` for hosts to join, `cluster.connect_s` for networks, 300 s each. A worker waits for a leader for as
+- **How long it waits:** 5 minutes for hosts to join (`with_join_limit`), and as long for networks (`with_connect_limit`, on a worker too). A worker waits for a leader for as
   long as it takes.
 - **A host gives one service on one device,** and takes part in one start at a time.
 
@@ -483,7 +483,6 @@ let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>())
 let worker = Worker::on(&shelf)
     .connecting(JacclRouted::new())
     .serving(&gpu, experts)
-    .with_settings(settings)
     .on_session_ended(|ended| match ended {
         SessionEnded::Served(did) => println!("{} requests", did.answered),
         SessionEnded::Unasked => println!("nothing was asked of it"),
@@ -499,18 +498,17 @@ without a service needs no device: it is for a host that messages only pass thro
 ```rust
 let served = Worker::on(&shelf)
     .serving(&gpu, experts)
-    .with_settings(settings)
     .run_over(link)?;
 ```
 
 - **`ServedExperts`** runs a model's experts for the host that runs the model: a family's (`of_model`) or one composed in code (`of_spec`), its
   store and its guesser chosen as an engine's are. It hears which experts it runs, and only then makes its store.
-- **A service keeps some things and begins the others.** It reads its settings, and prepares what it keeps for
+- **A service keeps some things and begins the others.** It prepares what it keeps for
   every session: a model's files and their catalog, nothing of the device. What works on the device it begins once it is asked and has its
   link: a store, a guesser, a queue. So what makes a store or a guesser is `Clone`.
 - **A service that fails aborts its link first,** also as it begins, so that whoever asks hears it at once. The link closes, then the service lets
   go of what it began (an expert store saves its recording), then the device is ended. The service's own failure is told before any of these.
-- **What is wrong on this host fails `start`:** its settings, its device, files that don't open, also those that a store will read from. All else is
+- **What is wrong on this host fails `start`:** its device, files that don't open, also those that a store will read from. All else is
   a session's end.
 - **Between sessions a worker holds no device, store or network.** So no GPU is kept awake for a leader that may come tomorrow, and each session
   loads what it runs anew. A file that is written while it runs, a recording or a device's timings, is the last session's.

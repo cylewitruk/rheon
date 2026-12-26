@@ -44,7 +44,7 @@ What it is, how it is used and its state, a readme a crate; a crate's other docs
 
 | Crate | What it is |
 | ---- | ---- |
-| [`rheon`](../../crates/rheon/README.md) | The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model from its family's crate, a backend, its tensors in a format and settings. |
+| [`rheon`](../../crates/rheon/README.md) | The engine's facade: rheon's pieces, re-exported, and the builder that puts an engine together for a model from its family's crate, a backend and its tensors in a format. |
 | [`rheon-arch-deepseek4`](../../crates/rheon-arch-deepseek4/README.md) | DeepSeek-V4.1 for rheon: its text model on the decoder, whose attention reads a window of recent rows beside compressed entries that an index picks, then routed experts and a shared one; n-gram embeddings before some layers, and several streams joining sublayers. |
 | [`rheon-arch-glm5`](../../crates/rheon-arch-glm5/README.md) | GLM-5 for rheon: hyper-connected layers of delta attention or sparse latent attention, then a dense feed-forward layer or routed experts, and an extra layer that guesses the next token. |
 | [`rheon-arch-llama`](../../crates/rheon-arch-llama/README.md) | Llama for rheon, as in its authors' public code: a dense decoder of attention over all earlier rows and a gated feed-forward layer. |

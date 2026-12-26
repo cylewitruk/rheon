@@ -1,5 +1,5 @@
-//! The builder on the CPU over the made-up dense family, which is no model's: its engine gives the bytes of one made by hand; its
-//! settings are read in layers, and name what nobody reads; what it can't build it refuses, saying why; raw text goes through the
+//! The builder on the CPU over the made-up dense family, which is no model's: its engine gives the bytes of one made by hand;
+//! what it can't build it refuses, saying why; raw text goes through the
 //! family's tokenizer; and what it built reports and ends as any does.
 
 #![cfg(unix)]
@@ -9,7 +9,7 @@ use std::{assert_matches, fs, sync::Arc};
 
 use rheon::{
     Backend as _, Dense, Engine, Error, Result,
-    builder::{BuildError, BuildResult, ModelError, Ready, sections::DenseSettings},
+    builder::{BuildError, ModelError, Ready},
     chat::{
         Choosing, Finish,
         testing::{self as made, Scripted},
@@ -20,8 +20,7 @@ use rheon::{
     sample::{
         Chooser, Limit, Mode, Penalties, Sampling, SettingsFileError, TokenEngine, checkpoint_ends,
     },
-    sched_single::{self, Settings as EngineSettings},
-    settings::{Error as SettingsError, Layers, Settings},
+    sched_single::{self, Settings as EngineSettings, SettingsError},
     testing::{self, Config, DENSE, MadeUp, picks},
     timed,
     tokens::Specials,
@@ -34,22 +33,13 @@ const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 
-/// The settings of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    let mut layers = Layers::new();
-    for change in changes {
-        layers = layers.change(change).unwrap();
-    }
-    layers.settings().unwrap()
-}
-
-/// The picks of the model in `made` through the builder, with `settings`.
-fn built(made: &Made, settings: Settings) -> Vec<u8> {
+/// The picks of the model in `made` through the builder, which reads at most `chunk` tokens of the prompt in a step.
+fn built(made: &Made, chunk: usize) -> Vec<u8> {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings)
+        .with_prompt_chunk(chunk)
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -69,26 +59,23 @@ fn refused(made: &Made) -> BuildError {
 
 /// A construction failure belongs to the attempted build alone.
 #[test]
-fn bad_settings_leave_a_running_engine_ready() {
+fn a_build_that_fails_leaves_a_running_engine_ready() {
     let made = MadeUp::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let build = |settings| {
+    let build = |chunk| {
         Engine::for_model::<MadeUp>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings)
+            .with_prompt_chunk(chunk)
             .build()
     };
 
-    let mut ready = build(Settings::default()).unwrap();
-    let failed = build(settings(&["engine.chunk=\"many\""])).map(drop);
-    assert_matches!(failed, Err(BuildError::Settings(SettingsError::Setting {path,..})) if path == "engine.chunk");
+    let mut ready = build(512).unwrap();
+    let failed = build(0).map(drop);
+    assert_matches!(failed, Err(BuildError::Scheduler(SettingsError::ZeroChunk)));
 
     assert!(ready.engine().health().fault().is_none());
-    assert_eq!(
-        picks(ready.engine(), &PROMPT, NEW),
-        built(&made, Settings::default())
-    );
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), built(&made, 512));
     ready.finish(Ok(())).unwrap();
 }
 
@@ -111,7 +98,7 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
         sched_single::Engine::new(backend, model, config, state, queue, (), by_hand, ()).unwrap();
     let want = picks(&mut engine, &PROMPT, NEW);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
-    // With no settings given, each part's defaults.
+    // Told nothing, each part has its defaults.
     let mut ready = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
@@ -120,19 +107,23 @@ fn a_model_through_the_builder_is_the_model_made_by_hand() {
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     ready.finish(Ok(())).unwrap();
     // Read in small steps, it gives the same bytes.
-    assert_eq!(built(&made, settings(&["engine.chunk=3"])), want);
+    assert_eq!(built(&made, 3), want);
 }
 
-/// [`NEW`] picks of the model in `made` after [`PROMPT`], with `settings`, chosen by `chooser`; and how many of them the device's
+/// [`NEW`] picks of the model in `made` after [`PROMPT`], chosen by `chooser`, on the device if `on_device`; and how many of them the device's
 /// choice gave, and how many of those it left to the host.
-fn chosen(made: &Made, settings: Settings, chooser: &Chooser) -> (Vec<u32>, [u64; 2]) {
+fn chosen(made: &Made, on_device: bool, chooser: &Chooser) -> (Vec<u32>, [u64; 2]) {
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::for_model::<MadeUp>()
+    let builder = Engine::for_model::<MadeUp>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-        .on(&cores())
-        .with_settings(settings)
-        .build()
-        .unwrap();
+        .on(&cores());
+    let builder = if on_device {
+        builder.with_choices_on_device()
+    } else {
+        // What is said last holds.
+        builder.with_choices_on_device().without_choices_on_device()
+    };
+    let mut ready = builder.build().unwrap();
     let engine = Ready::engine(&mut ready);
     TokenEngine::read(engine, &PROMPT, chooser, &Limit::None).unwrap();
     let decode = |_| TokenEngine::decode(engine, chooser, &Limit::None).map(|pick| pick.token);
@@ -143,7 +134,7 @@ fn chosen(made: &Made, settings: Settings, chooser: &Chooser) -> (Vec<u32>, [u64
 #[test]
 fn choosing_on_the_device_changes_no_token() {
     let made = MadeUp::folder();
-    // Sampled and penalized, without log probabilities: what the device chooses, where the settings say so.
+    // Sampled and penalized, without log probabilities: what the device chooses, where it is told to.
     let sampled = Chooser {
         mode: Mode::Sampled(Sampling {
             temperature: 0.9,
@@ -158,63 +149,15 @@ fn choosing_on_the_device_changes_no_token() {
         },
         ..Chooser::greedy()
     };
-    let (on_host, none) = chosen(&made, settings(&[]), &sampled);
+    let (on_host, none) = chosen(&made, false, &sampled);
     assert_eq!(none, [0, 0]);
-    let device = settings(&["engine.choose_on_device=true"]);
-    let (on_device, given) = chosen(&made, device, &sampled);
+    let (on_device, given) = chosen(&made, true, &sampled);
     assert_eq!(on_device, on_host);
     // Every pick is the device's own: none is left to the host.
     assert_eq!(given, [NEW as u64, 0]);
     // The chooser decides: the most likely tokens are others.
-    let (greedy, _) = chosen(&made, settings(&[]), &Chooser::greedy());
+    let (greedy, _) = chosen(&made, false, &Chooser::greedy());
     assert_ne!(on_host, greedy);
-}
-
-/// What the build reads of `layers`, and what it leaves unread; or why it fails.
-fn read(layers: Layers) -> BuildResult<(DenseSettings<MadeUp>, Vec<String>)> {
-    let mut settings = layers.settings()?;
-    let read = DenseSettings::read(&mut settings)?;
-    Ok((read, settings.unread()))
-}
-
-#[test]
-fn settings_are_read_in_layers_and_what_nobody_reads_is_named() {
-    let made = Made::new("settings");
-    let host = made.0.join("host.toml");
-    fs::write(&host, "[engine]\nchunk = 7\n").unwrap();
-    // The defaults, then a host's file, then a change.
-    let (defaults, unread) = read(Layers::new()).unwrap();
-    assert_eq!(defaults.engine.chunk, 512);
-    assert_eq!(unread, [""; 0]);
-    let layers = || Layers::new().file(&host);
-    let (file, _) = read(layers()).unwrap();
-    assert_eq!(file.engine.chunk, 7);
-    assert!(!file.engine.choose_on_device);
-    let (changed, _) = read(layers().change("engine.chunk=3").unwrap()).unwrap();
-    assert_eq!(changed.engine.chunk, 3);
-    // A name nobody reads is read as nothing, and listed.
-    let (typo, unread) = read(layers().change("engine.chunkz=3").unwrap()).unwrap();
-    assert_eq!(unread, ["engine.chunkz"]);
-    assert_eq!(typo.engine.chunk, 7);
-    // A section nobody reads is listed whole.
-    let (_, unread) = read(layers().change("store.gib=1").unwrap()).unwrap();
-    assert_eq!(unread, ["store"]);
-    // A wrong type fails.
-    let wrong = read(layers().change("engine.chunk=\"many\"").unwrap()).map(drop);
-    assert_matches!(
-        wrong,
-        Err(BuildError::Settings(SettingsError::Setting { path, .. }))
-            if path == "engine.chunk"
-    );
-    // A setting that is gone is refused, naming what replaced it, though the model migrates nothing.
-    let gone = read(layers().change("migrate.palette=true").unwrap()).map(drop);
-    assert_matches!(
-        gone,
-        Err(BuildError::Settings(SettingsError::Removed {
-            path: "migrate.palette",
-            ..
-        }))
-    );
 }
 
 #[test]
