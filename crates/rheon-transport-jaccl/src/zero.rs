@@ -23,7 +23,7 @@ use rheon_core::{
 };
 use rheon_transport::{Lands, Lengths, Sending, ServesInPlace, Writer};
 
-use crate::{ANSWERED, Channels, FAILED, Link, Request, Traffic};
+use crate::{ANSWERED, Channels, FAILED, Holds, Link, Own, Request, Traffic};
 
 /// Invalid or incomplete zero-copy exchange.
 #[derive(Debug, thiserror::Error)]
@@ -314,8 +314,8 @@ impl<L: JacclLink> Drop for ReplyHold<L> {
 type Asking<'a, B, L> = (&'a Arc<On<B, L>>, &'a crate::Small<L>);
 
 /// A request sent from registered memory whose reply lands in the arena.
-pub struct Landing<L: JacclLink + 'static, B: Pins> {
-    channels: Arc<Channels<L>>,
+pub struct Landing<L: JacclLink + 'static, B: Pins, H: Holds<L> = Own<L>> {
+    channels: Arc<Channels<L, H>>,
     zero: Arc<On<B, L>>,
     ticket: Option<jaccl_rs::Ticket>,
     sent: Option<Sent<L>>,
@@ -326,7 +326,7 @@ pub struct Landing<L: JacclLink + 'static, B: Pins> {
     landed: Option<B::Signal>,
 }
 
-impl<L: JacclLink + 'static, B: Pins> Drop for Landing<L, B> {
+impl<L: JacclLink + 'static, B: Pins, H: Holds<L>> Drop for Landing<L, B, H> {
     fn drop(&mut self) {
         if let Some(sent) = self.sent.take() {
             (self
@@ -346,7 +346,7 @@ impl<L: JacclLink + 'static, B: Pins> Drop for Landing<L, B> {
     }
 }
 
-impl<L: JacclLink + 'static, B: Pins> Link<L, Zero<B, L>> {
+impl<L: JacclLink + 'static, B: Pins, H: Holds<L>> Link<L, Zero<B, L>, H> {
     /// The small channel's state without copies, on the end that asks, and the slots of the small channel: if both.
     fn asking(&self) -> Option<Asking<'_, B, L>> {
         let zero = self.mode.0.as_ref().filter(|on| on.asks)?;
@@ -354,8 +354,8 @@ impl<L: JacclLink + 'static, B: Pins> Link<L, Zero<B, L>> {
     }
 }
 
-impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
-    type Landing = Landing<L, B>;
+impl<L: JacclLink + 'static, B: Pins, H: Holds<L>> Lands<B> for Link<L, Zero<B, L>, H> {
+    type Landing = Landing<L, B, H>;
     type Hold = Arc<ReplyHold<L>>;
 
     fn fits(&self, lengths: Lengths) -> bool {
@@ -440,7 +440,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
 
     fn wait_landed(
         &self,
-        mut landing: Landing<L, B>,
+        mut landing: Landing<L, B, H>,
         until: Option<Instant>,
         landed: impl FnOnce(),
         failed: impl FnOnce(Error) -> Error,
@@ -464,8 +464,8 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
 }
 
 /// Claims `landing`'s reply by `until` if given, checks it, keeps it in its hold and writes where it is into its place.
-fn land<L: JacclLink + 'static, B: Pins>(
-    landing: &mut Landing<L, B>,
+fn land<L: JacclLink + 'static, B: Pins, H: Holds<L>>(
+    landing: &mut Landing<L, B, H>,
     until: Option<Instant>,
 ) -> Result<()> {
     {
@@ -557,8 +557,8 @@ impl<L: JacclLink> InSlot<L> {
     }
 }
 
-impl<L: JacclLink + 'static, B: Pins> ServesInPlace<B> for Link<L, Zero<B, L>> {
-    fn in_place(&self, request: &Request<L>, range: Range<usize>) -> Option<Frozen<B::Buffer>> {
+impl<L: JacclLink + 'static, B: Pins, H: Holds<L>> ServesInPlace<B> for Link<L, Zero<B, L>, H> {
+    fn in_place(&self, request: &Request<L, H>, range: Range<usize>) -> Option<Frozen<B::Buffer>> {
         let landed = request.landed.as_ref().filter(|landed| landed.landed)?;
         let words = range.start.is_multiple_of(4) && range.end.is_multiple_of(4);
         let within = range.start <= range.end && range.end <= landed.len && words;

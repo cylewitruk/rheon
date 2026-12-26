@@ -1334,7 +1334,7 @@ thread_local! {
 struct Here;
 
 impl Linking for Here {
-    type Connects = OnFabric;
+    type Opens = OnFabric;
 
     fn routed() -> Result<Option<(Routed, OnFabric)>, Failure> {
         Ok(HERE.with(|here| here.borrow().clone()))

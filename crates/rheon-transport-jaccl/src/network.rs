@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 
 use rheon_cluster::{
     Error, Forms, Limits, Map, NetworkInterface, NetworkKind, Paths, Result, Value, Wires,
+    description::Port,
 };
 
 use crate::{LARGEST, UNDER_WAY};
@@ -38,6 +39,14 @@ impl Rdma {
             gid: Some(gid),
         }
     }
+}
+
+/// The device that `port` offers for RDMA, as `jaccl-rs` opens it: on Linux with this end's address after it.
+pub fn device_at(port: &Port) -> Option<String> {
+    let open = &port.offers.get(Rdma::NAME)?.open;
+    let device = open.get("device")?.as_str()?;
+    let gid = open.get("gid").and_then(Value::as_str);
+    Some(gid.map_or_else(|| device.to_owned(), |gid| format!("{device}@{gid}")))
 }
 
 impl NetworkInterface for Rdma {
@@ -78,7 +87,7 @@ impl NetworkKind for JacclRouted {
 pub struct PairError(pub usize);
 
 /// Two hosts and the cable between them, over a link of their own ([`Link`](crate::Link)), whose replies land in the asking device's
-/// memory where its backend can take them so.
+/// memory. A device whose backend can't take them so has [`JacclPairCopied`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JacclPair;
 
@@ -98,5 +107,21 @@ impl NetworkKind for JacclPair {
             limits: LIMITS,
             between: wires.from_each(|from| wires.straight(from)),
         })
+    }
+}
+
+/// As [`JacclPair`], whose replies this host copies, on any backend. The other end may be either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JacclPairCopied;
+
+impl NetworkKind for JacclPairCopied {
+    const NAME: &'static str = JacclPair::NAME;
+
+    const FORMS: Forms = JacclPair::FORMS;
+
+    type Interface = Rdma;
+
+    fn paths(wires: &Wires<'_>) -> Result<Paths> {
+        JacclPair::paths(wires)
     }
 }

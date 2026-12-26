@@ -138,11 +138,11 @@ impl Shared {
     }
 
     /// Loses the start for `error`, unless it was lost or over before, and tells every host that this one is connected to, but the one that it
-    /// was heard from.
-    pub fn fail(&self, error: JoinError, from: Option<&str>) {
+    /// was heard from. Whether it is this that it was lost for.
+    pub fn fail(&self, error: JoinError, from: Option<&str>) -> bool {
         let mut state = self.lock();
         if state.lost.is_some() || state.over {
-            return;
+            return false;
         }
         let (host, why) = error::told(&error, &self.own);
         state.lost = Some(error);
@@ -161,6 +161,7 @@ impl Shared {
         for stream in arrived.into_values() {
             door::dismiss(&stream, fails);
         }
+        true
     }
 
     /// Meets nobody here any more, and gives those that came and weren't asked for. The listener is let go of.
@@ -205,7 +206,9 @@ impl Shared {
                 Message::Fails { host, why } => {
                     self.fail(JoinError::Failed { host, why }, Some(peer));
                 }
-                _ => self.fail(JoinError::Foreign(peer.to_owned()), None),
+                _ => {
+                    self.fail(JoinError::Foreign(peer.to_owned()), None);
+                }
             }
         }
     }

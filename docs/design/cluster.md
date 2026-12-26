@@ -303,7 +303,8 @@ none; a rank with none only forwards (`Set::relay`).
 In `rheon-cluster` each host says what is in it and what its own ports lead to, as values in code or in plain data
 ([an example of both](../../crates/rheon-cluster/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
 they are cabled as a whole. It says nothing of models or of who does what. An engine is built on one of its
-host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#joining-a-leader); nothing builds an engine over several yet.
+host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#joining-a-leader) and
+[connect their networks](#connecting-networks); nothing builds an engine over several yet.
 
 | Term | Meaning |
 | ---- | ---- |
@@ -381,11 +382,33 @@ knows nothing of what is told.
 - **It ends in order** once each side of every connection has said that it is done. Until then an end that comes otherwise is a failure.
 - **Until a start begins, a leader that goes or gives up is waited for again.** From then on it is up to whoever joined.
 
+## Connecting networks
+
+`rheon::builder::network` connects the networks between hosts that have joined, and gives each host its links.
+
+- **Which networks** follows from who asks whom (`Wiring::of`): those that some leg goes over, in the order of the resolved hosts. All hosts
+  are told the same: each network's kind, its hosts, which ports join them, and who talks to whom. A host opens only its own ports. One that
+  talks to nobody over a network passes on what others say, and needs no device if that holds for all of them.
+- **A kind connects itself** (`Connects`, and `ConnectsOn<B>` for links of a backend). It sets up over streams between the network's hosts,
+  so nothing but the leader's address is ever given. What its hosts have to have in common, its first host says to the others over such a
+  stream, rather than that they compare it: a routed set's coordinator, number and whether it is measured, a pair's slots. Several kinds are
+  one, as a tuple, whose links are of a sum of theirs.
+- **Networks are connected one after another,** in one order on every host, each before the next begins. So hosts of different networks can't
+  wait for each other in a ring. They close in the same order: a link that is closed goes back to its network.
+- **A start and its networks have one owner on a host** (`Networks`), and are lost together. A start that is lost aborts every network; a
+  network that is lost loses the start, on every host, with its name and why. The first failure that a host sees or hears of is the one it
+  gives.
+- **A host can give up at any point,** also while it connects, from another thread. A call into a transport that can't be interrupted is
+  waited for 5 s after it should have ended. Then it is left behind, and the network is named as one that can't be let go of, as is one
+  whose links are still held: such a host can't go on to another start.
+- **Hosts reach each other over IP at one address each,** the one at which they met, as for joining. The first host of a routed set is reached
+  where the network's second host met it, over IPv4, as `jaccl-rs` reads its address.
+
 ## Not built
 
 Constraints the design leaves room for, not current behaviour:
 
-- **An engine over a cluster.** Workers on other hosts that join it, with experts placed and routes chosen by simulated time
+- **An engine over a cluster.** Workers on other hosts that it uses, with experts placed and routes chosen by simulated time
   ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then placement is given, and each link is made by hand.
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.

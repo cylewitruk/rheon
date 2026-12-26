@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -77,7 +78,7 @@ pub enum Missing {
 }
 
 /// Two hosts that a network connects without a third between them, and how.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Joint {
     /// The hosts, by their places in the network.
     pub hosts: [usize; 2],

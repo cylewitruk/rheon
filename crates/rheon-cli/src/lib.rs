@@ -61,7 +61,7 @@ use rheon_transport_jaccl::builder::CopiedRdma;
 use rheon_transport_jaccl::builder::ThunderboltRdma;
 use rheon_transport_jaccl::{
     PeerLink, Routed,
-    builder::{Connects, Rdma, RoutedRdma},
+    builder::{OpensRdma, Rdma, RoutedRdma},
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -105,12 +105,12 @@ pub struct Io<'a> {
 /// How the program finds a rank's routed set, if it has one, and connects it: [`FromEnv`] for a run. A type, as the program's commands
 /// are chosen by type.
 pub trait Linking: 'static {
-    /// What connects the set.
-    type Connects: Connects;
+    /// What opens its devices.
+    type Opens: OpensRdma;
 
-    /// This rank's routed set and what connects it; none for a rank that links as its backend does by default. The same each time it
+    /// This rank's routed set and what opens its devices; none for a rank that links as its backend does by default. The same each time it
     /// is asked.
-    fn routed() -> Result<Option<(Routed, Self::Connects)>, Failure>;
+    fn routed() -> Result<Option<(Routed, Self::Opens)>, Failure>;
 }
 
 /// A routed set as the environment says: when `JACCL_RS_ROUTED` is set, `jaccl-rs`'s rank, devices and coordinator, with
@@ -118,7 +118,7 @@ pub trait Linking: 'static {
 pub struct FromEnv;
 
 impl Linking for FromEnv {
-    type Connects = Rdma;
+    type Opens = Rdma;
 
     fn routed() -> Result<Option<(Routed, Rdma)>, Failure> {
         if env::var_os("JACCL_RS_ROUTED").is_none() {
@@ -129,8 +129,8 @@ impl Linking for FromEnv {
 }
 
 /// The link a rank of the routed set `routed` serves over: its one logical peer, the rank that routes.
-fn serving_peer<C: Connects>(routed: Routed, connects: C) -> Result<RoutedRdma<C>, Failure> {
-    let mut peers = RoutedRdma::peers_by(routed, connects);
+fn serving_peer<O: OpensRdma>(routed: Routed, opens: O) -> Result<RoutedRdma<O>, Failure> {
+    let mut peers = RoutedRdma::peers_by(routed, opens);
     if peers.len() != 1 {
         return Err(CommandError::Peers(peers.len()).into());
     }
@@ -138,7 +138,7 @@ fn serving_peer<C: Connects>(routed: Routed, connects: C) -> Result<RoutedRdma<C
 }
 
 /// The link over a routed set of a rank whose link `K` finds, of `C`'s links.
-type RoutedOf<K> = PeerLink<<<K as Linking>::Connects as Connects>::Link>;
+type RoutedOf<K> = PeerLink<<<K as Linking>::Opens as OpensRdma>::Link>;
 
 /// Keeps the routed set's router on its own CPU if `link` says so (Linux): takes it out of this thread's CPUs before any other thread
 /// starts. What it did, for the report.
@@ -506,8 +506,8 @@ where
                 return Err(CommandError::ExpertRole.into());
             };
 
-            let (routed, connects) = K::routed()?.ok_or(CommandError::ExpertLink)?;
-            let link = serving_peer(routed, connects)?;
+            let (routed, opens) = K::routed()?.ok_or(CommandError::ExpertLink)?;
+            let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
             let served = Engine::for_model::<M>()
@@ -605,14 +605,14 @@ fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
 pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failure> {
     let mut settings = relay.apply(Layers::new())?;
     let link = settings.section::<LinkSettings>()?;
-    let (routed, mut connects) = K::routed()?.ok_or(CommandError::Routed)?;
+    let (routed, opens) = K::routed()?.ok_or(CommandError::Routed)?;
     routed.forwards_only()?;
     let affinity = kept_for_router(&link)?;
     let mut routed = routed.mapped(link.mapped[0], link.mapped[1]);
     if let Some(cpu) = link.router_cpu {
         routed = routed.router_cpu(cpu);
     }
-    let set = connects.connect(routed)?;
+    let set = routed.connect_over(&opens)?;
     let router_cpus = set.router_cpus().map(<[usize]>::to_vec);
     set.relay()?;
     let relayed = json!({"relayed": true, "affinity": affinity, "router_cpus": router_cpus});
@@ -752,8 +752,8 @@ macro_rules! routed {
                 let routed = if run.role == Role::Alone { None } else { K::routed()? };
                 match (run.role, routed) {
                     (Role::Alone, _) => paths!(builder, run, head, io, chat),
-                    (Role::Lead, Some((routed, connects))) => {
-                        let links = RoutedRdma::peers_by(routed, connects);
+                    (Role::Lead, Some((routed, opens))) => {
+                        let links = RoutedRdma::peers_by(routed, opens);
                         let provider = LinkedExperts::over(links).placed_by(ByUse);
                         let builder = builder.with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
@@ -763,8 +763,8 @@ macro_rules! routed {
                         let builder = builder.with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
-                    (Role::Helper, Some((routed, connects))) => {
-                        let link = serving_peer(routed, connects)?;
+                    (Role::Helper, Some((routed, opens))) => {
+                        let link = serving_peer(routed, opens)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = builder.serving_over(link).serve_experts()?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
@@ -790,8 +790,8 @@ macro_rules! routed {
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let (model, ends) = (owned(&serve.model), format.defaults().end_ids().to_vec());
                 let routed = if serve.role == Role::Lead { K::routed()? } else { None };
-                if let Some((routed, connects)) = routed {
-                    let links = RoutedRdma::peers_by(routed, connects);
+                if let Some((routed, opens)) = routed {
+                    let links = RoutedRdma::peers_by(routed, opens);
                     return serve::serve(serve, head, io, format, move || {
                         serve::made(tensors, &ends, &text, |tensors| {
                             Ok(Engine::for_model::<Self>()
