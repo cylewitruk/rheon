@@ -373,7 +373,7 @@ folder's `config.json`, if it has one, is read only for what it says of quantiza
 exactly those the spec loads (`Resolved::names`, of each description's `Named`), and its experts' records (`Resolved::records`), as the
 source holds them (`Opened::described`); its tables aren't (`Reads::Table`, of `Resolved::tables`), whole or in shards; a reply ends at its stops alone, where a family's takes the end tokens its folder gives in their
 place. A family holds a folder to what it reads (`Family::reads`), which may be wider than its spec's names: Llama's reads every tensor
-under a layer's name. Its experts are read from the tensors given (`OnDemand::keeping(Faded).reading(Given)`) unless told otherwise.
+under a layer's name. Its experts are read from the tensors given (`EqualSlots::default().read_by(Given)`) unless told otherwise.
 Over ranks, each rank is given a spec of its own and its own tensors, and builds as a family's rank does, of its spec opened as it is
 alone once the others are linked, with no folder's end tokens nor text.
 
@@ -430,18 +430,18 @@ worker's `run_over` or `run_once`, whose errors name the choice. A dense model h
 ```rust
 // the rank that routes
     .with_experts(|experts| experts
-        .cached_in(OnDemand::keeping(Faded))
+        .cached_in(EqualSlots::default().evicted_by(Faded))
         .guessed_by(Lookahead)
         .provided_by(LinkedExperts::over(ThunderboltRdma::from_env()).placed_by(HelperShare)))
 // the rank that serves
 Worker::on(&shelf)
-    .serving(&gpu, ServedExperts::of_model::<M>(tensors).cached_in(OnDemand::keeping(Faded)))
+    .serving(&gpu, ServedExperts::of_model::<M>(tensors).cached_in(EqualSlots::default().evicted_by(Faded)))
     .run_over(ThunderboltRdma::direct("rdma_en5", "10.0.0.1:4000"))
 ```
 
 | Part | Contract (`rheon::builder`) | Unless told otherwise | Its settings |
 | ---- | ---- | ---- | ---- |
-| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `OnDemand`, over a reader (`MakeReader`: `Disks`, a family's; or `Given`, a composed model's) and a keep rule (`MakeRule`: `Faded`, or any `Keep` already made) | `store`, `load` |
+| The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `EqualSlots`, a [cache](experts.md#a-caches-parts) that evicts by `Faded`, reads `Disks` and loads `OnDemand`, each of them replaceable, as is its layout; the program's is `FromSettings` | `store`, `load`, and its loading strategy's |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
 | What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its links' and its placement's, a device's are at `devices.{its name}` |
 | The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | `link` |
