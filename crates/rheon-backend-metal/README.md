@@ -18,11 +18,14 @@ In the builder, as `rheon-arch-glm5/tests/ready.rs` builds GLM-5 on it, with roo
 `tests/text.rs` adds it on the CPU (the facade's `backend-metal` and `quant-mlx` features):
 
 ```rust,ignore
-use rheon::{Engine, family::Tensors, cluster::{Metal, Host}, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::Host, family::Tensors, metal::{Awake, Metal}, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;
-let gpu = Host::local("desk").device("gpu").driven_by(Metal).host_memory();
+let gpu = Host::local("desk")
+    .device("gpu")
+    .driven_by(Metal::new().with_keepalive(Awake::LAUNCH))
+    .host_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
@@ -63,5 +66,7 @@ let mut ready = Engine::for_model::<Glm5>()
   small floats, transposed and biased products, embeddings, rounded weights and inputs that aren't rounded.
 - **MLX's MIT notice** is part of every kernel source compiled, so it ships in binaries; MLX 0.32.4's headers are vendored
   unmodified and checksummed (`vendor/mlx`).
-- `Backend::keep_awake` keeps the GPU's clock up while the host works, with launches of the length asked for, at a cost in
-  power, until finished (`Awake::finish`, which says why a launch failed) or dropped; `with_gpu_times` writes every command buffer's GPU times to a file, for diagnostics.
+- **`Metal` tunes what it opens.** `with_keepalive` keeps the GPU's clock up while the host works, with launches of the length asked
+  for, at a cost in power, until the engine ends (`Backend::keep_awake`, whose `Awake::finish` says why a launch failed);
+  `with_escaped_decoded_from` and `with_freed_kept` trade memory and launches for speed; `with_gpu_times` writes every command buffer's
+  GPU times to a file, for diagnostics.

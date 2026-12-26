@@ -69,9 +69,9 @@ use rheon_weights_safetensors::write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use devices::{Given, chosen, device_keeping, device_of, driven_by, worker};
 #[cfg(feature = "backend-cpu")]
-pub use devices::cores;
-pub use devices::{Given, chosen, device_of, worker};
+pub use devices::{Telling, cores};
 
 use crate::builder::{
     BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
@@ -1017,7 +1017,6 @@ pub const ROUTED_PRESET: &str = "
 gib = 0
 slots = 12
 readers = 2
-keep_freed_mib = 0
 
 [placement]
 helper_share = 0.5

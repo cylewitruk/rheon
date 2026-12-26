@@ -84,7 +84,7 @@ every device's.
   widths, not plain with paletted matrices, so a layer whose experts mix them has its picks read by the host.
 - **Metal** reads [escaped matrices](experts.md#escaped-matrices) in place in dense forward products, decoding each weight in
   registers, and decodes them first for the rest (transposed, biased, turns, embeddings). An expert's own launch of many rows
-  decodes first too, from `host.escaped_decoded_from` rows: 32 in Qwen4's preset, where it became faster on both Apple host
+  decodes first too, from as many rows as `Metal::with_escaped_decoded_from` says: 32 in the program's preset for Qwen4, where it became faster on both Apple host
   classes ([measured](../benchmarks/backends/escaped-products.md)). A layer that mixes plain and escaped experts lands.
 - **CUDA** decodes before every product.
 
@@ -202,8 +202,8 @@ validation errors still propagate. A kernel or command failure cannot select the
   took a prompt of 1,973 tokens from 51 to 38 s on two Apple silicon hosts, as a 10 s stall went away: a set that no work has used for
   about a second isn't kept ([measured](../benchmarks/experts/memory-kept-ready.md)). Keeping all weights, or all
   memory, ready showed no gain in a model whose experts are all loaded; popular experts stay ready if that is set.
-- **Reuse.** Freed memory is reused as a setting (`store.keep_freed_mib`: the builder keeps 1 GiB beside a store of experts, none
-  without one). With it, and next states that aren't cleared, four delta layers went from 5.80 to
+- **Reuse.** Freed memory is reused up to a limit (`with_freed_kept` of the backend's driver; unless told otherwise, 1 GiB beside a store
+  of experts and none without one). With it, and next states that aren't cleared, four delta layers went from 5.80 to
   4.81 ms (5.19 without the setting; [measured](../benchmarks/backends/model-layers.md#memory-for-the-next-states)).
 - **Experts as separate buffers.** In rheon's stores, each expert's record is a buffer of its own. Slots in a few large buffers were
   dropped: a table of addresses costs nothing that shows. A store that wants them, as for records of unlike sizes, divides `Blocks`;
@@ -212,7 +212,7 @@ validation errors still propagate. A kernel or command failure cannot select the
 ### Queues and submission
 
 - Each queue is a Metal command queue and a `rheon-queue` worker. A part is one command buffer; its completion handler ends its
-  access and resolves it. A timed queue reports when the GPU ran each command buffer; `host.gpu_times` names a file that gets a
+  access and resolves it. A timed queue reports when the GPU ran each command buffer; `Metal::with_gpu_times` names a file that gets a
   line for every command buffer of every queue (when it was committed, ran, what it waited for, its launches, and its steps: the
   launches that wait for earlier ones), with a header that joins it to a store's recording; `with_launches_apart` commits each
   launch alone, for diagnostics.
@@ -229,8 +229,8 @@ validation errors still propagate. A kernel or command failure cannot select the
 - **Keeping the GPU awake.** A GPU that often waits for the host lowers its clock. `Backend::keep_awake` spins one threadgroup on a
   queue of its own until finished or dropped; finishing says why a launch failed, and the builder's engines end with it, failing if one
   did. GLM-5.3-Flash on two Apple silicon hosts went from 181.5 to 155 ms a token. It costs power and one
-  threadgroup's share of the GPU. A step may wait for the launch that runs, so launches are short: 50 µs unless
-  `host.awake_launch_us` says otherwise. Against 500 µs, Qwen4 on an Apple M4 Pro (48 GB) decoded 8.6% faster, its prompts level,
+  threadgroup's share of the GPU. A step may wait for the launch that runs, so launches are short: 50 µs
+  (`Awake::LAUNCH`) was measured best, and `Metal::with_keepalive` takes any length. Against 500 µs, Qwen4 on an Apple M4 Pro (48 GB) decoded 8.6% faster, its prompts level,
   and GLM-5's latent layer by parts came level with the whole op in single-row decode at histories 2,047 and 2,049, from up to 1.46
   of its time ([measured](../benchmarks/backends/keep-awake-launch-length.md)).
 
@@ -479,10 +479,10 @@ No new arithmetic is qualified for cross-device placement.
   kernel sources and checks them against independent references. Only device runs can qualify
   synchronization, performance and device arithmetic.
 
-### CUDA settings and qualification
+### CUDA tuning and qualification
 
-The backend reads optional `cuda.candidate` and `cuda.packed_scratch_bytes` settings.
-Omitted fields preserve the caller's selections. The default uses the controls.
+`Cuda::with_candidate` selects one family of kernels and `Cuda::with_packed_scratch` bounds its scratch.
+Without them the controls run, and scratch has no bound.
 The scratch budget covers temporary F32 terms and sums in one packed call. Reuse those
 buffers across stream-ordered windows without changing row order or pick positions.
 One row and, for experts, one pick must fit. Allocation caches and outputs are separate.
@@ -574,7 +574,7 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
   dependency for host reads. The result is a vector per pick in the requested order. The first path reads
   4-bit affine weights with BF16 scales, biases and rows. It follows the format's `Fused` order and the
   requested clamp, BF16 SiLU lookup and pick weighting. Changing tiles must preserve these bytes.
-- **Grouped products.** Set `vulkan.min_picks_per_tile` to the measured minimum average
+- **Grouped products.** Set `Vulkan::with_min_picks_per_tile` to the measured minimum average
   number of picks per eight-pick tile on its device. Omit it for the original path. Within each window,
   split each expert's picks into consecutive tiles, keeping even a partial tile within one record and one
   lease. Choose grouping when the window's pick count divided by its tile count reaches the setting and

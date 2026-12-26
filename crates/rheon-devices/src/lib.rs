@@ -1,13 +1,16 @@
 //! The devices that an engine runs on, each opened once, whatever runs there.
 //!
 //! A [`Driver`] only names what drives a device, so that one can be described where nothing could drive it. One that [`Opens`] gives a
-//! backend too. [`Devices`] has those that are open, and what their backends keep.
+//! backend too, ready for the [`Purpose`] it is asked for, and what it keeps meanwhile ([`Hold`]). [`Devices`] has those that are open.
 
 #![forbid(unsafe_code)]
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct Readme;
+
+mod hold;
+pub use hold::Hold;
 
 use std::{
     any::Any,
@@ -18,25 +21,43 @@ use std::{
 };
 
 use rheon_cluster::{DeviceId, DeviceRef, Driver};
-use rheon_core::{
-    Error, Result,
-    prepare::{Hold, Prepare},
-    unwind,
-};
+use rheon_core::{Backend, Error, Result, unwind};
 
-/// A driver that opens the device it drives.
+/// What a device is opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// A model, or pieces of one, without a store of experts there.
+    Model,
+    /// Routed experts, from a store.
+    Experts,
+}
+
+impl Purpose {
+    /// Bytes of freed memory that a backend with memory of its own keeps for reuse, unless its driver is told otherwise: 1 GiB beside a
+    /// store of experts, whose steps take and free the same sizes again and again, and none for a model alone.
+    pub const fn freed_kept(self) -> usize {
+        match self {
+            Self::Model => 0,
+            Self::Experts => 1 << 30,
+        }
+    }
+}
+
+/// A driver that opens the device it drives, tuned as the driver was told to.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't open a device here",
     label = "nothing in this program drives it",
-    note = "rheon's own open with the feature of their backend: `Metal` with `backend-metal` on macOS, `Cpu` with `backend-cpu`, `Cuda` with `backend-cuda`, `Vulkan` with `backend-vulkan` on Linux",
-    note = "a backend of one's own has a driver that implements `rheon::builder::Opens`"
+    note = "a backend's crate has its driver, which implements `rheon::builder::Opens`"
 )]
 pub trait Opens: Driver + Clone + Send + Sync + 'static {
     /// The backend that it runs on.
-    type Backend: Prepare;
+    type Backend: Backend;
+    /// What it keeps while an engine runs there, finished where the engine ends. It has no handle of the backend that [`open`](Self::open)
+    /// gives, as it may end only once nobody has one.
+    type Hold: Hold + Send + 'static;
 
-    /// Opens the device. Fails if it isn't there.
-    fn open(&self) -> Result<Self::Backend>;
+    /// Opens the device for `purpose`. Fails if it isn't there.
+    fn open(&self, purpose: Purpose) -> Result<(Arc<Self::Backend>, Self::Hold)>;
 }
 
 /// What is asked of each device that a model's pieces run on, whatever drives it.
@@ -234,12 +255,12 @@ impl Devices {
         Self::default()
     }
 
-    /// The backend of `device`, opened and prepared as `settings` say, unless it is open already: then the same. Fails for a device of
-    /// another host than the others', and for one whose host was described wrong.
+    /// The backend of `device`, opened for `purpose` unless it is open already: then the same, whatever it was opened for. Fails for a device
+    /// of another host than the others', and for one whose host was described wrong.
     pub fn open<D: Opens>(
         &mut self,
         device: &DeviceRef<D>,
-        settings: &<D::Backend as Prepare>::Settings,
+        purpose: Purpose,
     ) -> Result<Arc<D::Backend>> {
         let id = device.id();
         if self.is_open(id) {
@@ -256,7 +277,7 @@ impl Devices {
         }
 
         id.described().map_err(Error::request)?;
-        let (backend, hold) = device.driver().open()?.prepare(settings)?;
+        let (backend, hold) = device.driver().open(purpose)?;
         self.open.push(Open::new(id, Arc::clone(&backend), hold));
         Ok(backend)
     }
@@ -377,8 +398,6 @@ mod tests {
 
     use rheon_backend_cpu::Backend;
     use rheon_cluster::{Device, Host, InMemory, Local};
-    use rheon_core::prepare::BackendSettings;
-    use rheon_settings::Settings;
     use rheon_testing::cause;
 
     use super::*;
@@ -396,22 +415,19 @@ mod tests {
 
     impl Opens for Counting {
         type Backend = Backend;
+        type Hold = ();
 
-        fn open(&self) -> Result<Backend> {
+        fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
             self.opened.fetch_add(1, Ordering::Relaxed);
             if self.fails {
                 return Err(Error::Abandoned);
             }
-            Ok(Backend::new())
+            Ok((Arc::new(Backend::new()), ()))
         }
     }
 
     fn device(host: &Host<Local>, name: &str, driver: &Counting) -> Device<Counting, InMemory> {
         host.device(name).driven_by(driver.clone()).host_memory()
-    }
-
-    fn settings() -> BackendSettings {
-        Backend::settings(&mut Settings::default(), false).unwrap()
     }
 
     #[test]
@@ -420,12 +436,12 @@ mod tests {
         let [one, two] = ["one", "two"].map(|name| device(&desk, name, &driver).reference());
         let mut devices = Devices::new();
 
-        let first = devices.open(&one, &settings()).unwrap();
-        let again = devices.open(&one.clone(), &settings()).unwrap();
+        let first = devices.open(&one, Purpose::Model).unwrap();
+        let again = devices.open(&one.clone(), Purpose::Model).unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(driver.opened.load(Ordering::Relaxed), 1);
 
-        let second = devices.open(&two, &settings()).unwrap();
+        let second = devices.open(&two, Purpose::Model).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(driver.opened.load(Ordering::Relaxed), 2);
         assert_eq!(
@@ -441,10 +457,10 @@ mod tests {
         let driver = Counting::default();
         let [here, there] = ["desk", "desk"].map(Host::local);
         let mut devices = Devices::new();
-        let opened = devices.open(&device(&here, "gpu", &driver).reference(), &settings());
+        let opened = devices.open(&device(&here, "gpu", &driver).reference(), Purpose::Model);
         opened.unwrap();
 
-        let other = devices.open(&device(&there, "gpu", &driver).reference(), &settings());
+        let other = devices.open(&device(&there, "gpu", &driver).reference(), Purpose::Model);
         let refused = other.unwrap_err();
         assert_matches!(cause(&refused), DevicesError::Host { device, .. } if device == "gpu");
         assert_eq!(driver.opened.load(Ordering::Relaxed), 1);
@@ -460,9 +476,9 @@ mod tests {
         };
         let (good, failing) = (device(&desk, "good", &good), device(&desk, "bad", &bad));
         let mut devices = Devices::new();
-        devices.open(&good.reference(), &settings()).unwrap();
+        devices.open(&good.reference(), Purpose::Model).unwrap();
         for tries in 1..3 {
-            let opened = devices.open(&failing.reference(), &settings());
+            let opened = devices.open(&failing.reference(), Purpose::Model);
             assert_matches!(opened, Err(Error::Abandoned));
             assert_eq!(bad.opened.load(Ordering::Relaxed), tries);
         }
@@ -650,7 +666,7 @@ mod tests {
         let (desk, driver) = (Host::local("desk"), Counting::default());
         let gpu = device(&desk, "gpu", &driver);
         drop(device(&desk, "gpu", &driver));
-        let opened = Devices::new().open(&gpu.reference(), &settings());
+        let opened = Devices::new().open(&gpu.reference(), Purpose::Model);
         assert_matches!(opened, Err(_));
         assert_eq!(driver.opened.load(Ordering::Relaxed), 0);
     }

@@ -9,7 +9,7 @@ use std::sync::{
 
 use rheon::{
     Dense, Engine, Result,
-    builder::Opens,
+    builder::{Opens, Purpose},
     cluster::{Driver, Host},
     cpu::Backend,
     family::Tensors,
@@ -27,10 +27,11 @@ impl Driver for Mine {
 
 impl Opens for Mine {
     type Backend = Backend;
+    type Hold = ();
 
-    fn open(&self) -> Result<Backend> {
+    fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(Backend::new())
+        Ok((Arc::new(Backend::new()), ()))
     }
 }
 

@@ -7,7 +7,7 @@
 
 The top of the stack: it builds every engine with the facade's builder (`rheon::Engine::for_model`), serves through
 [`rheon-serve`](../rheon-serve), and names its models once, in a list in `src/lib.rs` that says how each loads, its text,
-whether it migrates, the formats it is read in and its preset:
+whether it migrates, the formats it is read in and its preset, to which [`rheon-tuning`](../rheon-tuning) adds what is Metal's:
 
 | `--family` | Model | Loads | Text | Migrates | Formats | Preset |
 | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
@@ -139,8 +139,9 @@ Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the ha
 - **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it
   ends; `relay` writes one line to standard output when the set has closed.
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
-  `store.gib` and `store.sources`. The report lists what nothing read. What a backend reads may be set for its device alone, over
-  the rest: `--set devices.gpu.host.awake=true`. The program calls its device `gpu` on Metal and CUDA, and `cores` on the CPU.
+  `store.gib` and `store.sources`. The report lists what nothing read.
+- **Each backend has its section,** `[metal]`, `[cuda]` or `[vulkan]`, which tunes its driver: `--set metal.keepalive_us=50` keeps an Apple
+  GPU awake, and 0 lets it sleep. What a preset says for a backend is layered only where that runs.
 - **Experts of unlike sizes.** `--set store.layout=arena` gives each expert room of its own size, not of the largest
   ([an arena](../../docs/design/experts.md#packed-slots)). `equal` is the default, and best left for experts of one size. `sized` has slots
   of a few sizes and reads no `store.gib`: a settings file lists them, under `[store]`, as

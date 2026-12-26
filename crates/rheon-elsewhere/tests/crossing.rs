@@ -17,9 +17,9 @@ use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_cluster::{Driver, Host};
 use rheon_core::{
     Backend as _, Batch as _, CacheRows, Completion as _, DeviceBuffer, Error, Queue as _, Result,
-    Signal as _, prepare::Hold,
+    Signal as _,
 };
-use rheon_devices::{Devices, Works as _};
+use rheon_devices::{Devices, Hold, Works as _};
 use rheon_elsewhere::{Carry, Crossing, CrossingError, Sent, There, ThroughHost};
 use rheon_layers::base::CopyRows as _;
 use rheon_testing::{

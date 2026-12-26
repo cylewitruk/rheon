@@ -12,6 +12,7 @@ use std::{
 use jaccl_rs::fake::FakeLink;
 use rheon::{
     Dense, Engine, Error, ExpertKey,
+    budget::BudgetError,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, ServedExperts,
         Service, ServingLink, Worker,
@@ -19,11 +20,10 @@ use rheon::{
         parts::trusting,
         worker::{ServiceDevice, WorkerError},
     },
-    cluster::{Cpu, DeviceId, Host},
-    cpu::Backend,
+    cluster::{DeviceId, Host},
+    cpu::{Backend, Cpu},
     family::Tensors,
     parallel_expert::{self as parallel, Offer, Placement},
-    prepare::BudgetError,
     safetensors::Checkpoint,
     settings::{Section, Settings},
     testing::{Config, MadeUpRouted, cores, picks, routed_settings, worker},

@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 /// nothing could drive it.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't drive a device",
-    note = "`rheon::cluster` has rheon's own, such as `Metal` and `Cuda::ordinal(0)`"
+    note = "a backend's crate has its driver"
 )]
 pub trait Driver {
     /// Its name, as a device's `backend` says it.

@@ -3,7 +3,7 @@
 //!
 //! ```ignore
 //! let shelf = Host::local("shelf").memory_gib(40);
-//! let gpu = shelf.device("gpu").driven_by(Metal).host_memory();
+//! let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
 //!
 //! let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()).without_guesses();
 //! let served = Worker::on(&shelf)
@@ -56,11 +56,8 @@ mod joining;
 use std::{sync::Arc, time::Instant};
 
 use rheon_cluster::{Device, DeviceId, DeviceRef, Host, InMemory, Local, join::Join};
-use rheon_core::{
-    Error,
-    prepare::{Hold as _, Prepare},
-};
-use rheon_devices::{Devices, Opens};
+use rheon_core::{Backend, Error};
+use rheon_devices::{Devices, Hold as _, Opens, Purpose};
 use rheon_settings::{Sections as _, Settings};
 
 use self::joining::{Part, closed, finished};
@@ -70,7 +67,7 @@ use super::{
     joined::told::{self, Says},
     link::{MakeServing, ServingLink},
     network::{Connected, Connects, ConnectsOn, KindError, Linked, NetworkWork},
-    opened, sections,
+    opened,
 };
 use crate::{migrate, ranks::SHUTDOWN};
 
@@ -85,12 +82,12 @@ pub use experts::{ModelFiles, ReadyExperts, Served, ServedExperts, ServedModel, 
     label = "given to `Worker::serving`",
     note = "`ServedExperts` is one, of a model with routed experts that ranks can compare, on a backend that runs them (`ExpertBackend`)"
 )]
-pub trait Service<B: Prepare>: Sized {
+pub trait Service<B: Backend>: Sized {
     /// What a leader asks for it by.
     const NAME: &'static str;
 
-    /// Whether the device is prepared to run experts, beside whose store it keeps freed memory.
-    const EXPERTS: bool = false;
+    /// What the device is opened for.
+    const PURPOSE: Purpose = Purpose::Model;
 
     /// What it reads of the settings.
     type Settings;
@@ -236,10 +233,9 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
         check_own(&self.host, id)?;
         migrate::check_replaced(&settings)?;
         let own = service.settings(&mut settings, id)?;
-        let preparing = sections::of_device::<D::Backend>(&mut settings, id, S::EXPERTS)?;
         let linking = L::Settings::read(&mut settings)?;
 
-        let (prepared, mut devices) = opened(&device, &preparing)?;
+        let (prepared, mut devices) = opened(&device, S::PURPOSE)?;
         // A read that a store issued may still be there when the service has gone.
         devices.outlast(id);
         // Let go of before them, also if serving panics.
@@ -254,7 +250,7 @@ impl<D: Opens, S> Worker<Serves<D, S>> {
 }
 
 /// What `service` did on `backend`, that of the device `id`, over the link that `link` makes, each with its settings.
-fn served<B: Prepare, S: Service<B>, L: MakeServing<B>>(
+fn served<B: Backend, S: Service<B>, L: MakeServing<B>>(
     backend: &Arc<B>,
     id: &DeviceId,
     (service, settings): (S, &S::Settings),
@@ -284,7 +280,7 @@ fn served<B: Prepare, S: Service<B>, L: MakeServing<B>>(
 
 /// Has the service that is `ready` on `on` serve over `link`, and closes that. If it fails, `fails` is told first, and the link is aborted before
 /// it closes.
-fn serve<B: Prepare, S: Service<B>, L: ServingLink<B>>(
+fn serve<B: Backend, S: Service<B>, L: ServingLink<B>>(
     ready: &mut S::Ready,
     on: &ServiceDevice<'_, B>,
     link: L,
@@ -342,11 +338,10 @@ impl<D: Opens, S, K> Worker<Serves<D, S>, K> {
         check_own(&self.host, id)?;
         migrate::check_replaced(&settings)?;
         let own = service.settings(&mut settings, id)?;
-        let preparing = sections::of_device::<D::Backend>(&mut settings, id, S::EXPERTS)?;
         let read = (K::Settings::read(&mut settings)?, settings.section()?);
         let part = Part::of(&self.host, self.kinds, read)?;
 
-        let mut made = opened(&device, &preparing)?;
+        let mut made = opened(&device, S::PURPOSE)?;
         made.1.outlast(id);
         let work = Arc::<NetworkWork>::default();
         made.1.ends(id, Arc::clone(&work));
@@ -363,7 +358,7 @@ fn started<B, S, K>(
     (part, join, work): (Part<K>, &Join, Arc<NetworkWork>),
 ) -> BuildResult<Option<S::Did>>
 where
-    B: Prepare,
+    B: Backend,
     S: Service<B>,
     K: ConnectsOn<B, Link: ServingLink<B>>,
 {

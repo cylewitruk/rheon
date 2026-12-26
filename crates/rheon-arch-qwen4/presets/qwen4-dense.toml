@@ -11,7 +11,3 @@ chunk = 512
 picks_on_device = false
 # The device chooses sampled and penalized picks.
 choose_on_device = true
-
-[host]
-# Keeps the GPU from sleeping between steps, with launches of `awake_launch_us` (50 unless set); a step may wait for one.
-awake = true

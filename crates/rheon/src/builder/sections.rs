@@ -1,6 +1,6 @@
 //! The sections of the settings, each with its defaults and read by the part it belongs to: how an engine reads and picks, its store
 //! of experts, what reads them and what is kept, what is loaded before a host starts, guessed experts, n-gram tables, the link between
-//! hosts, who runs which expert, how ranks are held to each other, and the host; and those that a build reads, together.
+//! hosts, who runs which expert and how ranks are held to each other; and those that a build reads, together.
 
 use std::{
     path::{Path, PathBuf},
@@ -8,10 +8,7 @@ use std::{
 };
 
 use rheon_cluster::DeviceId;
-use rheon_core::{
-    Result,
-    prepare::{Prepare, bytes},
-};
+use rheon_core::{Result, budget::bytes};
 use rheon_experts_ssd::Reading;
 use rheon_settings::{self as settings, Section, Sections, Settings};
 use serde::{
@@ -25,69 +22,57 @@ use super::{
 };
 use crate::migrate;
 
-/// What the build of dense model `M` on backend `B` reads of the settings.
-pub struct DenseSettings<B: Prepare, M: Model> {
+/// What the build of dense model `M` reads of the settings.
+pub struct DenseSettings<M: Model> {
     /// The family's options.
     pub options: OptionsOf<M>,
     /// The engine.
     pub engine: EngineSettings,
     /// The tables, for a model whose type may have them ([`Model::TABLES`]).
     pub tables: Option<TableSettings>,
-    /// The backend's.
-    pub backend: B::Settings,
 }
 
-impl<B: Prepare, M: Model> DenseSettings<B, M> {
-    /// Reads them, the backend's as they are for `device`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, device: &DeviceId) -> BuildResult<Self> {
+impl<M: Model> DenseSettings<M> {
+    /// Reads them, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         let options = M::options(settings)?;
-        let ComposedSettings {
-            engine,
-            tables,
-            backend,
-        } = ComposedSettings::<B>::sections(settings, device, M::TABLES)?;
+        let ComposedSettings { engine, tables } = ComposedSettings::sections(settings, M::TABLES)?;
         Ok(Self {
             options,
             engine,
             tables,
-            backend,
         })
     }
 }
 
-/// What the build of a model without experts on backend `B` reads of the settings beside a family's options: all that a model
-/// composed in code reads.
-pub struct ComposedSettings<B: Prepare> {
+/// What the build of a model without experts reads of the settings beside a family's options: all that a model composed in code reads.
+pub struct ComposedSettings {
     /// The engine.
     pub engine: EngineSettings,
     /// The tables, for a model whose type may have them.
     pub tables: Option<TableSettings>,
-    /// The backend's.
-    pub backend: B::Settings,
 }
 
-impl<B: Prepare> ComposedSettings<B> {
-    /// Reads them, the backend's as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
-    pub fn read(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
+impl ComposedSettings {
+    /// Reads them, the tables' if `tables`, refusing settings that are gone, naming what replaced them.
+    pub fn read(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
-        Self::sections(settings, device, tables)
+        Self::sections(settings, tables)
     }
 
     /// Reads their sections alone.
-    fn sections(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
+    fn sections(settings: &mut Settings, tables: bool) -> BuildResult<Self> {
         Ok(Self {
             engine: settings.section()?,
             tables: read_tables(settings, tables)?,
-            backend: of_device::<B>(settings, device, false)?,
         })
     }
 }
 
-/// What the build of a model composed in code, with routed experts, on backend `B` reads of the settings: the engine's, the tables',
-/// the builder's own, the backend's, and `P`, what the parts it is made of read. A family's model reads its options beside them
-/// ([`RoutedSettings`]).
-pub struct ComposedRoutedSettings<B: Prepare, P> {
+/// What the build of a model composed in code, with routed experts, reads of the settings: the engine's, the tables', the builder's own,
+/// and `P`, what the parts it is made of read. A family's model reads its options beside them ([`RoutedSettings`]).
+pub struct ComposedRoutedSettings<P> {
     /// The engine.
     pub engine: EngineSettings,
     /// The builder's own.
@@ -96,12 +81,10 @@ pub struct ComposedRoutedSettings<B: Prepare, P> {
     pub tables: Option<TableSettings>,
     /// Its parts', each its own.
     pub parts: P,
-    /// The backend's.
-    pub backend: B::Settings,
 }
 
-impl<B: Prepare, P: Parts> ComposedRoutedSettings<B, P> {
-    /// Reads them, the backend's as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
+impl<P: Parts> ComposedRoutedSettings<P> {
+    /// Reads them, its parts' as they are for `device` and the tables' if `tables`, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings, device: &DeviceId, tables: bool) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         Self::sections(settings, device, tables)
@@ -114,14 +97,13 @@ impl<B: Prepare, P: Parts> ComposedRoutedSettings<B, P> {
             build: settings.section()?,
             tables: read_tables(settings, tables)?,
             parts: P::read(settings, device)?,
-            backend: of_device::<B>(settings, device, true)?,
         })
     }
 }
 
-/// What the build of model `M`, with routed experts, on backend `B` reads of the settings: what no part of it owns, and `P`, what the
-/// parts it is made of read.
-pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
+/// What the build of model `M`, with routed experts, reads of the settings: what no part of it owns, and `P`, what the parts it is made of
+/// read.
+pub struct RoutedSettings<M: Model, P = EveryPart> {
     /// The family's options.
     pub options: OptionsOf<M>,
     /// The engine.
@@ -132,12 +114,10 @@ pub struct RoutedSettings<B: Prepare, M: Model, P = EveryPart> {
     pub tables: Option<TableSettings>,
     /// Its parts', each its own.
     pub parts: P,
-    /// The backend's.
-    pub backend: B::Settings,
 }
 
-impl<B: Prepare, M: Model, P: Parts> RoutedSettings<B, M, P> {
-    /// Reads them, the backend's as they are for `device`, refusing settings that are gone, naming what replaced them.
+impl<M: Model, P: Parts> RoutedSettings<M, P> {
+    /// Reads them, its parts' as they are for `device`, refusing settings that are gone, naming what replaced them.
     pub fn read(settings: &mut Settings, device: &DeviceId) -> BuildResult<Self> {
         migrate::check_replaced(settings)?;
         let options = M::options(settings)?;
@@ -146,29 +126,15 @@ impl<B: Prepare, M: Model, P: Parts> RoutedSettings<B, M, P> {
             build,
             tables,
             parts,
-            backend,
-        } = ComposedRoutedSettings::<B, P>::sections(settings, device, M::TABLES)?;
+        } = ComposedRoutedSettings::<P>::sections(settings, device, M::TABLES)?;
         Ok(Self {
             options,
             engine,
             build,
             tables,
             parts,
-            backend,
         })
     }
-}
-
-/// What backend `B` reads of the settings, for a model with routed experts if `experts`: the host's, with those that `device` has of its own,
-/// at `devices.{its name}`, over them.
-pub fn of_device<B: Prepare>(
-    settings: &mut Settings,
-    device: &DeviceId,
-    experts: bool,
-) -> settings::Result<B::Settings> {
-    settings.over("devices", &device.name(), |settings| {
-        B::settings(settings, experts)
-    })
 }
 
 /// The `tables` section, if `tables`; else none, and the section stays unread.

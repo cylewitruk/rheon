@@ -17,7 +17,7 @@ meet the families; [the crate's documentation](src/lib.rs) has the layout.
 A model's tensors read as affine (`rheon-arch-glm5/tests/builder.rs`, with the facade's `backend-cpu` and `quant-mlx` features):
 
 ```rust,ignore
-use rheon::{Engine, cluster::{Cpu, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::Host, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;

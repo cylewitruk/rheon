@@ -28,8 +28,8 @@ backend feature, and on the family's crate unless it composes the model in code.
 
 | Feature | Brings |
 | ---- | ---- |
-| `backend-cpu`, `backend-cuda` | `rheon::cpu`, `rheon::cuda` |
-| `backend-metal` | `rheon::metal`, on macOS |
+| `backend-cpu`, `backend-cuda` | `rheon::cpu`, `rheon::cuda`, each with its driver: `Cpu`, `Cuda` |
+| `backend-metal` | `rheon::metal`, with `Metal`, on macOS |
 | `quant-mlx` | `rheon::quant_mlx` (MLX's `Affine`), on each backend that is on |
 | `quant-fp` | `rheon::quant_fp` (FP8 and FP4 in blocks, `BlockFloat`), on each backend that is on |
 | `testing` | `rheon::testing` (Unix): a made-up family that belongs to none, for tests of what builds and runs any model |
@@ -39,10 +39,7 @@ backend feature, and on the family's crate unless it composes the model in code.
 From `tests/made_up.rs` and `tests/made_up_routed.rs`, over the made-up family; a family's model takes the place of `MadeUp`:
 
 ```rust,ignore
-use rheon::{
-    Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint, settings::Layers,
-    testing::{MadeUp, picks},
-};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, settings::Layers, testing::{MadeUp, picks}};
 
 let tensors = Checkpoint::read(&dir)?;
 let desk = Host::local("desk");
@@ -79,7 +76,7 @@ Two devices of one host, which share the experts (`tests/pool.rs`):
 
 ```rust,ignore
 let desk = Host::local("desk").memory_gib(40);
-let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 let cores = desk.device("cores").driven_by(Cpu).host_memory();
 
 let mut ready = Engine::for_model::<MadeUpRouted>()
@@ -110,7 +107,7 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
 
 // On that host:
 let shelf = Host::local("shelf").memory_gib(40);
-let gpu = shelf.device("gpu").driven_by(Metal).host_memory();
+let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
 shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
 
 Worker::on(&shelf)
@@ -169,5 +166,6 @@ let mut ready = Engine::composed(spec)
   reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`). The
   builder reads `tables` for a model whose type may have tables (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) and hands its
   loading what opens them: rows from the files of its folder, unless `tables.on_disk` is `false` or there is no folder.
-  `host.awake`, `host.awake_launch_us`, `host.gpu_times` and `host.escaped_decoded_from` are Metal's; the CPU and CUDA ignore them.
+- **A backend is tuned by its driver,** in code: `Metal::new().with_keepalive(…)`, `Cuda::ordinal(0).with_packed_scratch(…)`. No settings
+  reach it.
 - **`testing`** brings `rheon-testing`, which isn't published; it is for tests.

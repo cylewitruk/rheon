@@ -2,7 +2,7 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk").memory_gib(40);
-//! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 //! let cores = desk.device("cores").driven_by(Cpu).host_memory();
 //!
 //! let ready = rheon::Engine::for_model::<M>()
@@ -18,7 +18,7 @@
 //! A device of the pool runs the model's experts, and needs nothing else of the model. One whose backend can't run them isn't taken:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Backend, Dense, Engine, builder::{ExpertPool, Opens}, cluster::{Cpu, Device, InMemory}};
+//! # use rheon::{Backend, Dense, Engine, builder::{ExpertPool, Opens}, cluster::{Device, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unable<D: Opens<Backend: Backend>>(
 //! #     (cores, npu): (&Device<Cpu, InMemory>, &Device<D, InMemory>),

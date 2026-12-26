@@ -6,7 +6,7 @@ use std::{assert_matches, sync::Arc};
 use rheon_backend_cpu::Backend;
 use rheon_cluster::{DeviceRef, Driver, Host};
 use rheon_core::{Commit, DType, Error, Result, SequenceState as _};
-use rheon_devices::Opens;
+use rheon_devices::{Opens, Purpose};
 use rheon_elsewhere::{ElsewhereError, StateElsewhere, StateParams};
 use rheon_states::{Recurrent, RecurrentParams, RowTensor, Rows, RowsParams, State, States};
 use rheon_testing::cause;
@@ -21,9 +21,10 @@ impl Driver for Cores {
 
 impl Opens for Cores {
     type Backend = Backend;
+    type Hold = ();
 
-    fn open(&self) -> Result<Backend> {
-        Ok(Backend::new())
+    fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
+        Ok((Arc::new(Backend::new()), ()))
     }
 }
 

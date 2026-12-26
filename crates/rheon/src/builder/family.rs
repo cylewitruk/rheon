@@ -20,7 +20,7 @@ use rheon_decoder::{
     self as decoder, Decoder, DraftJoin, Ends, ExpertPart, Feed, KeptOf, TokenPart,
     spec::{self, Choices, ComparedChoices, OpenTables, Spec, TokensChoice},
 };
-use rheon_devices::{Devices, Opens, VisitDevices};
+use rheon_devices::{Devices, Opens, Purpose, VisitDevices};
 use rheon_experts::Home;
 use rheon_experts_ssd::{
     DiskRows, Reading, RowReads,
@@ -44,9 +44,7 @@ pub use super::{
         Tensors, Unsaid,
     },
 };
-use super::{
-    ModelError, composed::DenseSpecModel, guesser::Routers, parts, parts::AgreementError, sections,
-};
+use super::{ModelError, composed::DenseSpecModel, guesser::Routers, parts, parts::AgreementError};
 use crate::migrate::MigrateSettings;
 
 /// An architecture, apart from any backend: what its models share.
@@ -370,26 +368,17 @@ impl OpenTables for DiskTables {
 }
 
 /// What a model loads with beside its tensors: what opens its tables, and the devices of its host. The devices that its pieces name are
-/// opened as it is [asked](VisitDevices) for them, each once, with the settings that they have of their own, at `devices.{name}`, over the
-/// host's.
+/// opened as it is [asked](VisitDevices) for them, each once.
 pub struct Loading<'a> {
     /// What opens its tables.
     pub tables: &'a DiskTables,
     /// The devices that are open, the model's own among them.
     pub devices: &'a mut Devices,
-    /// Where the others' settings are read.
-    pub settings: &'a mut Settings,
 }
 
 impl VisitDevices for Loading<'_> {
     fn device<D: Opens>(&mut self, device: &DeviceRef<D>) -> Result<()> {
-        let id = device.id();
-        if self.devices.is_open(id) {
-            return self.devices.get(device).map(drop);
-        }
-        let own = sections::of_device::<D::Backend>(self.settings, id, false);
-        let own = own.map_err(Error::request)?;
-        self.devices.open(device, &own).map(drop)
+        self.devices.open(device, Purpose::Model).map(drop)
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk").memory_gib(40);
-//! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 //! let shelf = Host::remote("shelf");
 //! let other = shelf.device("gpu");
 //! desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
@@ -23,7 +23,7 @@
 //! A device of another host needs both steps:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Cpu, Device, Host, InMemory}};
+//! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Device, Host, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unjoined(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let there = Host::remote("tower").device("gpu");
@@ -38,7 +38,7 @@
 //! And kinds of network alone say nothing of where hosts join:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Cpu, Device, InMemory}};
+//! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Device, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn nowhere<K: Connects>(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, kinds: K) {
 //! let ready = Engine::for_model::<MadeUpRouted>()

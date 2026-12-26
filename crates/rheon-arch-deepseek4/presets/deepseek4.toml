@@ -25,8 +25,6 @@ guess_readers = 0
 readers = 12
 # Every slot kept ready, not only those in use.
 all_ready = true
-# Freed memory kept for reuse.
-keep_freed_mib = 1024
 # The faster-forgetting rule: after how many steps of a layer a use counts half, fast and slow, and how much the slow one counts.
 fading = [8.0, 32.0, 0.2]
 
@@ -65,8 +63,3 @@ small_frames = [5, 9]
 [placement]
 # The share of all experts, spread evenly over every layer, that the helper runs; the lead runs the rest.
 helper_share = 0.5
-
-[host]
-# Keeps the GPU from sleeping between steps, with launches of `awake_launch_us` (50 unless set); a step may wait for one.
-awake = true
-# A host may set `gpu_times` to a file of its own, to write every command buffer's times to: for diagnostics.

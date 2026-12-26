@@ -12,14 +12,14 @@ use std::{env, iter, path::PathBuf};
 use rheon::{
     DType, Drive as _, Engine, Sequence, TensorDesc, TensorFile,
     family::Tensors,
-    metal,
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, save_new},
     settings::Layers,
-    testing::device_of,
+    testing::driven_by,
 };
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 use rheon_testing::{prompts, steps};
+use rheon_tuning::{metal::Tuning, presets::DEEPSEEK4_ON_METAL};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -55,25 +55,28 @@ fn logits_of_each_step_are_written() {
     // The tuning, then the host's own, then the tables on disk, whatever those say.
     let layers = Layers::new()
         .toml(TUNING)
+        .toml(DEEPSEEK4_ON_METAL)
         .file(&host)
         .change("tables.on_disk=true")
         .unwrap();
-    let backend = metal::Backend::new().unwrap();
+    let mut settings = layers.settings().unwrap();
+    let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<BlockFloat>())
-        .on(&device_of(backend.clone()))
-        .with_settings(layers.settings().unwrap())
+        .on(&gpu)
+        .with_settings(settings)
         .build()
         .unwrap();
 
     // The prompt, then an id a step, each step's every row scored.
     let ids = ids();
-    let model = ready.engine().model();
+    let engine = ready.engine();
+    let (backend, model) = (engine.backend(), engine.model());
     let mut sequence = Sequence::new(model.state().unwrap());
     let steps_read = iter::once(0..PROMPT).chain((PROMPT..IDS).map(|at| at..at + 1));
     let scored: Vec<Vec<f32>> = (steps_read.map(|read| {
         steps::step(
-            &backend,
+            backend,
             (model, model.config()),
             &mut sequence,
             &ids[read],

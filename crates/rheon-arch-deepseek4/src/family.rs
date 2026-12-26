@@ -123,13 +123,10 @@ mod tests {
 
     #[test]
     fn the_tuning_reads_with_nothing_left_over() {
-        use rheon::{builder::sections::RoutedSettings, cpu, settings::Layers};
+        use rheon::{builder::sections::RoutedSettings, settings::Layers};
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
-        let read = RoutedSettings::<cpu::Backend, DeepSeek4>::read(
-            &mut settings,
-            cores().reference().id(),
-        );
+        let read = RoutedSettings::<DeepSeek4>::read(&mut settings, cores().reference().id());
         let read = read.unwrap();
         assert_eq!(settings.unread(), [""; 0]);
         assert_eq!(read.tables.unwrap().on_disk, Some(true));

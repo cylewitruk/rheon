@@ -14,9 +14,8 @@ use std::{
 use rheon_cluster::{Device, DeviceId, DeviceRef, InMemory};
 use rheon_core::{
     Backend, Error, ExpertCatalog, ExpertKey, Experts, ReadBack, Result, error::Cause,
-    prepare::Prepare,
 };
-use rheon_devices::Opens;
+use rheon_devices::{Opens, Purpose};
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
     self as parallel, Acknowledged, Linked, Marks, Never, Offer, Placement, Provides, Share,
@@ -98,11 +97,11 @@ impl<D, S, G> LocalExperts<D, S, G> {
     }
 }
 
-/// What [`LocalExperts`] on a device beside the model's read of the settings, the device's own over the host's: its backend's, `B`, its
-/// store's, `S`, and its guesser's, `G`; and who runs which expert, if nothing else says it.
-pub struct LocalSettings<B, S, G> {
+/// What [`LocalExperts`] on a device beside the model's read of the settings, the device's own over the host's: its store's, `S`, and its
+/// guesser's, `G`; and who runs which expert, if nothing else says it.
+pub struct LocalSettings<S, G> {
     /// None for the model's device, which the builder reads them for.
-    device: Option<(B, S, G)>,
+    device: Option<(S, G)>,
     placement: PlacementSettings,
 }
 
@@ -152,7 +151,7 @@ where
     G: MakeGuesser<D::Backend, S::Store, E::Model, E::Format>,
     <E::Experts as Experts>::By: RunsExperts<D::Backend, E::Experts>,
 {
-    type Settings = LocalSettings<<D::Backend as Prepare>::Settings, S::Settings, G::Settings>;
+    type Settings = LocalSettings<S::Settings, G::Settings>;
     type Started = LocalStarted<D::Backend, S, G, S::Opened>;
     type Running = LocalRunning<B>;
 
@@ -172,11 +171,7 @@ where
     ) -> settings::Result<Self::Settings> {
         let own = self.device.id();
         let read = |settings: &mut Settings| {
-            Ok((
-                <D::Backend as Prepare>::settings(settings, true)?,
-                S::Settings::read(settings)?,
-                G::Settings::read(settings)?,
-            ))
+            Ok((S::Settings::read(settings)?, G::Settings::read(settings)?))
         };
         let beside = own != device;
         let device = beside.then(|| settings.over("devices", &own.name(), read));
@@ -190,8 +185,8 @@ where
         let id = self.device.id();
         let own = on.take(id).map_err(Error::request)?;
         let beside = match &settings.device {
-            Some((backend, ..)) if !own => {
-                let backend = on.devices.open(&self.device, backend)?;
+            Some(_) if !own => {
+                let backend = on.devices.open(&self.device, Purpose::Experts)?;
                 // Its thread, or a read that its store issued, may still be there when the engine has gone.
                 on.devices.outlast(id);
                 Some(Beside {
@@ -218,7 +213,7 @@ where
         catalog: &Arc<ExpertCatalog<E::Experts>>,
         settings: &Self::Settings,
     ) -> BuildResult<Vec<Offer>> {
-        let (Some(beside), Some((_, stored, _))) = (&mut started.beside, &settings.device) else {
+        let (Some(beside), Some((stored, _))) = (&mut started.beside, &settings.device) else {
             return Ok(Vec::new());
         };
         let store = beside.store.take();
@@ -252,7 +247,7 @@ where
         placement: &Placement,
         (settings, rows): (&Self::Settings, usize),
     ) -> Result<Vec<Room>> {
-        let (Some(beside), Some((_, stored, _))) = (&started.beside, &settings.device) else {
+        let (Some(beside), Some((stored, _))) = (&started.beside, &settings.device) else {
             return Ok(Vec::new());
         };
         let owned: Vec<ExpertKey> = placement.keys_of(BESIDE).collect();
@@ -275,7 +270,7 @@ where
         placement: &Placement,
         settings: &Self::Settings,
     ) -> BuildResult<LocalRunning<B>> {
-        let (Some(beside), Some((_, stored, guessing))) = (started.beside, &settings.device) else {
+        let (Some(beside), Some((stored, guessing))) = (started.beside, &settings.device) else {
             return Ok(LocalRunning::Own);
         };
         let Beside {

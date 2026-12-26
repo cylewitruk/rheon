@@ -1811,6 +1811,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1844,6 +1845,7 @@ dependencies = [
  "rheon-tokens",
  "rheon-transport",
  "rheon-transport-jaccl",
+ "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1927,6 +1929,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-tuning",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -1938,7 +1941,9 @@ name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-experts",
  "rheon-layers",
  "rheon-mixers",
@@ -1946,7 +1951,6 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "rheon-testing",
  "rheon-transport",
  "rheon-weights-safetensors",
@@ -1962,14 +1966,15 @@ dependencies = [
  "cudarc",
  "half",
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-experts",
  "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "rheon-states",
  "rheon-testing",
  "serde",
@@ -1986,7 +1991,9 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-experts",
  "rheon-layers",
  "rheon-mixers",
@@ -1994,7 +2001,6 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "rheon-testing",
  "rheon-weights-safetensors",
  "serde_json",
@@ -2009,11 +2015,12 @@ dependencies = [
  "half",
  "libc",
  "rheon-backend-cpu",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-quant-mlx",
  "rheon-queue",
- "rheon-settings",
  "rheon-testing",
  "serde",
  "thiserror",
@@ -2066,6 +2073,7 @@ dependencies = [
  "rheon-serve",
  "rheon-testing",
  "rheon-transport-jaccl",
+ "rheon-tuning",
  "serde_json",
  "thiserror",
  "tokio",
@@ -2087,7 +2095,6 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
- "rheon-settings",
  "serde",
  "serde_json",
  "thiserror",
@@ -2121,7 +2128,6 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-cluster",
  "rheon-core",
- "rheon-settings",
  "rheon-testing",
  "thiserror",
 ]
@@ -2138,7 +2144,6 @@ dependencies = [
  "rheon-devices",
  "rheon-layers",
  "rheon-mixers",
- "rheon-settings",
  "rheon-states",
  "rheon-testing",
  "thiserror",
@@ -2398,6 +2403,14 @@ dependencies = [
  "rheon-transport-jaccl",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "rheon-tuning"
+version = "0.1.0"
+dependencies = [
+ "rheon",
+ "serde",
 ]
 
 [[package]]

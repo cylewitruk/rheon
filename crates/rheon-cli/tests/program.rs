@@ -245,7 +245,6 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     let settings = &told["settings"];
     assert_eq!(settings["store"]["readers"], 3);
     assert_eq!(settings["store"]["soonest"], true);
-    assert_eq!(settings["store"]["keep_freed_mib"], 1024);
     assert_eq!(settings["store"]["layout"], "equal");
     assert_eq!(settings["guesses"]["ahead"], json!([8, 6, 4, 2]));
     assert_eq!(settings["load"]["stay"], false);

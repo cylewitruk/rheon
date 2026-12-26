@@ -73,6 +73,7 @@ use std::{
 use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
     builder::{ReadyAlone, RoutedModel, sections::EngineSettings},
+    cluster::{Device, InMemory},
     decoder::spec::{Resolved, Running},
     family::{Family as _, Tensors},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
@@ -80,10 +81,11 @@ use rheon::{
         attn::UNPICKED,
         moe::{OfScores, OfScoresParams, PartedParams, SqrtSoftplus, Table, parted_rows},
     },
+    metal::{Awake, Metal},
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, Mmap, Safetensors},
     settings::{Layers, Settings},
-    testing::device_of,
+    testing::{cores, driven_by},
     tokens::Tokens,
 };
 use rheon_states::{Or, RowTensor};
@@ -306,22 +308,22 @@ macro_rules! cut_model {
 
 cut_model!(rheon::cpu::Backend, rheon::metal::Backend);
 
-/// The cut in `DEEPSEEK_V41_CUT` built by ids on `$backend`, holding every expert, with the routes landing so that they are seen; `$body`
+/// The cut in `DEEPSEEK_V41_CUT` built by ids on `$device`, holding every expert, with the routes landing so that they are seen; `$body`
 /// with the backend as `$b`, the model as `$model` and the chunk the engine reads a prompt in as `$chunk`; then let go.
 macro_rules! on_cut {
-    ($backend:expr, |$b:ident, $model:ident, $chunk:ident| $body:expr) => {{
+    ($device:expr, |$b:ident, $model:ident, $chunk:ident| $body:expr) => {{
         let (dir, mut settings) = cut_settings();
         let $chunk = settings.section::<EngineSettings>().unwrap().chunk;
         // SAFETY: nothing changes the cut's files while the test runs.
         let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();
-        let $b = $backend;
         let mut ready: ReadyAlone<_, DeepSeek4, BlockFloat, _> = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
-            .on(&device_of($b.clone()))
+            .on(&$device)
             .with_settings(settings)
             .build()
             .unwrap();
-        let $model = ready.engine().model();
+        let engine = ready.engine();
+        let ($b, $model) = (engine.backend(), engine.model());
         let out = $body;
         ready.finish(Ok(())).unwrap();
         out
@@ -367,8 +369,9 @@ fn cpu() -> rheon::cpu::Backend {
     rheon::cpu::Backend::new()
 }
 
-fn metal() -> rheon::metal::Backend {
-    rheon::metal::Backend::new().unwrap()
+/// A GPU that is kept awake, as the preset has it.
+fn awake() -> Device<Metal, InMemory> {
+    driven_by(Metal::new().with_keepalive(Awake::LAUNCH))
 }
 
 /// The values that `resolved`, a spec of a model of `c`, passes, in the order of its plan, which is that of their numbers: each layer's
@@ -1690,9 +1693,9 @@ fn compared<B: Runs, A: CutModel<B>>(
 fn the_bounds_are_measured_on_a_prompt_apart_and_frozen() {
     let calibrating = prompt(&path("DEEPSEEK_V41_CUT_CALIBRATION"), ORDERED);
     let answers = Answers::read();
-    let (c, compared) = on_cut!(cpu(), |b, model, chunk| {
+    let (c, compared) = on_cut!(cores(), |b, model, chunk| {
         let how = (&calibrating, &answers);
-        (cut_config(), compared(&b, (model, chunk), how, None))
+        (cut_config(), compared(b, (model, chunk), how, None))
     });
     ask(&compared.ran.requests);
     let (ran, layers) = (&compared.ran, &compared.layers);
@@ -1801,9 +1804,9 @@ fn the_cpu_reads_each_prompt_as_the_reference_within_the_calibrated_bounds() {
     let bounds = calibrated.bounds;
     let prompts = prompts_of("DEEPSEEK_V41_CUT_RUNS", ORDERED, &calibrated);
     let answers = Answers::read();
-    let (c, compared) = on_cut!(cpu(), |b, model, chunk| {
+    let (c, compared) = on_cut!(cores(), |b, model, chunk| {
         let all: Vec<Compared> = (prompts.iter())
-            .map(|p| compared(&b, (model, chunk), (p, &answers), Some(&bounds)))
+            .map(|p| compared(b, (model, chunk), (p, &answers), Some(&bounds)))
             .collect();
         (cut_config(), all)
     });
@@ -2541,7 +2544,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
         fs::remove_dir_all(&root).unwrap();
     }
     let (c, resolved, states) = states();
-    let kept: Vec<Keep<'_>> = on_cut!(cpu(), |b, model, chunk| {
+    let kept: Vec<Keep<'_>> = on_cut!(cores(), |b, model, chunk| {
         (prompts.iter())
             .map(|p| {
                 let mut keep = Keep {
@@ -2560,7 +2563,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
                     record,
                     keep: keep_all,
                 };
-                let logits = read(&b, (model, chunk), &p.tokens, &mut followed);
+                let logits = read(b, (model, chunk), &p.tokens, &mut followed);
                 let mut ran = followed.record.done(logits, chunk);
                 // Its scores are the reference's then, which Metal's picks are compared by.
                 let departed: Vec<_> = (ran.departed.iter())
@@ -2587,7 +2590,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
             })
             .collect()
     });
-    let fed: Vec<Fed<'_>> = on_cut!(metal(), |b, model, chunk| {
+    let fed: Vec<Fed<'_>> = on_cut!(awake(), |b, model, chunk| {
         (prompts.iter().zip(&kept))
             .map(|(p, kept)| {
                 let mut fed = Fed {
@@ -2608,7 +2611,7 @@ fn fed_stage_by_stage(prompts: &[Prompt], bounds: Option<&Staged>) -> (Staged, V
                     why: [0; 2],
                     unparted: 0.0,
                 };
-                read(&b, (model, chunk), &p.tokens, &mut fed);
+                read(b, (model, chunk), &p.tokens, &mut fed);
                 let steps = p.tokens.len().div_ceil(chunk);
                 let routes = c.layers.len() * steps;
                 assert_eq!(fed.routes, routes, "{}: routes compared", p.name);
@@ -2727,8 +2730,8 @@ fn report_chained(c: &Config, prompts: &[Prompt], ran: &[Ran], bounds: &Bounds, 
 fn metal_chained_against_the_reference_is_reported() {
     let calibrated: Calibrated = calibrated("DEEPSEEK_V41_CUT_BOUNDS");
     let prompts = prompts_of("DEEPSEEK_V41_CUT_RUNS", ORDERED, &calibrated);
-    let (c, ran) = on_cut!(metal(), |b, model, chunk| {
-        let ran = chained(&b, (model, chunk), &prompts);
+    let (c, ran) = on_cut!(awake(), |b, model, chunk| {
+        let ran = chained(b, (model, chunk), &prompts);
         (cut_config(), ran)
     });
     let file = path("DEEPSEEK_V41_CUT_REPORT");
@@ -2740,8 +2743,8 @@ fn metal_chained_against_the_reference_is_reported() {
 fn the_cpu_against_the_reference_in_torchs_order_is_reported() {
     let calibrated: Calibrated = calibrated("DEEPSEEK_V41_CUT_BOUNDS");
     let prompts = prompts_of("DEEPSEEK_V41_CUT_TORCH_RUNS", TORCH, &calibrated);
-    let (c, ran) = on_cut!(cpu(), |b, model, chunk| {
-        let ran = chained(&b, (model, chunk), &prompts);
+    let (c, ran) = on_cut!(cores(), |b, model, chunk| {
+        let ran = chained(b, (model, chunk), &prompts);
         (cut_config(), ran)
     });
     let file = path("DEEPSEEK_V41_CUT_TORCH_REPORT");

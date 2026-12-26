@@ -12,6 +12,7 @@
 #![cfg(target_os = "linux")]
 
 mod device;
+mod driver;
 mod i915;
 mod memory;
 mod moe;
@@ -20,17 +21,13 @@ mod queue;
 use std::{ops::Range, sync::Arc};
 
 use half::bf16;
-use rheon_core::{
-    Blocks, Error, Result, TensorDesc, TensorView, backend,
-    prepare::{BackendSettings, Prepare},
-};
+use rheon_core::{Blocks, Error, Result, TensorDesc, TensorView, backend};
 use rheon_layers::ffn::scalar;
 use rheon_queue::batches;
-use rheon_settings::{self as settings, Section, Settings};
-use serde::{Deserialize, Deserializer, Serialize, de};
 
 use device::Device;
 pub use device::{Adapter, VulkanError};
+pub use driver::{TilePicks, TilePicksError, Vulkan};
 pub use memory::Block;
 use memory::{Allocation, Pool};
 use moe::Call;
@@ -52,7 +49,7 @@ pub struct Backend {
     /// Private activation table when short-submission hints are enabled and available.
     hint: Option<Arc<i915::Hint>>,
     /// Minimum occupancy for grouped projections, measured per serving device.
-    min_picks_per_tile: Option<usize>,
+    min_picks_per_tile: Option<TilePicks>,
 }
 
 impl Backend {
@@ -88,6 +85,24 @@ impl Backend {
     /// The physical device and driver used by this backend.
     pub fn adapter(&self) -> &Adapter {
         &self.device.adapter
+    }
+
+    /// The same backend, which groups a projection's picks where a tile has `picks` of them on average or more. Clones keep their choice.
+    #[must_use]
+    pub const fn with_min_picks_per_tile(mut self, picks: TilePicks) -> Self {
+        self.min_picks_per_tile = Some(picks);
+        self
+    }
+
+    /// The same backend, which requests a nonblocking i915 wait for short submissions, or as it was where that isn't available. Clones keep
+    /// their choice.
+    pub fn with_i915_wait(mut self) -> Result<Self> {
+        self.hint = match self.pool.export_table(&self.silu) {
+            Err(Error::Capability(_)) => None,
+            result => result.map_err(|e| self.device.health.observe(e))?,
+        };
+        self.device.health.check()?;
+        Ok(self)
     }
 
     /// Keep up to `bytes` of freed memory mapped for subsequent calls.
@@ -235,96 +250,15 @@ impl backend::BufferWriter for Writer {
     }
 }
 
-/// Projection tuning for the selected Vulkan device.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct VulkanSettings {
-    /// Request a nonblocking i915 wait for short submissions where available.
-    #[serde(default)]
-    i915_wait: bool,
-    /// Minimum average picks per tile, or no grouping if omitted.
-    #[serde(default, deserialize_with = "minimum_picks")]
-    min_picks_per_tile: Option<usize>,
-}
-
-/// Validate occupancy at the field so the settings reader includes its full path.
-fn minimum_picks<'de, D: Deserializer<'de>>(input: D) -> Result<Option<usize>, D::Error> {
-    let minimum = Option::<usize>::deserialize(input)?;
-    if minimum.is_some_and(|n| !(1..=moe::TILE_PICKS).contains(&n)) {
-        return Err(de::Error::custom(format_args!(
-            "expected 1..={}",
-            moe::TILE_PICKS
-        )));
-    }
-    Ok(minimum)
-}
-
-impl Section for VulkanSettings {
-    const NAME: &'static str = "vulkan";
-}
-
-impl Prepare for Backend {
-    type Hold = ();
-    type Settings = (BackendSettings, VulkanSettings);
-
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<Self::Settings> {
-        let common = BackendSettings::read(settings, experts)?;
-        let tuning = settings.section::<VulkanSettings>()?;
-        Ok((common, tuning))
-    }
-
-    fn prepare(mut self, (common, tuning): &Self::Settings) -> Result<(Arc<Self>, ())> {
-        self.keep_freed(common.keep_freed()?);
-        self.min_picks_per_tile = tuning.min_picks_per_tile;
-        self.hint = if tuning.i915_wait {
-            match self.pool.export_table(&self.silu) {
-                Err(Error::Capability(_)) => None,
-                result => result.map_err(|e| self.device.health.observe(e))?,
-            }
-        } else {
-            None
-        };
-        self.device.health.check()?;
-        Ok((Arc::new(self), ()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 
     use rheon_backend_cpu::Backend as Cpu;
-    use rheon_core::prepare::Prepare as _;
+    use rheon_devices::Purpose;
     use rheon_quant_mlx::testing::experts;
-    use rheon_settings::{Layers, Settings};
 
-    use super::{Arc, Backend, Device};
-
-    /// The original path is the default and occupancy counts live picks within an eight-pick tile.
-    #[test]
-    fn grouping_is_opt_in() {
-        let (_, defaults) = Backend::settings(&mut Settings::default(), true).unwrap();
-        assert_eq!(defaults.min_picks_per_tile, None);
-        assert!(!defaults.i915_wait);
-
-        let mut typo = Layers::new()
-            .change("vulkan.min_pick_per_tile=4")
-            .unwrap()
-            .settings()
-            .unwrap();
-        let (_, tuning) = Backend::settings(&mut typo, true).unwrap();
-        assert_eq!(tuning.min_picks_per_tile, None);
-        assert_eq!(typo.unread(), ["vulkan.min_pick_per_tile"]);
-
-        for n in [0, 1, 5, 8, 9] {
-            let mut settings = Layers::new()
-                .change(&format!("vulkan.min_picks_per_tile={n}"))
-                .unwrap()
-                .settings()
-                .unwrap();
-            let result = Backend::settings(&mut settings, true);
-            assert_eq!(result.is_ok(), (1..=8).contains(&n));
-        }
-    }
+    use super::{Arc, Backend, Device, TilePicks};
 
     /// A missing render device keeps the original table even with an explicit request.
     #[test]
@@ -333,9 +267,8 @@ mod tests {
         let mut device = Device::new(0).unwrap();
         Arc::get_mut(&mut device).unwrap().render = None;
         let backend = Backend::with_device(device).unwrap();
-        let mut options = Backend::settings(&mut Settings::default(), true).unwrap();
-        options.1.i915_wait = true;
-        let (prepared, ()) = backend.prepare(&options).unwrap();
+        backend.keep_freed(Purpose::Experts.freed_kept());
+        let prepared = Arc::new(backend.with_i915_wait().unwrap());
         assert!(prepared.hint.is_none());
         experts::experts_on(&prepared, &Arc::new(Cpu::new()));
     }
@@ -347,13 +280,8 @@ mod tests {
         let mut device = Device::new(0).unwrap();
         Arc::get_mut(&mut device).unwrap().limits.groups[1] = 2;
         let backend = Backend::with_device(device).unwrap();
-        let mut settings = Layers::new()
-            .change("vulkan.i915_wait=true")
-            .unwrap()
-            .settings()
-            .unwrap();
-        let options = Backend::settings(&mut settings, true).unwrap();
-        let (prepared, ()) = backend.clone().prepare(&options).unwrap();
+        backend.keep_freed(Purpose::Experts.freed_kept());
+        let prepared = Arc::new(backend.clone().with_i915_wait().unwrap());
         let hint = prepared.hint.as_ref().expect("i915 table");
         assert!(backend.hint.is_none());
         assert_ne!(hint.table.address(), backend.silu.address());
@@ -370,7 +298,7 @@ mod tests {
             Arc::get_mut(&mut device).unwrap().limits.groups[1] = capacity;
             let mut backend = Backend::with_device(device).unwrap();
             let cpu = Arc::new(Cpu::new());
-            for minimum in [None, Some(1)] {
+            for minimum in [None, Some(TilePicks::new(1).unwrap())] {
                 backend.min_picks_per_tile = minimum;
                 experts::experts_on(&Arc::new(backend.clone()), &cpu);
             }

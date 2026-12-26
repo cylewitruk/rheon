@@ -1,7 +1,7 @@
 //! How experts get into the slots of a [`Cache`](super::Cache).
 
 use rheon_core::{
-    Backend, Completion as _, ExpertKey, ExpertStore, Priority, Result, prepare::bytes,
+    Backend, Completion as _, ExpertKey, ExpertStore, Priority, Result, budget::bytes,
 };
 use rheon_experts::{self as experts, Keep, Reader, Room};
 use rheon_settings::Sections;

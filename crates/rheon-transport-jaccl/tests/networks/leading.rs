@@ -28,7 +28,7 @@ use rheon::{
         sections::LinkSettings,
         worker::ServiceDevice,
     },
-    cluster::Cpu,
+    cpu::Cpu,
     family::Tensors,
     parallel_expert::Placement,
     safetensors::Checkpoint,
