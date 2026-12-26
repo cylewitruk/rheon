@@ -1,12 +1,12 @@
-//! Each part of an engine that the builder takes a choice of, chosen otherwise than by default: the store's rule, its reader and the
-//! store itself, the guesser and what assigns experts. Over the made-up family, alone and with two ranks in one process, each gives the
+//! Each part of an engine that the builder takes a choice of, chosen otherwise than by default: a cache's layout, its rule, its reader and
+//! how it loads, the store itself, the guesser and what assigns experts. Over the made-up family, alone and with two ranks in one process, each gives the
 //! tokens of the builder's own choices. What is defined here uses only what another crate could.
 
 #![cfg(unix)]
 
 use rheon::{
     builder::{
-        BuildError, LinkedExperts, ServedExperts,
+        BuildError, ExpertChoices, LinkedExperts, ServedExperts,
         placement::{CannotRun, PlacementError},
     },
     parallel_expert::ObservationError,
@@ -15,28 +15,39 @@ use rheon::{
 };
 use rheon_testing::cause;
 use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fs, io,
+    ops::Range,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
 };
 
 use rheon::{
-    Activations, Backend, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey, ExpertStore,
-    Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing, TensorSource,
+    Activations, Backend, Completion as _, DType, Dense, Engine, Error, ExpertCatalog, ExpertKey,
+    ExpertStore, Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing,
+    TensorSource,
     builder::{
         guesser::{GuessFor, MakeGuesser, NoGuesses},
         placement::{AssignExperts, HelperShare, Offer, Owners},
-        sections::SourceSettings,
-        store::{Disks, ExpertFiles, Faded, Made, MakeReader, MakeStore, OnDemand},
+        sections::{CacheSettings, FadingSettings, LayoutSettings, RoomSettings, SourceSettings},
+        store::{
+            Arena, Disks, EqualSlots, ExpertFiles, Faded, LoadingStrategy, Made, MakeReader,
+            MakeStore, OnDemand, SizedSlots,
+        },
     },
     experts_ssd as ssd,
-    experts_store::{Fading, Hosted, Most, Popular, Popularity, Reader as _, Recent, Resident},
+    experts_store::{
+        self as experts, Fading, Hosted, Keep, Most, Popular, Popularity, Reader, Recent, Resident,
+        Room, SlotSize,
+    },
     family::{ExpertSource, Tensors},
     safetensors::Checkpoint,
-    settings::{Layers, Section, Settings},
+    settings::{Layers, Section, Sections as _, Settings},
     testing::{
         Config, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET, WithoutRouters, folder_of,
         let_go, picks,
@@ -175,11 +186,11 @@ fn a_store_keeps_by_the_rule_it_is_given() {
     // Room for a layer's experts, so that what is kept matters.
     let short = || settings(&["store.slots=6", "store.fading=[8.0, 32.0, 0.2]"]);
     same_tokens!(short(), |experts| experts
-        .cached_in(OnDemand::keeping(Faded)));
+        .cached_in(EqualSlots::default().evicted_by(Faded)));
     same_tokens!(short(), |experts| experts
-        .cached_in(OnDemand::keeping(Recent::default())));
+        .cached_in(EqualSlots::default().evicted_by(Recent::default())));
     let served = same_tokens!(short(), |experts| experts
-        .cached_in(OnDemand::keeping(popular()))
+        .cached_in(EqualSlots::default().evicted_by(popular()))
         .without_guesses());
     assert_eq!(served.guessed, None);
     assert_eq!(served.room[0], 6);
@@ -202,9 +213,397 @@ impl<X: Experts, T> MakeReader<X, T> for InMemory {
 fn a_store_reads_with_the_reader_it_is_given() {
     let short = || settings(&["store.slots=6"]);
     let served = same_tokens!(short(), |experts| experts
-        .cached_in(OnDemand::keeping(Faded).reading(InMemory(1 << 20))));
+        .cached_in(EqualSlots::default().read_by(InMemory(1 << 20))));
     // It doesn't say what it read.
     assert_eq!(served.read, [0; 0]);
+}
+
+/// Loads each expert in the request that needs it, one after another: the cache as it is.
+#[derive(Default)]
+struct InTurn;
+
+impl<B: Backend> LoadingStrategy<B> for InTurn {
+    type Settings = ();
+    type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> =
+        experts::OnDemand<B, R, K, L>;
+
+    fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        self,
+        cache: experts::OnDemand<B, R, K, L>,
+        _: &[ExpertKey],
+        (): &(),
+    ) -> Result<Self::Store<R, K, L>> {
+        Ok(cache)
+    }
+
+    fn cache<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        store: &Self::Store<R, K, L>,
+    ) -> &experts::OnDemand<B, R, K, L> {
+        store
+    }
+}
+
+/// Loads the experts beside those that are needed too, of those the rank runs, on two threads, and counts those that it was given.
+struct WithNeighbours(Arc<AtomicUsize>);
+
+/// The store that it makes, which holds what it loaded beside the last request.
+struct Neighbours<B: Backend, R, K, L> {
+    cache: experts::OnDemand<B, R, K, L>,
+    owned: BTreeSet<ExpertKey>,
+    beside: Mutex<Vec<Lease<B>>>,
+    count: Arc<AtomicUsize>,
+}
+
+impl<B: Backend, R: Reader, K: Keep, L: Room<B>> ExpertStore<B> for Neighbours<B, R, K, L> {
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
+        self.request_for(layer, ids, 1, &vec![1; ids.len()], prio)
+    }
+
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<B>>> {
+        let mut held = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
+        held.clear();
+        let leases = self.cache.request_for(layer, ids, rows, used, prio)?;
+
+        let runs = |&expert: &u16| self.owned.contains(&ExpertKey { layer, expert });
+        let beside: Vec<u16> = ids.iter().map(|id| id ^ 1).filter(runs).collect();
+        *held = self.cache.request(layer, &beside, Priority::Prefetch)?;
+        self.count.fetch_add(held.len(), Ordering::Relaxed);
+        Ok(leases)
+    }
+
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        self.cache.stay(layer)
+    }
+
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        self.cache.kept(layer, need)
+    }
+}
+
+impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
+    type Settings = ();
+    type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> =
+        Neighbours<B, R, K, L>;
+
+    fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        self,
+        cache: experts::OnDemand<B, R, K, L>,
+        owned: &[ExpertKey],
+        (): &(),
+    ) -> Result<Self::Store<R, K, L>> {
+        Ok(Neighbours {
+            cache: cache.with_workers(2)?,
+            owned: owned.iter().copied().collect(),
+            beside: Mutex::default(),
+            count: self.0,
+        })
+    }
+
+    fn cache<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        store: &Self::Store<R, K, L>,
+    ) -> &experts::OnDemand<B, R, K, L> {
+        &store.cache
+    }
+}
+
+/// Loads every expert that the rank runs before it starts, one after another, and holds them all: `all.most` at the most.
+#[derive(Default)]
+struct AllFirst;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct AllSettings {
+    /// The most experts it loads.
+    most: usize,
+}
+
+impl Section for AllSettings {
+    const NAME: &'static str = "all";
+}
+
+/// The store that it makes, which nothing leaves.
+struct Loaded<B: Backend, R, K, L> {
+    cache: experts::OnDemand<B, R, K, L>,
+    _all: Vec<Lease<B>>,
+}
+
+impl<B: Backend, R: Reader, K: Keep, L: Room<B>> ExpertStore<B> for Loaded<B, R, K, L> {
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
+        self.cache.request(layer, ids, prio)
+    }
+
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<B>>> {
+        self.cache.request_for(layer, ids, rows, used, prio)
+    }
+
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        self.cache.stay(layer)
+    }
+
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        self.cache.kept(layer, need)
+    }
+}
+
+impl<B: Backend> LoadingStrategy<B> for AllFirst {
+    type Settings = AllSettings;
+    type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> = Loaded<B, R, K, L>;
+
+    fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        self,
+        cache: experts::OnDemand<B, R, K, L>,
+        owned: &[ExpertKey],
+        settings: &AllSettings,
+    ) -> Result<Self::Store<R, K, L>> {
+        if owned.len() > settings.most {
+            return Err(Error::request(FixtureError::Capacity {
+                actual: owned.len(),
+                limit: settings.most,
+            }));
+        }
+        let mut all = Vec::new();
+        for key in owned {
+            let leases = cache.request(key.layer, &[key.expert], Priority::Demand)?;
+            // A lease on a load that failed would hold its slot for good.
+            for lease in &leases {
+                lease.loaded().wait_host()?;
+            }
+            all.extend(leases);
+        }
+        Ok(Loaded { cache, _all: all })
+    }
+
+    fn cache<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
+        store: &Self::Store<R, K, L>,
+    ) -> &experts::OnDemand<B, R, K, L> {
+        &store.cache
+    }
+}
+
+/// Drops the least recently used, and notes the most rows of a step that it was told of.
+struct SeesRows(Recent, Arc<AtomicUsize>);
+
+impl Keep for SeesRows {
+    fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool {
+        self.0.used(layer, ids, priority)
+    }
+
+    fn used_by(
+        &mut self,
+        layer: u16,
+        rows: usize,
+        uses: &[(u16, usize)],
+        priority: Priority,
+    ) -> bool {
+        self.1.fetch_max(rows, Ordering::Relaxed);
+        self.0.used_by(layer, rows, uses, priority)
+    }
+
+    fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize {
+        self.0.next_to_drop(held)
+    }
+}
+
+/// Opens a reader that has every expert, and reads none.
+#[derive(Default)]
+struct Broken;
+
+struct ReadsNone<X: Experts>(ssd::Disks<X>);
+
+impl<X: Experts, T> MakeReader<X, T> for Broken {
+    type Settings = SourceSettings;
+    type Reader = ReadsNone<X>;
+
+    fn open(self, files: ExpertFiles<'_, X, T>, settings: &SourceSettings) -> Result<Self::Reader> {
+        Disks.open(files, settings).map(ReadsNone)
+    }
+}
+
+impl<X: Experts> Reader for ReadsNone<X> {
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+
+    fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        self.0.parts(key)
+    }
+
+    fn read(&self, _: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
+        Err(Error::Io(io::ErrorKind::UnexpectedEof.into()))
+    }
+}
+
+/// Strategies as unlike as can be fit in any layout: one that adds nothing to the cache, one with a store around it that asks for more, and
+/// one that is done before the engine starts.
+#[test]
+fn a_cache_loads_by_the_strategy_it_is_given() {
+    let short = || settings(&["store.slots=6"]);
+    same_tokens!(short(), |experts| experts
+        .cached_in(EqualSlots::default().loaded_using::<InTurn>()));
+    same_tokens!(short(), |experts| experts
+        .cached_in(Arena::default().loaded_by(InTurn)));
+
+    let count = Arc::new(AtomicUsize::new(0));
+    same_tokens!(short(), |experts| experts
+        .cached_in(Arena::default().loaded_by(WithNeighbours(Arc::clone(&count))))
+        .without_guesses());
+    assert!(count.load(Ordering::Relaxed) > 0);
+
+    // It tells the rule how many rows use an expert, as the cache alone would.
+    let rows = Arc::new(AtomicUsize::new(0));
+    same_tokens!(short(), |experts| experts.cached_in(
+        EqualSlots::default()
+            .evicted_by(SeesRows(Recent::default(), Arc::clone(&rows)))
+            .loaded_by(WithNeighbours(Arc::clone(&count)))
+    ));
+    assert!(rows.load(Ordering::Relaxed) > 1);
+
+    let all = settings(&["store.slots=12", "all.most=12"]);
+    let served = same_tokens!(all.clone(), |experts| experts
+        .cached_in(EqualSlots::default().loaded_using::<AllFirst>()));
+    assert!(served.read[0] > 0);
+
+    // What it loaded first stays, so where the backend routes on the device no route lands.
+    let made = MadeUpStaying::folder();
+    let want = alone!(MadeUpStaying, &made.0, settings(&[]), |experts| experts);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = Engine::for_model::<MadeUpStaying>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .on(&cores())
+        .with_experts(|experts| experts.cached_in(Arena::default().loaded_by(AllFirst)))
+        .with_settings(settings(&["store.gib=1", "all.most=12", "load.stay=true"]))
+        .build()
+        .unwrap();
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    assert_eq!(ready.landings().unwrap()[0], 0);
+    ready.finish(Ok(())).unwrap();
+}
+
+/// What a strategy reads of the settings it may refuse, and what it can't load fails the build, which leaves a recording that is there as it
+/// was.
+#[test]
+fn a_strategy_that_fails_fails_the_build() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let record = made.0.join("store.jsonl");
+    fs::write(&record, "of before").unwrap();
+    let failure = |given: &[&str], broken: bool| {
+        let record = format!("store.record={:?}", record.to_str().unwrap());
+        let engine = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .on(&cores())
+            .with_settings(settings(&[given, &["store.slots=12", &record]].concat()));
+        let cache = EqualSlots::default().loaded_using::<AllFirst>();
+        let built = if broken {
+            let cache = cache.read_using::<Broken>();
+            let engine = engine.with_experts(|experts| experts.cached_in(cache));
+            engine.build().map(drop)
+        } else {
+            let engine = engine.with_experts(|experts| experts.cached_in(cache));
+            engine.build().map(drop)
+        };
+        assert_eq!(
+            fs::read_to_string(made.0.join("store.jsonl")).unwrap(),
+            "of before"
+        );
+        built.unwrap_err()
+    };
+
+    std::assert_matches!(
+        cause(&failure(&["all.most=11"], false)),
+        FixtureError::Capacity {
+            actual: 12,
+            limit: 11
+        }
+    );
+    let unread = failure(&["all.most=12"], true);
+    let unread: &io::Error = cause(&unread);
+    assert_eq!(unread.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+/// A rank that has others run every expert holds none, in slots of a few sizes too.
+#[test]
+fn a_rank_without_experts_has_no_slots() {
+    let made = MadeUpRouted::folder();
+    let want = by_default(&made.0);
+    let sizes = || {
+        SizedSlots::of([SlotSize {
+            bytes: 1 << 20,
+            slots: 12,
+        }])
+    };
+    let given = || settings(&["placement.helper_share=1.0"]);
+    let (got, served) = two_ranks!(
+        (&made.0, &made.0),
+        given(),
+        |experts| experts.cached_in(sizes()),
+        HelperShare
+    );
+    assert_eq!(got.unwrap(), want);
+    assert_eq!(served.unwrap().room, [1, 12 << 20]);
+}
+
+/// What only loading on demand reads isn't read for another strategy, so that a report names it.
+#[test]
+fn a_strategys_settings_are_its_own() {
+    let given = || settings_of("[store]\ngib = 1\nreaders = 3\n[load]\npreload = true", &[]);
+
+    let mut on_demand = given();
+    let read = <CacheSettings>::read(&mut on_demand).unwrap();
+    assert!(read.loading.reads.readers == 3 && read.loading.load.preload);
+    assert_eq!(on_demand.unread(), [""; 0]);
+
+    let mut other = given();
+    CacheSettings::<RoomSettings, FadingSettings, SourceSettings, ()>::read(&mut other).unwrap();
+    assert_eq!(other.unread(), ["load.preload", "store.readers"]);
+
+    // So are a layout's, as the device that has it says.
+    let given = "[store]\nlayout = \"arena\"\ngib = 1\nsizes = [{ kib = 1, slots = 2 }]\n[devices.gpu.store]\nlayout = \"sized\"";
+    let mut host = settings_of(given, &[]);
+    let read = CacheSettings::<LayoutSettings>::read(&mut host).unwrap();
+    std::assert_matches!(read.layout, LayoutSettings::Arena(_));
+    assert_eq!(host.unread(), ["devices", "store.sizes"]);
+    let mut device = settings_of(given, &[]);
+    let read = device.over("devices", "gpu", CacheSettings::<LayoutSettings>::read);
+    std::assert_matches!(read.unwrap().layout, LayoutSettings::Sized(sizes) if sizes.sizes.len() == 1);
+    assert_eq!(device.unread(), ["store.gib"]);
+}
+
+/// Every layout gives the same, whether its parts are given or named.
+#[test]
+fn a_cache_lies_as_its_name_says() {
+    let short = || settings(&["store.slots=6"]);
+    let made = MadeUpRouted::folder();
+    let named = alone!(
+        MadeUpRouted,
+        &made.0,
+        short(),
+        ExpertChoices::cached_using::<Arena>
+    );
+    assert_eq!(named, by_default(&made.0));
+    same_tokens!(short(), |experts| experts.cached_in(
+        Arena::default()
+            .evicted_using::<Faded>()
+            .read_using::<Disks>()
+            .loaded_using::<OnDemand>()
+    ));
+
+    let sizes = [(1 << 20, 6), (1 << 10, 0)].map(|(bytes, slots)| SlotSize { bytes, slots });
+    let served = same_tokens!(short(), |experts| experts.cached_in(SizedSlots::of(sizes)));
+    assert_eq!(served.room, [1, 6 << 20]);
 }
 
 /// Holds every expert its rank runs for good: as many as `resident.most`.

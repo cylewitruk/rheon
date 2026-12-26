@@ -68,7 +68,8 @@ pub trait Keep: Send {
     /// Whether the rule drops by worth alone: what [`next_to_drop`](Self::next_to_drop) names is always the least
     /// [worth](Self::worth) by `f64::total_cmp`, of equal ones the first it is shown, and an expert's worth changes only when its
     /// layer's [changes](Self::changes) do. A store then keeps its experts in that order between requests instead of asking for
-    /// each slot. Asked once, after [`begin`](Self::begin). No, by default.
+    /// each slot. Asked once, after [`begin`](Self::begin), and not at all of a [`Ranked`] rule by slots of unlike sizes. No, by
+    /// default.
     fn by_worth(&self) -> bool {
         false
     }
@@ -94,6 +95,28 @@ pub trait Keep: Send {
         false
     }
 }
+
+/// A rule that ranks experts, which slots of unlike sizes need, as they choose among those that would make room. Whoever implements it promises
+/// what the compiler can't check:
+///
+/// - [`by_worth`](Keep::by_worth) is always true, and isn't asked;
+/// - [`worth`](Keep::worth) says what every expert is worth. By default all are worth nothing, so that any may leave;
+/// - [`changes`](Keep::changes) changes whenever a worth of its layer may have. By default it never does, and the first order stands.
+///
+/// A rule that breaks them evicts what it shouldn't, and changes no answer.
+///
+/// ```compile_fail,E0277
+/// # use rheon_experts::{Ranked, Recent};
+/// fn ranks(_: impl Ranked) {}
+///
+/// ranks(Recent::default());
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't rank experts by worth, so it can't say which to evict from slots of unlike sizes",
+    label = "an arena and slots of a few sizes need a rule that is `Ranked`, as `Faded` is",
+    note = "`EqualSlots` take any rule"
+)]
+pub trait Ranked: Keep {}
 
 /// Drops the least recently used.
 #[derive(Clone, Debug, Default)]
@@ -134,6 +157,8 @@ impl Faded {
         Counts::new(by).map(Self)
     }
 }
+
+impl Ranked for Faded {}
 
 impl Keep for Faded {
     fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool {

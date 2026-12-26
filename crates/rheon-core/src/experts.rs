@@ -372,6 +372,12 @@ impl<B: Backend> Slot<B> {
         })
     }
 
+    /// Lets go of what the slot holds, so that it is [`Free`](SlotStatus::Free), unless it [is busy](Self::is_busy): whether it is.
+    pub fn clear(slot: &mut Arc<Self>) -> bool {
+        let idle = Arc::get_mut(slot).filter(|slot| !slot.buffer.in_use());
+        idle.map(|slot| slot.assignment = None).is_some()
+    }
+
     /// Pins the slot's current expert. Fails with [`Error::Unassigned`] if the slot has none.
     pub fn lease(slot: &Arc<Self>) -> Result<Lease<B>> {
         let assignment = slot

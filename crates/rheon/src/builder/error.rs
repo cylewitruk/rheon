@@ -208,9 +208,14 @@ pub enum ModelError {
 pub enum StoreError {
     /// A disk store has no folder.
     #[error(
-        "experts read from disks need a folder. Use `OnDemand::default().reading(Given)` to read the supplied tensors"
+        "experts read from disks need a folder. Use `EqualSlots::default().read_by(Given)` to read the supplied tensors"
     )]
     Folder,
+    /// Slots of a few sizes have none, or more bytes than there can be.
+    #[error(
+        "slots of a few sizes need sizes that memory can hold: `store.sizes = [{{ kib = 7680, slots = 500 }}, …]`"
+    )]
+    SlotSizes,
     /// Issued loads have not settled.
     #[error("loads were still under way after {0:?}. The recording isn't saved")]
     Unsettled(std::time::Duration),

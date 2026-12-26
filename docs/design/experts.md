@@ -74,7 +74,7 @@ any experts of a layer whatever their sizes, each in one piece:
 | Store or reader | What it does |
 | ---- | ---- |
 | `Resident` | Every expert loaded once, and kept |
-| `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays. It finds a loaded expert's slot by its key, without walking the slots |
+| `OnDemand<B, R, K, P>` | Loads experts into slots when they are asked for, with rule `K` for what stays, its slots lying as `P` has them: a fixed number, each as large as the largest record (`EqualSlots`, the default), each as large as its record ([`ArenaSlots`](#packed-slots)), or of a few sizes (`SizedSlots`). It finds a loaded expert's slot by its key, without walking the slots |
 | `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), which has an expert if its source holds the record's tensors, and is sized by the largest of those; `MemoryReader` |
 | `Disks` (`rheon-experts-ssd`) | Reads records from a checkpoint's files (past the system's cache on macOS, as whole blocks on Apple silicon), from one copy or several, plain or contiguous |
 | `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
@@ -98,10 +98,72 @@ merging the layers' orders, passing over slots in use. On the CPU, a call that m
 6,536 slots of 43 layers ([measured](../benchmarks/experts/choosing-victims.md#slots-kept-in-order-by-worth)). Only `Faded` ranks by
 worth; its count is how many times its layer's counts changed.
 
-The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default an
-`OnDemand` over `Disks` that keeps by `Faded`, its rule and its reader each replaceable (`OnDemand::keeping`, `reading`): `Given` reads
-the experts from the tensors the builder is given, through a `SourceReader` of their stacked view, in place of the folder's files. It names what the
-rank holds, makes the store for what the rank runs, and tells a report its room and what it read.
+### Packed slots
+
+Slots in an arena are as large as their experts' records, so experts of unlike sizes don't take the room of the largest: the
+alternative to equal slots, which stay the default, for models that mix them. They are tested on made-up models on the CPU and Metal, and
+[replayed](../benchmarks/experts/packed-slots.md) on the books and, for one recording, from disk: in 40 GiB, records read as if of 2 to 8
+bits took 23 to 38% less decoding time than in equal slots, less was won in less room, and like ones showed no clear difference. No real
+model has run on them yet, nor was one timed. They need a backend that gives out `Blocks`: the CPU, Metal and, on no device yet, CUDA and
+Vulkan.
+
+- **An arena** (`rheon_experts::arena`) keeps the books, on the host: slots are runs of 16 KiB pages in as few blocks as the backend can
+  make, and holes are found by two-level segregated fit. A record starts on a page, as in a copy, so it is read straight into place.
+- **Its room is bytes:** `store.gib`, or the whole pages of `store.slots` of the largest record. How many of the largest fit at once
+  depends on the backend's blocks too, as at the end of each less than one may be left over.
+- **Where none fits, neighbours leave:** the run of neighbours whose experts are worth least, for their pages, looked for around the
+  largest holes and the experts worth least. Room left over counts: a page of a hole that some expert fits in is worth as much as one of
+  the expert worth least that is worth anything. Otherwise a small expert would push out small ones that are worth much, rather than a
+  large one worth little. `Clearing::Least` instead drops those worth least, wherever they are, until it fits. Either needs a rule that
+  is `Ranked`, which the compiler checks.
+- **No record moves.** Clearing neighbours leaves too little to gather to pay for the copies, now and then or as room is needed, and
+  dropping whole blocks would give memory back about as well, which the store can't do yet
+  ([replayed](../benchmarks/experts/packed-slots.md#moving-experts)).
+- **A request may be refused for where others are,** not only for how much they take. It is tried again without holding on to what only it
+  uses, then with everything idle gone, the largest experts first. One that fits only in another arrangement, in the blocks or around
+  slots in use, is still refused (`Error::Pinned`).
+- **Slots of a few sizes** (`SizedSlots`) are the simpler alternative, for experts of few sizes: fixed, and divided among the sizes by whoever makes
+  the store. In 40 GiB, five sizes divided by use in other text were [not shown to be faster](../benchmarks/experts/packed-slots.md#a-few-sizes-from-disk)
+  than the arena for any mix, and 5.5% slower where records are of any size. The arena needs no division.
+- **Slots of unlike sizes have no number to offer.** A pool gives each device as many of the most used experts as it has equal slots, and one
+  with others needs to be told (`placement.rooms`).
+- **Nothing is named by `kept`,** as idle slots of unlike sizes don't say what there is room for. `stay` holds where every expert fits in
+  any order, and names none while a failed load has left a gap.
+
+### A cache's parts
+
+The builder takes what makes a rank's store (`rheon::builder::store::MakeStore`, [composition](composition.md#builder)): by default a
+`Cache` of four parts, each replaceable. It is named by where its slots lie:
+
+```rust
+experts.cached_in(EqualSlots::default())    // unless told otherwise
+experts.cached_in(SizedSlots::of(sizes))
+experts.cached_in(
+    Arena::default()
+        .clearing(Clearing::Least)          // an arena's own
+        .evicted_by(Faded)
+        .read_by(Disks)
+        .loaded_using::<OnDemand>(),
+)
+```
+
+| Part | Chosen with | Unless told otherwise | One's own |
+| ---- | ---- | ---- | ---- |
+| Where slots lie | The cache's name | `EqualSlots` | Of these three, `store::MakeLayout` around one of theirs |
+| What is evicted | `evicted_by` | `Faded` | `Keep`, and `Ranked` for slots of unlike sizes |
+| What it is read from | `read_by` | `Disks` | `MakeReader`. `Given` reads the tensors the builder is given, through a `SourceReader` of their stacked view, in place of the folder's files |
+| How it is loaded | `loaded_by` | `OnDemand` | `LoadingStrategy` |
+
+- **By value or by name.** Each `_by` takes a part, and its `_using` makes the one named, by its `Default`; so does `cached_using`.
+- **A loading strategy** is given the cache, whatever its other parts, before anything is loaded, and makes the store that the engine asks: the
+  cache with threads of its own, or a store around it that asks for more, and passes on all that it is asked. In what order threads read, and
+  when a guess is given up, stay the cache's: another scheduler is a `MakeStore`.
+- **Each part reads its own settings,** so what a choice doesn't use is reported as unread: the threads that read and `load.preload` are
+  `OnDemand`'s, `store.gib` and `store.slots` are equal slots' and an arena's.
+- **`FromSettings`** is a cache whose layout `store.layout` says: `equal`, `arena`, or `sized`, which reads `store.sizes`. The program's is
+  one.
+
+A cache names what the rank holds, makes the store for what the rank runs, and tells a report its room and what it read.
 
 ## Expert streaming
 
@@ -255,8 +317,8 @@ A replay whose clock reacts predicts a rank's time per decoded token under anoth
   predicted. Work that the engine did between a call and its wait counts as waiting, and a wait that work hid stays hidden in no
   case: so changes in waits shorter than that overlap are overstated, both ways. Device work and exchanges keep their recorded
   times: kernels and links aren't predicted, nor how a peer's wait reaches this rank.
-- **Checked** on a made-up model and an emulated engine ([measured](../benchmarks/experts/reacting-replay.md)); not yet on a real
-  checkpoint.
+- **Checked** on a made-up model, an emulated engine and, for 7.7% more slots, a real checkpoint: −7.4% of decoding both live and replayed
+  ([measured](../benchmarks/experts/reacting-replay.md)).
 - **What is left** ([#125](https://github.com/cylewitruk/rheon/issues/125)): device work and exchanges in the recording; service
   times fitted from calibration, to predict without the hardware; several ranks; checks on held-out real traces.
 
@@ -281,7 +343,7 @@ every output is bitwise that of the plain matrix.
   are. A copy of a paletted copy keeps its palettes, whatever was asked. The copy's catalog comes from its own headers, and the
   writer rebuilds every pair before a record is written. Verify makes each record from the source again and compares it, padding
   included.
-- **A slot is as large as the largest record that its rank holds,** not the catalog's largest: else a peer's plain experts would
+- **An even slot is as large as the largest record that its rank holds,** not the catalog's largest: else a peer's plain experts would
   undo a paletted rank's room. `store.slots` sets the count exactly, to compare stores of equal room.
 - **Ranks choose apart.** One rank may read paletted copies and another plain ones; what they agree on is the arithmetic, not how
   records are stored.

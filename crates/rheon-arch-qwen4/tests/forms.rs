@@ -19,7 +19,7 @@ use rheon::{
     DType, Dense, Engine, Error, FromFiles, TensorDesc, TensorFile, TensorSource as _,
     builder::{
         BuildResult,
-        store::{Faded, Given, OnDemand},
+        store::{EqualSlots, Given},
         tensors::{FormatError, VisitForm, find_form},
     },
     family::{
@@ -108,7 +108,7 @@ macro_rules! given {
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(opened)
             .on(&cores())
-            .with_experts(|experts| experts.cached_in(OnDemand::keeping(Faded).reading(Given)))
+            .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
             .with_settings(settings())
             .build()
             .unwrap();

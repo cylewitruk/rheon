@@ -12,7 +12,7 @@
 
 use rheon::{
     Dense, Engine,
-    builder::store::OnDemand,
+    builder::store::EqualSlots,
     builder::{BuildResult, LinkedExperts, ServedExperts},
     experts_store::Recent,
     family::Tensors,
@@ -67,7 +67,7 @@ macro_rules! builds_on {
             worker(
                 &device_of(backend),
                 ServedExperts::of_model::<MadeUpRouted>(folder.stored_as::<$form>())
-                    .cached_in(OnDemand::keeping(Recent::default()))
+                    .cached_in(EqualSlots::default().evicted_by(Recent::default()))
                     .without_guesses(),
             )
             .run_over(answers)

@@ -25,6 +25,7 @@ use rheon::{
     chat::Unsupported,
     cpu,
     quant_mlx::AffineParams,
+    records::COPY_BLOCK,
     safetensors::{Safetensors, write},
     testing::forms,
     tokens::{Specials, Tokens},
@@ -245,6 +246,7 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     assert_eq!(settings["store"]["readers"], 3);
     assert_eq!(settings["store"]["soonest"], true);
     assert_eq!(settings["store"]["keep_freed_mib"], 1024);
+    assert_eq!(settings["store"]["layout"], "equal");
     assert_eq!(settings["guesses"]["ahead"], json!([8, 6, 4, 2]));
     assert_eq!(settings["load"]["stay"], false);
     assert_eq!(settings["migrate"]["encoding"], "paletted");
@@ -725,6 +727,59 @@ fn a_migration_tells_the_format_by_every_expert_it_takes() {
         let sets = ["--set", "model.guessing=false", "--set", "store.gib=1"];
         program(&[&args[..], &sets].concat(), "").outcome.unwrap();
     }
+}
+
+/// A store's slots lie as the settings say, and either way it says the same, with room for few experts.
+#[test]
+fn slots_lie_as_the_settings_say() {
+    let made = glm5(&[]);
+    let out = Made::new("layouts");
+    let (input, got, written) = (
+        out.0.join("in.tok"),
+        out.0.join("got.tok"),
+        out.0.join("report.json"),
+    );
+    tok::write(&input, &[1, 7, 3, 2, 8, 4]).unwrap();
+    let run = |sets: &[&str]| {
+        let args = [
+            &["--input-tokens", at(&input), "--max-tokens", "12"][..],
+            &["--output-tokens", at(&got), "--report", at(&written)],
+            &["--set", "engine.chunk=1"],
+            sets,
+        ];
+        let ran = glm5_run(&made, &args.concat(), "");
+        ran.outcome
+            .map(|()| (tok::read(&got).unwrap(), report(&written)))
+    };
+    let few = ["--set", "store.slots=4"];
+    let (want, all) = run(&[]).unwrap();
+    assert_eq!(want.len(), 12);
+    let (equal, told) = run(&few).unwrap();
+    let (packed, arena) = run(&[&few[..], &["--set", "store.layout=arena"]].concat()).unwrap();
+    assert_eq!((&equal, &packed), (&want, &want));
+
+    // Four slots, and one room of as many pages, which experts leave and come back to.
+    let rank = |told: &Value, of: &str| told["rank"][of].clone();
+    assert_eq!(rank(&told, "room")[0], 4);
+    assert_eq!(rank(&arena, "room"), json!([1, 4 * COPY_BLOCK]));
+    let read = |told: &Value| rank(told, "read_bytes")[0].as_u64().unwrap();
+    assert!(read(&told) > read(&all) && read(&arena) > read(&all));
+
+    // As many slots of a size that is given, whatever `store.slots` says.
+    let few_sizes = ["--set", "store.layout=sized"];
+    let host = out.0.join("host.toml");
+    let sizes = "[store]\nsizes = [{ kib = 1, slots = 3 }, { kib = 2, slots = 1 }]\n";
+    fs::write(&host, sizes).unwrap();
+    let (ids, told) = run(&[&few_sizes[..], &["--settings", at(&host)]].concat()).unwrap();
+    assert_eq!(ids, want);
+    assert_eq!(rank(&told, "room"), json!([1, 5 << 10]));
+
+    let error = run(&few_sizes).unwrap_err().to_string();
+    assert!(error.contains("sizes"), "{error}");
+    let error = run(&["--set", "store.layout=tight"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("store"), "{error}");
 }
 
 /// The format a folder is in is told by its tensors, and held to when `--stored-as` names it; a folder of experts that holds none tells
@@ -1381,6 +1436,20 @@ fn asked(lead: &Value) -> BTreeSet<(u64, u64)> {
         .collect()
 }
 
+/// Each helper of `reports` ran experts: none was left for the lead. The slots of the last one alone are packed, into one room, if
+/// `packed_last`.
+fn helpers_served(reports: &[PathBuf; 2], packed_last: bool) {
+    for path in reports {
+        let recorded = report(path);
+        assert!(recorded["rank"].get("device").is_none());
+        let served = recorded["rank"]["served"].as_u64().unwrap();
+        assert!(served > 0, "{}: {served}", path.display());
+
+        let packed = packed_last && *path == reports[1];
+        assert_eq!(recorded["rank"]["room"][0] == 1, packed);
+    }
+}
+
 /// Ranks of the program over a routed set give the ids of a lone rank: a lead, a helper beside it, and one reached through a rank that
 /// only forwards, which reads no model.
 #[test]
@@ -1388,7 +1457,7 @@ fn ranks_over_a_routed_set_give_the_lone_ranks_ids() {
     routed_ids(false);
 }
 
-/// Exercise the serving-only dispatch on the more distant rank with detected four-bit experts.
+/// Exercise the serving-only dispatch on the more distant rank with detected four-bit experts, in slots packed by its device's settings.
 #[test]
 fn a_serving_only_rank_gives_the_lone_ranks_ids() {
     routed_ids(true);
@@ -1466,6 +1535,7 @@ fn routed_ids(affine_helper: bool) {
         };
         if affine_helper && rank == 3 {
             args.extend(["--backend", "vulkan"].map(str::to_owned));
+            args.extend(["--set", "devices.cores.store.layout=arena"].map(str::to_owned));
         }
         if let Some(report) = report_files.get(rank / 2).filter(|_| rank % 2 == 1) {
             args.extend(["--report".to_owned(), at(report).to_owned()]);
@@ -1495,13 +1565,7 @@ fn routed_ids(affine_helper: bool) {
             );
         }
     }
-    // Each helper ran experts: none was left for the lead.
-    for path in &reports {
-        let recorded = report(path);
-        assert!(recorded["rank"].get("device").is_none());
-        let served = recorded["rank"]["served"].as_u64().unwrap();
-        assert!(served > 0, "{}: {served}", path.display());
-    }
+    helpers_served(&reports, affine_helper);
     // Each ran the layers placed on it, and those alone.
     let lead = report(&lead_report);
     assert_eq!(asked(&lead), want);

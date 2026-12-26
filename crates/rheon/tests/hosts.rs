@@ -21,7 +21,7 @@ use rheon::{
     Dense, Engine, Error, ExpertKey, PickId, Result, Routing, TransportError,
     builder::{
         BuildError, BuildResult, LinkedExperts, Ready, RoutedEngine, ServedExperts,
-        provider::LinkedTo, sections::LinkSettings, store::OnDemand,
+        provider::LinkedTo, sections::LinkSettings, store::EqualSlots,
     },
     cpu,
     family::Tensors,
@@ -151,7 +151,7 @@ type Split<B, P> = RoutedEngine<
     Dense,
     Checkpoint<Vec<u8>>,
     LinkedTo<B, Recorded<PeerLink<P>>>,
-    OnDemand,
+    EqualSlots,
     RouteRecorder,
 >;
 

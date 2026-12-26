@@ -26,14 +26,14 @@ use crate::{
         provider::{self, OwnExperts, Room, SharedExperts, StoredExperts},
         remote::EXPERTS,
         sections::{BuildSettings, EngineSettings, Own, Parts as _, TableSettings, Validation},
-        store::{BySource, Faded, Given, Made, MakeStore, OnDemand},
+        store::{BySource, EqualSlots, Given, Made, MakeStore, layout},
     },
     ranks::serving,
 };
 
 /// A model's experts, for a [`Worker`](super::Worker) to serve: `O` is what opens the model's files. Which of them it runs it is told by the
 /// host that runs the model. They come from the store that `S` makes, guessed by what `G` makes.
-pub struct ServedExperts<O, S = OnDemand, G = Lookahead> {
+pub struct ServedExperts<O, S = EqualSlots, G = Lookahead> {
     model: O,
     store: S,
     guesser: G,
@@ -58,7 +58,7 @@ impl<'a, T, F> ServedExperts<Tensors<'a, T, F>> {
                 config: ConfigSource::Read,
                 tensors,
             },
-            store: OnDemand::keeping(Faded),
+            store: EqualSlots::laid_out(layout::Equal),
             guesser: Lookahead,
         }
     }
@@ -69,7 +69,7 @@ impl<'a, C: Choices, T, F, D> ServedExperts<SpecFiles<'a, C, T, F, D>, GivenStor
     pub fn of_spec(spec: Spec<C>, tensors: Tensors<'a, T, F, D>) -> Self {
         Self {
             model: SpecFiles::new(spec, tensors),
-            store: OnDemand::keeping(Faded).reading(Given),
+            store: EqualSlots::default().read_by(Given),
             guesser: Lookahead,
         }
     }
@@ -100,6 +100,11 @@ impl<O, S, G> ServedExperts<O, S, G> {
             store,
             guesser: self.guesser,
         }
+    }
+
+    /// Holds them [in](Self::cached_in) the store that the default `N` makes.
+    pub fn cached_using<N: Default>(self) -> ServedExperts<O, N, G> {
+        self.cached_in(N::default())
     }
 
     /// Guesses which of them later layers will ask for with what `guesser` makes ([`MakeGuesser`]).

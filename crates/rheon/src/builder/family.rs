@@ -231,8 +231,18 @@ pub type Cataloged<'a, M, T, Q> = (
     Arc<ExpertCatalog<<M as Migrate<Q>>::Experts>>,
 );
 
-/// `tensors` of model `M`, opened, and the catalog of every expert they hold, run as `options` say.
+/// `tensors` of model `M`, opened, and the catalog of every expert they hold, run as `options` say: fails if they lack any of a layer's.
 pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
+    tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+    options: &OptionsOf<M>,
+) -> Result<Cataloged<'a, M, T, Q>> {
+    let (opened, catalog) = cataloged_in_part::<M, Q, T>(tensors, options)?;
+    catalog.whole()?;
+    Ok((opened, catalog))
+}
+
+/// The same of tensors that may lack some, as a rank's folder that has only those it runs.
+pub fn cataloged_in_part<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
     tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
     options: &OptionsOf<M>,
 ) -> Result<Cataloged<'a, M, T, Q>> {
@@ -243,7 +253,6 @@ pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
     let running = M::Family::running(config.clone(), &reading);
     let opened = Opened::of::<M>(tensors, (&running, &whole), &reading, true)?;
     let catalog = M::every_expert(&opened, config, options)?;
-    catalog.whole()?;
     Ok((opened, Arc::new(catalog)))
 }
 

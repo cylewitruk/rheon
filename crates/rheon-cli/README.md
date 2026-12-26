@@ -141,6 +141,10 @@ Linux Thunderbolt RDMA requires the experimental `tb_uc` driver. CUDA and the ha
 - **Settings** are layered: the model's preset, then `--settings HOST.toml`, then each `--set`, in order. A host adds its own
   `store.gib` and `store.sources`. The report lists what nothing read. What a backend reads may be set for its device alone, over
   the rest: `--set devices.gpu.host.awake=true`. The program calls its device `gpu` on Metal and CUDA, and `cores` on the CPU.
+- **Experts of unlike sizes.** `--set store.layout=arena` gives each expert room of its own size, not of the largest
+  ([an arena](../../docs/design/experts.md#packed-slots)). `equal` is the default, and best left for experts of one size. `sized` has slots
+  of a few sizes and reads no `store.gib`: a settings file lists them, under `[store]`, as
+  `sizes = [{ kib = 7680, slots = 500 }, { kib = 13824, slots = 900 }]`. The largest has to hold the largest expert.
 - **Placement by use.** A lead's report counts how often each expert was picked, in the layers it split:
   `jq .rank.picks_layer_expert_count report.json > uses.json`. Given back as `--set 'placement.uses="uses.json"'`, with
   `placement.rooms=[N, …]`, how many each rank is given this way, the most picked go to the first ranks with room, and the rest are
