@@ -134,7 +134,7 @@ holds far more rows than were asked, so none was dropped: every row read was the
 wouldn't change these reads. Reading a prompt's rows sooner could hide at most the time gathers waited.
 
 Where decode's time goes on the 48 GB host, `bf16` read from disk as above, from every command buffer's GPU times
-(`host.gpu_times`), one diagnostic run each, over a window of 128 × the ms a token after the first eight, ending at the last
+(`metal.gpu_times`), one diagnostic run each, over a window of 128 × the ms a token after the first eight, ending at the last
 buffer's end ([measured](benchmarks/backends/where-decode-time-goes.md)):
 with guessing on, 40.0 ms a token, 25.8 of them inside the engine's command buffers (749 launches in 24.7 buffers) and 14.2 idle
 before them, 9.6 before buffers that had to wait for something not done yet (experts still being read, n-gram rows) and 4.6
@@ -218,7 +218,7 @@ design stays here.
 | CI | Hosted runners' GPUs fail a launch under load, and tests that reach Metal are tried again there. Failures have clustered around one heavy test, which runs alone there now, as do the tests that keep the GPU awake. If they go on, running all of them one at a time would remove the load, at longer shards |
 | CUDA | Device routing for complete resident lists and both DeepSeek-V4.1 profiles await [hardware qualification](https://github.com/cylewitruk/rheon/issues/170). |
 | Tests' support | [What shared test support has left](https://github.com/cylewitruk/rheon/issues/133): products, norms, terms, experts, recurrent layers and reads by picks are tested on Metal and CUDA by tests of their own, as each claims something else of them against the CPU (MLX's bytes, flushed subnormals, a step of `exp`) |
-| The builder | Four of a host's settings are Metal's alone (`host.awake`, `host.awake_launch_us`, `host.gpu_times`, `host.escaped_decoded_from`); the CPU's and CUDA's backends ignore them. Copies in `store.sources` that complete each other don't complete the experts that the model's folder describes: with the folder of a migration of some experts and a copy of the others as sources, a rank alone is refused for experts without tensors before the second is opened, and a serving rank doesn't say that it has the second's |
+| The builder | Copies in `store.sources` that complete each other don't complete the experts that the model's folder describes: with the folder of a migration of some experts and a copy of the others as sources, a rank alone is refused for experts without tensors before the second is opened, and a serving rank doesn't say that it has the second's |
 
 ## Waiting for decisions
 

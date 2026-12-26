@@ -15,9 +15,10 @@ use rheon::{
         worker::SessionEnded,
     },
     cluster::{
-        Cpu, Host,
+        Host,
         join::{Join, Listen},
     },
+    cpu::Cpu,
     decoder::spec::Difference,
     records::RecordError,
     testing::{Given as InPlace, cores, rejection, worker},
@@ -705,7 +706,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
     let file = Arc::new(weights(&c));
     let every = c.layers * c.experts;
     let fabric = Arc::new(Fabric::default());
-    let pair = || Over::new(JacclPair, OnFabric(Arc::clone(&fabric)));
+    let pair = || Over::new(JacclPair::new(), OnFabric(Arc::clone(&fabric)));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap().to_string();
 
@@ -1724,7 +1725,7 @@ fn records_alone_need_a_device_that_holds_them_and_no_more() {
     let desk = Host::local("desk");
     let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
     let run = |name, layers: [Vec<u16>; 3]| {
-        let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16));
+        let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16), ());
         let narrow = desk.device(name).driven_by(driver).own_memory();
         let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
         let slots = format!("devices.{name}.store.slots=3");

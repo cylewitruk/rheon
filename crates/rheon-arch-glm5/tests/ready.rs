@@ -6,13 +6,13 @@
 use rheon::{
     Dense, Engine, Result,
     family::Tensors,
-    metal,
+    metal::Metal,
     quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Held},
     settings::Layers,
-    testing::device_of,
+    testing::driven_by,
 };
 use rheon_arch_glm5::{
     family::{Glm5, REFERENCE},
@@ -107,15 +107,14 @@ fn glm5_picks(prompt: &[u32], changes: &[&str], guessing: bool) -> (Vec<u8>, Gue
         .unwrap()
         .change("store.slots=15")
         .unwrap();
-    // A GPU kept awake gives the same bytes, and slows a virtual one.
-    for change in ["host.awake=false"].iter().chain(changes) {
+    for change in changes {
         layers = layers.change(change).unwrap();
     }
     macro_rules! alone {
         ($form:ty) => {{
             let mut ready = Engine::for_model::<Glm5>()
                 .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<$form>())
-                .on(&device_of(metal::Backend::new().unwrap()))
+                .on(&driven_by(Metal::new()))
                 .with_settings(layers.clone().settings().unwrap())
                 .build()
                 .unwrap();

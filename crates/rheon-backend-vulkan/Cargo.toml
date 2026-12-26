@@ -11,11 +11,12 @@ thiserror.workspace = true
 ash.workspace = true
 half.workspace = true
 libc.workspace = true
+rheon-cluster.workspace = true
 rheon-core.workspace = true
+rheon-devices.workspace = true
 rheon-layers.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-queue.workspace = true
-rheon-settings.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]

@@ -50,6 +50,7 @@ rheon-experts-ssd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
+rheon-tuning = { workspace = true, features = ["backend-metal"] }
 rheon-backend-metal = { workspace = true, features = ["quant-mlx"] }
 
 [[test]]

@@ -25,7 +25,7 @@ As `tests/shift.rs` composes a model of shifts, each with rheon's gated feed, pl
 
 ```rust,ignore
 use composed::{Shift, ShiftSpec};
-use rheon::{Dense, Engine, cluster::{Cpu, Host}, decoder::spec::{Composed, Spec}, family::Tensors};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, decoder::spec::{Composed, Spec}, family::Tensors};
 
 let spec = Spec::<Composed<Shift>>::new(hidden)
     .joins(plain)

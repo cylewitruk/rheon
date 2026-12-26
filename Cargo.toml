@@ -19,6 +19,7 @@ rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }
 rheon-sample = { path = "crates/rheon-sample" }
+rheon-tuning = { path = "crates/rheon-tuning" }
 rheon-train = { path = "crates/rheon-train" }
 rheon-testing = { path = "crates/rheon-testing" }
 rheon-tokens = { path = "crates/rheon-tokens" }

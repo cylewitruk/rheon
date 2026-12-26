@@ -13,11 +13,10 @@ registered memory, replies landing in the backend's pinned memory (core's `Pins`
 they landed.
 
 The builder makes it through `builder::ThunderboltRdma` (`from_env`, or `direct` with a device and the routing end's address), at either
-end, on any backend that pins memory and combines replies where they landed, its slots read from the `link` settings. It makes a rank's
-links over a routed set through `builder::RoutedRdma::peers` (one value per logical peer, in the order the builder numbers ranks), on
-any backend, with `link.routed_frames`, `link.measure`, `link.mapped` and `link.router_cpu`; `OnFabric` connects them on `jaccl-rs`'s
-in-process fabric for tests. A link of
-one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
+end, on any backend that pins memory and combines replies where they landed. Its slots are cut by `with_large_frames`,
+`with_small_frames` and `without_small_link`. It makes a rank's links over a routed set through `builder::RoutedRdma::peers` (one value
+per logical peer, in the order the builder numbers ranks), on any backend, the set tuned before: `Routed::frames`, `measured`, `mapped`
+and `router_cpu`. `OnFabric` connects them on `jaccl-rs`'s in-process fabric for tests. A link of one's own implements the same traits instead: [`tcp.rs`](../rheon/tests/tcp.rs) is one over TCP. It depends on `jaccl-rs`,
 [`rheon`](../rheon) (for the builder's link traits), `rheon-core`, `rheon-cluster`, `rheon-transport` and `serde_json`. [Cluster](../../docs/design/cluster.md#transport) and its [without
 copies](../../docs/design/cluster.md#without-copies) own the subject.
 
@@ -28,11 +27,11 @@ Where [hosts describe themselves](../rheon-cluster), `JacclRouted` and `JacclPai
 of all cables that hang together and one of each cable: the paths their messages take, and what a leg is held to, four requests under
 way, which each channel has room for. `JacclPairCopied` is `JacclPair` for a host that copies replies, on any backend; the other end may be
 either. `Rdma` is what they find at a port: its device, and on Linux the address that stands for its end. The builder [connects
-them](../../docs/design/cluster.md#connecting-networks) for hosts that have joined a leader, with the same `link` settings; what both ends
-have to agree on is the first host's. `Over` puts a kind on another fabric than Thunderbolt's, such as `OnFabric` in tests.
+them](../../docs/design/cluster.md#connecting-networks) for hosts that have joined a leader. A kind is tuned by the same methods as the link
+or set it connects; what both ends have to agree on is the first host's. `Over` puts a kind on another fabric than Thunderbolt's, such as `OnFabric` in tests.
 
 The builder also offers `CopiedRdma` for a direct pair. It uses `Link::connect` with
-the same slots and environment as `ThunderboltRdma::from_env()`, copying both channels
+the same slots and environment (`from_env`) as `ThunderboltRdma`, copying both channels
 through host memory on this rank. Its peer can choose direct placement independently.
 Use it at both ends through the builder API for the direct copied baseline.
 The Linux `tb_uc` driver uses `/dev/tbuc-…@local-IPv4` entries in `JACCL_IBV_DEVICES`.
@@ -57,7 +56,8 @@ For hosts that have joined a leader, given the networks that they need (`rheon::
 use rheon::builder::{LinkedExperts, network::{Connected, Connecting}};
 use rheon_transport_jaccl::{JacclPair, JacclRouted};
 
-let connecting = Connecting::of(start, (JacclRouted, JacclPair), settings);
+let pair = JacclPair::new().with_small_frames(9, 17);
+let connecting = Connecting::of(start, (JacclRouted::new(), pair));
 let Connected { networks, links } = connecting.connect(&own, wirings, &backend, until)?;
 // Each of `links` says whom it leads to. An engine asks over them, of whichever kinds they are. Replies land in memory of `backend`'s, so the
 // engine's device has to be of the same kind.
@@ -112,7 +112,7 @@ when a registered range can be reused, queue queries after a stall, reply slot s
   its wait's deadline. A rank that only forwards returns on a fault while `jaccl-rs`'s close, which can't be interrupted, stays on its
   own thread, holding the set, until the process exits.
 - **Hosts that joined a leader set a routed set up over IPv4.** That is what `jaccl-rs` reads a coordinator's address as. Pairs take either.
-- **Slots are frames of 4 KiB.** The builder's defaults (`link.large_frames`, `link.small_frames`) give 33 a slot on the large
+- **Slots are frames of 4 KiB.** Unless told otherwise (`Slots::default`) a link has 33 a slot on the large
   channel, and 5 for a request and 9 for a reply on the small one. 32 receive slots land replies, with 30 credits; a reply of two
   slots, and what finds no credit, is copied.
 - **If one channel stops, the other is aborted,** so a waiting ticket fails rather than waits; aborting the link stops both, and the other

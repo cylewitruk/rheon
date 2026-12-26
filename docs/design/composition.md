@@ -295,7 +295,7 @@ connects and where those hosts join it ([`connecting`, `joined_at`](cluster.md#a
 
 ```rust
 let desk = Host::local("desk");
-let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 
 let mut ready = Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
@@ -306,11 +306,12 @@ let mut ready = Engine::for_model::<Glm53Flash>()
 ```
 
 **The device** is opened when the engine is built, not before. A `Driver` only names what drives a device, so a host can be described
-where nothing could drive it. One that `Opens` gives a backend too: `Metal`, `Cpu` and `Cuda` do where the feature of their backend is on,
-and a backend of one's own has a driver that does. `Devices` (`rheon-devices`) has a start's open devices, each opened once and told from
-others by its host and itself, never by name; all are of one host. What a backend keeps while it runs (`Hold`) stays there, and ends after
-the engine, the store and the links. A backend reads the host's settings, with those at `devices.{the device's name}` over them:
-`devices.gpu.host.awake = true`.
+where nothing could drive it. One that `Opens` gives a backend too, ready for what it is opened for (`Purpose`: a model, or experts from
+a store). Each backend's crate has its driver, `Cpu`, `Metal`, `Cuda` or `Vulkan`, and so does one of one's own. How a backend is tuned
+is said to its driver, by methods that only that driver has: `Metal::new().with_keepalive(Duration::from_micros(50))`. So two devices are
+tuned apart by being described apart, and nothing above a backend's crate knows what it can be told. `Devices` (`rheon-devices`) has a
+start's open devices, each opened once, for what is done there first, and told from others by its host and itself, never by name; all are
+of one host. What a driver keeps while an engine runs (`Hold`) stays there, and ends after the engine, the store and the links.
 
 **Families and models** (`rheon::family`). A `Family` is an architecture: its name, its config and its options. A `Model` is a type
 that names its family and says what a checkpoint of it can't be without: whether it routes to experts (`Dense` or `Routed`), the tags
@@ -449,8 +450,8 @@ Worker::on(&shelf)
 | ---- | ---- | ---- | ---- |
 | The store of experts | `store::MakeStore<B, X, T>`, of experts `X` among tensors `T` | `EqualSlots`, a [cache](experts.md#a-caches-parts) that evicts by `Faded`, reads `Disks` and loads `OnDemand`, each of them replaceable, as is its layout; the program's is `FromSettings` | `store`, `load`, and its loading strategy's |
 | What guesses experts | `guesser::MakeGuesser<B, S, M, Q>`, over any store, for a model `M` it bounds by what it reads of it; what it observes is its guesser's (below) | `Lookahead`, for a model whose routers it reads (`guesser::Routers`); `without_guesses()` takes none | `guesses` |
-| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its links' and its placement's, a device's are at `devices.{its name}` |
-| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | `link` |
+| What runs the experts that the model's own device doesn't | `provider::ExpertProvider<B, E>`, of a model's experts `E` as its files have them (`OwnExperts`), on the rank that runs the model | `OwnDevice`: the model's own device runs them all. `LinkedExperts::over(links)` has other ranks run some, of a model that ranks can compare (`SharedExperts`); `&device` or `LocalExperts` another device of the host; `ExpertPool` several of these ([cluster](cluster.md#several-devices-of-one-host)) | Its own: `LinkedExperts`' are its placement's, a device's are at `devices.{its name}` |
+| The link to another rank | `link::MakeRequesting<B>` on the rank that routes, one or a list of them (`link::MakeLinks`), `link::MakeServing<B>` on one that serves | A rank alone needs no link. `inproc`'s ends make themselves. In `rheon_transport_jaccl::builder`, `CopiedRdma` and `ThunderboltRdma` make either end from JACCL's environment. The latter supports direct placement and explicit device and address selection. `RoutedRdma` makes links over a routed set | None: a link holds its own values, given by its methods |
 | Which rank or device runs which expert | `placement::AssignExperts`, of `LinkedExperts` and `ExpertPool` | `HelperShare` | `placement` |
 
 **A provider is made in steps**, as the builder comes to know what each needs, and every engine of a model with routed experts is
@@ -487,25 +488,26 @@ plan are checked when those are. One that can't is refused, naming the rank and 
 nothing and is shown nothing; one is shown only what it observes, and told of each layer that asks either way.
 
 The builder knows no family: its models live in the family's crate, in its `family` module (`rheon_arch_glm5::family::Glm5`), and
-that crate depends on `rheon`. The builder takes any backend it can prepare (`rheon_core::prepare::Prepare`, which a backend implements
-in its own crate: the CPU's, Metal's and CUDA's, each under its feature of `rheon`, as a backend from another crate would), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
+that crate depends on `rheon`. The builder takes any backend that a device's driver opens (`rheon_devices::Opens`, which a driver implements
+in its backend's crate: the CPU's, Metal's and CUDA's, each under its feature of `rheon`, as one from another crate would), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
 its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
 crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
 its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store, provider and link, and the builder over
 them.
-What preparing a backend keeps while it runs (`Prepare::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the
+What a driver keeps while an engine runs (`Opens::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the
 GPU awake) is finished where the engine ends, by its `finish`, or by a worker once it has served, after the engine and its store
-are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure. Every backend here
-reads the same settings (`BackendSettings`: the `host` section, and freed memory kept beside a store), so one file serves each.
+are let go of; a hold that fails, as when a launch to keep the GPU awake did, fails it after the run's own failure.
 
 **Settings** are layers merged into one document (`rheon::settings`), of which each part reads its own section, strictly, with its
-defaults: a family its options, a backend its own, each part chosen its own, and the builder the engine's, the tables' and, with routed
+defaults: a family its options, each part chosen its own, and the builder the engine's, the tables' and, with routed
 experts, its own (`build`) (`builder::sections`), all
 before any work. A caller who
 gives none gets one plain rank, but must give what has no default, the room of a routed model's store (`store.gib`). What no part
 reads is listed for the caller. No type carries a preset: one is a file in the family's crate, exported as a constant, and who offers
-a model names the one it layers first.
+a model names the one it layers first. Backends and links read none, and are tuned by methods of their own: `rheon-tuning` has the sections
+(`[metal]`, `[cuda]`, `[vulkan]`, `[link]`) that a program tunes them by, and what a preset says for each backend, which is layered only
+where that runs.
 
 **Which model a folder is,** `rheon::builder::detect` tells of a list of them, a tuple, by its tags or the family's name a caller
 gives; what is done with the one found is a visitor of it. The `rheon` program (`crates/rheon-cli`) names its models once, in a list

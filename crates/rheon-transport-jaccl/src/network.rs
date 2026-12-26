@@ -7,7 +7,7 @@ use rheon_cluster::{
     description::Port,
 };
 
-use crate::{LARGEST, UNDER_WAY};
+use crate::{JacclRouted, LARGEST, Slots, UNDER_WAY, cut_into_slots};
 
 /// What a link has room for whatever its messages' sizes. A pair's small channel has as much again, for what fits it.
 const LIMITS: Limits = Limits {
@@ -61,11 +61,6 @@ impl NetworkInterface for Rdma {
     }
 }
 
-/// Hosts of a graph of cables, all over one routed set ([`Routed`](crate::Routed)). A message takes the fewest cables, through the hosts
-/// between, whatever their speeds; of equal ways, `jaccl-rs` takes one by its ranks' numbers, which are the order of the network's hosts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JacclRouted;
-
 impl NetworkKind for JacclRouted {
     const NAME: &'static str = "jaccl-routed";
 
@@ -87,9 +82,18 @@ impl NetworkKind for JacclRouted {
 pub struct PairError(pub usize);
 
 /// Two hosts and the cable between them, over a link of their own ([`Link`](crate::Link)), whose replies land in the asking device's
-/// memory. A device whose backend can't take them so has [`JacclPairCopied`].
+/// memory. A device whose backend can't take them so has [`JacclPairCopied`]. The pair's first host says for both how its channels are cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JacclPair;
+pub struct JacclPair {
+    slots: Slots,
+}
+
+impl JacclPair {
+    /// Tuned in no way.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 impl NetworkKind for JacclPair {
     const NAME: &'static str = "jaccl-pair";
@@ -112,7 +116,18 @@ impl NetworkKind for JacclPair {
 
 /// As [`JacclPair`], whose replies this host copies, on any backend. The other end may be either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct JacclPairCopied;
+pub struct JacclPairCopied {
+    slots: Slots,
+}
+
+impl JacclPairCopied {
+    /// Tuned in no way.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+cut_into_slots!(JacclPair, JacclPairCopied);
 
 impl NetworkKind for JacclPairCopied {
     const NAME: &'static str = JacclPair::NAME;

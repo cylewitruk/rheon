@@ -16,29 +16,22 @@ use std::{
     sync::{Arc, OnceLock, mpsc},
 };
 
-#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-use rheon::cluster::Cuda;
-#[cfg(target_os = "macos")]
-use rheon::cluster::Metal;
 use rheon::{
     Architecture, Blocks, Dense, Engine, Experts, FromFiles, ReadBack, SequenceState,
     builder::{
-        DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, MakeServing, Opens,
-        RoutedBackend, RoutedEngine, RoutedModel, ServedExperts, Slot, Unlinked, Worker,
+        DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, Purpose,
+        RoutedBackend, RoutedEngine, RoutedModel, ServedExperts, Slot, Worker,
         detect::{self, Visit},
         guesser::Routers,
         placement::ByUse,
         provider::LinkedTo,
-        sections::{
-            CacheSettings, DenseSettings, EveryPart, LayoutSettings, LinkSettings, RoutedSettings,
-        },
+        sections::{CacheSettings, DenseSettings, EveryPart, LayoutSettings, RoutedSettings},
         store::FromSettings,
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
     },
     chat::{Defaults, Format as _},
-    cluster::{Cpu, Device, DeviceId, Driver as _, Host, InMemory, Local, Vulkan},
-    cpu,
+    cluster::{Device, DeviceId, InMemory},
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
         Tensors,
@@ -48,7 +41,6 @@ use rheon::{
         moe::RunsExperts,
     },
     migrate::MigrateSettings,
-    prepare::Prepare,
     quant_mlx::Affine,
     safetensors::{Checkpoint, Mmap},
     sample::Fallback,
@@ -58,14 +50,11 @@ use rheon::{
 use rheon_arch_glm5::family::{self as glm5, Glm5};
 use rheon_arch_llama::family::Llama;
 use rheon_arch_qwen4::family::{self as qwen4, Qwen4, Qwen4Moe};
-#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-use rheon_transport_jaccl::builder::CopiedRdma;
-#[cfg(target_os = "macos")]
-use rheon_transport_jaccl::builder::ThunderboltRdma;
 use rheon_transport_jaccl::{
     PeerLink, Routed,
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
+use rheon_tuning::{link, presets};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -73,13 +62,13 @@ pub mod args;
 mod conversation;
 mod error;
 pub use error::{CommandError, Failure, InputError, OutputError, ServeError};
+pub mod platform;
 pub mod run;
 mod serve;
 pub mod tok;
-#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
-pub mod vulkan;
 
 use args::{Command, Migrate, Model, Overrides, Role, Run, Serve};
+use platform::Platform;
 use run::TextPath;
 
 /// Which operation to apply to the experts in a migration.
@@ -131,6 +120,12 @@ impl Linking for FromEnv {
     }
 }
 
+/// This rank's routed set and what opens its devices, as `K` finds them, tuned as `link` says; none for a rank of none.
+fn routed_by<K: Linking>(link: &link::Tuning) -> Result<Option<(Routed, K::Opens)>, Failure> {
+    let routed = K::routed()?;
+    Ok(routed.map(|(routed, opens)| (routed.tuned_as(&link.routed()), opens)))
+}
+
 /// The link a rank of the routed set `routed` serves over: its one logical peer, the rank that routes.
 fn serving_peer<O: OpensRdma>(routed: Routed, opens: O) -> Result<RoutedRdma<O>, Failure> {
     let mut peers = RoutedRdma::peers_by(routed, opens);
@@ -145,7 +140,7 @@ type RoutedOf<K> = PeerLink<<<K as Linking>::Opens as OpensRdma>::Link>;
 
 /// Keeps the routed set's router on its own CPU if `link` says so (Linux): takes it out of this thread's CPUs before any other thread
 /// starts. What it did, for the report.
-fn kept_for_router(link: &LinkSettings) -> Result<Value, Failure> {
+fn kept_for_router(link: &link::Tuning) -> Result<Value, Failure> {
     let Some(cpu) = link.router_cpu else {
         return Ok(Value::Null);
     };
@@ -172,6 +167,8 @@ pub struct Head {
     pub unread: Value,
     /// The files the settings name, beside the model's.
     pub files: Files,
+    /// How its links are tuned.
+    pub link: link::Tuning,
     /// The CPUs kept for a routed set's router and those left to the rank, if any were.
     pub affinity: Value,
     /// Physical adapter reported by the driver when the builder opens it.
@@ -225,86 +222,11 @@ impl Head {
     }
 }
 
-/// The host that the program runs on.
-fn this_host() -> Host<Local> {
-    Host::local("host")
-}
-
-/// A backend the program runs on.
-pub trait Platform: Prepare + Sized + 'static {
-    /// What makes the link its ranks connect by, at either end.
-    type Link: MakeRequesting<Self> + MakeServing<Self> + Send;
-
-    /// What drives the device that it runs on.
-    type Driver: Opens<Backend = Self>;
-
-    /// The device.
-    fn device(command: &Command, adapter: &Arc<OnceLock<Value>>) -> Device<Self::Driver, InMemory>;
-
-    /// What makes the link; none for a backend whose ranks run alone.
-    fn link() -> Option<Self::Link>;
-
-    /// The files it writes itself, as its `settings` say, by their names.
-    fn writes(settings: &Self::Settings) -> Vec<(&'static str, PathBuf)> {
-        let _ = settings;
-        Vec::new()
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-impl Platform for rheon::cuda::Backend {
-    type Link = CopiedRdma;
-    type Driver = Cuda;
-
-    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Cuda, InMemory> {
-        let gpu = this_host().device("gpu").driven_by(Cuda::ordinal(0));
-        gpu.own_memory()
-    }
-
-    fn link() -> Option<Self::Link> {
-        Some(CopiedRdma)
-    }
-}
-
-impl Platform for cpu::Backend {
-    type Link = Unlinked;
-    type Driver = Cpu;
-
-    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Cpu, InMemory> {
-        this_host().device("cores").driven_by(Cpu).host_memory()
-    }
-
-    fn link() -> Option<Unlinked> {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Platform for rheon::metal::Backend {
-    type Link = ThunderboltRdma;
-    type Driver = Metal;
-
-    fn device(_: &Command, _: &Arc<OnceLock<Value>>) -> Device<Metal, InMemory> {
-        this_host().device("gpu").driven_by(Metal).host_memory()
-    }
-
-    fn link() -> Option<ThunderboltRdma> {
-        Some(ThunderboltRdma::from_env())
-    }
-
-    fn writes(settings: &Self::Settings) -> Vec<(&'static str, PathBuf)> {
-        (settings.host.gpu_times.clone())
-            .map(|path| ("host.gpu_times", path))
-            .into_iter()
-            .collect()
-    }
-}
-
-/// A model whose settings the program reads, on backend `B`.
-pub trait Configured<B>: Listed {
+/// A model whose settings the program reads.
+pub trait Configured: Listed {
     /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
     /// link's settings (their defaults for a model that has no link).
-    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure>;
+    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure>;
 }
 
 /// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
@@ -360,6 +282,16 @@ pub enum Loads {
     Dense,
 }
 
+impl Loads {
+    /// What the device of a model that loads so is opened for.
+    const fn purpose(self) -> Purpose {
+        match self {
+            Self::Routed => Purpose::Experts,
+            Self::Dense => Purpose::Model,
+        }
+    }
+}
+
 /// The text a model's files give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Text {
@@ -382,6 +314,8 @@ pub struct Offered {
     pub migrates: bool,
     /// Its preset, in TOML, the first of its settings' layers; without one it begins with each part's defaults.
     pub preset: Option<&'static str>,
+    /// What its preset adds on Metal.
+    pub on_metal: Option<&'static str>,
 }
 
 /// A model of the program's list.
@@ -418,7 +352,7 @@ pub struct On<B, K>(PhantomData<fn() -> (B, K)>);
 
 impl<B: Platform, K: Linking, M> Visit<M> for On<B, K>
 where
-    M: Configured<B>,
+    M: Configured,
     M::Forms: Forms<In<B, M, K>, Checkpoint<Mmap>, Output = RunsIn<B>>,
 {
     type Output = Runs;
@@ -509,7 +443,7 @@ where
                 return Err(CommandError::ExpertRole.into());
             };
 
-            let (routed, opens) = K::routed()?.ok_or(CommandError::ExpertLink)?;
+            let (routed, opens) = routed_by::<K>(&head.link)?.ok_or(CommandError::ExpertLink)?;
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
@@ -525,6 +459,22 @@ where
     }
 }
 
+/// The settings of the model `offered` on backend `B`: its preset, what that says for `B`, then `overrides`.
+fn settings_on<B: Platform>(offered: &Offered, overrides: &Overrides) -> Result<Settings, Failure> {
+    let presets = [offered.preset, B::preset(offered)];
+    let layers = (presets.into_iter().flatten()).fold(Layers::new(), Layers::toml);
+    overrides.apply(layers)
+}
+
+/// `settings` as read, for the report, with the freed memory that `driver` keeps for `purpose` where its section leaves that to it.
+fn told<B: Platform>(settings: &Settings, driver: &B::Driver, purpose: Purpose) -> Value {
+    let mut told = settings.as_read();
+    if let Some((section, kept)) = B::freed_kept(driver, purpose) {
+        told[section]["freed_kept_mib"] = (kept >> 20).into();
+    }
+    told
+}
+
 /// Detect the tensor format after reading settings and binding the router's CPU, before starting a backend.
 fn command_on<B: Platform, M, K: Linking, V>(
     command: &Command,
@@ -532,24 +482,21 @@ fn command_on<B: Platform, M, K: Linking, V>(
     visit: V,
 ) -> Result<(), Failure>
 where
-    M: Configured<B>,
+    M: Configured,
     M::Forms: Forms<V, Checkpoint<Mmap>, Output = RunsIn<B>>,
 {
     let model = command.model()?;
-    let mut layers = Layers::new();
-    if let Some(preset) = M::OFFERED.preset {
-        layers = layers.toml(preset);
-    }
-    let mut settings = model.overrides.apply(layers)?;
+    let mut settings = settings_on::<B>(&M::OFFERED, &model.overrides)?;
     // A stand-in can exercise the helper, but must never silently ignore an explicit GPU.
     if matches!(command, Command::Run(run) if run.vulkan_device.is_some())
-        && B::Driver::NAME != Vulkan::NAME
+        && !B::ACCEPTS_VULKAN_DEVICE
     {
         return Err(CommandError::VulkanDevice.into());
     }
     let adapter = Arc::new(OnceLock::new());
-    let device = B::device(command, &adapter);
-    let (files, link) = M::read(&mut settings, device.reference().id())?;
+    let device = B::device(command, &mut settings, &adapter)?;
+    let (mut files, link) = M::read(&mut settings, device.reference().id())?;
+    files.writes.extend(B::writes(device.driver()));
     let options = M::options(&mut settings)?;
     let role = match command {
         Command::Run(run) => run.role,
@@ -567,9 +514,10 @@ where
         family: M::OFFERED.family,
         role,
         folder: model.dir.clone(),
-        settings: settings.as_read(),
+        settings: told::<B>(&settings, device.driver(), M::OFFERED.loads.purpose()),
         unread: settings.unread().into(),
         files,
+        link,
         affinity,
         adapter,
     };
@@ -606,14 +554,10 @@ fn command_in<B: Platform, M: Commands<B, Q, K>, Q, K>(
 /// every rank has closed or the set fails. Reads no model.
 pub fn relay<K: Linking>(relay: &Overrides, io: &mut Io<'_>) -> Result<(), Failure> {
     let mut settings = relay.apply(Layers::new())?;
-    let link = settings.section::<LinkSettings>()?;
-    let (routed, opens) = K::routed()?.ok_or(CommandError::Routed)?;
+    let link = settings.section::<link::Tuning>()?;
+    let (routed, opens) = routed_by::<K>(&link)?.ok_or(CommandError::Routed)?;
     routed.forwards_only()?;
     let affinity = kept_for_router(&link)?;
-    let mut routed = routed.mapped(link.mapped[0], link.mapped[1]);
-    if let Some(cpu) = link.router_cpu {
-        routed = routed.router_cpu(cpu);
-    }
     let set = routed.connect_over(&opens)?;
     let router_cpus = set.router_cpus().map(<[usize]>::to_vec);
     set.relay()?;
@@ -672,8 +616,8 @@ macro_rules! paths {
 }
 
 /// What makes backend `B`'s link for a rank of `role`; refused on a backend whose ranks run alone but over a routed set.
-fn linked<B: Platform>(role: Role) -> Result<B::Link, Failure> {
-    B::link().ok_or_else(|| CommandError::Link(role).into())
+fn linked<B: Platform>(link: &link::Tuning, role: Role) -> Result<B::Link, Failure> {
+    B::link(link).ok_or_else(|| CommandError::Link(role).into())
 }
 
 /// A model with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
@@ -691,20 +635,19 @@ macro_rules! routed {
             }
         }
 
-        impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
-                let build = RoutedSettings::<B, Self, EveryPart<CacheSettings<LayoutSettings>>>::read(settings, device)?;
+        impl Configured for $model {
+            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
+                let build = RoutedSettings::<Self, EveryPart<CacheSettings<LayoutSettings>>>::read(settings, device)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
                 let store = build.parts.store;
                 let record = store.store.record.map(|path| ("store.record", path));
-                let written = B::writes(&build.backend);
                 let files = Files {
                     reads: store.reader.sources,
                     routing_reads: build.parts.placement.uses.into_iter().collect(),
-                    writes: record.into_iter().chain(written).collect(),
+                    writes: record.into_iter().collect(),
                 };
-                Ok((files, build.parts.link))
+                Ok((files, settings.section()?))
             }
         }
 
@@ -742,7 +685,7 @@ macro_rules! routed {
                     let experts = ServedExperts::of_model::<Self>(tensors).cached_in(FromSettings::default());
                     Worker::on(&device.host()).serving(&device, experts)
                 };
-                let routed = if run.role == Role::Alone { None } else { K::routed()? };
+                let routed = if run.role == Role::Alone { None } else { routed_by::<K>(&head.link)? };
                 match (run.role, routed) {
                     (Role::Alone, _) => paths!(builder(tensors, settings), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
@@ -752,7 +695,7 @@ macro_rules! routed {
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
-                        let provider = LinkedExperts::over(linked::<B>(run.role)?).placed_by(ByUse);
+                        let provider = LinkedExperts::over(linked::<B>(&head.link, run.role)?).placed_by(ByUse);
                         let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
@@ -763,7 +706,7 @@ macro_rules! routed {
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
-                        let link = linked::<B>(run.role)?;
+                        let link = linked::<B>(&head.link, run.role)?;
                         let report = run::helper_report(run, &head.files)?;
                         let served = worker(tensors).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
@@ -782,7 +725,7 @@ macro_rules! routed {
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let ends = format.defaults().end_ids().to_vec();
-                let routed = if serve.role == Role::Lead { K::routed()? } else { None };
+                let routed = if serve.role == Role::Lead { routed_by::<K>(&head.link)? } else { None };
                 if let Some((routed, opens)) = routed {
                     let links = RoutedRdma::peers_by(routed, opens);
                     return serve::serve(serve, head, io, format, move || {
@@ -799,7 +742,7 @@ macro_rules! routed {
                         })
                     });
                 }
-                let link = (serve.role == Role::Lead).then(B::link).flatten();
+                let link = (serve.role == Role::Lead).then(|| B::link(&head.link)).flatten();
                 match (serve.role, link) {
                     (Role::Lead, Some(link)) => serve::serve(serve, head, io, format, move || {
                         serve::made(&ends, &text, || {
@@ -865,15 +808,10 @@ macro_rules! dense {
             }
         }
 
-        impl<B: Platform> Configured<B> for $model {
-            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, LinkSettings), Failure> {
-                let build = DenseSettings::<B, Self>::read(settings, device)?;
-                let files = Files {
-                    reads: Vec::new(),
-                    routing_reads: Vec::new(),
-                    writes: B::writes(&build.backend),
-                };
-                Ok((files, LinkSettings::default()))
+        impl Configured for $model {
+            fn read(settings: &mut Settings, _: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
+                DenseSettings::<Self>::read(settings)?;
+                Ok((Files::default(), link::Tuning::default()))
             }
         }
 
@@ -957,10 +895,11 @@ fn dense_alone(model: &'static str, role: Role) -> Failure {
 }
 
 /// The program's models, named once: for each, how it loads (`routed` or `dense`), its text (`chat`, or `tokenizer` alone),
-/// `migrates` if it migrates its experts, the formats its tensors are read in, in order, and its preset, if it has one. Makes the list detection reads ([`Models`]), what it says of
-/// each ([`Listed`]), and each one's commands on any backend the builder builds it on.
+/// `migrates` if it migrates its experts, the formats its tensors are read in, in order, and its preset, if it has one, with what that
+/// adds on Metal. Makes the list detection reads ([`Models`]), what it says of each ([`Listed`]), and each
+/// one's commands on any backend the builder builds it on.
 macro_rules! models {
-    ($($model:ident: $loads:ident, $text:ident $(, $migrates:ident)?, [$($form:ty),+] $(=> $preset:path)?;)+) => {
+    ($($model:ident: $loads:ident, $text:ident $(, $migrates:ident)?, [$($form:ty),+] $(=> $preset:path $(, metal $metal:path)?)?;)+) => {
         /// The models the program offers, as detection reads them.
         pub type Models = ($($model,)+);
 
@@ -973,6 +912,7 @@ macro_rules! models {
                     text: models!(@text $text),
                     migrates: models!(@migrates $($migrates)?),
                     preset: models!(@preset $($preset)?),
+                    on_metal: models!(@preset $($($metal)?)?),
                 };
             }
 
@@ -992,8 +932,66 @@ macro_rules! models {
 }
 
 models! {
-    Glm5: routed, chat, migrates, [Dense, Affine] => glm5::REFERENCE;
-    Qwen4Moe: routed, chat, migrates, [Dense, Affine] => qwen4::TUNING;
-    Qwen4: dense, chat, [Dense, Affine] => qwen4::DENSE;
+    Glm5: routed, chat, migrates, [Dense, Affine] => glm5::REFERENCE, metal presets::GLM5_FLASH_ON_METAL;
+    Qwen4Moe: routed, chat, migrates, [Dense, Affine] => qwen4::TUNING, metal presets::QWEN4_ON_METAL;
+    Qwen4: dense, chat, [Dense, Affine] => qwen4::DENSE, metal presets::QWEN4_DENSE_ON_METAL;
     Llama: dense, tokenizer, [Dense, Affine];
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use rheon::{cpu, metal};
+
+    use super::*;
+
+    /// The report has the freed memory that is kept, also where nobody said how much.
+    #[test]
+    fn a_report_says_what_the_driver_keeps() {
+        for (purpose, change, kept) in [
+            (Purpose::Model, None, 0),
+            (Purpose::Experts, None, 1024),
+            (Purpose::Experts, Some("metal.freed_kept_mib=0"), 0),
+        ] {
+            let layers = change.map_or(Ok(Layers::new()), |change| Layers::new().change(change));
+            let mut settings = layers.unwrap().settings().unwrap();
+            let device = on::<metal::Backend>(&mut settings);
+
+            let told = told::<metal::Backend>(&settings, device.driver(), purpose);
+            assert_eq!(
+                told["metal"]["freed_kept_mib"], kept,
+                "{purpose:?} {change:?}"
+            );
+        }
+    }
+
+    /// The device that `B` runs on, as `settings` tune it.
+    fn on<B: Platform>(settings: &mut Settings) -> Target<B> {
+        let command = Command::Relay(Overrides::default());
+        B::device(&command, settings, &Arc::default()).unwrap()
+    }
+
+    /// What `offered` runs with on `B`, and what is left once `B` has read its own.
+    fn driver<B: Platform>(offered: &Offered) -> (B::Driver, Vec<String>) {
+        let mut settings = settings_on::<B>(offered, &Overrides::default()).unwrap();
+        let device = on::<B>(&mut settings);
+        (device.driver().clone(), settings.unread())
+    }
+
+    /// Whoever runs a model on another backend isn't told of values that they didn't write.
+    #[test]
+    fn a_preset_says_what_is_metals_only_on_metal() {
+        for (offered, decoded_from) in [
+            (Glm5::OFFERED, None),
+            (Qwen4Moe::OFFERED, Some(32)),
+            (Qwen4::OFFERED, None),
+        ] {
+            let (gpu, on_metal) = driver::<metal::Backend>(&offered);
+            assert_eq!(gpu.keepalive(), Some(metal::Awake::LAUNCH), "{offered:?}");
+            assert_eq!(gpu.escaped_decoded_from(), decoded_from, "{offered:?}");
+            assert!(!on_metal.contains(&"metal".to_owned()), "{offered:?}");
+
+            let (_, on_cpu) = driver::<cpu::Backend>(&offered);
+            assert!(!on_cpu.contains(&"metal".to_owned()), "{offered:?}");
+        }
+    }
 }

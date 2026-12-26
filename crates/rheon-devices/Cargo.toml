@@ -17,7 +17,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 rheon-backend-cpu.workspace = true
-rheon-settings.workspace = true
 rheon-testing.workspace = true
 
 [lints]

@@ -820,11 +820,12 @@ name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
  "half",
+ "rheon-cluster",
  "rheon-core",
+ "rheon-devices",
  "rheon-layers",
  "rheon-queue",
  "rheon-sample",
- "rheon-settings",
  "thiserror",
 ]
 
@@ -858,7 +859,6 @@ name = "rheon-core"
 version = "0.1.0"
 dependencies = [
  "half",
- "rheon-settings",
  "serde",
  "serde_json",
  "thiserror",

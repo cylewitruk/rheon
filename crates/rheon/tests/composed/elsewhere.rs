@@ -1,5 +1,5 @@
 //! Parts that run on another device of the host, their states there: whichever layers they are of, a model says what it says on one
-//! device, also after going back and after checks that keep a part; the devices are opened with settings of their own, once, whoever else
+//! device, also after going back and after checks that keep a part; the devices are opened once, for what is done there first, whoever else
 //! uses them; and what can't be is refused by name.
 
 use std::{
@@ -13,9 +13,9 @@ use std::{
 use rheon::{
     Architecture, Batch as _, DeviceBuffer as _, Error, Profile, Result, Signal as _, Step,
     WeightArithmetic,
-    builder::{ExpertPool, Ready},
-    cluster::{self, Cpu, Device, Host, Local},
-    cpu::{Batch, Buffer},
+    builder::{ExpertPool, Purpose, Ready},
+    cluster::{self, Device, Host, Local},
+    cpu::{Batch, Buffer, Cpu},
     decoder::Work,
     decoder::spec::{
         ComparedChoices as _, GatedDeltaNames, GatedDeltaSpec, LayerLoadError, LoadCx, LoadOn,
@@ -34,6 +34,7 @@ use rheon::{
     mixers::{self, AttentionTerms, TokenMixer, TokenMixerLayer, UsedStates},
     sched_single::Held,
     states::State,
+    testing::Telling,
 };
 use rheon_devices::{Devices, DevicesError};
 use rheon_testing::{cause, steps};
@@ -41,7 +42,7 @@ use rheon_testing::{cause, steps};
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 use rheon::{
     Completion as _, Queue as _, ReadBack,
-    prepare::{Hold as _, Prepare},
+    builder::Hold as _,
     states::{self, Access, Place},
 };
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
@@ -399,7 +400,7 @@ fn layers_share_a_state_on_one_device() {
     }
 }
 
-/// A device beside the model's may keep what experts it runs, too: it is opened once. What it is opened with is its own.
+/// A device beside the model's may keep what experts it runs, too: it is opened once.
 #[test]
 fn a_device_runs_experts_and_a_mixer() {
     let [gpu, cores] = desk();
@@ -476,17 +477,49 @@ fn layers_on_one_device_share_what_they_read() {
     assert!(tables.iter().all(|table| Arc::ptr_eq(table, tables[0])));
 }
 
-/// What a device's own settings say of its backend is read before it is opened; a piece whose device nobody opened is refused.
+/// Each device is opened once, for what is done there first: experts, which are provided before a model's pieces ask for their devices, or a
+/// piece alone.
 #[test]
-fn devices_are_opened_for_the_pieces_that_name_them() {
-    let [gpu, cores] = desk();
+fn devices_are_opened_once_for_what_they_do() {
+    let drivers = || [Telling::default(), Telling::default()];
+    let devices = |[gpu, cores]: &[Telling; 2]| {
+        let desk = Host::local("desk");
+        [("gpu", gpu), ("cores", cores)]
+            .map(|(name, driver)| desk.device(name).driven_by(driver.clone()).host_memory())
+    };
+
+    // A dense model, a layer's piece of which is elsewhere.
+    let told = drivers();
+    let [gpu, cores] = devices(&told);
+    let there =
+        layers::<Elsewhere<Telling, Attention>>(|_| (attention(true).on(&cores), "self_attn"));
+    drop(on!(&gpu, there, &weights()).unwrap());
+    assert_eq!(told.map(|driver| driver.told()), [[Purpose::Model]; 2]);
+
+    // One that routes to experts, some of which the device of its pieces runs, too.
+    let told = drivers();
+    let [gpu, cores] = devices(&told);
+    let made = Made::new("composed-elsewhere-purposes");
+    save(&made.0, &routed_weights());
+    let checkpoint = Arc::new(Checkpoint::read(&made.0).unwrap());
+    let there = routed_of::<Elsewhere<Telling, Attention>>(|| attention(true).on(&cores));
+    let ready = Engine::composed(there)
+        .with_tensors(Tensors::new(&made.0, checkpoint).stored_as::<Dense>())
+        .on(&gpu)
+        .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
+        .with_settings(settings(&["store.gib=1", "store.slots=8"]))
+        .build();
+    drop(ready.unwrap());
+    assert_eq!(told.map(|driver| driver.told()), [[Purpose::Experts]; 2]);
+}
+
+/// A piece whose device nobody opened is refused.
+#[test]
+fn a_piece_names_a_device_that_has_to_be_open() {
+    let [_, cores] = desk();
     let file = weights();
     let there =
         || layers::<Elsewhere<Cpu, Attention>>(|_| (attention(true).on(&cores), "self_attn"));
-
-    let wrong = settings(&["devices.cores.host.awake_launch_us=\"many\""]);
-    let refused = on!(&gpu, there(), &file, wrong).map(drop).unwrap_err();
-    assert!(refused.to_string().contains("awake_launch_us"), "{refused}");
 
     let mut named = Vec::new();
     attention(true).on(&cores).devices(&mut named).unwrap();
@@ -888,16 +921,15 @@ where
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 #[test]
 fn a_gpu_and_its_hosts_cores_run_parts_for_each_other() {
-    use rheon::{cluster::Metal, metal};
+    use rheon::metal::Metal;
 
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+    let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
     let [cores] = of(&desk, ["cores"]);
     let file = weights();
     let mut devices = Devices::new();
-    let read = || <metal::Backend as Prepare>::settings(&mut Settings::default(), false).unwrap();
-    let on_gpu = devices.open(&gpu.reference(), &read()).unwrap();
-    let on_cores = devices.open(&cores.reference(), &read()).unwrap();
+    let on_gpu = devices.open(&gpu.reference(), Purpose::Model).unwrap();
+    let on_cores = devices.open(&cores.reference(), Purpose::Model).unwrap();
 
     let on_gpu = LoadOn::from(on_gpu).beside(&devices);
     let on_cores = LoadOn::from(on_cores).beside(&devices);
@@ -1084,7 +1116,7 @@ type There = Elsewhere<Cpu, Handing>;
 /// The same with an NVIDIA GPU as either device. It compiles; nothing here runs on one.
 #[cfg(feature = "backend-cuda")]
 const _: () = {
-    use rheon::{cluster::Cuda, cuda};
+    use rheon::cuda::{self, Cuda};
 
     const fn runs<B: rheon::Backend, M: TokenMixer<B, Dense>>() {}
 

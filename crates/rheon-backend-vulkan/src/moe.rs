@@ -27,7 +27,7 @@ use rheon_quant_mlx::{
 use rheon_queue::access::Use;
 
 use crate::{
-    Backend, Batch, Buffer, VulkanError,
+    Backend, Batch, Buffer, TilePicks, VulkanError,
     device::{Limits, PUSH_BYTES},
     i915::Hint,
     memory::Allocation,
@@ -213,6 +213,7 @@ impl Backend {
         let shape = Shape::new(params, &self.device.limits)?;
         let minimum = self
             .min_picks_per_tile
+            .map(TilePicks::get)
             .filter(|_| shape.can_group(&self.device.limits));
         let silu = self.hint.as_ref().map_or(&self.silu, |hint| &hint.table);
         let mut memory = vec![
@@ -371,18 +372,16 @@ mod tests {
     use std::sync::Arc;
 
     use half::bf16;
-    use rheon_core::{
-        Backend as _, BufferWriter as _, DType, ExpertKey, PickId, Slot, prepare::Prepare as _,
-    };
+    use rheon_core::{Backend as _, BufferWriter as _, DType, ExpertKey, PickId, Slot};
+    use rheon_devices::Purpose;
     use rheon_layers::{
         ffn::{SwigluArithmetic, SwigluParams},
         moe::ExpertRows,
     };
     use rheon_quant_mlx::{fused::task, testing::experts::record};
-    use rheon_settings::Layers;
     use rheon_testing::{device, values};
 
-    use super::{Backend, Limits, Shape, Window};
+    use super::{Backend, Limits, Shape, TilePicks, Window};
     use crate::device::Device;
 
     /// Narrower stripes and scalar weight indices can rule out grouping without ruling out the request.
@@ -510,13 +509,8 @@ mod tests {
             (products, out.to_bytes().unwrap())
         };
         let (plain, output) = run(&backend, false);
-        let mut settings = Layers::new()
-            .change("vulkan.min_picks_per_tile=8")
-            .unwrap()
-            .settings()
-            .unwrap();
-        let tuning = Backend::settings(&mut settings, true).unwrap();
-        let (backend, ()) = backend.prepare(&tuning).unwrap();
+        backend.keep_freed(Purpose::Experts.freed_kept());
+        let backend = backend.with_min_picks_per_tile(TilePicks::new(8).unwrap());
         let (grouped, result) = run(&backend, true);
 
         // Preserve signed zeros, and compare NaNs by position regardless of payload.

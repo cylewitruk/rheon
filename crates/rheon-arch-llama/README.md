@@ -30,7 +30,7 @@ trainer; the rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Dense, Engine, cluster::{Cpu, Host}, family::Tensors, safetensors::Checkpoint};
+use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint};
 use rheon_arch_llama::family::Llama;
 
 let tensors = Checkpoint::read(&dir)?;

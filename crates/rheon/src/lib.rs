@@ -13,10 +13,10 @@
 //!
 //! | Feature | Module | Crate |
 //! | ---- | ---- | ---- |
-//! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, prepared by the builder |
-//! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, prepared by the builder |
-//! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
-//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, serving affine experts |
+//! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, whose `Cpu` drives a host's cores |
+//! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, whose `Metal` drives the GPU |
+//! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, whose `Cuda` drives a GPU |
+//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, whose `Vulkan` drives a GPU that serves affine experts |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |
@@ -27,10 +27,8 @@ pub use rheon_core::*;
 
 #[cfg(unix)]
 pub mod builder;
-pub mod cluster;
 #[cfg(unix)]
 pub mod migrate;
-mod opens;
 pub mod ranks;
 #[cfg(all(unix, any(test, feature = "testing")))]
 pub mod testing;
@@ -47,6 +45,7 @@ pub use rheon_backend_metal as metal;
 #[cfg(all(feature = "backend-vulkan", target_os = "linux"))]
 pub use rheon_backend_vulkan as vulkan;
 pub use rheon_chat as chat;
+pub use rheon_cluster as cluster;
 pub use rheon_decoder as decoder;
 pub use rheon_elsewhere as elsewhere;
 pub use rheon_experts as experts_store;

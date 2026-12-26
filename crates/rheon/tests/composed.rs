@@ -1220,12 +1220,12 @@ fn the_tables_section_is_read_where_the_models_choices_may_have_tables() {
 
     // Left unread for a model whose choices have no tables.
     let mut unread = given();
-    ComposedSettings::<Backend>::read(&mut unread, cores().reference().id(), false).unwrap();
+    ComposedSettings::read(&mut unread, false).unwrap();
     assert_eq!(unread.unread(), ["tables"]);
 
     // Read for one that may have them, a part of the section said, and what no setting is named left unread.
     let mut read = given();
-    let tables = ComposedSettings::<Backend>::read(&mut read, cores().reference().id(), true)
+    let tables = ComposedSettings::read(&mut read, true)
         .unwrap()
         .tables
         .unwrap();

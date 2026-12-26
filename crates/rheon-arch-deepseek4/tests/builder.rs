@@ -7,7 +7,7 @@ use rheon::{
     builder::{LinkedExperts, ModelError, ServedExperts, parts::AgreementError},
     decoder::spec::Difference,
     quant_fp::MetadataError,
-    testing::{cores, device_of, rejection, worker},
+    testing::{cores, rejection, worker},
 };
 use rheon_arch_deepseek4::{ConfigError, SpecError};
 use rheon_testing::cause;
@@ -47,7 +47,10 @@ use rheon::{
     testing::forms::{apart, copies, in_groups, said},
 };
 #[cfg(target_os = "macos")]
-use rheon::{builder::sections::RoutedSettings, migrate::MigrateSettings, timed};
+use rheon::{
+    builder::sections::RoutedSettings, metal::Metal, migrate::MigrateSettings, testing::driven_by,
+    timed,
+};
 use rheon_arch_deepseek4::{
     self as deepseek4, Config, Layer, NGramSettings,
     family::{DeepSeek4, TUNING},
@@ -112,14 +115,9 @@ fn picks(engine: &mut impl TokenEngine) -> Vec<u8> {
     bytes
 }
 
-/// The tuning, with a GPU that isn't kept awake (the same bytes, and faster on a virtual GPU), and each of `changes`.
+/// The tuning, and each of `changes`.
 fn settings(changes: &[&str]) -> Settings {
-    let mut layers = Layers::new()
-        .toml(TUNING)
-        .change("store.gib=1")
-        .unwrap()
-        .change("host.awake=false")
-        .unwrap();
+    let mut layers = Layers::new().toml(TUNING).change("store.gib=1").unwrap();
     for change in changes {
         layers = layers.change(change).unwrap();
     }
@@ -212,14 +210,14 @@ macro_rules! by_spec {
     }};
 }
 
-/// The made-up model in `dir` through the builder alone on `backend`, by ids, with `settings`.
+/// The made-up model in `dir` through the builder alone on `device`, by ids, with `settings`.
 macro_rules! built {
-    ($backend:expr, $dir:expr, $settings:expr) => {{
+    ($device:expr, $dir:expr, $settings:expr) => {{
         let dir = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         let mut ready = Engine::for_model::<DeepSeek4>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-            .on(&device_of($backend))
+            .on(&$device)
             .with_settings($settings)
             .build()
             .unwrap();
@@ -243,7 +241,7 @@ fn the_made_up_model_through_the_builder_is_its_spec_on_the_cpu() {
     let want = by_spec!(rheon::cpu::Backend::new(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     for changes in ROOMS {
-        let got = built!(rheon::cpu::Backend::new(), &made.0, settings(changes));
+        let got = built!(cores(), &made.0, settings(changes));
         assert_eq!(got, want, "{changes:?}");
     }
 }
@@ -255,8 +253,7 @@ fn the_made_up_model_through_the_builder_is_its_spec_on_metal() {
     let want = by_spec!(rheon::metal::Backend::new().unwrap(), &made.0);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     for changes in ROOMS {
-        let backend = rheon::metal::Backend::new().unwrap();
-        let got = built!(backend, &made.0, settings(changes));
+        let got = built!(driven_by(Metal::new()), &made.0, settings(changes));
         assert_eq!(got, want, "{changes:?}");
     }
 }
@@ -644,12 +641,14 @@ fn every_tensor_the_family_loads_of_the_checkpoint_is_stored_as_its_form_says() 
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
+    use rheon_tuning::{metal::Tuning, presets::DEEPSEEK4_ON_METAL};
+
     let dir = env::var_os("DEEPSEEK_V41_CHECKPOINT").expect("DEEPSEEK_V41_CHECKPOINT");
     let prompts = env::var_os("DEEPSEEK_V41_PROMPTS").expect("DEEPSEEK_V41_PROMPTS");
     let dir = Path::new(&dir);
 
     // Layered and read as the program does, before the checkpoint is opened.
-    let mut layers = Layers::new().toml(TUNING);
+    let mut layers = Layers::new().toml(TUNING).toml(DEEPSEEK4_ON_METAL);
     if let Some(file) = env::var_os("DEEPSEEK_V41_SETTINGS") {
         layers = layers.file(Path::new(&file));
     }
@@ -659,11 +658,8 @@ fn the_checkpoints_greedy_tokens_are_printed() {
         layers = layers.change(change).unwrap();
     }
     let mut settings = layers.settings().unwrap();
-    RoutedSettings::<rheon::metal::Backend, DeepSeek4>::read(
-        &mut settings,
-        cores().reference().id(),
-    )
-    .unwrap();
+    let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
+    RoutedSettings::<DeepSeek4>::read(&mut settings, gpu.reference().id()).unwrap();
     settings.section::<MigrateSettings>().unwrap();
     eprintln!("unread settings: {:?}", settings.unread());
 
@@ -671,7 +667,7 @@ fn the_checkpoints_greedy_tokens_are_printed() {
     let tensors = unsafe { Checkpoint::map(dir) }.unwrap();
     let mut ready = Engine::for_model::<DeepSeek4>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<BlockFloat>())
-        .on(&device_of(rheon::metal::Backend::new().unwrap()))
+        .on(&gpu)
         .with_settings(settings)
         .build()
         .unwrap();
@@ -727,11 +723,7 @@ macro_rules! two_ranks {
 #[test]
 fn a_rank_that_serves_reads_no_tokenizer_and_no_tables() {
     let made = made_up();
-    let want = built!(
-        rheon::cpu::Backend::new(),
-        &made.0,
-        settings(&["store.slots=40"])
-    );
+    let want = built!(cores(), &made.0, settings(&["store.slots=40"]));
     let bare = made_up();
     fs::remove_file(bare.0.join("tokenizer.json")).unwrap();
     let (tensors, theirs) = (
@@ -807,11 +799,7 @@ fn ranks_of(
 #[test]
 fn ranks_agree_on_its_records_spec_whatever_their_configs_source() {
     let made = made_up();
-    let want = built!(
-        rheon::cpu::Backend::new(),
-        &made.0,
-        settings(&["store.slots=40"])
-    );
+    let want = built!(cores(), &made.0, settings(&["store.slots=40"]));
     let read = read();
     let ngrams = read.ngrams.clone().unwrap();
     let padded = Config {

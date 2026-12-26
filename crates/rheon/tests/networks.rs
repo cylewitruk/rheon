@@ -132,7 +132,6 @@ impl Control for Ends {
 }
 
 impl<const SECOND: bool> Connects for Tcp<SECOND> {
-    type Settings = ();
     type Control = Ends;
 
     fn control(&self, member: &Member) -> Ends {
@@ -144,7 +143,7 @@ impl<const SECOND: bool> Connects for Tcp<SECOND> {
         }
     }
 
-    fn forward(&self, _: &Member, (): &(), _: &Ends) -> Result<()> {
+    fn forward(&self, _: &Member, _: &Ends) -> Result<()> {
         Ok(())
     }
 }
@@ -152,13 +151,7 @@ impl<const SECOND: bool> Connects for Tcp<SECOND> {
 impl<const SECOND: bool> ConnectsOn<Backend> for Tcp<SECOND> {
     type Link = End;
 
-    fn connect(
-        &self,
-        member: &Member,
-        (): &(),
-        control: &Ends,
-        _: &Arc<Backend>,
-    ) -> Result<Vec<End>> {
+    fn connect(&self, member: &Member, control: &Ends, _: &Arc<Backend>) -> Result<Vec<End>> {
         let name = &control.name;
         while self.hangs_in == Some(name) {
             thread::park();
@@ -259,7 +252,7 @@ fn logged(log: &Log) -> Vec<String> {
 fn networks_are_connected_and_closed_in_one_order() {
     let logs = on_both(&NETWORKS, |start, own, wirings| {
         let log = Log::default();
-        let connecting = Connecting::of(start, kinds(&log), ((), ()));
+        let connecting = Connecting::of(start, kinds(&log));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         for linked in &links {
@@ -310,7 +303,7 @@ fn a_network_that_never_connects_is_left_behind_by_name() {
         if own.name == "tower" {
             kinds.1.hangs_in = Some("two");
         }
-        let connecting = Connecting::of(start, kinds, ((), ()));
+        let connecting = Connecting::of(start, kinds);
         // The one that hangs is late first.
         let given = if own.name == "tower" { 1 } else { 10 };
         let until = Instant::now() + Duration::from_secs(given);
@@ -335,7 +328,7 @@ fn a_network_that_never_connects_is_left_behind_by_name() {
 fn a_loss_goes_from_a_network_to_every_other() {
     let [desk, tower] = on_both(&NETWORKS, |start, own, wirings| {
         let log = Log::default();
-        let connecting = Connecting::of(start, kinds(&log), ((), ()));
+        let connecting = Connecting::of(start, kinds(&log));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected {
             networks,
@@ -373,7 +366,7 @@ fn a_loss_goes_from_a_network_to_every_other() {
 #[test]
 fn a_network_that_never_closes_is_left_behind_by_name() {
     let [desk, tower] = on_both(&NETWORKS, |start, own, wirings| {
-        let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+        let connecting = Connecting::of(start, kinds(&Log::default()));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         if own.name == "tower" {
@@ -397,7 +390,7 @@ fn a_kind_that_a_host_doesnt_connect_is_named() {
     let ended = on_both(
         &[("one", "tcp"), ("odd", "smoke-signals")],
         |start, own, wirings| {
-            let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+            let connecting = Connecting::of(start, kinds(&Log::default()));
             let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
             connected.err().expect("it can't be connected").to_string()
         },
@@ -421,7 +414,7 @@ fn ends(links: &[Linked<Either<End, End>>]) -> Vec<Ends> {
 fn a_loss_elsewhere_interrupts_a_close() {
     let ended = on_both(&NETWORKS, |start, own, wirings| {
         let log = Log::default();
-        let connecting = Connecting::of(start, kinds(&log), ((), ()));
+        let connecting = Connecting::of(start, kinds(&log));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         let ends = ends(&links);
@@ -449,7 +442,7 @@ fn a_loss_elsewhere_interrupts_a_close() {
 #[test]
 fn a_loss_that_is_known_comes_before_a_close_that_is_late() {
     let ended = on_both(&NETWORKS, |start, own, wirings| {
-        let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+        let connecting = Connecting::of(start, kinds(&Log::default()));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         let ends = ends(&links);
@@ -476,7 +469,7 @@ fn a_loss_that_is_known_comes_before_a_close_that_is_late() {
 fn a_kind_that_panics_holds_up_no_other_network() {
     let [desk, tower] = on_both(&NETWORKS, |start, own, wirings| {
         let log = Log::default();
-        let connecting = Connecting::of(start, kinds(&log), ((), ()));
+        let connecting = Connecting::of(start, kinds(&log));
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
         if own.name == "tower" {
@@ -501,7 +494,7 @@ fn a_kind_that_panics_holds_up_no_other_network() {
 fn a_handle_ends_a_start_that_is_finishing() {
     let waits = Arc::new(Barrier::new(2));
     let [desk, tower] = on_both(&NETWORKS, move |start, own, wirings| {
-        let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+        let connecting = Connecting::of(start, kinds(&Log::default()));
         let handle = connecting.handle();
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         let Connected { networks, links } = connected.unwrap();
@@ -533,7 +526,7 @@ fn a_kind_gives_a_link_for_each_host_that_this_one_talks_to() {
     let ended = on_both(&NETWORKS[..1], |start, own, wirings| {
         let mut kinds = kinds(&Log::default());
         kinds.0.gives_none = true;
-        let connecting = Connecting::of(start, kinds, ((), ()));
+        let connecting = Connecting::of(start, kinds);
         let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
         connected.err().expect("a link is missing").to_string()
     });
@@ -546,7 +539,7 @@ fn a_kind_gives_a_link_for_each_host_that_this_one_talks_to() {
 #[test]
 fn a_host_that_talks_needs_a_device() {
     let ended = on_both(&NETWORKS[..1], |start, own, wirings| {
-        let connecting = Connecting::of(start, kinds(&Log::default()), ((), ()));
+        let connecting = Connecting::of(start, kinds(&Log::default()));
         let connected = connecting.forward(own, wirings, soon());
         connected.err().expect("it talks").to_string()
     });
@@ -561,7 +554,7 @@ fn nothing_is_connected_that_is_late_or_not_wanted() {
     for late in [true, false] {
         let logs = on_both(&NETWORKS, move |start, own, wirings| {
             let log = Log::default();
-            let connecting = Connecting::of(start, kinds(&log), ((), ()));
+            let connecting = Connecting::of(start, kinds(&log));
             let until = if late { Instant::now() } else { soon() };
             if !late {
                 connecting.handle().abort("enough");

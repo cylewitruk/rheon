@@ -19,7 +19,6 @@ rheon-cluster.workspace = true
 [dev-dependencies]
 rheon-backend-cpu.workspace = true
 rheon-devices = { workspace = true, features = ["testing"] }
-rheon-settings.workspace = true
 rheon-testing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

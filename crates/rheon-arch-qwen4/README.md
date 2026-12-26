@@ -36,7 +36,7 @@ the rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Engine, cluster::{Cpu, Host}, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, cluster::Host, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_qwen4::family::{Qwen4Moe, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;

@@ -2,7 +2,7 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk").memory_gib(40);
-//! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 //! let shelf = Host::remote("shelf");
 //! let other = shelf.device("gpu");
 //! desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
@@ -11,7 +11,7 @@
 //!     .with_tensors(tensors.stored_as::<Affine>())
 //!     .on(&gpu)
 //!     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
-//!     .connecting(JacclRouted)
+//!     .connecting(JacclRouted::new())
 //!     .joined_at(Listen::tcp("0.0.0.0:7000"))
 //!     .build()?;
 //! ```
@@ -23,7 +23,7 @@
 //! A device of another host needs both steps:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Cpu, Device, Host, InMemory}};
+//! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Device, Host, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unjoined(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let there = Host::remote("tower").device("gpu");
@@ -38,7 +38,7 @@
 //! And kinds of network alone say nothing of where hosts join:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Cpu, Device, InMemory}};
+//! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Device, InMemory}, cpu::Cpu};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn nowhere<K: Connects>(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, kinds: K) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
@@ -74,7 +74,7 @@ use rheon_cluster::{
 };
 use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, Result};
 use rheon_parallel_expert::{Acknowledged, Offer, PIECE, Placement, Provides, Share};
-use rheon_settings::{self as settings, Sections as _, Settings};
+use rheon_settings::{self as settings, Settings};
 use serde_json::{Map, Value};
 
 use self::told::{Begins, Ends, Says};
@@ -263,10 +263,9 @@ pub struct Leads<K, P> {
     provider: P,
 }
 
-/// What [`Leads`] reads of the settings: the kinds' `K`, and the provider's `P`.
-pub struct LeadsSettings<K, P> {
+/// What [`Leads`] reads of the settings, and the provider's `P`.
+pub struct LeadsSettings<P> {
     cluster: ClusterSettings,
-    kinds: K,
     /// Rows of the longest step.
     rows: usize,
     provider: P,
@@ -408,7 +407,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
     fn joins(
         &mut self,
         needs: usize,
-        (cluster, kinds, rows): (&ClusterSettings, &K::Settings, usize),
+        (cluster, rows): (&ClusterSettings, usize),
     ) -> BuildResult<Vec<(Asks, Limited<K::Link>)>>
     where
         B: Backend,
@@ -437,7 +436,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         })?;
 
         let until = Instant::now() + Duration::from_secs(cluster.connect_s);
-        let connecting = Connecting::of(start, joined.kinds, kinds.clone());
+        let connecting = Connecting::of(start, joined.kinds);
         let connecting = connecting.as_work(Arc::clone(&self.work));
         let connected = connecting.connect(&self.own, wirings, &self.backend, until)?;
         let Connected { networks, links } = within_memory(&self.own, connected)?;
@@ -476,7 +475,7 @@ where
     K: ConnectsOn<B, Link: Requesting<B>>,
     P: ExpertProvider<B, E>,
 {
-    type Settings = LeadsSettings<K::Settings, P::Settings>;
+    type Settings = LeadsSettings<P::Settings>;
     type Started = LeadsStarted<B, K, P::Started>;
     type Running = Led<P::Running, K::Control>;
 
@@ -495,7 +494,6 @@ where
     ) -> settings::Result<Self::Settings> {
         Ok(LeadsSettings {
             cluster: settings.section()?,
-            kinds: K::Settings::read(settings)?,
             rows: settings.section::<EngineSettings>()?.chunk,
             provider: self.provider.settings(settings, device)?,
         })
@@ -527,7 +525,7 @@ where
         settings: &Self::Settings,
     ) -> BuildResult<ExpertCatalog<E::Experts>> {
         let needs = largest(own, settings.rows)?;
-        let with = (&settings.cluster, &settings.kinds, settings.rows);
+        let with = (&settings.cluster, settings.rows);
         own.links().fill(started.joins(needs, with)?);
         let described = P::describe(&mut started.provider, own, &settings.provider);
         described.map_err(|error| started.failed(error))

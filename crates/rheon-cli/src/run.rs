@@ -715,6 +715,7 @@ mod tests {
     use rheon::{Dense, builder::ReadyDense, cpu};
     use rheon_arch_llama::family::Llama;
     use rheon_testing::folder::Folder;
+    use rheon_tuning::link;
 
     use super::*;
     use crate::args::{Model, Role};
@@ -853,13 +854,13 @@ mod tests {
         let both = Temporary::new("both");
         let kept = [
             ("store.record", both.0.as_path()),
-            ("host.gpu_times", both.0.as_path()),
+            ("metal.gpu_times", both.0.as_path()),
         ];
         let refused = open_outputs(&[], &[&model.dir], &kept).unwrap_err();
         assert!(
             refused
                 .to_string()
-                .contains("store.record and host.gpu_times are one file"),
+                .contains("store.record and metal.gpu_times are one file"),
             "{refused}"
         );
         // Nothing it made is left behind.
@@ -927,6 +928,7 @@ mod tests {
             settings: Value::Null,
             unread: Value::Null,
             files: Files::default(),
+            link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
         };
@@ -983,6 +985,7 @@ mod tests {
             settings: Value::Null,
             unread: Value::Null,
             files: Files::default(),
+            link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
         };

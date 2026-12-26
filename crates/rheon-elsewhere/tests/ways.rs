@@ -7,14 +7,10 @@ use std::sync::{
 
 use rheon_backend_cpu::Backend;
 use rheon_cluster::{Driver, Host};
-use rheon_core::{
-    DType, Dense, Result, TensorFile,
-    prepare::{BackendSettings, Hold as _, Prepare as _},
-};
+use rheon_core::{DType, Dense, Result, TensorFile};
 use rheon_decoder::spec::{LoadCx, LoadOn};
-use rheon_devices::{Devices, Opens, Works};
+use rheon_devices::{Devices, Hold as _, Opens, Purpose, Works};
 use rheon_layers::base::load::Loader;
-use rheon_settings::Settings;
 
 /// Opens the CPU.
 #[derive(Clone)]
@@ -26,9 +22,10 @@ impl Driver for Cores {
 
 impl Opens for Cores {
     type Backend = Backend;
+    type Hold = ();
 
-    fn open(&self) -> Result<Backend> {
-        Ok(Backend::new())
+    fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
+        Ok((Arc::new(Backend::new()), ()))
     }
 }
 
@@ -51,9 +48,8 @@ fn a_way_is_made_once_for_the_parts_loaded_in_one_place() {
     let desk = Host::local("desk");
     let cores = desk.device("cores").driven_by(Cores).host_memory();
     let cores = cores.reference();
-    let settings: BackendSettings = Backend::settings(&mut Settings::default(), false).unwrap();
     let mut devices = Devices::new();
-    devices.open(&cores, &settings).unwrap();
+    devices.open(&cores, Purpose::Model).unwrap();
     let ended = Arc::new(AtomicUsize::new(0));
     let make = || Ok(Way(Arc::clone(&ended)));
 

@@ -11,6 +11,7 @@ pub mod arch;
 pub mod arithmetic;
 pub mod backend;
 pub mod blocks;
+pub mod budget;
 pub mod capability;
 pub mod drive;
 pub mod dtype;
@@ -30,7 +31,6 @@ pub mod pass;
     reason = "declares an `unsafe` trait and an `unsafe` method; nothing here is `unsafe` code"
 )]
 pub mod pins;
-pub mod prepare;
 pub mod quant;
 pub mod records;
 pub mod sequence;

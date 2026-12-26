@@ -1,7 +1,7 @@
 //! A rank that serves experts asks of its backend only what runs them: `ExpertsOnly`, the CPU backend narrowed to the ops of routed
 //! experts, has no attention, feed, residual or table, and chooses no tokens, yet serves the made-up model's experts to a rank that
-//! routes on the CPU, giving the tokens and log probabilities of the CPU alone. What its preparation keeps ends with the rank, and a hold
-//! that fails fails it.
+//! routes on the CPU, giving the tokens and log probabilities of the CPU alone. What its device keeps ends with the rank, and a hold that
+//! fails fails it.
 
 #![cfg(unix)]
 
@@ -23,15 +23,15 @@ use rheon::{
     QueueId, ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
     builder::{
-        BuildError, BuildResult, ExpertPool, LinkedExperts, Ready, Served, ServedExperts, Service,
-        ServingLink,
+        BuildError, BuildResult, ExpertPool, Hold, LinkedExperts, Purpose, Ready, Served,
+        ServedExperts, Service, ServingLink,
         parts::{ExpertError, trusting},
         placement::CannotRun,
         provider::ProviderError,
         worker::ServiceDevice,
     },
-    cluster::{Cpu, DeviceId, Host},
-    cpu,
+    cluster::{DeviceId, Host},
+    cpu::{self, Cpu},
     family::Tensors,
     layers::{
         base::{Reads, Usage},
@@ -39,12 +39,11 @@ use rheon::{
         moe::{ExpertRows, MoeBlock, MoeCombine, MoeExperts, PickRows, Sum, Swiglu},
     },
     parallel_expert,
-    prepare::{BackendSettings, Hold, Prepare},
     safetensors::{Checkpoint, write},
-    settings::{self, Layers, Settings},
+    settings::{Layers, Settings},
     testing::{
-        Config, Given, MadeUpRouted, ROUTED_PRESET, cores, device_of, picks, routed_settings,
-        serves_experts, weights, worker,
+        Config, Given, MadeUpRouted, ROUTED_PRESET, Telling, cores, device_keeping, device_of,
+        picks, routed_settings, serves_experts, weights, worker,
     },
     transport::inproc,
 };
@@ -63,17 +62,16 @@ use rheon_testing::{cause, values};
 #[error("a launch failed")]
 struct LaunchFailed;
 
-/// The CPU backend, narrowed to what a rank that serves experts runs; its hold fails with the reason given, if one is, and it reads no
-/// matrix of the type given, if one is.
+/// The CPU backend, narrowed to what a rank that serves experts runs; it reads no matrix of the type given, if one is.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ExpertsOnly(cpu::Backend, Option<LaunchFailed>, Option<DType>);
+pub struct ExpertsOnly(cpu::Backend, Option<DType>);
 
 /// What [`ExpertsOnly`] says of a matrix that it doesn't read.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("no kernel for {0:?}")]
 struct NoKernel(DType);
 
-/// What `ExpertsOnly` keeps while it runs: a hold that fails with its reason when finished, if it has one.
+/// What the device of an `ExpertsOnly` keeps: a hold that fails with its reason when finished, if it has one.
 pub struct Kept(Option<LaunchFailed>);
 
 impl Hold for Kept {
@@ -171,19 +169,6 @@ impl Backend for ExpertsOnly {
     }
 }
 
-impl Prepare for ExpertsOnly {
-    type Hold = Kept;
-    type Settings = BackendSettings;
-
-    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<BackendSettings> {
-        BackendSettings::read(settings, experts)
-    }
-
-    fn prepare(self, _: &BackendSettings) -> Result<(Arc<Self>, Kept)> {
-        Ok((Arc::new(self), Kept(self.1)))
-    }
-}
-
 impl ReadBack for ExpertsOnly {
     fn read_back(&self, buffer: &cpu::Buffer) -> Result<Vec<u8>> {
         self.0.read_back(buffer)
@@ -192,7 +177,7 @@ impl ReadBack for ExpertsOnly {
 
 impl Reads<DenseLayout> for ExpertsOnly {
     fn reads(&self, usage: Usage, layout: &DenseLayout) -> Result<()> {
-        if self.2 == Some(layout.dtype()) {
+        if self.1 == Some(layout.dtype()) {
             return Err(Error::backend(NoKernel(layout.dtype())));
         }
         Reads::<DenseLayout>::reads(&self.0, usage, layout)
@@ -200,7 +185,7 @@ impl Reads<DenseLayout> for ExpertsOnly {
 
     fn key(&self) -> u32 {
         // One for each type that it doesn't read.
-        let refused = self.2.map_or(0, |dtype| 1 + dtype as u32);
+        let refused = self.1.map_or(0, |dtype| 1 + dtype as u32);
         Reads::<DenseLayout>::key(&self.0) + (refused << 16)
     }
 }
@@ -261,7 +246,7 @@ impl MoeBlock<Swiglu, Dense> for ExpertsOnly {}
 impl ExpertsOnly {
     /// One that reads no matrix of `dtype`.
     pub fn refusing(dtype: DType) -> Self {
-        Self(cpu::Backend::new(), None, Some(dtype))
+        Self(cpu::Backend::new(), Some(dtype))
     }
 
     /// `rows`, its expert's weights copied into a slot of the CPU's own once they have loaded, as a lease is a backend's.
@@ -309,14 +294,18 @@ fn alone(dir: &Path) -> Vec<u8> {
 }
 
 /// The picks of the made-up model in `dir` on a rank that routes on the CPU, and of how the one that serves half of the experts on
-/// `backend` went.
-fn served_on(dir: &Path, backend: ExpertsOnly) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
+/// `backend`, whose device keeps `kept`, went.
+fn served_on(
+    dir: &Path,
+    backend: ExpertsOnly,
+    kept: Kept,
+) -> (BuildResult<Vec<u8>>, BuildResult<Served>) {
     let (asks, answers) = inproc::link();
     let tensors = Checkpoint::read(dir).unwrap();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
             worker(
-                &device_of(backend),
+                &device_keeping(backend, kept),
                 ServedExperts::of_model::<MadeUpRouted>(
                     Tensors::new(dir, &tensors).stored_as::<Dense>(),
                 ),
@@ -345,7 +334,7 @@ fn a_rank_serves_experts_on_a_backend_of_their_ops_alone() {
     let dir = &made.0;
     let want = alone(dir);
 
-    let (got, served) = served_on(dir, ExpertsOnly(cpu::Backend::new(), None, None));
+    let (got, served) = served_on(dir, ExpertsOnly::default(), Kept(None));
 
     assert_eq!(got.unwrap(), want);
     let served = served.unwrap();
@@ -358,7 +347,7 @@ fn a_rank_says_which_experts_its_backend_cannot_run() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-    let backend = ExpertsOnly(cpu::Backend::new(), None, Some(DType::F32));
+    let backend = ExpertsOnly::refusing(DType::F32);
     let (asks, answers) = inproc::link();
     let offer = thread::scope(|scope| {
         let settings = routed_settings(&["build.validation=\"trust\""]);
@@ -394,7 +383,7 @@ fn a_device_beside_needs_only_the_experts_ops() {
     for (share, fails) in [("1.0", None), ("0.5", None), ("0.5", Some(LaunchFailed))] {
         let desk = Host::local("desk");
         let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
-        let driver = Given::new(ExpertsOnly(cpu::Backend::new(), fails, None));
+        let driver = Given::new(ExpertsOnly::default(), Kept(fails));
         let only = desk.device("only").driven_by(driver).own_memory();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
@@ -442,7 +431,7 @@ fn a_pools_device_is_given_only_what_its_backend_runs() {
     let desk = Host::local("desk");
     let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
     let narrow = |name| {
-        let driver = Given::new(ExpertsOnly::refusing(DType::BF16));
+        let driver = Given::new(ExpertsOnly::refusing(DType::BF16), Kept(None));
         desk.device(name).driven_by(driver).own_memory()
     };
     let builder = || {
@@ -498,8 +487,8 @@ fn a_hold_that_fails_fails_the_rank_that_serves_once_it_has_served() {
     let dir = &made.0;
     let want = alone(dir);
 
-    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed), None);
-    let (got, served) = served_on(dir, backend);
+    let kept = Kept(Some(LaunchFailed));
+    let (got, served) = served_on(dir, ExpertsOnly::default(), kept);
 
     // The rank that routes is answered in full; the one that serves says why its hold failed.
     assert_eq!(got.unwrap(), want);
@@ -554,12 +543,72 @@ impl Service<ExpertsOnly> for Leaves {
 #[test]
 fn a_workers_device_outlasts_what_its_service_left_behind() {
     let left = Arc::new(AtomicBool::new(false));
-    let backend = ExpertsOnly(cpu::Backend::new(), Some(LaunchFailed), None);
+    let device = device_keeping(ExpertsOnly::default(), Kept(Some(LaunchFailed)));
     let (_asks, answers) = inproc::link();
-    let ran = worker(&device_of(backend), Leaves(Arc::clone(&left))).run_over(answers);
+    let ran = worker(&device, Leaves(Arc::clone(&left))).run_over(answers);
     assert!(
         left.load(Ordering::Acquire),
         "it ended before the thread did"
     );
     cause::<LaunchFailed>(&ran.unwrap_err());
+}
+
+/// A worker opens its device for what its service does there.
+#[test]
+fn a_workers_device_is_opened_for_its_service() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let driver = Telling::default();
+    let desk = Host::local("desk");
+    let device = desk.device("cores").driven_by(driver.clone()).host_memory();
+
+    let (asks, answers) = inproc::link();
+    drop(asks);
+    let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
+    let ran = worker(&device, ServedExperts::of_model::<MadeUpRouted>(tensors))
+        .with_settings(preset())
+        .run_over(answers);
+
+    // Whoever would have asked went at once.
+    assert!(ran.is_err());
+    assert_eq!(driver.told(), [Purpose::Experts]);
+
+    // One that says nothing of it runs no experts.
+    let driver = Telling::default();
+    let desk = Host::local("desk");
+    let device = desk.device("cores").driven_by(driver.clone()).host_memory();
+    let (_asks, answers) = inproc::link();
+    worker(&device, Idles).run_over(answers).unwrap();
+    assert_eq!(driver.told(), [Purpose::Model]);
+}
+
+/// A service that does nothing.
+struct Idles;
+
+impl<B: Backend> Service<B> for Idles {
+    const NAME: &'static str = "idles";
+    type Settings = ();
+    type Ready = ();
+    type Did = ();
+
+    fn settings(&self, _: &mut Settings, _: &DeviceId) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn prepare(self, _: &ServiceDevice<'_, B>, (): &()) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn serve<L: ServingLink<B>>(
+        (): &mut (),
+        _: &ServiceDevice<'_, B>,
+        _: &L,
+        (): &(),
+    ) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn finish((): ()) -> BuildResult<()> {
+        Ok(())
+    }
 }

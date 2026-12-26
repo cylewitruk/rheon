@@ -8,8 +8,8 @@ use rheon::{
     Backend, CacheRows, DeviceBuffer as _, QuantFormat, ReadBack, Result, TensorSource,
     WeightArithmetic,
     builder::{Opens, VisitDevices},
-    cluster::{Cpu, Device, DeviceRef, Host, InMemory},
-    cpu,
+    cluster::{Device, DeviceRef, Host, InMemory},
+    cpu::{self, Cpu},
     decoder::spec::{
         AttentionSpec, Composed, Desc, Describe, GatedSpec, GroupedSpec, HeadSizes, LoadCx,
         LoadTokenMixer, Named, Spec,

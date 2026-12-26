@@ -10,7 +10,7 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk");
-//! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
 //!
 //! let mut ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
@@ -41,7 +41,7 @@
 //! Nor does a device do that hasn't said whose memory it works in, or that another host has, which says itself what it is:
 //!
 //! ```compile_fail,E0308
-//! # use rheon::{Engine, cluster::{Cpu, Host}, testing::MadeUp};
+//! # use rheon::{Engine, cluster::Host, cpu::Cpu, testing::MadeUp};
 //! let cores = Host::local("desk").device("cores").driven_by(Cpu);
 //! let builder = Engine::for_model::<MadeUp>().on(&cores);
 //! ```
@@ -70,7 +70,8 @@
 //!
 //! What an engine is made of is chosen by what makes each part: its store of experts and its guesser on any rank ([`store`],
 //! [`guesser`]), and on the rank that runs the model, what provides the experts that its own device doesn't run ([`provider`]), such as
-//! links to other ranks and who runs which expert ([`link`], [`placement`]). What isn't chosen is the builder's own; the numbers of each are its section of the settings:
+//! links to other ranks and who runs which expert ([`link`], [`placement`]). What isn't chosen is the builder's own; the numbers of each are its section of the settings, but for
+//! a link's, which it is given by its methods:
 //!
 //! ```ignore
 //! let ready = rheon::Engine::for_model::<M>()
@@ -178,11 +179,10 @@ use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertStore,
     Experts, FromFiles, Layered, Listed, Numbers, ReadBack, Result, SequenceState, TensorSource,
     ir::{Scored, StepShape},
-    prepare::{Hold as _, Prepare},
 };
 use rheon_decoder::spec::{Choices, ExpertsChoice, RoutedKind, Spec};
 use rheon_devices::Devices;
-pub use rheon_devices::{Opens, VisitDevices, Works};
+pub use rheon_devices::{Hold, Opens, Purpose, VisitDevices, Works};
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
 use rheon_layers::{
@@ -420,8 +420,8 @@ impl<M, V, X, E> Builder<M, Unset, V, X, E> {
 
 impl<M, T, X, E> Builder<M, T, Unset, X, E> {
     /// Runs the model on `device`, a device of this host, but for the experts that a provider has run elsewhere
-    /// ([`provided_by`](ExpertChoices::provided_by)); or, on a rank that serves experts, runs those. It is opened and prepared as the
-    /// settings say once they are read, those at `devices.{its name}` over the host's.
+    /// ([`provided_by`](ExpertChoices::provided_by)); or, on a rank that serves experts, runs those. It is opened as the engine is built, tuned as
+    /// its driver was told to.
     pub fn on<D: Opens>(self, device: &Device<D, InMemory>) -> Builder<M, T, On<D>, X, E> {
         Builder {
             model: self.model,
@@ -596,15 +596,12 @@ where
     message = "`{Self}` doesn't serve the experts `{X}`",
     note = "a backend that serves experts reads their layout (`Reads`), combines their outputs (`MoeCombine`) and reads them back (`ReadBack`)"
 )]
-pub trait ExpertBackend<X: Experts>:
-    Prepare + ReadBack + MoeCombine + Reads<ExpertLayout<X>>
-{
-}
+pub trait ExpertBackend<X: Experts>: ReadBack + MoeCombine + Reads<ExpertLayout<X>> {}
 
 impl<B, X> ExpertBackend<X> for B
 where
     X: Experts,
-    B: Prepare + ReadBack + MoeCombine + Reads<ExpertLayout<X>>,
+    B: ReadBack + MoeCombine + Reads<ExpertLayout<X>>,
 {
 }
 
@@ -689,7 +686,7 @@ pub type EngineOn<B, A> = rheon_sched_single::Engine<B, A, (), <B as Backend>::Q
 pub type DenseEngine<B, M, Q> = EngineOn<B, DenseModel<B, M, Q>>;
 
 /// The engine of model `A` alone on backend `B`, without experts, ready, with what it read of its text files.
-pub struct ReadyOn<B: Prepare, A: Drive<B>, X = ()> {
+pub struct ReadyOn<B: Backend, A: Drive<B>, X = ()> {
     engine: EngineOn<B, A>,
     tables: Tables,
     text: X,
@@ -701,7 +698,7 @@ pub type ReadyDense<B, M, Q, X = ()> = ReadyOn<B, DenseModel<B, M, Q>, X>;
 
 impl<B, A, X> ReadyOn<B, A, X>
 where
-    B: Prepare + BestTokens + ReadBack,
+    B: BestTokens + ReadBack,
     A: Drive<B>,
     A::State: SequenceState,
     <A::State as SequenceState>::Checkpoint: Clone,
@@ -744,7 +741,7 @@ where
 impl<D, B, M, T, F, X, E> Kind<D, M, T, F, X, E> for Dense
 where
     D: Opens<Backend = B>,
-    B: Prepare + BestTokens + ReadBack,
+    B: BestTokens + ReadBack,
     M: LoadDense<B, F::Quant>,
     T: Listed,
     F: Form,
@@ -763,13 +760,13 @@ where
         text: X,
         _: E,
     ) -> BuildResult<Self::Ready> {
-        let read = DenseSettings::<B, M>::read(&mut settings, device.id())?;
+        let read = DenseSettings::<M>::read(&mut settings)?;
         let options = &read.options;
         tensors.read_by::<M>()?;
         let chosen = tensors.chosen::<M>(config, options)?;
         let text = text.read(&tensors.dir, &chosen)?;
         let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
-        let (backend, mut devices) = opened(&device, &read.backend)?;
+        let (backend, mut devices) = opened(&device, Purpose::Model)?;
 
         let ending = chosen.ending(&tensors.dir);
         let Chosen {
@@ -779,7 +776,6 @@ where
         let mut with = Loading {
             tables: &tables,
             devices: &mut devices,
-            settings: &mut settings,
         };
         let loaded = M::load(Arc::clone(&backend), &opened, running, options, &mut with)?;
         let model_ends = loaded.model.ends();
@@ -797,7 +793,7 @@ where
     }
 }
 
-impl<B: Prepare, A: Drive<B>, X> ReadyOn<B, A, X> {
+impl<B: Backend, A: Drive<B>, X> ReadyOn<B, A, X> {
     /// The engine.
     pub const fn engine(&mut self) -> &mut EngineOn<B, A> {
         &mut self.engine
@@ -867,7 +863,7 @@ struct Host<B: Backend, X: Experts, S> {
 /// `S` and its guesser by `G`, with what it read of its text files.
 pub struct ReadyRouted<B, M, Q, T, R, X = (), S = EqualSlots, G = Lookahead>
 where
-    B: Prepare,
+    B: Backend,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
     R: Reports<B>,
@@ -889,7 +885,7 @@ pub type ReadyAlone<B, M, Q, T, X = (), S = EqualSlots, G = Lookahead> =
 
 impl<B, M, Q, T, R, X, S, G> ReadyRouted<B, M, Q, T, R, X, S, G>
 where
-    B: Prepare,
+    B: Backend,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
     R: Reports<B>,
@@ -1058,12 +1054,10 @@ where
         let provider = reaches.around(provider);
         provider.check()?;
         let providing = provider.settings(&mut settings, device.id())?;
-        let read = RoutedSettings::<B, M, Own<(S::Settings, G::Settings)>>::read(
-            &mut settings,
-            device.id(),
-        )?;
+        let read =
+            RoutedSettings::<M, Own<(S::Settings, G::Settings)>>::read(&mut settings, device.id())?;
         let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
-        let made = opened(&device, &read.backend)?;
+        let made = opened(&device, Purpose::Experts)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
             tensors.read_by::<M>()?;
             let level = read.build.validation;
@@ -1077,7 +1071,7 @@ where
                 X::agrees as fn(&_, &[u32]) -> BuildResult<()>,
             );
             let parts = (device.id(), &read.parts, &providing);
-            let parts = (parts, (&read.engine, &tables, &mut settings));
+            let parts = (parts, (&read.engine, &tables));
             let chosen = (store, guesser);
             routing::<B, M, F::Quant, T, _, _, C::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,
@@ -1086,13 +1080,10 @@ where
     }
 }
 
-/// The backend of `device`, opened and prepared as `settings` say, and what has it open: the devices of this start, which end last.
-fn opened<D: Opens>(
-    device: &DeviceRef<D>,
-    settings: &<D::Backend as Prepare>::Settings,
-) -> Result<(Arc<D::Backend>, Devices)> {
+/// The backend of `device`, opened for `purpose`, and what has it open: the devices of this start, which end last.
+fn opened<D: Opens>(device: &DeviceRef<D>, purpose: Purpose) -> Result<(Arc<D::Backend>, Devices)> {
     let mut devices = Devices::new();
-    let backend = devices.open(device, settings)?;
+    let backend = devices.open(device, purpose)?;
     Ok((backend, devices))
 }
 
@@ -1136,7 +1127,7 @@ fn with_provider<B, E, P, Ready>(
     built: impl FnOnce((Arc<B>, &mut Devices), &mut Stage<P::Started, P::Running>) -> BuildResult<Ready>,
 ) -> BuildResult<Ready>
 where
-    B: Prepare,
+    B: Backend,
     E: OwnExperts,
     P: ExpertProvider<B, E>,
 {
@@ -1596,9 +1587,9 @@ where
 )]
 fn routing<B, M, Q, T, W, N, P, X, S, G>(
     own: &RankFiles<M, Q, T, W, N>,
-    ((device, Own((stored, guessing)), providing), (settings, tables, others)): (
+    ((device, Own((stored, guessing)), providing), (settings, tables)): (
         (&DeviceId, &Own<(S::Settings, G::Settings)>, &P::Settings),
-        (&EngineSettings, &DiskTables, &mut Settings),
+        (&EngineSettings, &DiskTables),
     ),
     (backend, devices): (Arc<B>, &mut Devices),
     stage: &mut Stage<P::Started, P::Running>,
@@ -1619,11 +1610,7 @@ where
     Slot: ChoosingOn<B>,
 {
     let source = &own.source;
-    let mut with = Loading {
-        tables,
-        devices,
-        settings: others,
-    };
+    let mut with = Loading { tables, devices };
     // Before a store takes its room, and reads what it loads first.
     M::devices(&source.prepared, &mut with)?;
 
@@ -1786,7 +1773,7 @@ impl<M: Model, T, V, E> Builder<OfFamily<M>, T, V, NoText, E> {
 
 impl<B, A, Fmt> ReadyOn<B, A, Chat<Fmt>>
 where
-    B: Prepare,
+    B: Backend,
     A: Drive<B>,
     Fmt: Format,
     EngineOn<B, A>: TokenEngine,
@@ -1808,7 +1795,7 @@ where
 
 impl<B, A> ReadyOn<B, A, Raw>
 where
-    B: Prepare,
+    B: Backend,
     A: Drive<B>,
     EngineOn<B, A>: TokenEngine,
 {
@@ -1827,7 +1814,7 @@ where
 
 impl<B, M, Q, T, R, Fmt, S, G> ReadyRouted<B, M, Q, T, R, Chat<Fmt>, S, G>
 where
-    B: Prepare,
+    B: Backend,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
     R: Reports<B>,
@@ -1853,7 +1840,7 @@ where
 
 impl<B, M, Q, T, R, S, G> ReadyRouted<B, M, Q, T, R, Raw, S, G>
 where
-    B: Prepare,
+    B: Backend,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
     R: Reports<B>,
@@ -1916,7 +1903,7 @@ fn table_report(reads: RowReads) -> Value {
 
 impl<B, A, X> Ready for ReadyOn<B, A, X>
 where
-    B: Prepare,
+    B: Backend,
     A: Drive<B>,
     EngineOn<B, A>: Timing,
 {
@@ -2015,7 +2002,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use rheon_backend_cpu::Backend;
-    use rheon_core::{Dense, Set, TensorFile, prepare};
+    use rheon_core::{Dense, Set, TensorFile};
     use rheon_layers::moe::{ByParts, Swiglu};
 
     use super::*;
@@ -2039,7 +2026,7 @@ mod tests {
     /// Kept by a device.
     struct Kept(Ended);
 
-    impl prepare::Hold for Kept {
+    impl Hold for Kept {
         fn finish(self) -> Result<()> {
             self.0.tell("device");
             Ok(())

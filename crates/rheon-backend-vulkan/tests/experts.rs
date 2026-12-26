@@ -2,10 +2,9 @@
 #![cfg(target_os = "linux")]
 
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_backend_vulkan::Backend as Gpu;
-use rheon_core::prepare::Prepare as _;
+use rheon_backend_vulkan::{Backend as Gpu, TilePicks, Vulkan};
+use rheon_devices::{Opens as _, Purpose};
 use rheon_quant_mlx::testing::experts;
-use rheon_settings::Layers;
 use std::{env, sync::Arc};
 
 #[test]
@@ -15,14 +14,9 @@ fn real_shapes_are_the_cpus() {
     let gpu = Gpu::new().unwrap();
     experts::real_shapes_on(&Arc::new(gpu.clone()), &cpu);
 
-    let mut settings = Layers::new()
-        .change("vulkan.min_picks_per_tile=1")
-        .unwrap()
-        .settings()
-        .unwrap();
-    let tuning = Gpu::settings(&mut settings, true).unwrap();
-    let (grouped, ()) = gpu.prepare(&tuning).unwrap();
-    experts::real_shapes_on(&grouped, &cpu);
+    gpu.keep_freed(Purpose::Experts.freed_kept());
+    let grouped = gpu.with_min_picks_per_tile(TilePicks::new(1).unwrap());
+    experts::real_shapes_on(&Arc::new(grouped), &cpu);
 }
 
 #[test]
@@ -35,15 +29,12 @@ fn experts_are_the_cpus() {
 #[test]
 #[ignore = "a timing, not a check"]
 fn time_calls() {
-    let mut layers = Layers::new();
+    let mut gpu = Vulkan::ordinal(0);
     if let Ok(value) = env::var("MIN_PICKS_PER_TILE") {
-        layers = layers
-            .change(&format!("vulkan.min_picks_per_tile={value}"))
-            .unwrap();
+        let picks = value.parse().unwrap();
+        gpu = gpu.with_min_picks_per_tile(TilePicks::new(picks).unwrap());
     }
-    let mut settings = layers.settings().unwrap();
-    let tuning = Gpu::settings(&mut settings, true).unwrap();
-    let (backend, ()) = Gpu::new().unwrap().prepare(&tuning).unwrap();
-    println!("settings {:?}", settings.as_read());
+    println!("{gpu:?}");
+    let (backend, ()) = gpu.open(Purpose::Experts).unwrap();
     experts::time_calls(&backend);
 }

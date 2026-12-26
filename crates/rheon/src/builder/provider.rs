@@ -749,7 +749,7 @@ where
     L: MakeRequesting<B>,
     P: AssignExperts,
 {
-    type Settings = (L::Settings, P::Settings);
+    type Settings = P::Settings;
     type Started = LinkedRanks<B, L::Link, P>;
     type Running = LinkedTo<B, L::Link>;
 
@@ -774,15 +774,11 @@ where
     }
 
     /// Connects every link. If one fails, those linked before it are let go of.
-    fn start(
-        self,
-        on: &mut Start<'_, B>,
-        (linking, _): &Self::Settings,
-    ) -> BuildResult<Self::Started> {
+    fn start(self, on: &mut Start<'_, B>, _: &Self::Settings) -> BuildResult<Self::Started> {
         let backend = on.backend;
         let mut linked = BTreeMap::new();
         for (rank, link) in (1..).zip(self.links) {
-            match link.requesting(backend, linking) {
+            match link.requesting(backend) {
                 Ok(link) => drop(linked.insert(rank, link)),
                 Err(error) => {
                     let error = parallel::of_rank(usize::from(rank), "connect", error);
@@ -823,7 +819,7 @@ where
         started: &mut Self::Started,
         catalog: &ExpertCatalog<E::Experts>,
         offers: &[Offer],
-        (_, placing): &Self::Settings,
+        placing: &Self::Settings,
     ) -> Result<Owners> {
         let placed = started.placed.take();
         let placed = placed.ok_or_else(|| Error::contract(RankError::Repeated))?;

@@ -3,8 +3,9 @@
 use std::{cell::RefCell, sync::Arc};
 
 use rheon_cluster::DeviceId;
-use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Listed, Result, prepare::Prepare};
+use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Listed, Result};
 use rheon_decoder::spec::{Choices, Spec};
+use rheon_devices::Purpose;
 use rheon_experts_ssd::Reads as SourceReads;
 use rheon_layers::moe::RunsExperts;
 use rheon_parallel_expert::{
@@ -239,7 +240,7 @@ enum OrderError {
 
 impl<B, O, S, G, E> Service<B> for ServedExperts<O, S, G>
 where
-    B: Prepare + ExpertBackend<E::Experts>,
+    B: ExpertBackend<E::Experts>,
     O: ServedModel<Files = E>,
     E: StoredExperts + SharedExperts,
     S: MakeStore<B, E::Experts, E::Tensors> + Clone,
@@ -247,7 +248,7 @@ where
     <E::Experts as Experts>::By: RunsExperts<B, E::Experts>,
 {
     const NAME: &'static str = EXPERTS;
-    const EXPERTS: bool = true;
+    const PURPOSE: Purpose = Purpose::Experts;
 
     type Settings = ServedSettings<O::Options, S::Settings, G::Settings>;
     type Ready = ReadyExperts<E, S, G>;

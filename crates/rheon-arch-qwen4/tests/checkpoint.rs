@@ -10,12 +10,13 @@
 use std::{env, iter, path::PathBuf};
 
 use rheon::{
-    DType, Engine, TensorDesc, TensorFile, family::Tensors, metal, quant_mlx::Affine,
-    safetensors::Checkpoint, settings::Layers, testing::device_of,
+    DType, Engine, TensorDesc, TensorFile, family::Tensors, quant_mlx::Affine,
+    safetensors::Checkpoint, settings::Layers, testing::driven_by,
 };
 use rheon_arch_qwen4::family::{Qwen4_35B_A3B, TUNING};
 use rheon_core::Sequence;
 use rheon_testing::steps;
+use rheon_tuning::{metal::Tuning, presets::QWEN4_ON_METAL};
 use rheon_weights_safetensors::save_new;
 
 /// The prompt, then the tokens decoded after it, one a step.
@@ -43,21 +44,24 @@ fn scores_of_each_step_are_written() {
     // The tuning, then the host's own, then the layer that guesses on and the tables on disk, whatever those say.
     let layers = Layers::new()
         .toml(TUNING)
+        .toml(QWEN4_ON_METAL)
         .file(&host)
         .change("model.guessing=true")
         .unwrap()
         .change("tables.on_disk=true")
         .unwrap();
-    let backend = metal::Backend::new().unwrap();
+    let mut settings = layers.settings().unwrap();
+    let gpu = driven_by(settings.section::<Tuning>().unwrap().driver());
     let mut ready = Engine::for_model::<Qwen4_35B_A3B>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
-        .on(&device_of(backend.clone()))
-        .with_settings(layers.settings().unwrap())
+        .on(&gpu)
+        .with_settings(settings)
         .build()
         .unwrap();
 
     // The prompt, then a token a step, each told the token after its rows.
-    let model = ready.engine().model();
+    let engine = ready.engine();
+    let (backend, model) = (engine.backend(), engine.model());
     let config = model.config();
     let mut parts = 0..u16::try_from(config.resolved().layout().len()).unwrap();
     let from_host = parts.any(|part| config.rows_from_host(part));
@@ -68,7 +72,7 @@ fn scores_of_each_step_are_written() {
     for (step, read) in steps_read.enumerate() {
         let next = TOKENS[read.end];
         let heads = steps::step(
-            &backend,
+            backend,
             (model, config),
             &mut sequence,
             &TOKENS[read],

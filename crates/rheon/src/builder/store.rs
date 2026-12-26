@@ -77,7 +77,7 @@ use std::{
 
 use rheon_core::{
     Backend, Blocks, Error, ExpertCatalog, ExpertKey, ExpertStore, Experts, Lease, Priority,
-    Result, TensorSource, prepare::bytes,
+    Result, TensorSource, budget::bytes,
 };
 use rheon_experts::{
     self as experts, Clearing, Fading, Keep, Ranked, Reader, Recording, SlotSize, SourceReader,

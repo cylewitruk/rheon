@@ -8,8 +8,8 @@ repository.workspace = true
 publish = false
 
 [features]
-backend-cuda = ["rheon/backend-cuda"]
-backend-vulkan = ["rheon/backend-vulkan"]
+backend-cuda = ["rheon/backend-cuda", "rheon-tuning/backend-cuda"]
+backend-vulkan = ["rheon/backend-vulkan", "rheon-tuning/backend-vulkan"]
 
 [[bin]]
 name = "rheon"
@@ -25,12 +25,14 @@ rheon-arch-llama.workspace = true
 rheon-arch-qwen4.workspace = true
 rheon-serve = { path = "../rheon-serve" }
 rheon-transport-jaccl.workspace = true
+rheon-tuning = { workspace = true, features = ["transport-jaccl"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rheon = { workspace = true, features = ["backend-metal"] }
+rheon-tuning = { workspace = true, features = ["backend-metal"] }
 
 [dev-dependencies]
 rheon = { workspace = true, features = ["testing"] }

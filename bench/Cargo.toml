@@ -69,6 +69,7 @@ sha2 = "0.10.9"
 rheon = { path = "../crates/rheon", features = ["backend-metal", "quant-mlx"] }
 rheon-arch-glm5 = { path = "../crates/rheon-arch-glm5" }
 rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["quant-fp", "quant-mlx"] }
+rheon-tuning = { path = "../crates/rheon-tuning", features = ["backend-metal"] }
 
 [dev-dependencies]
 rheon-experts-ssd = { path = "../crates/rheon-experts-ssd" }

@@ -15,6 +15,7 @@ use std::{
 use jaccl_rs::fake::FakeLink;
 use rheon::{
     Dense, Engine, Error, ExpertKey,
+    budget::BudgetError,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, ServedExperts,
         Service, ServingLink, Worker,
@@ -22,11 +23,10 @@ use rheon::{
         parts::trusting,
         worker::{ServiceDevice, WorkerError},
     },
-    cluster::{Cpu, DeviceId, Host},
-    cpu::Backend,
+    cluster::{DeviceId, Host},
+    cpu::{Backend, Cpu},
     family::Tensors,
     parallel_expert::{self as parallel, Offer, Placement},
-    prepare::BudgetError,
     safetensors::Checkpoint,
     settings::{Layers, Section, Settings},
     testing::{Config, MadeUpRouted, cores, picks, routed_settings, worker},
@@ -404,14 +404,12 @@ fn what_a_store_has_room_for_is_said_only_if_asked() {
 /// A link that can't be made.
 struct NoLink;
 
-impl MakeLink for NoLink {
-    type Settings = ();
-}
+impl MakeLink for NoLink {}
 
 impl MakeServing<Backend> for NoLink {
     type Link = inproc::Server;
 
-    fn serving(self, _: &Arc<Backend>, (): &()) -> rheon::Result<inproc::Server> {
+    fn serving(self, _: &Arc<Backend>) -> rheon::Result<inproc::Server> {
         Err(Error::link_lost(std::io::Error::other("no cable")))
     }
 }
@@ -428,14 +426,12 @@ fn a_service_without_a_link_begins_nothing() {
 /// An end of a pair without copies on its small channel, made already.
 struct Made(Link<FakeLink, Zero<Backend, FakeLink>>);
 
-impl MakeLink for Made {
-    type Settings = ();
-}
+impl MakeLink for Made {}
 
 impl MakeRequesting<Backend> for Made {
     type Link = Link<FakeLink, Zero<Backend, FakeLink>>;
 
-    fn requesting(self, _: &Arc<Backend>, (): &()) -> rheon::Result<Self::Link> {
+    fn requesting(self, _: &Arc<Backend>) -> rheon::Result<Self::Link> {
         Ok(self.0)
     }
 }
@@ -443,7 +439,7 @@ impl MakeRequesting<Backend> for Made {
 impl MakeServing<Backend> for Made {
     type Link = Link<FakeLink, Zero<Backend, FakeLink>>;
 
-    fn serving(self, _: &Arc<Backend>, (): &()) -> rheon::Result<Self::Link> {
+    fn serving(self, _: &Arc<Backend>) -> rheon::Result<Self::Link> {
         Ok(self.0)
     }
 }

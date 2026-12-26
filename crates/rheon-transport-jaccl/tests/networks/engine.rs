@@ -8,7 +8,6 @@ use rheon::{
     builder::{
         LinkedExperts, Requesting, ServedExperts,
         network::{Connected, Connecting, Connects, ConnectsOn, Limited, LinkError, Wiring},
-        sections::LinkSettings,
     },
     family::Tensors,
     safetensors::Checkpoint,
@@ -19,10 +18,10 @@ use rheon_backend_cpu::Backend;
 use rheon_cluster::{description, join::Start};
 use rheon_core::Result;
 use rheon_testing::cause;
-use rheon_transport_jaccl::{JacclPair, JacclRouted, Over, builder::OnFabric};
+use rheon_transport_jaccl::{JacclPair, JacclPairCopied, JacclRouted, Over, builder::OnFabric};
 use serde_json::Value;
 
-use super::{CopiedPair, all_let_go, cabled, kinds, on_each, soon};
+use super::{CopiedPair, all_let_go, cabled, kinds, on_each, soon, tuned};
 
 /// What the engine reads, and how many tokens it then decodes: the first takes no step of its own.
 pub type Prompt = (Vec<u32>, usize);
@@ -49,7 +48,7 @@ type AnyOfThree = <Three as ConnectsOn<Backend>>::Link;
 
 pub fn three(fabric: &Arc<Fabric>) -> Three {
     let (routed, pair) = kinds(fabric);
-    (routed, pair, CopiedPair(Arc::clone(fabric)))
+    (routed, pair, CopiedPair::on(fabric, JacclPairCopied::new()))
 }
 
 /// A network, by its name, and the bytes a message that it is held to.
@@ -62,13 +61,16 @@ fn connected(
     wirings: Vec<Wiring>,
     held: Option<Held>,
 ) -> Connected<AnyOfThree, <Three as Connects>::Control> {
-    let kinds = three(fabric);
     // Room for every step here to land.
-    let settings = LinkSettings {
-        small_frames: Some([9, 17]),
-        ..LinkSettings::default()
-    };
-    let settings = (settings.clone(), (settings.clone(), settings));
+    let (routed, pair) = tuned(
+        fabric,
+        (
+            JacclRouted::new(),
+            JacclPair::new().with_small_frames(9, 17),
+        ),
+    );
+    let copied = JacclPairCopied::new().with_small_frames(9, 17);
+    let kinds = (routed, pair, CopiedPair::on(fabric, copied));
     let wirings = wirings.into_iter().map(|wiring| Wiring {
         largest: (held.filter(|(network, _)| wiring.name == *network))
             .map_or(wiring.largest, |(_, largest)| Some(largest)),
@@ -76,7 +78,7 @@ fn connected(
     });
 
     let backend = Arc::new(Backend::new());
-    let connecting = Connecting::of(start, kinds, settings);
+    let connecting = Connecting::of(start, kinds);
     connecting.connect(own, wirings, &backend, soon()).unwrap()
 }
 

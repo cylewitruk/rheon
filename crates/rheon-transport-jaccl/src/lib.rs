@@ -37,11 +37,12 @@ use std::{
 pub use connecting::{Over, PairControl, Returned, SetControl, SetUpError};
 use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId, ZeroCopy};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
-pub use network::{JacclPair, JacclPairCopied, JacclRouted, PairError, Rdma};
+pub use network::{JacclPair, JacclPairCopied, PairError, Rdma};
 use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
 pub use routed::{
-    Measured, Measuring, Peer, PeerLink, PeerTimes, RouteConfigError, Routed, RoutedError, Set,
+    JacclRouted, Measured, Measuring, Peer, PeerLink, PeerTimes, RouteConfigError, Routed,
+    RoutedError, Set,
 };
 #[cfg(feature = "fake")]
 pub use routed::{in_process_ranks, in_process_routed};
@@ -78,6 +79,57 @@ pub struct Slots {
     /// The small channel's slots for requests and for replies, if there is one.
     pub small: Option<[usize; 2]>,
 }
+
+/// What a link between two hosts has unless it is told otherwise.
+impl Default for Slots {
+    fn default() -> Self {
+        Self {
+            large: 33,
+            small: Some([5, 9]),
+        }
+    }
+}
+
+/// Lets `$link`, whose field `slots` has its [`Slots`], be told how they are cut.
+macro_rules! cut_into_slots {
+    ($($link:ty),+) => {$(
+        impl $link {
+            /// Cuts the channel for everything into slots of `frames` frames of 4 KiB, both ways; 33 unless set, which is the most that fit.
+            #[must_use]
+            pub const fn with_large_frames(mut self, frames: usize) -> Self {
+                self.slots.large = frames;
+                self
+            }
+
+            /// Cuts the small channel into slots of `request` frames of 4 KiB for requests, and of `reply` for replies; 5 and 9 unless set.
+            #[must_use]
+            pub const fn with_small_frames(mut self, request: usize, reply: usize) -> Self {
+                self.slots.small = Some([request, reply]);
+                self
+            }
+
+            /// Has no small channel: everything goes over the one for everything.
+            #[must_use]
+            pub const fn without_small_link(mut self) -> Self {
+                self.slots.small = None;
+                self
+            }
+
+            /// Cuts its channels as `slots` say.
+            #[must_use]
+            pub const fn with_slots(mut self, slots: Slots) -> Self {
+                self.slots = slots;
+                self
+            }
+
+            /// How its channels are cut.
+            pub const fn slots(&self) -> Slots {
+                self.slots
+            }
+        }
+    )+};
+}
+use cut_into_slots;
 
 /// What holds a link's channel for everything: the link alone ([`Own`]), or a set of channels that it shares with links to other ranks
 /// ([`Peer`]).

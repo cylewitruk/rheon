@@ -28,7 +28,8 @@ use rheon::{
             Arena, Disks, EqualSlots, ExpertFiles, LoadingStrategy, Made, MakeReader, MakeStore,
         },
     },
-    cluster::{Cpu, Device, Host, InMemory, Local},
+    cluster::{Device, Host, InMemory, Local},
+    cpu::Cpu,
     experts_ssd as ssd,
     experts_store::{self as experts, Keep, Reader, Recent, Room},
     family::Tensors,
@@ -910,12 +911,15 @@ fn an_engine_ends_after_a_device_that_is_still_busy() {
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
 #[test]
 fn the_cpu_beside_metal_gives_its_own_bytes() {
-    use rheon::cluster::Metal;
+    use rheon::metal::Metal;
 
     let made = MadeUpRouted::folder();
     let dir = &made.0;
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+    let gpu = desk
+        .device("gpu")
+        .driven_by(Metal::new().with_freed_kept(0))
+        .host_memory();
     let [cores, far] = of(&desk, ["cores", "far"]);
 
     for share in ["placement.helper_share=1.0", "placement.helper_share=0.4"] {

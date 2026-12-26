@@ -69,9 +69,9 @@ use rheon_weights_safetensors::write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use devices::{Given, chosen, device_keeping, device_of, driven_by, worker};
 #[cfg(feature = "backend-cpu")]
-pub use devices::cores;
-pub use devices::{Given, chosen, device_of, worker};
+pub use devices::{Telling, cores};
 
 use crate::builder::{
     BuildError, BuildResult, Dense, ExpertBackend, MakeRequesting, Requesting, Routed,
@@ -792,14 +792,12 @@ pub struct Seen {
 /// A link to a rank in the same process that tells what was done with it, and makes itself.
 pub struct Watched(pub inproc::Requester, pub Arc<Seen>);
 
-impl MakeLink for Watched {
-    type Settings = ();
-}
+impl MakeLink for Watched {}
 
 impl<B: Backend> MakeRequesting<B> for Watched {
     type Link = Self;
 
-    fn requesting(self, _: &Arc<B>, (): &()) -> Result<Self> {
+    fn requesting(self, _: &Arc<B>) -> Result<Self> {
         self.1.made.store(true, Ordering::Relaxed);
         Ok(self)
     }
@@ -1017,7 +1015,6 @@ pub const ROUTED_PRESET: &str = "
 gib = 0
 slots = 12
 readers = 2
-keep_freed_mib = 0
 
 [placement]
 helper_share = 0.5

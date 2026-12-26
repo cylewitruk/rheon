@@ -10,7 +10,7 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 - **`Host`** is the one a program runs on (`Host::local`), described in full, or another (`Host::remote`), which is only named. Devices,
   ports, controllers and disks are made from it. A port **leads to** another host, a port of one, or a `Switch`. What drives a device
   (`Driver`), what a port offers (`NetworkInterface`) and what a network is (`NetworkKind`) are types of the crates that have to do with
-  it. rheon's own drivers are in the facade's `rheon::cluster`, which re-exports all of this.
+  it: rheon's own drivers are in its backends' crates. The facade re-exports all of this as `rheon::cluster`.
 - **`description::Host`** is the same in plain data ([`description`](src/description.rs)), read from a file by
   [`rheon-settings`](../rheon-settings)' `Layers`, with the kinds of network that the host's program can connect. A **`Topology`** is
   such hosts, the leader's first. Nobody writes down how they are cabled as a whole.
@@ -72,7 +72,7 @@ assert_eq!(resolved.pairs()[route[0]].hosts, [from, to]);
 # }
 ```
 
-The driver, interface and kinds here are the ones for tests; `rheon::cluster` has `Metal`, `Cuda` and the rest. The same as a file, read
+The driver, interface and kinds here are the ones for tests; `rheon-backend-metal` has `Metal`, `rheon-backend-cuda` `Cuda`, and so on. The same as a file, read
 with `Layers::new().file(path).read::<Topology>()?`. Each host's part can be a file of its own (`description::Host`), without
 `[[hosts]]`:
 

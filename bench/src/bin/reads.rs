@@ -175,6 +175,7 @@ mod macos {
     };
     use rheon::{
         ExpertKey, Experts,
+        builder::{Opens as _, Purpose},
         builder::{
             sections::{CacheSettings, LoadSettings, SourceSettings, StaySettings},
             store::{
@@ -189,7 +190,6 @@ mod macos {
         },
         family::{Form, Model as _, Tensors},
         metal::{Awake, Backend},
-        prepare::Prepare as _,
         quant_mlx::Affine,
         records::COPY_BLOCK,
         safetensors::{Checkpoint, Mmap},
@@ -197,6 +197,7 @@ mod macos {
     };
     use rheon_arch_glm5::family::{self as glm5, Glm5};
     use rheon_bench::stats::Draws;
+    use rheon_tuning::{metal::Tuning, presets};
     use serde_json::{Value, json};
 
     /// The replay could not complete.
@@ -268,7 +269,9 @@ mod macos {
 
     /// Prepare the store only after checking all arguments.
     pub fn run(args: &Args) -> Result<(), Box<dyn Error>> {
-        let mut layers = Layers::new().toml(glm5::REFERENCE);
+        let mut layers = Layers::new()
+            .toml(glm5::REFERENCE)
+            .toml(presets::GLM5_FLASH_ON_METAL);
         if let Some(file) = &args.settings {
             layers = layers.file(file);
         }
@@ -282,11 +285,11 @@ mod macos {
         store.store.record = None;
         store.loading.load = LoadSettings::default();
         store.stay = StaySettings::default();
-        let host = Backend::settings(&mut settings, true)?;
+        let gpu = settings.section::<Tuning>()?.driver();
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
         let tensors = Tensors::new(&args.model, checkpoint).stored_as::<Affine>();
-        let (backend, awake) = Backend::new()?.prepare(&host)?;
+        let (backend, awake) = gpu.open(Purpose::Experts)?;
 
         let read = |path: &PathBuf| -> Result<Vec<Line>, Box<dyn Error>> {
             Ok(recording::read(BufReader::new(File::open(path)?))?)
@@ -390,7 +393,7 @@ mod macos {
             let pages = held.map(|key| Ok((key.layer, key.expert, reader.pages(key)?)));
             let pages: Vec<_> = pages.collect::<rheon::Result<_>>()?;
             serde_json::to_writer(BufWriter::new(File::create(path)?), &pages)?;
-            return Ok(());
+            return Ok(end_awake(awake)?);
         }
         let live = live.ok_or(ReplayError::Recording)?;
         let mut report = json!({

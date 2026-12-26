@@ -351,7 +351,6 @@ mod tests {
             BuildError, BuildResult, ModelError, parts,
             sections::{DenseSettings, RoutedSettings, TableSettings},
         },
-        cpu,
         family::{FromFolder, Model as _, Tensors},
         parallel_expert::{self as parallel, Quantized},
         quant_mlx::Affine,
@@ -371,7 +370,7 @@ mod tests {
     }
 
     /// What a build reads of `layers`, and what it and a migration leave unread.
-    fn read(layers: Layers) -> BuildResult<(RoutedSettings<cpu::Backend, Qwen4Moe>, Vec<String>)> {
+    fn read(layers: Layers) -> BuildResult<(RoutedSettings<Qwen4Moe>, Vec<String>)> {
         let mut settings = layers.settings()?;
         let build = RoutedSettings::read(&mut settings, cores().reference().id())?;
         let _: MigrateSettings = settings.section()?;
@@ -384,9 +383,10 @@ mod tests {
     }
 
     #[test]
-    fn the_tuning_reads_with_a_hosts_room_and_nothing_left_over() {
+    fn the_tuning_reads_with_a_hosts_room_and_leaves_the_links() {
         let (build, unread) = read(layers(&[])).unwrap();
-        assert_eq!(unread, [""; 0]);
+        // A program tunes its links by the rest.
+        assert_eq!(unread, ["link"]);
         let tables = build.tables.unwrap();
         assert_eq!((tables.on_disk, tables.window_kb), (Some(true), 4));
         // A host's room is its own: without it, nothing is read.
@@ -412,10 +412,7 @@ mod tests {
             };
             refused(read(layers(&[gone])).map(drop));
             let mut given = Layers::new().change(gone).unwrap().settings().unwrap();
-            refused(
-                DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id())
-                    .map(drop),
-            );
+            refused(DenseSettings::<Qwen4>::read(&mut given).map(drop));
         }
     }
 
@@ -450,9 +447,7 @@ mod tests {
     #[test]
     fn without_experts_it_reads_neither_their_settings_nor_tables() {
         let mut given = layers(&[]).settings().unwrap();
-        let build =
-            DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id())
-                .unwrap();
+        let build = DenseSettings::<Qwen4>::read(&mut given).unwrap();
         assert_eq!(build.options.model.guessing, Guessing::Auto(Auto::Auto));
         let unread = given.unread();
         let want = [
@@ -467,7 +462,7 @@ mod tests {
         assert_eq!(unread, want);
         // Its own preset leaves nothing unread.
         let mut given = Layers::new().toml(DENSE).settings().unwrap();
-        DenseSettings::<cpu::Backend, Qwen4>::read(&mut given, cores().reference().id()).unwrap();
+        DenseSettings::<Qwen4>::read(&mut given).unwrap();
         assert_eq!(given.unread(), [""; 0]);
     }
 

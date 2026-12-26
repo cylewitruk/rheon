@@ -1,0 +1,3 @@
+[metal]
+# Keeps the GPU from sleeping between steps, with launches of so many microseconds; a step may wait for one. 0 lets it sleep.
+keepalive_us = 50

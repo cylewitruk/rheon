@@ -530,7 +530,7 @@ fn reads<'a, B: rheon::Backend>(
 mod gpu {
     use std::convert::Infallible;
 
-    use rheon::{cluster::Metal, metal};
+    use rheon::metal::Metal;
 
     use super::*;
 
@@ -623,18 +623,13 @@ mod gpu {
     #[test]
     fn a_gpu_and_its_hosts_cores_run_feeds_and_ngrams_for_each_other() {
         let desk = Host::local("desk");
-        let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+        let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
         let [cores] = of(&desk, ["cores"]);
         let folder = InFolder::new("elsewhere-gpu");
         let file = &folder.file;
         let mut devices = Devices::new();
-        let settings = || <metal::Backend as Prepare>::settings(&mut Settings::default(), false);
-        let on_gpu = devices
-            .open(&gpu.reference(), &settings().unwrap())
-            .unwrap();
-        let on_cores = devices
-            .open(&cores.reference(), &settings().unwrap())
-            .unwrap();
+        let on_gpu = devices.open(&gpu.reference(), Purpose::Model).unwrap();
+        let on_cores = devices.open(&cores.reference(), Purpose::Model).unwrap();
         let on_gpu = LoadOn::from(on_gpu).beside(&devices);
         let on_cores = LoadOn::from(on_cores).beside(&devices);
 
@@ -676,7 +671,7 @@ mod gpu {
 /// The same with an NVIDIA GPU as either device. It compiles; nothing here runs on one.
 #[cfg(feature = "backend-cuda")]
 const _: () = {
-    use rheon::{cluster::Cuda, cuda};
+    use rheon::cuda::{self, Cuda};
 
     const fn feeds<B: rheon::Backend, F: Feed<B, Dense>>() {}
 
