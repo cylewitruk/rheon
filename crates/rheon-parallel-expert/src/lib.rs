@@ -20,9 +20,9 @@ mod serve;
 pub mod testing;
 
 pub use hello::{
-    Acknowledged, Answers, ExpertTensors, FromCatalog, HandshakeError, Has, MatrixTensors,
+    Acknowledged, Answers, ExpertTensors, FromCatalog, HandshakeError, Has, MatrixTensors, PIECE,
     Quantized, Runs, Told, agree, ask, described, differing, has, hear, of_rank, offered,
-    peers_agree, quantized, tell,
+    peers_agree, quantized, tell, told_lengths,
 };
 pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use linked::Linked;

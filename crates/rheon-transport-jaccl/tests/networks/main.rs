@@ -4,6 +4,7 @@
 #![cfg(all(unix, feature = "fake"))]
 
 mod engine;
+mod leading;
 
 use std::{
     assert_matches,
@@ -72,8 +73,11 @@ impl NetworkKind for CopiedPair {
     const FORMS: Forms = JacclPairCopied::FORMS;
     type Interface = Rdma;
 
+    /// It carries less than the others.
     fn paths(wires: &Wires<'_>) -> rheon_cluster::Result<Paths> {
-        JacclPairCopied::paths(wires)
+        let mut paths = JacclPairCopied::paths(wires)?;
+        paths.limits.largest = Some(64 << 20);
+        Ok(paths)
     }
 }
 
@@ -117,6 +121,15 @@ fn both(settings: LinkSettings) -> (LinkSettings, LinkSettings) {
 /// Cables between two of `names`, each for a network of its name: `(network, from, to)`. A network whose name begins with `set` is a routed
 /// set, one whose name begins with `copied` a pair of [`CopiedPair`]'s, any other a pair.
 fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Host> {
+    let hosts = joined_up(names, cables);
+    let described = hosts.iter().map(|host| host.description().unwrap());
+    described
+        .map(description::Host::connecting::<(JacclRouted, JacclPair, CopiedPair)>)
+        .collect()
+}
+
+/// The hosts `names` themselves, with those cables.
+fn joined_up(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<Host<Local>> {
     let hosts: Vec<_> = names
         .iter()
         .map(|name| Host::<Local>::local(*name))
@@ -140,10 +153,7 @@ fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Hos
             port.leads_to(Host::remote(*other).port(format!("p{at}")));
         }
     }
-    let described = hosts.iter().map(|host| host.description().unwrap());
-    described
-        .map(description::Host::connecting::<(JacclRouted, JacclPair, CopiedPair)>)
-        .collect()
+    hosts
 }
 
 /// `from` asking `to` over the network `name`.
@@ -351,6 +361,44 @@ fn sets_and_pairs_are_connected_at_once_from_one_address() {
             ("right", "tower asked shelf")
         ]
     );
+    all_let_go(&fabric);
+}
+
+/// Each end counts its own slots, and the other's as far as it may send into them, whatever either end's settings are.
+#[test]
+fn a_host_knows_what_its_networks_keep_of_its_memory() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let cables = [("set", "desk", "tower"), ("left", "desk", "tower")];
+    let keeps = on_each(
+        cabled(&["desk", "tower"], &cables),
+        &cables,
+        move |start, own, wirings| {
+            let desk = own.name == "desk";
+            let settings = LinkSettings {
+                routed_frames: if desk { 17 } else { 100 },
+                small_frames: desk.then_some([5, 9]),
+                ..LinkSettings::default()
+            };
+            let connecting = Connecting::of(start, kinds(&on), both(settings));
+            let connected = connecting.connect(own, wirings, &Arc::new(Backend::new()), soon());
+            let Connected { networks, links } = connected.unwrap();
+            let keeps = networks.keeps();
+            use_all(&own.name, links);
+            networks.finish(soon()).unwrap();
+            keeps
+        },
+    );
+
+    // Frames that a channel may have posted one way; the pair's channel for everything, both ways.
+    let (posted, large) = (1023, 2 * 31 * 33);
+    let set = |own: u64| 2 * posted + own + posted;
+    // The small channel receives in an arena of 32 slots; the end that asks has four parts of a request's length to send from too.
+    let desk = set(32 * 17) + large + 32 * 9 + 31 * 5;
+    let tower = set(10 * 100) + large + 32 * 5 + 31 * 9;
+    let parts = keeps["desk"] - desk * 4096;
+    assert!((4 * 4 * 4096..=4 * 6 * 4096).contains(&parts), "{parts}");
+    assert_eq!(keeps["tower"], tower * 4096);
     all_let_go(&fabric);
 }
 

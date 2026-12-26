@@ -86,6 +86,7 @@ impl Section for EchoSettings {
 struct Answering(Log, usize);
 
 impl Service<Backend> for Echo {
+    const NAME: &'static str = "echo";
     type Settings = EchoSettings;
     type Ready = Answering;
     type Did = usize;

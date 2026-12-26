@@ -292,6 +292,57 @@ impl Host<Remote> {
     pub fn remote(name: impl Into<String>) -> Self {
         Self::new(name.into())
     }
+
+    /// One of its devices, by the name that the host calls it. What it is the host says itself, once it is asked.
+    pub fn device(&self, name: impl Into<String>) -> RemoteDevice {
+        RemoteDevice {
+            said: self.said.clone(),
+            name: name.into(),
+        }
+    }
+}
+
+/// A device of another host, of which this one knows the name alone.
+///
+/// ```
+/// use rheon_cluster::Host;
+///
+/// let (shelf, tower) = (Host::remote("shelf"), Host::remote("tower"));
+/// assert_eq!(shelf.device("gpu"), shelf.device("gpu"));
+/// assert_ne!(shelf.device("gpu"), tower.device("gpu"));
+/// ```
+#[derive(Clone)]
+pub struct RemoteDevice {
+    said: Said,
+    name: String,
+}
+
+impl RemoteDevice {
+    /// What its host calls it.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What its host is called.
+    pub fn host(&self) -> String {
+        self.said.name()
+    }
+}
+
+/// Whether both are one device of one host.
+impl PartialEq for RemoteDevice {
+    fn eq(&self, other: &Self) -> bool {
+        self.said.is(&other.said) && self.name == other.name
+    }
+}
+
+impl Eq for RemoteDevice {}
+
+impl fmt::Debug for RemoteDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = format!("{}.{}", self.host(), self.name);
+        f.debug_tuple("RemoteDevice").field(&name).finish()
+    }
 }
 
 impl<W> Host<W> {

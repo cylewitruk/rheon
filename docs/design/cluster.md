@@ -408,9 +408,69 @@ knows nothing of what is told.
 - **Hosts reach each other over IP at one address each,** the one at which they met, as for joining. The first host of a routed set is reached
   where the network's second host met it, over IPv4, as `jaccl-rs` reads its address.
 
+## An engine over several hosts
+
+The host that runs the model leads. Others join it, each a [worker](#workers), and a device of theirs provides experts as one of its own does:
+
+```rust
+let desk = Host::local("desk").memory_gib(40);
+let gpu = desk.device("gpu").driven_by(Metal).host_memory();
+let shelf = Host::remote("shelf");
+let other = shelf.device("gpu");
+desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
+
+let mut ready = Engine::for_model::<M>()
+    .with_tensors(tensors.stored_as::<Affine>())
+    .on(&gpu)
+    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
+    .connecting(JacclRouted)
+    .joined_at(Listen::tcp("0.0.0.0:7000"))
+    .build()?;
+```
+
+| | The leader | A worker |
+| ---- | ---- | ---- |
+| 1 | Opens its devices, and reads its model's files | Opens its device, and gets its service ready |
+| 2 | Waits for the hosts that its ports lead to and that are asked for something | Joins, and says which service it gives on which device |
+| 3 | Finds the networks, holds each host to what is asked of it, and tells every host which networks it connects and how long a step can be | Hears it |
+| 4 | Connects its networks | The same |
+| 5 | Agrees with each worker on the model, and hears what it could run | Answers |
+| 6 | Assigns the experts, and holds the assignment to what each target can run, its networks carry and its memory has room for | – |
+| 7 | Makes its store and the engine, then tells the workers what each runs | Holds that to its memory, and makes its store |
+
+- **What a provider asks of other hosts** it says itself (`ExpertProvider::asks`): a service, by its name, on a device. A provider whose model's
+  experts are `JoinedExperts` is given the link to each. A `RemoteDevice` is one such. Others know nothing of a cluster, and run in such an
+  engine as they are.
+- **The provider that was chosen is wrapped in one that owns the start** (`Leads`), so there is one way to build an engine.
+- **Settings name a device as its host does,** `shelf.gpu`: in `placement.weights`, in the engine's report, which also says its
+  network and the experts that it runs, and in what fails.
+- **Each host is asked over one network,** the first that has both hosts and carries the longest step. A host between two others in a
+  routed set passes on what they say.
+- **A host's memory has to have room** for its stores, the longest step's rows, their copies on the way and what its networks keep, on the
+  leader and on each worker. What networks keep is known once they are connected.
+- **Workers load at the same time,** and one that fails lets the others go.
+- **It ends on every host.** `finish` closes the links, then tells each host that the start ends. Each closes its networks. A worker saves
+  what its store recorded and ends its device before it says that it is done, so the leader's `finish` fails if that did. A failure anywhere
+  ends the start on every host, and each says the first that it saw.
+- **How long it waits:** `cluster.join_s` for hosts to join, `cluster.connect_s` for networks, 300 s each. A worker waits for a leader for as
+  long as it takes.
+- **A host gives one service on one device,** and takes part in one start.
+
 ## Workers
 
-A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices, over a link that it is given:
+A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices. It joins a leader and takes part in
+one start:
+
+```rust
+let served = Worker::on(&shelf)
+    .connecting(JacclRouted)
+    .serving(&gpu, ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()))
+    .with_settings(settings)
+    .run_once(Join::to("192.168.1.10:7000"))?;
+```
+
+`None` comes back if nothing was asked of its service. A worker without one needs no device: it is for a host that messages only pass through. Over a
+link that it is given it needs no leader:
 
 ```rust
 let served = Worker::on(&shelf)
@@ -432,8 +492,9 @@ let served = Worker::on(&shelf)
 
 Constraints the design leaves room for, not current behaviour:
 
-- **An engine over a cluster.** Workers that join it, with experts placed and routes chosen by simulated time
-  ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then placement is given, and each link is made by hand.
+- **Placement over a cluster by simulated time,** and routes over several networks
+  ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then a rule assigns experts, and a host is asked over one network.
+- **A worker that outlives its leader** ([#498](https://github.com/cylewitruk/rheon/issues/498)).
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.
 - **Data parallelism by sequence** is a separate pass: each rank runs whole steps for its own sequences, with routed

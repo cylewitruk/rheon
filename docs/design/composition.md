@@ -290,7 +290,8 @@ A model can be written in code alone (`rheon_decoder::spec`), without a family's
 format of (`with_tensors`), the device it runs on (`on`), as its host describes it (`rheon::cluster`), what makes the parts of a model with routed experts (`with_experts`), its
 text files (`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids), its config if not its folder's
 (`with_config`, `override_config`) and settings (`with_settings`), in any order that no step's bound forbids. A host that serves a model's
-experts to another builds no engine: it is a [worker](cluster.md#workers). `build` does the work, in order:
+experts to another builds no engine: it is a [worker](cluster.md#workers). An engine that uses other hosts' devices says which networks it
+connects and where those hosts join it ([`connecting`, `joined_at`](cluster.md#an-engine-over-several-hosts)). `build` does the work, in order:
 
 ```rust
 let desk = Host::local("desk");
@@ -424,7 +425,7 @@ the section unread.
 
 **Parts are chosen by what makes them.** A step takes a value that makes a part, not the part, and the part's numbers are its own section
 of the settings. Nothing in a choice fails, and whether the backend and the model can run it is the bounds of `build` and of a
-worker's `run_over`, whose errors name the choice. A dense model has none of these steps.
+worker's `run_over` or `run_once`, whose errors name the choice. A dense model has none of these steps.
 
 ```rust
 // the rank that routes

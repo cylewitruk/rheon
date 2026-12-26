@@ -74,5 +74,5 @@
    compiler checks a composition; runtime configuration only sizes it.
 8. **Hardware is data.** Ranks, expert ownership (`Placement`), memory budgets, storage devices and links are given at runtime. No
    code knows how many hosts there are or which one it runs on. Each [host](cluster.md#hosts-and-networks) describes itself,
-   its devices and what its ports lead to, and the networks follow; building an engine over that and computing placement from it isn't
-   built.
+   its devices and what its ports lead to, and the networks follow, over which an engine uses the others' devices; computing placement
+   from it isn't built.

@@ -5,7 +5,7 @@ use std::{io, path::PathBuf};
 use crate::ranks::RoutingError;
 use rheon_core::{Error, error::Cause};
 
-use super::{parts::ExpertError, placement::PlacementError};
+use super::{network::StartError, parts::ExpertError, placement::PlacementError};
 
 /// The result of assembling an engine.
 pub type BuildResult<T> = Result<T, BuildError>;
@@ -40,6 +40,9 @@ pub enum BuildError {
     /// An exchange during setup failed with its peer context.
     #[error("{0}")]
     Rank(#[source] Error),
+    /// A start over several hosts was lost, for what this host saw or heard of first.
+    #[error("{0}")]
+    Start(#[from] StartError),
     /// Other ranks provide experts only over links to them.
     #[error("`LinkedExperts::over` was given no link: a rank that runs alone has no `provided_by`")]
     NoLinks,
@@ -49,6 +52,13 @@ pub enum BuildError {
     /// A component returned an execution error during construction.
     #[error("{0}")]
     Component(#[source] Error),
+}
+
+impl BuildError {
+    /// Whether a link to another host was lost.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Component(error) | Self::Rank(error) if error.is_lost())
+    }
 }
 
 impl From<RoutingError> for BuildError {

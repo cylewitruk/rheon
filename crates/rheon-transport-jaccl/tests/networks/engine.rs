@@ -25,9 +25,9 @@ use serde_json::Value;
 use super::{CopiedPair, all_let_go, cabled, kinds, on_each, soon};
 
 /// What the engine reads, and how many tokens it then decodes: the first takes no step of its own.
-type Prompt = (Vec<u32>, usize);
+pub type Prompt = (Vec<u32>, usize);
 
-fn short() -> Prompt {
+pub fn short() -> Prompt {
     (vec![3, 1, 4, 1, 5], 6)
 }
 
@@ -40,12 +40,17 @@ const EACH_KIND: [(&str, &str, &str); 3] = [
 ];
 
 /// Every kind, on the fabric.
-type Three = (
+pub type Three = (
     Over<JacclRouted, OnFabric>,
     Over<JacclPair, OnFabric>,
     CopiedPair,
 );
 type AnyOfThree = <Three as ConnectsOn<Backend>>::Link;
+
+pub fn three(fabric: &Arc<Fabric>) -> Three {
+    let (routed, pair) = kinds(fabric);
+    (routed, pair, CopiedPair(Arc::clone(fabric)))
+}
 
 /// A network, by its name, and the bytes a message that it is held to.
 type Held = (&'static str, u64);
@@ -57,8 +62,7 @@ fn connected(
     wirings: Vec<Wiring>,
     held: Option<Held>,
 ) -> Connected<AnyOfThree, <Three as Connects>::Control> {
-    let (routed, pair) = kinds(fabric);
-    let kinds = (routed, pair, CopiedPair(Arc::clone(fabric)));
+    let kinds = three(fabric);
     // Room for every step here to land.
     let settings = LinkSettings {
         small_frames: Some([9, 17]),
@@ -77,13 +81,13 @@ fn connected(
 }
 
 /// What `engine` picks after each of `prompts`, one after another, or why it can't read one.
-fn runs(engine: &mut impl TokenEngine, prompts: &[Prompt]) -> Vec<Result<Vec<u8>>> {
+pub fn runs(engine: &mut impl TokenEngine, prompts: &[Prompt]) -> Vec<Result<Vec<u8>>> {
     let run = |(prompt, new): &Prompt| try_picks(engine, prompt, *new);
     prompts.iter().map(run).collect()
 }
 
 /// The runs of the made-up model in `dir` on one device alone.
-fn alone(dir: &Path, prompts: &[Prompt]) -> Vec<Vec<u8>> {
+pub fn alone(dir: &Path, prompts: &[Prompt]) -> Vec<Vec<u8>> {
     let checkpoint = Checkpoint::read(dir).unwrap();
     let mut ready = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(dir, &checkpoint).stored_as::<Dense>())

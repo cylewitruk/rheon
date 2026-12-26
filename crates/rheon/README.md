@@ -93,6 +93,32 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
 Each is given only what its backend can run, and no more of a layer than its store has slots; what can't work is refused here, with the
 device's name.
 
+A device of another host, which joins the engine as it is built (`rheon-transport-jaccl`'s `tests/networks/leading.rs`):
+
+```rust,ignore
+let shelf = Host::remote("shelf");
+let other = shelf.device("gpu");
+desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
+
+let mut ready = Engine::for_model::<MadeUpRouted>()
+    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .on(&gpu)
+    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
+    .connecting(JacclRouted)
+    .joined_at(Listen::tcp("0.0.0.0:7000"))
+    .build()?;
+
+// On that host:
+let shelf = Host::local("shelf").memory_gib(40);
+let gpu = shelf.device("gpu").driven_by(Metal).host_memory();
+shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
+
+Worker::on(&shelf)
+    .connecting(JacclRouted)
+    .serving(&gpu, ServedExperts::of_model::<MadeUpRouted>(experts))
+    .run_once(Join::to("192.168.1.10:7000"))?;
+```
+
 `with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
 
 A model composed in code, over tensors in memory (`tests/composed.rs`):

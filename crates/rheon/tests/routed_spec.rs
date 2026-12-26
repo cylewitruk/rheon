@@ -10,8 +10,13 @@
 #![cfg(unix)]
 
 use rheon::{
-    builder::{ExpertPool, LinkedExperts, LocalExperts, ServedExperts, parts::AgreementError},
-    cluster::{Cpu, Host},
+    builder::{
+        ExpertPool, LinkedExperts, LocalExperts, ServedExperts, Worker, parts::AgreementError,
+    },
+    cluster::{
+        Cpu, Host,
+        join::{Join, Listen},
+    },
     decoder::spec::Difference,
     records::RecordError,
     testing::{Given as InPlace, cores, rejection, worker},
@@ -19,12 +24,14 @@ use rheon::{
 use std::{
     assert_matches,
     error::Error as _,
+    net::TcpListener,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     thread,
 };
 
 use crate::experts_only::ExpertsOnly;
+use jaccl_rs::fake::Fabric;
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Error, ExpertCatalog, ExpertKey,
     LayerNames, Result, Sequence, Set, TensorDesc, TensorFile,
@@ -81,6 +88,7 @@ use rheon::{
 };
 use rheon_testing::cause;
 use rheon_testing::{steps::step, values};
+use rheon_transport_jaccl::{JacclPair, Over, Rdma, builder::OnFabric};
 
 /// The made-up model's attention: every head a query's and a key's, without places.
 type Made = Attention<Grouped, All, Combine, NoNorms, NoRotation>;
@@ -686,6 +694,64 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
     });
     assert_eq!(routing.unwrap(), want);
     assert!(serving.unwrap().answered > 0);
+}
+
+/// A worker joins the engine, over a cable between the two hosts, and serves what its spec describes.
+#[test]
+fn a_model_composed_in_code_uses_another_hosts_device() {
+    let c = Config::routed();
+    let file = Arc::new(weights(&c));
+    let every = c.layers * c.experts;
+    let fabric = Arc::new(Fabric::default());
+    let pair = || Over::new(JacclPair, OnFabric(Arc::clone(&fabric)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+
+    let hosts = [("desk", "shelf"), ("shelf", "desk")].map(|(own, other)| {
+        let host = Host::local(own);
+        let port = host
+            .port("left")
+            .offers(Rdma::device(format!("rdma_{own}")));
+        port.leads_to(&Host::remote(other));
+        let gpu = host.device("gpu").driven_by(Cpu).host_memory();
+        (host, gpu)
+    });
+    let [(_, desk), (shelf, there)] = &hosts;
+    let tensors = || Tensors::of(&file).stored_as::<Dense>();
+    let engine = || {
+        Engine::composed(spec::<Landing, _, _, _>(&c))
+            .with_tensors(tensors())
+            .on(desk)
+            .with_settings(settings(every, &["placement.helper_share=1.0"]))
+    };
+    let mut ready = engine().build().unwrap();
+    let want = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let experts = ServedExperts::of_spec(spec::<Landing, _, _, _>(&c), tensors());
+            Worker::on(shelf)
+                .connecting(pair())
+                .serving(there, experts)
+                .with_settings(settings(every, &[]))
+                .run_once(Join::to(at.as_str()))
+        });
+        let shared = Host::remote("shelf").device("gpu");
+        // Joined first, as steps may come in either order.
+        let built = engine()
+            .connecting(pair())
+            .joined_at(Listen::on(listener))
+            .with_experts(|experts| experts.provided_by(ExpertPool::over(desk).and(&shared)))
+            .build();
+        let got = built.and_then(|mut ready| {
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got)).map_err(Into::into)
+        });
+        (got, serving.join().unwrap())
+    });
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().expect("it was asked").answered > 0);
 }
 
 #[test]
