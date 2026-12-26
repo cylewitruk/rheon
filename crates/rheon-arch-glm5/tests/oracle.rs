@@ -1,19 +1,20 @@
-//! The made-up GLM-5 built of its spec against the model of its hand loader, bitwise, on each backend: in every form and profile,
-//! guessing or not, its experts run from routes on the host and, where the backend can, found or started early on the device. After
-//! each step, each step's logits and guesses, every state each part writes and the row that waits; with a check kept in part, and a
-//! fork restored from a checkpoint that reads on otherwise. Its route fused or in parts, each against the hand model's own; a single
-//! pick in both profiles, refused alike where a backend refuses it; and on the CPU, layers that guess of a dense layer and without
-//! shared experts. Each model is built of its own catalog, and its experts read by it.
+//! The made-up GLM-5 run otherwise than by its fused route on the host, bitwise, on each backend: in every form and profile, guessing
+//! or not, its route in parts, and its experts found or started early on the device, where the backend can; and a single pick in both
+//! profiles, refused where a backend refuses it. After each step, each step's logits and guesses, every state each part writes and the
+//! row that waits; with a check kept in part, and a fork restored from a checkpoint that reads on otherwise. Each gives the bytes of
+//! the fused route on the host, which `tests/devices.rs` and `tests/baselines.rs` hold to their recordings; where nothing else holds
+//! them, to bytes its hand loader recorded: the route in parts on Metal, which doesn't give the fused route's there, a single pick by
+//! either route, and on the CPU, layers that guess of a dense layer and without shared experts.
 
 use std::sync::Arc;
 
 use rheon_arch_glm5::{
-    AttentionKind, Config, FeedForwardKind, Preset,
+    AttentionKind, Config, FeedForwardKind,
+    spec::Glm5Choices,
     testing::{
         Decoded, Waiting,
         steps::{
-            self as made, Apart, Engine, Format, LAYERS, Made, Packed, PartedRoute, Runs, Seq,
-            engine, hand_engine,
+            self as made, Engine, Format, LAYERS, Made, Packed, PartedRoute, Runs, Seq, engine,
         },
     },
 };
@@ -23,9 +24,9 @@ use rheon_core::{
     Result,
 };
 use rheon_experts::Resident;
-use rheon_layers::moe::{Early, Fused, Kept, Listed, Lists, MoeEarly, OnHost, Swiglu};
+use rheon_layers::moe::{Early, Fused, Listed, MoeEarly, OnHost, Swiglu};
 use rheon_quant_mlx::Affine;
-use rheon_testing::baselines::{Named, Read};
+use rheon_testing::baselines::{self, Named, Read};
 
 /// The forms the model is made in: its matrices' type, and how they are stored.
 const FORMS: [(DType, Format); 6] = [
@@ -47,6 +48,10 @@ struct Device<B> {
     refuses_one_fused: &'static [Profile],
     /// Whether an error is that refusal.
     refusal: fn(&Error) -> bool,
+    /// Whether its route in parts gives the fused route's bytes; where it doesn't, they are recorded.
+    parted_is_fused: bool,
+    /// What checks bytes against those its hand loader recorded on it under a name, where it recorded any.
+    recorded: Option<fn(&str, &[u8])>,
 }
 
 impl<B> Device<B> {
@@ -90,7 +95,7 @@ fn record<B: Runs, A: Decoded<B, Config: Waiting>>(engine: &Engine<B, A>) -> Nam
     }
 }
 
-/// Fails unless `got`, the spec's model's, is `want`, the hand model's, name by name and byte by byte.
+/// Fails unless `got` is `want`, the fused route's on the host, name by name and byte by byte.
 fn same(what: &str, got: &Named, want: &Named) {
     let names = |named: &Named| {
         named
@@ -114,52 +119,67 @@ fn kind((dtype, format): (DType, Format), config: &Config) -> String {
     format!("{dtype:?}, {format:?}, {:?}, {guessing}", config.profile)
 }
 
-/// Experts run from routes on the host, the route fused or in parts: the spec's model gives the hand model's bytes.
-fn the_spec_is_the_hand_model_with_routes_on_the_host<B: Runs>(device: &Device<B>) {
+/// The model built of its spec, routed by `R`, its experts from a store that loads them as they are asked for.
+type Spec<B, R> = made::Spec<B, made::OnDemandStore<B>, Glm5Choices<R>>;
+
+/// The model of `config`, its route fused, its experts run from routes on the host, from a store of [`SLOTS`].
+fn fused<B: Runs>(backend: &Arc<B>, config: &Config, made: &Made) -> Engine<B, Spec<B, Fused>> {
+    let store = made.on_demand(Arc::clone(backend), config, SLOTS);
+    engine::<Fused, OnHost, _, _>(Arc::clone(backend), config.clone(), made, store)
+}
+
+/// The same, its route in parts.
+fn parted<B: Runs>(
+    backend: &Arc<B>,
+    config: &Config,
+    made: &Made,
+) -> Engine<B, Spec<B, PartedRoute>> {
+    let store = made.on_demand(Arc::clone(backend), config, SLOTS);
+    engine::<PartedRoute, OnHost, _, _>(Arc::clone(backend), config.clone(), made, store)
+}
+
+/// `named`, its names after `what`, a kind's name.
+fn under(what: &str, named: Named) -> Named {
+    let what = what.replace(", ", ".").replace(' ', "_");
+    (named.into_iter())
+        .map(|(name, bytes)| (format!("{what}.{name}"), bytes))
+        .collect()
+}
+
+/// Experts run from routes on the host, the route in parts: the fused route's bytes, or those recorded.
+fn the_route_in_parts_keeps_its_bytes<B: Runs>(device: &Device<B>) {
+    let mut recorded = Named::new();
     for ((dtype, format), config) in device.kinds() {
         let (what, made) = (kind((dtype, format), &config), Made::new(dtype, format));
         let backend = device.backend();
-        let store = || made.on_demand(Arc::clone(&backend), &config, SLOTS);
-
-        let fused =
-            engine::<Fused, OnHost, _, _>(Arc::clone(&backend), config.clone(), &made, store());
-        let hand = Engine::hand_on_demand(Arc::clone(&backend), config.clone(), &made, SLOTS);
-        same(&format!("{what}, fused"), &record(&fused), &record(&hand));
-
-        let parted = engine::<PartedRoute, OnHost, _, _>(
-            Arc::clone(&backend),
-            config.clone(),
-            &made,
-            store(),
-        );
-        let routed = |_: &B, _: &_, _: &_| Ok(OnHost);
-        let hand_store = made.hand_on_demand(Arc::clone(&backend), &config, SLOTS);
-        let hand = hand_engine::<Apart, _, _, _>(
-            Arc::clone(&backend),
-            config.clone(),
-            &made,
-            hand_store,
-            routed,
-        );
-        same(
-            &format!("{what}, in parts"),
-            &record(&parted),
-            &record(&hand),
-        );
+        let got = record(&parted(&backend, &config, &made));
+        if device.parted_is_fused {
+            let want = record(&fused(&backend, &config, &made));
+            same(&format!("{what}, in parts"), &got, &want);
+        } else {
+            recorded.extend(under(&what, got));
+        }
+    }
+    if !device.parted_is_fused {
+        let check = device
+            .recorded
+            .expect("bytes recorded of the route in parts");
+        check("glm5_parted", &baselines::file(&recorded));
     }
 }
 
 /// Experts that the device finds, every one of the catalog resident, the layer that guesses' among them; and experts some of which
-/// stay, with which a layer starts early: the spec's model gives the hand model's bytes, and runs its experts on the device.
-fn the_spec_is_the_hand_model_with_routes_on_the_device<B>(device: &Device<B>)
+/// stay, with which a layer starts early: the bytes of those run from routes on the host, and the device runs its experts.
+fn experts_run_on_the_device_are_those_run_from_the_host<B>(device: &Device<B>)
 where
     B: Runs + MoeEarly<Swiglu, Affine>,
 {
     for ((dtype, format), config) in device.kinds() {
         let (what, made) = (kind((dtype, format), &config), Made::new(dtype, format));
         let backend = device.backend();
+        let want = record(&fused(&backend, &config, &made));
 
-        // Every expert of each catalog resident, read by that catalog: the spec's of its own.
+        // Every expert of the catalog resident.
         let resident = |catalog: Arc<ExpertCatalog<Packed>>, reader| {
             Resident::load(&*backend, &reader, catalog.keys()).unwrap()
         };
@@ -169,15 +189,7 @@ where
             &made,
             resident(made.catalog(&config), made.reader(&config)),
         );
-        let store = resident(made.hand_catalog(&config), made.hand_reader(&config));
-        let hand = hand_engine::<Preset<Affine>, _, _, _>(
-            Arc::clone(&backend),
-            config.clone(),
-            &made,
-            store,
-            Lists::new,
-        );
-        same(&format!("{what}, listed"), &record(&listed), &record(&hand));
+        same(&format!("{what}, listed"), &record(&listed), &want);
 
         // The device finds every layer's experts, the active layer that guesses' too: a batch is submitted after each layer of them,
         // and no route comes to the host.
@@ -194,15 +206,7 @@ where
         let keeping = || made.keeping(Arc::clone(&backend), &config, 3, SLOTS);
         let early =
             engine::<Fused, Early, _, _>(Arc::clone(&backend), config.clone(), &made, keeping());
-        let hand_keeping = made.hand_keeping(Arc::clone(&backend), &config, 3, SLOTS);
-        let hand = hand_engine::<Preset<Affine>, _, _, _>(
-            Arc::clone(&backend),
-            config.clone(),
-            &made,
-            hand_keeping,
-            Kept::new,
-        );
-        same(&format!("{what}, early"), &record(&early), &record(&hand));
+        same(&format!("{what}, early"), &record(&early), &want);
         let on_host =
             engine::<Fused, OnHost, _, _>(Arc::clone(&backend), config.clone(), &made, keeping());
         assert!(
@@ -252,9 +256,11 @@ fn outcome<B: Runs, A: Decoded<B, Config: Waiting>>(engine: &Engine<B, A>) -> Re
     Ok(record(engine))
 }
 
-/// Of a single pick, which the native profile divides by its weight and replays don't, the route fused or in parts: the spec's
-/// model gives the hand model's bytes; where the backend refuses a fused single pick, both refuse it as unsupported.
-fn a_single_pick_is_the_hand_models<B: Runs>(device: &Device<B>) {
+/// Of a single pick, which the native profile divides by its weight and replays don't, by either route: the bytes recorded, or where
+/// none are, the route in parts gives the fused route's. Where the backend refuses a fused single pick, the fused route is refused as
+/// unsupported; elsewhere it runs.
+fn a_single_pick_keeps_its_bytes<B: Runs>(device: &Device<B>) {
+    let mut recorded = Named::new();
     for &profile in device.profiles {
         for guessing in [false, true] {
             let mut config = settings(DType::BF16, profile, guessing);
@@ -263,48 +269,39 @@ fn a_single_pick_is_the_hand_models<B: Runs>(device: &Device<B>) {
             let (what, made) = (kind(form, &config), Made::new(form.0, form.1));
             let backend = device.backend();
 
-            let fused = engine::<Fused, OnHost, _, _>(
-                Arc::clone(&backend),
-                config.clone(),
-                &made,
-                made.on_demand(Arc::clone(&backend), &config, SLOTS),
-            );
-            let hand = Engine::hand_on_demand(Arc::clone(&backend), config.clone(), &made, SLOTS);
-            let (got, want) = (outcome(&fused), outcome(&hand));
-            if device.refuses_one_fused.contains(&profile) {
-                for refused in [got, want] {
-                    let Err(error) = refused else {
-                        panic!("{what}, fused: not refused");
-                    };
-                    assert!((device.refusal)(&error), "{what}, fused: {error}");
-                }
+            let parted = outcome(&parted(&backend, &config, &made)).unwrap();
+            let fused = outcome(&fused(&backend, &config, &made));
+            let fused = if device.refuses_one_fused.contains(&profile) {
+                let Err(error) = fused else {
+                    panic!("{what}, fused: not refused");
+                };
+                assert!((device.refusal)(&error), "{what}, fused: {error}");
+                None
             } else {
-                same(&format!("{what}, fused"), &got.unwrap(), &want.unwrap());
-            }
+                Some(fused.unwrap())
+            };
 
-            let parted = engine::<PartedRoute, OnHost, _, _>(
-                Arc::clone(&backend),
-                config.clone(),
-                &made,
-                made.on_demand(Arc::clone(&backend), &config, SLOTS),
-            );
-            let routed = |_: &B, _: &_, _: &_| Ok(OnHost);
-            let hand = hand_engine::<Apart, _, _, _>(
-                Arc::clone(&backend),
-                config.clone(),
-                &made,
-                made.hand_on_demand(Arc::clone(&backend), &config, SLOTS),
-                routed,
-            );
-            let (got, want) = (outcome(&parted).unwrap(), outcome(&hand).unwrap());
-            same(&format!("{what}, in parts"), &got, &want);
+            match (device.recorded, fused) {
+                (Some(_), fused) => {
+                    recorded.extend(under(&format!("{what}, in parts"), parted));
+                    recorded.extend(
+                        fused
+                            .into_iter()
+                            .flat_map(|f| under(&format!("{what}, fused"), f)),
+                    );
+                }
+                (None, Some(fused)) => same(&format!("{what}, in parts"), &parted, &fused),
+                (None, None) => unreachable!("{what}: in parts, held to nothing"),
+            }
         }
+    }
+    if let Some(check) = device.recorded {
+        check("glm5_one_pick", &baselines::file(&recorded));
     }
 }
 
-/// With a layer that guesses of a dense layer, and without shared experts, guessing in both profiles: the spec's model gives the
-/// hand model's bytes.
-fn other_layers_that_guess_are_the_hand_models<B: Runs>(device: &Device<B>) {
+/// With a layer that guesses of a dense layer, and without shared experts, guessing in both profiles: the bytes recorded.
+fn other_layers_that_guess_keep_their_bytes<B: Runs>(device: &Device<B>) {
     let dense = |config: Config| Config {
         drafts: vec![(AttentionKind::Latent, FeedForwardKind::Dense)],
         ..config
@@ -313,6 +310,7 @@ fn other_layers_that_guess_are_the_hand_models<B: Runs>(device: &Device<B>) {
         shared_experts: 0,
         ..config
     };
+    let mut recorded = Named::new();
     for (dtype, format) in [(DType::F32, Format::Dense), (DType::BF16, Format::FourBit)] {
         for &profile in device.profiles {
             let made = Made::new(dtype, format);
@@ -321,19 +319,15 @@ fn other_layers_that_guess_are_the_hand_models<B: Runs>(device: &Device<B>) {
                 ("unshared", unshared(settings(dtype, profile, true))),
             ] {
                 let what = format!("{}, {other}", kind((dtype, format), &config));
-                let backend = device.backend();
-                let store = made.on_demand(Arc::clone(&backend), &config, SLOTS);
-                let spec = engine::<Fused, OnHost, _, _>(
-                    Arc::clone(&backend),
-                    config.clone(),
-                    &made,
-                    store,
-                );
-                let hand = Engine::hand_on_demand(Arc::clone(&backend), config, &made, SLOTS);
-                same(&what, &record(&spec), &record(&hand));
+                let got = record(&fused(&device.backend(), &config, &made));
+                recorded.extend(under(&what, got));
             }
         }
     }
+    let check = device
+        .recorded
+        .expect("bytes recorded of other layers that guess");
+    check("glm5_other_drafts", &baselines::file(&recorded));
 }
 
 mod cpu {
@@ -347,15 +341,22 @@ mod cpu {
             profiles: &[Replay, Native],
             refuses_one_fused: &[],
             refusal: |_| false,
+            parted_is_fused: true,
+            recorded: Some(on_cpu),
         }
+    }
+
+    /// Checks bytes against those recorded on the CPU under a name, which hold anywhere.
+    fn on_cpu(name: &str, got: &[u8]) {
+        rheon_testing::recorded!().check_tensors(&format!("{name}_cpu"), got);
     }
 
     rheon_testing::tests_on! {
         [] cpu(), [super]:
-        the_spec_is_the_hand_model_with_routes_on_the_host,
-        the_spec_is_the_hand_model_with_routes_on_the_device,
-        a_single_pick_is_the_hand_models,
-        other_layers_that_guess_are_the_hand_models,
+        the_route_in_parts_keeps_its_bytes,
+        experts_run_on_the_device_are_those_run_from_the_host,
+        a_single_pick_keeps_its_bytes,
+        other_layers_that_guess_keep_their_bytes,
     }
 }
 
@@ -363,7 +364,7 @@ mod cpu {
 mod metal {
     use std::assert_matches;
 
-    use rheon_backend_metal::{Backend, ExpertError};
+    use rheon_backend_metal::{Backend, ExpertError, architecture};
     use rheon_testing::cause;
 
     use super::{Device, Native, Replay};
@@ -377,14 +378,22 @@ mod metal {
                 assert_matches!(cause(error), ExpertError::Normalize);
                 true
             },
+            parted_is_fused: false,
+            recorded: Some(on_metal),
         }
+    }
+
+    /// Checks bytes against those recorded on Metal under a name, on the kind of GPU they were recorded on.
+    fn on_metal(name: &str, got: &[u8]) {
+        let gpu = architecture().unwrap();
+        rheon_testing::recorded!().check_gpu_tensors(&gpu, &format!("{name}_metal"), got);
     }
 
     rheon_testing::tests_on! {
         [] metal(), [super]:
-        the_spec_is_the_hand_model_with_routes_on_the_host,
-        the_spec_is_the_hand_model_with_routes_on_the_device,
-        a_single_pick_is_the_hand_models,
+        the_route_in_parts_keeps_its_bytes,
+        experts_run_on_the_device_are_those_run_from_the_host,
+        a_single_pick_keeps_its_bytes,
     }
 }
 
@@ -400,12 +409,14 @@ mod cuda {
             profiles: &[Native],
             refuses_one_fused: &[],
             refusal: |_| false,
+            parted_is_fused: true,
+            recorded: None,
         }
     }
 
     rheon_testing::tests_on! {
         [#[ignore = "needs a CUDA device"]] cuda(), [super]:
-        the_spec_is_the_hand_model_with_routes_on_the_host,
-        a_single_pick_is_the_hand_models,
+        the_route_in_parts_keeps_its_bytes,
+        a_single_pick_keeps_its_bytes,
     }
 }

@@ -101,10 +101,9 @@ has one, by `Arc`, so parts may share them.
   experts run, and a mixer of one's own that claims it gives the same bytes however a prompt is cut (`tests/spec_load.rs`).
   Over ranks, a spec of compared pieces (`Compared`, `ComparedChoices`) is written as a tree of each piece's name and settings, not
   its tensors' names, and `agree` names the first place two ranks' differ.
-- **Open:** GLM-5's hand loader, which its tests still hold its spec to, goes.
 
 ## To know
 
-- Every family's model is its spec; GLM-5's hand loader, which walks its own layout, stays as the oracle of its spec's tests.
+- Every family's model is its spec; no family loads by hand.
 - A model is refused when it is made if its parts don't fit their states, values or the residual's reads.
 - [The crate's documentation](src/lib.rs) has each slot's contract.

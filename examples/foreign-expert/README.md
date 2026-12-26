@@ -57,7 +57,7 @@ Tested on the CPU, in CI (the `examples` job, on Linux: format, clippy and tests
   10⁻⁵; split between two emulated hosts, each with its own store running half the picks, it gives the whole layer's bytes.
 - A whole made-up GLM-5 of these pieces runs: its picks are the token's, the same read whole and word by word with the same scores,
   and two sequences in one step pick by the tokens their routers are told. Through the builder (`Engine::composed`) it gives the bytes
-  of the one built in code, and it gives those of the same model of the pieces that GLM-5's hand loader took (`tests/hand.rs`).
+  of the one built in code.
 - Made-up Qwen4 and GLM-5 through the builder, their experts run by `Counted` (`tests/choices.rs` and `tests/counted_glm5.rs`, apart
   as both read the process's count of blocks): Qwen4 gives the tokens and log probabilities of the same choices made by hand of its
   spec, of the preset's runner and of `OnHost`; GLM-5 those of its own choices; and `Counted` runs their blocks.

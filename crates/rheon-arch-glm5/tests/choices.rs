@@ -1,11 +1,16 @@
 //! Which weights each product uses.
 
-use rheon_arch_glm5::{Choices, Config, Parts, Preset};
+use rheon_arch_glm5::{Choices, Config, HOME, spec};
 use rheon_core::{
-    Dense, ExpertArithmetic, Profile, RecordArithmetic,
+    Dense, ExpertArithmetic, Profile, RecordArithmetic, Set,
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
-use rheon_layers::{attn::LatentArithmetic, ffn::SwigluWeights, ssm::DeltaArithmetic};
+use rheon_layers::{
+    attn::LatentArithmetic,
+    ffn::SwigluWeights,
+    moe::{Own, Swiglu},
+    ssm::DeltaArithmetic,
+};
 
 fn config(profile: Profile) -> Config {
     let document = r#"{
@@ -57,14 +62,17 @@ fn replays_store_every_product() {
     assert_eq!(choices.join(), Stored);
 }
 
-/// The one choice routed experts use, as the config states it for the model's own experts.
+/// The one choice routed experts use, as the model's spec states it for its own experts.
 #[test]
 fn every_choice_of_routed_experts_is_known_ahead() {
-    type Own = <Preset<Dense> as Parts>::Experts;
+    type Routed = Set<Swiglu, Dense, Own>;
 
     for (profile, choice) in [(Profile::Native, Fused), (Profile::Replay, Stored)] {
-        let config = config(profile);
-        let known = ExpertArithmetic::<Own>::expert_arithmetic(&config, 1);
+        let resolved = spec::spec(&config(profile), HOME)
+            .unwrap()
+            .resolve()
+            .unwrap();
+        let known = ExpertArithmetic::<Routed>::expert_arithmetic(&resolved, 1);
         assert_eq!(known, [RecordArithmetic::from([choice; 3])], "{profile:?}");
     }
 }

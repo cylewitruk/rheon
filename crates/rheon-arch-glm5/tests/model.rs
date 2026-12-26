@@ -14,15 +14,15 @@ use std::{
 };
 
 use rheon_arch_glm5::{
-    AttentionKind, Checkpoint, Choices, Config, ConfigError, FeedForwardKind, Glm5, GlmExperts,
-    HOME, LatentSpec, Parts, Preset, State, spec,
+    AttentionKind, Choices, Config, ConfigError, FeedForwardKind, HOME, LatentSpec, State,
+    spec::{self, Glm5Choices, Route},
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
-    Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority,
-    Profile, RecordArithmetic, RestoreError, Result, Sequence, SequenceState as _, Set, Step,
-    TensorDesc, TensorFile, TensorSource, TensorView, WeightArithmetic,
+    Drive, Error, ExpertCatalog, ExpertKey, ExpertStore, Guesses, Layered, Priority, Profile,
+    RestoreError, Result, Sequence, SequenceState as _, Set, Step, TensorDesc, TensorFile,
+    TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Passing, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
@@ -31,16 +31,19 @@ use rheon_core::{
 };
 use rheon_decoder::DecoderError;
 use rheon_decoder::PlanError;
-use rheon_decoder::{Landing, Never};
+use rheon_decoder::{
+    Landing, Never,
+    spec::{Describe, OfScoresSpec, RouteOn, RouteSpec, build_with},
+};
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
 use rheon_layers::base::load::LoadError;
 use rheon_layers::{
     attn::CacheRows,
     base::{ExactTerm, NoTerm, load},
-    ffn::{SwigluParams, SwigluWeights},
+    ffn::SwigluWeights,
     moe::{
-        Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, OnHost, Own, Parted, Sigmoid,
-        Swiglu, boundaries,
+        Best, ByParts, Early, Fused, Listed, MakeRouted, Normalize, OfScores, OnHost, Own, Parted,
+        Sigmoid, Swiglu, boundaries,
     },
 };
 use rheon_parallel_expert::{
@@ -82,12 +85,32 @@ enum FixtureError {
 /// The model with terms `T`.
 type Termed<T> = loaded::Termed<Backend, T>;
 type Model = Termed<NoTerm>;
-/// The model of the hand loader.
-type HandModel = loaded::hand::Model<Backend>;
 type Seq = loaded::Seq<Backend>;
 
 /// Made-up weights under the names a checkpoint has.
 type Weights = TensorFile;
+
+/// The model of `config` built of its spec on the CPU, of choices `Glm5Choices<R, W>`: its tensors `weights`, its routed experts
+/// `held`'s, a catalog and a store.
+fn built<R, W, S>(
+    config: &Config,
+    weights: &Weights,
+    held: (Arc<ExpertCatalog<Routed>>, S),
+) -> Result<spec::Glm5<Backend, Dense, S, Glm5Choices<R, W>>>
+where
+    R: Describe<Description = RouteSpec<OfScoresSpec>>
+        + RouteOn<Backend, Params: Send + Sync, Weights: Send + Sync>,
+    W: MakeRouted<Backend, Routed, R>,
+    S: ExpertStore<Backend> + Send + Sync + 'static,
+{
+    made::built::<R, W, _, _, _>(Arc::new(Backend::new()), config, (&Dense, weights), held)
+}
+
+/// The model of `config` built of its spec on the CPU, its tensors `weights`, its experts the made-up ones, loaded as they are asked
+/// for.
+fn loaded_of(config: &Config, weights: &Weights) -> Result<Model> {
+    built::<Route, OnHost, _>(config, weights, (catalog(), loaded::experts::<Backend>()))
+}
 
 /// Widths of a wider made-up model: its hidden size, and its feeds' intermediate size.
 #[derive(Clone, Copy)]
@@ -265,26 +288,36 @@ fn a_prompt_scored_at_its_last_row_gives_that_rows_scores() {
     assert_eq!(decode(&model, &mut none, &[9, 2]), after);
 }
 
-/// Its weights are loaded on request, from a source of its own that needn't have the model's others, and its experts are in the
-/// catalog if the checkpoint has them.
+/// Its weights are loaded where it guesses, and its experts are in the catalog if the checkpoint has them.
 #[test]
-fn layers_that_guess_are_loaded_on_request() {
+fn layers_that_guess_are_loaded_where_the_model_guesses() {
     let config = drafting(DType::F32);
     assert_eq!((config.layers.len(), config.drafts.len()), (3, 1));
     assert_eq!(config_reads_layers(&catalog_of(&config)), [1, 2, 3]);
     assert_eq!(config_reads_layers(&catalog()), [1, 2]);
-    let mut alone = made::weights();
-    alone.tensors.retain(|name, _| name.contains("layers.3."));
-    let loaded = loaded::hand::guessing_with::<Backend>(config, &alone);
+    let guessing = |config: Config| Config {
+        guessing: true,
+        ..config
+    };
+    // Its catalog and a store of it, the layer that guesses' experts among them.
+    let held = || {
+        let catalog = catalog_of(&config);
+        let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
+        let store = OnDemand::new(Arc::new(Backend::new()), loaded::SLOTS, reader).unwrap();
+        (catalog, store)
+    };
+    let loaded = built::<Route, OnHost, _>(&guessing(config.clone()), &made::weights(), held());
     assert!(loaded.is_ok());
-    // Without its weights, or for a model that has none.
+
+    // Without its weights: refused where it guesses, loaded where it doesn't. And for a model that has none.
     let mut missing = made::weights();
     missing
         .tensors
         .retain(|name, _| !name.contains("layers.3.eh_proj"));
-    let refused = loaded::hand::guessing_with::<Backend>(drafting(DType::F32), &missing);
+    let refused = built::<Route, OnHost, _>(&guessing(config.clone()), &missing, held());
     assert_matches!(refused.map(|_| ()), Err(Error::Request(_)));
-    let none = loaded::hand::guessing_with::<Backend>(loaded::config(DType::F32), &made::weights());
+    built::<Route, OnHost, _>(&config, &missing, held()).unwrap();
+    let none = loaded_of(&guessing(loaded::config(DType::F32)), &made::weights());
     assert_matches!(none.map(|_| ()), Err(Error::Request(_)));
 }
 
@@ -364,7 +397,7 @@ fn a_prompt_matches_decoding_it_token_by_token() {
 /// Layers all of whose experts are loaded go on without the host, with the same bytes, for prompts and decoded tokens. Others stop.
 #[test]
 fn layers_whose_experts_stay_go_on() {
-    type Finding = Glm5<Backend, Preset<Dense>, Resident<Backend>, Lists<Backend, Routed>>;
+    type Finding = spec::Glm5<Backend, Dense, Resident<Backend>, Glm5Choices<Fused, Listed>>;
     fn exact<A: ExactOn<Backend>>(_: &A) {}
     let backend = Backend::new();
     let run = |model: &Finding, shape, sequence: &mut Seq, tokens: &[u32]| {
@@ -407,24 +440,7 @@ fn layers_whose_experts_stay_go_on() {
             let keys =
                 keys.flat_map(|(layer, n)| (0..n).map(move |expert| ExpertKey { layer, expert }));
             let store = Resident::load(&backend, &reader, keys).unwrap();
-            let shared = Arc::new(backend);
-            let fast: Finding = rheon_arch_glm5::load_routed(
-                shared,
-                config,
-                (
-                    Checkpoint {
-                        format: &Dense,
-                        tensors: &made::weights(),
-                    },
-                    Checkpoint {
-                        format: &Dense,
-                        tensors: &made::weights(),
-                    },
-                ),
-                (catalog, store),
-                Lists::new,
-            )
-            .unwrap();
+            let fast: Finding = built(&config, &made::weights(), (catalog, store)).unwrap();
             exact(&fast);
             if !stops.is_empty() {
                 let shape = StepShape::Decode { sequences: 1 };
@@ -473,11 +489,11 @@ impl Keep for Noting {
 /// where a request needs the room of those that are kept.
 #[test]
 fn layers_that_start_early_give_the_same() {
-    type Early = Glm5<
+    type Starting = spec::Glm5<
         Backend,
-        Preset<Dense>,
+        Dense,
         OnDemand<Backend, SourceReader<Routed, Weights>, Noting>,
-        Kept<Backend, Routed>,
+        Glm5Choices<Fused, Early>,
     >;
     fn exact<A: ExactOn<Backend>>(_: &A) {}
     let backend = Backend::new();
@@ -490,16 +506,8 @@ fn layers_that_start_early_give_the_same() {
             let told = Arc::default();
             let rule = Noting(below, Arc::clone(&told));
             let shared = Arc::new(backend);
-            let store = OnDemand::with_rule(Arc::clone(&shared), slots, reader, rule).unwrap();
-            let weights = made::weights();
-            let checkpoint = Checkpoint {
-                format: &Dense,
-                tensors: &weights,
-            };
-            let sources = (checkpoint, checkpoint);
-            let model: Early =
-                rheon_arch_glm5::load_routed(shared, config, sources, (catalog, store), Kept::new)
-                    .unwrap();
+            let store = OnDemand::with_rule(shared, slots, reader, rule).unwrap();
+            let model: Starting = built(&config, &made::weights(), (catalog, store)).unwrap();
             exact(&model);
             let queue = backend.new_queue().unwrap();
             let mut sequence = Sequence::new(model.state().unwrap());
@@ -509,7 +517,8 @@ fn layers_that_start_early_give_the_same() {
                     1 => StepShape::Decode { sequences: 1 },
                     tokens => StepShape::Prefill { tokens },
                 };
-                let plan = Early::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+                let plan =
+                    Starting::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
                 let mut values = Bindings::new(&plan);
                 let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
                 let input = Bound::Buffer(Buffer::from_bytes(bytes));
@@ -638,7 +647,7 @@ fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
 /// Some layers go on and others stop, in one step.
 #[test]
 fn layers_that_stop_and_those_that_go_on_mix() {
-    type Finding = Glm5<Backend, Preset<Dense>, First, Lists<Backend, Routed>>;
+    type Finding = spec::Glm5<Backend, Dense, First, Glm5Choices<Fused, Listed>>;
 
     /// The first layer's experts stay; the others' come by request.
     struct First(Store, Resident<Backend>);
@@ -668,24 +677,7 @@ fn layers_that_stop_and_those_that_go_on_mix() {
         loaded::experts::<Backend>(),
         Resident::load(&backend, &reader, keys).unwrap(),
     );
-    let shared = Arc::new(backend);
-    let model: Finding = rheon_arch_glm5::load_routed(
-        shared,
-        config,
-        (
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
-        ),
-        (catalog, store),
-        Lists::new,
-    )
-    .unwrap();
+    let model: Finding = built(&config, &made::weights(), (catalog, store)).unwrap();
     let queue = backend.new_queue().unwrap();
     let shape = StepShape::Prefill { tokens: 9 };
     let plan = Finding::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -718,36 +710,38 @@ fn layers_that_stop_and_those_that_go_on_mix() {
     assert_eq!(values.buffer(logits).unwrap().to_bytes(), want);
 }
 
-/// The model's own parts, but experts and routing step by step.
-struct Stepwise;
-
-impl Parts for Stepwise {
-    type Experts = Set<Swiglu, Dense, ByParts>;
-    type Route = Parted<Sigmoid, Best, OfScores>;
-}
+/// The model's own choices, but experts and routing step by step.
+type Stepwise = Glm5Choices<Parted<Sigmoid, Best, OfScores>, OnHost, Swiglu, ByParts>;
 
 /// The same bytes as the kernels, in both profiles, for prompts and decoded tokens.
 #[test]
 fn parts_give_what_the_kernels_give() {
-    type Mine = <Stepwise as Parts>::Experts;
-    type Slow = Glm5<Backend, Stepwise, OnDemand<Backend, SourceReader<Mine, Weights>>>;
+    type Mine = Set<Swiglu, Dense, ByParts>;
+    type Slow =
+        spec::Glm5<Backend, Dense, OnDemand<Backend, SourceReader<Mine, Weights>>, Stepwise>;
     for (t, profile) in [
         (DType::F32, Profile::Native),
         (DType::BF16, Profile::Native),
         (DType::BF16, Profile::Replay),
     ] {
         let config = config(t).with_profile(profile);
+        let resolved = spec::spec(&config, HOME)
+            .unwrap()
+            .chosen::<Stepwise>()
+            .resolve()
+            .unwrap();
+        let experts = resolved.experts().unwrap();
+        let held = experts.iter().map(|(names, params)| (names, *params));
         let catalog: Arc<ExpertCatalog<Mine>> =
-            Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &made::weights()).unwrap());
+            Arc::new(ExpertCatalog::held(&Dense, &made::weights(), held).unwrap());
         let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
         let store = OnDemand::new(Arc::new(Backend::new()), 7, reader).unwrap();
-        let slow: Slow = rheon_arch_glm5::load(
-            Arc::new(Backend::new()),
-            config.clone(),
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
+        let backend = Arc::new(Backend::new());
+        let slow: Slow = build_with(
+            resolved,
+            backend,
+            &Dense,
+            &made::weights(),
             (catalog, store),
         )
         .unwrap();
@@ -919,16 +913,7 @@ fn a_missing_weight_is_named() {
     weights
         .tensors
         .remove("model.language_model.layers.1.self_attn.q_a_proj.weight");
-    let backend = Arc::new(Backend::new());
-    let loaded = rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-        backend,
-        config(DType::F32),
-        Checkpoint {
-            format: &Dense,
-            tensors: &weights,
-        },
-        (catalog(), loaded::experts::<Backend>()),
-    );
+    let loaded = loaded_of(&config(DType::F32), &weights);
     assert_matches!(
         loaded.err(), Some(Error::Request(cause))
             if matches!(cause.source().and_then(|e| e.downcast_ref()), Some(QuantError::MissingWeight { name })
@@ -1233,21 +1218,7 @@ fn settings_that_are_not_built_are_refused() {
 
 #[test]
 fn a_catalog_made_for_other_settings_is_refused() {
-    let load = |config: Config| {
-        rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            Arc::new(Backend::new()),
-            config,
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
-            (
-                catalog_of(&self::config(DType::F32)),
-                loaded::experts::<Backend>(),
-            ),
-        )
-        .map(|_| ())
-    };
+    let load = |config: Config| loaded_of(&config, &made::weights()).map(|_| ());
     load(config(DType::F32)).unwrap();
     assert_matches!(load(config(DType::BF16)), Err(Error::Request(_)));
     let mut other = config(DType::F32);
@@ -1259,96 +1230,6 @@ fn a_catalog_made_for_other_settings_is_refused() {
     loaded::model_of::<Backend>(&strange);
 }
 
-/// The model's experts, whose record has a vector between its matrices.
-struct Longer;
-
-impl Experts for Longer {
-    type Kind = Swiglu;
-    type Quant = Dense;
-    type By = Own;
-}
-
-impl GlmExperts for Longer {
-    fn params(config: &Config, layer: usize) -> Result<SwigluParams> {
-        Routed::params(config, layer)
-    }
-
-    fn names(name: &str) -> Vec<String> {
-        Routed::names(name)
-    }
-
-    fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic {
-        let stored = WeightArithmetic::Stored;
-        [choices.gate, stored, choices.up, stored, choices.down].into()
-    }
-}
-
-/// A config states, for experts whose records hold fixed stored vectors between their matrices, the profile's choice where it goes.
-#[test]
-fn experts_arithmetic_follows_their_records() {
-    let (fused, stored) = (WeightArithmetic::Fused, WeightArithmetic::Stored);
-    let native = config(DType::BF16).with_profile(Profile::Native);
-
-    let longer = ExpertArithmetic::<Longer>::expert_arithmetic(&native, 1);
-    let as_it_runs = RecordArithmetic::from([fused, stored, fused, stored, fused]);
-    assert_eq!(longer, [as_it_runs]);
-
-    let own = ExpertArithmetic::<Routed>::expert_arithmetic(&native, 1);
-    assert_eq!(own, [RecordArithmetic::from([fused; 3])]);
-}
-
-struct LongerParts;
-
-impl Parts for LongerParts {
-    type Experts = Longer;
-    type Route = Fused;
-}
-
-/// A replaced expert says which of its matrices the model's choices are for, in the plan and where a plan is checked.
-#[test]
-fn choices_reach_the_matrices_that_the_expert_names() {
-    type Mine = Glm5<Backend, LongerParts, OnDemand<Backend, SourceReader<Longer, Weights>>>;
-    let config = config(DType::BF16).with_profile(Profile::Native);
-    let catalog: Arc<ExpertCatalog<Longer>> =
-        Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &made::weights()).unwrap());
-    let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
-    let model = rheon_arch_glm5::load::<_, LongerParts, _>(
-        Arc::new(Backend::new()),
-        config.clone(),
-        Checkpoint {
-            format: &Dense,
-            tensors: &made::weights(),
-        },
-        (
-            catalog,
-            OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap(),
-        ),
-    )
-    .unwrap();
-    let backend = Backend::new();
-    let shape = StepShape::Prefill { tokens: 4 };
-    let mut plan = Mine::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
-    let (fused, stored) = (WeightArithmetic::Fused, WeightArithmetic::Stored);
-    let mut found = 0;
-    for stage in plan.stages() {
-        if let Block::Moe { arithmetic, .. } = &stage.block {
-            let choices = [0, 1, 2, 3, 4].map(|matrix| arithmetic.at(matrix));
-            assert_eq!(choices, [fused, stored, fused, stored, fused]);
-            found += 1;
-        }
-    }
-    assert!(found > 0);
-    model.accepts(&plan).unwrap();
-
-    // The model's own experts' choices are for others.
-    for stage in plan.stages_mut() {
-        if let Block::Moe { arithmetic, .. } = &mut stage.block {
-            *arithmetic = [fused; 3].into();
-        }
-    }
-    assert_matches!(model.accepts(&plan), Err(Error::Contract(_)));
-}
-
 #[test]
 fn the_rank_of_the_query_is_checked_if_it_is_given() {
     let load = |replacement: &str| {
@@ -1356,15 +1237,7 @@ fn the_rank_of_the_query_is_checked_if_it_is_given() {
         assert!(document.contains(r#""q_lora_rank": 3, "#));
         let document = document.replace(r#""q_lora_rank": 3, "#, replacement);
         let config = serde_json::from_str::<Config>(&document).ok()?;
-        let loaded = rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            Arc::new(Backend::new()),
-            config.with_dtype(DType::F32),
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
-            (catalog(), loaded::experts::<Backend>()),
-        );
+        let loaded = loaded_of(&config.with_dtype(DType::F32), &made::weights());
         Some(loaded.map(|_| ()))
     };
     assert_matches!(load(r#""q_lora_rank": 3, "#), Some(Ok(())));
@@ -1517,17 +1390,7 @@ fn weights_with_swapped_axes_are_refused() {
         let mut weights = made::weights();
         let name = format!("model.language_model.layers.1.{name}");
         made::add(&mut weights, &name, &shape);
-        let backend = Arc::new(Backend::new());
-        let loaded = rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            backend,
-            config(DType::F32),
-            Checkpoint {
-                format: &Dense,
-                tensors: &weights,
-            },
-            (catalog(), loaded::experts::<Backend>()),
-        );
-        let error = loaded.err().unwrap();
+        let error = loaded_of(&config(DType::F32), &weights).err().unwrap();
         assert_matches!(cause::<LoadError>(&error),
             LoadError::Tensor {name: key,..} | LoadError::Matrix {name:key,..}
                 if key.trim_end_matches(".weight") == name.trim_end_matches(".weight"), "{name}");
@@ -1535,16 +1398,7 @@ fn weights_with_swapped_axes_are_refused() {
     let mut weights = made::weights();
     let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
     made::add(&mut weights, name, &[3, 1, 6]);
-    let backend = Arc::new(Backend::new());
-    let loaded = rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-        backend,
-        config(DType::F32),
-        Checkpoint {
-            format: &Dense,
-            tensors: &weights,
-        },
-        (catalog(), loaded::experts::<Backend>()),
-    );
+    let loaded = loaded_of(&config(DType::F32), &weights);
     assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
@@ -1559,17 +1413,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
                 .tensors
                 .insert(name, (TensorDesc::new(DType::F32, shape), bytes));
         }
-        let backend = Arc::new(Backend::new());
-        let model: HandModel = rheon_arch_glm5::load(
-            backend,
-            config(DType::F32),
-            Checkpoint {
-                format: &Dense,
-                tensors: &weights,
-            },
-            (catalog(), loaded::experts::<Backend>()),
-        )
-        .unwrap();
+        let model = loaded_of(&config(DType::F32), &weights).unwrap();
         decode(&model, &mut sequence(&model), &TOKENS)
     };
     assert_eq!(decoded(&[6]), decoded(&[2, 3]));
@@ -1579,16 +1423,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         "model.language_model.layers.0.self_attn.dt_bias",
         &[3, 2],
     );
-    let backend = Arc::new(Backend::new());
-    let loaded = rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-        backend,
-        config(DType::F32),
-        Checkpoint {
-            format: &Dense,
-            tensors: &weights,
-        },
-        (catalog(), loaded::experts::<Backend>()),
-    );
+    let loaded = loaded_of(&config(DType::F32), &weights);
     assert_matches!(loaded.err(), Some(Error::Mismatch(_)));
 }
 
@@ -1597,16 +1432,7 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
     let load = |change: fn(&mut Config)| {
         let mut config = config(DType::F32);
         change(&mut config);
-        rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            Arc::new(Backend::new()),
-            config,
-            Checkpoint {
-                format: &Dense,
-                tensors: &made::weights(),
-            },
-            (catalog(), loaded::experts::<Backend>()),
-        )
-        .err()
+        loaded_of(&config, &made::weights()).err()
     };
     for change in [
         (|c| c.latent.index.as_mut().unwrap().block = 0) as fn(&mut Config),
@@ -1638,42 +1464,30 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
             &format!("{mlp}.down_proj.weight"),
             &[HIDDEN, 1],
         );
-        rheon_arch_glm5::load::<_, Preset<Dense>, _>(
-            Arc::new(Backend::new()),
-            narrow(),
-            Checkpoint {
-                format: &Dense,
-                tensors: &weights,
-            },
-            (catalog(), loaded::experts::<Backend>()),
-        )
-        .err()
+        loaded_of(&narrow(), &weights).err()
     };
     assert!(load([1, HIDDEN]).is_none());
     assert_matches!(load([HIDDEN, 1]), Some(Error::Mismatch(_)));
 }
 
 #[test]
-fn states_and_plans_check_the_settings_they_are_given() {
+fn states_and_specs_check_the_settings_they_are_given() {
     let mut no_block = config(DType::F32);
     no_block.latent.index.as_mut().unwrap().block = 0;
     let latent = LatentSpec::of(&no_block).unwrap();
     let layer = latent.layer(no_block.dtype, no_block.hidden);
     assert_matches!(layer.state().err(), Some(Error::Request(_)));
 
+    // More layers than parts can number; and a layer that guesses after as many as they can.
     let mut deep = config(DType::F32);
     deep.layers = vec![deep.layers[0]; (1 << 15) + 1];
-    let backend = Backend::new();
-    let shape = StepShape::Decode { sequences: 1 };
-    let plan = HandModel::plan(&deep, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::Request(_)));
-
-    // A layer that guesses after as many layers as a part can number, whose waiting row can't be numbered.
     let mut guessing = drafting(DType::F32);
-    guessing.layers = vec![guessing.layers[0]; usize::from(u16::MAX)];
+    guessing.layers = vec![guessing.layers[0]; 1 << 15];
     guessing.guessing = true;
-    let plan = HandModel::plan(&guessing, shape, &mut PlanCtx::new(&backend));
-    assert_matches!(plan.err(), Some(Error::Request(_)));
+    for config in [deep, guessing] {
+        let refused = spec::spec(&config, HOME).map(drop).unwrap_err();
+        assert_matches!(cause(&refused), ConfigError::Depth { all } if *all == (1 << 15) + 1);
+    }
 }
 
 #[test]
@@ -1785,8 +1599,8 @@ mod quantized {
     };
     const GROUP: usize = 32;
 
-    type Packed = <Preset<Affine> as Parts>::Experts;
-    type Quantized = Glm5<Backend, Preset<Affine>, OnDemand<Backend, Counted>>;
+    type Packed = Set<Swiglu, Affine, Own>;
+    type Quantized = spec::Glm5<Backend, Affine, OnDemand<Backend, Counted>>;
 
     /// Counts the records read, from a source it shares with the model.
     struct Counted {
@@ -1852,28 +1666,22 @@ mod quantized {
 
     /// The model with `format` weights from `weights`, room for `slots` experts, and a count of the records it reads.
     fn load(
-        config: Config,
+        config: &Config,
         format: &Affine,
         weights: Weights,
         slots: u32,
     ) -> Result<(Quantized, Arc<AtomicUsize>)> {
         let (backend, weights) = (Arc::new(Backend::new()), Arc::new(weights));
-        let catalog = Arc::new(rheon_arch_glm5::catalog(&config, format, &weights)?);
+        let catalog = Arc::new(spec::catalog(config, format, &*weights)?);
         let reads = Arc::new(AtomicUsize::new(0));
         let reader = Counted {
             reader: SourceReader::new(Arc::clone(&catalog), Arc::clone(&weights)),
             reads: Arc::clone(&reads),
         };
         let store = OnDemand::new(Arc::clone(&backend), slots, reader)?;
-        let model = rheon_arch_glm5::load(
-            backend,
-            config,
-            Checkpoint {
-                format,
-                tensors: &weights,
-            },
-            (catalog, store),
-        )?;
+        let held = (catalog, store);
+        let model =
+            made::built::<Route, OnHost, _, _, _>(backend, config, (format, &*weights), held)?;
         // Loading the model reads no experts, and the reader keeps the source alive.
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         drop(weights);
@@ -1881,7 +1689,7 @@ mod quantized {
     }
 
     fn model(t: DType, slots: u32) -> (Quantized, Arc<AtomicUsize>) {
-        load(config(t), &format(), quantized(), slots).unwrap()
+        load(&config(t), &format(), quantized(), slots).unwrap()
     }
 
     /// Runs `tokens` after `sequence`, as a step of `shape`, and returns their logits.
@@ -2001,7 +1809,7 @@ mod quantized {
             default: None,
             ..format()
         };
-        let (dense, _) = load(config(t), &plain, full, 5).unwrap();
+        let (dense, _) = load(&config(t), &plain, full, 5).unwrap();
         let floats = |bytes: Vec<u8>| -> Vec<f32> {
             bytes
                 .as_chunks()
@@ -2024,7 +1832,7 @@ mod quantized {
     fn gates_and_ups_of_one_layout_are_stacked() {
         let stacked = |format: &Affine, weights| {
             let config = config(DType::F32);
-            let (model, _) = load(config, format, weights, 5).unwrap();
+            let (model, _) = load(&config, format, weights, 5).unwrap();
             assert_eq!(loaded::feed_forward(model.loaded(), 2), None);
             [0, 1].map(|layer| loaded::feed_forward(model.loaded(), layer).unwrap().stacked)
         };
@@ -2051,7 +1859,7 @@ mod quantized {
             let mut weights = quantized();
             change(&mut weights);
             let config = config(DType::F32);
-            rheon_arch_glm5::catalog::<Packed>(&config, &format(), &weights).unwrap_err()
+            spec::catalog(&config, &format(), &weights).unwrap_err()
         };
         let name = "model.language_model.layers.1.mlp.experts.3";
         assert_eq!(name, EXPERT);
@@ -2172,7 +1980,7 @@ mod quantized {
     fn unclamped(mut config: Config, names: &[String]) -> Quantized {
         config.clamp = None;
         let (format, weights) = copied(names);
-        let loaded = load(config, &format, weights, u32::from(EXPERTS));
+        let loaded = load(&config, &format, weights, u32::from(EXPERTS));
         loaded.unwrap().0
     }
 
@@ -2210,11 +2018,13 @@ mod quantized {
         let native = config(DType::BF16).with_profile(Profile::Native);
         for config in [config(DType::BF16), native] {
             let choices = Choices::new(&config).swiglu().into();
+            let (model, _) = load(&config, &format(), quantized(), 5).unwrap();
             for shape in [
                 StepShape::Prefill { tokens: 17 },
                 StepShape::Decode { sequences: 1 },
             ] {
-                let plan = Quantized::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
+                let plan =
+                    Quantized::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
                 let mut found = Vec::new();
                 for stage in plan.stages() {
                     match &stage.block {
@@ -2249,10 +2059,12 @@ mod quantized {
             config(DType::BF16).with_profile(Profile::Native),
         );
         for (own, other) in [(&replay, &native), (&native, &replay)] {
-            let loaded = load(own.clone(), &format(), quantized(), 5);
+            let loaded = load(own, &format(), quantized(), 5);
             let model = loaded.unwrap().0;
             let mut sequence = Sequence::new(model.state().unwrap());
-            let foreign = Quantized::plan(other, shape, &mut PlanCtx::new(&backend)).unwrap();
+            let (foreigner, _) = load(other, &format(), quantized(), 5).unwrap();
+            let foreign =
+                Quantized::plan(foreigner.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
             let queue = Backend::new().new_queue().unwrap();
             let mut values = Bindings::new(&foreign);
             let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -2271,7 +2083,8 @@ mod quantized {
             );
 
             // Nothing was encoded, so the same step takes the model's own plan; its routers aren't read here.
-            let own_plan = Quantized::plan(own, shape, &mut PlanCtx::new(&backend)).unwrap();
+            let own_plan =
+                Quantized::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
             model.accepts(&own_plan).unwrap();
 
             // A pass that loses a choice is refused too.
