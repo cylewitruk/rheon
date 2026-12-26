@@ -30,7 +30,7 @@ use rheon::{
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 use rheon_testing::{prompts, steps};
 use rheon_transport_jaccl::builder::ThunderboltRdma;
-use rheon_tuning::{link, metal, presets::GLM5_FLASH_ON_METAL};
+use rheon_tuning::{guesses, link, metal, placement, presets::GLM5_FLASH_ON_METAL, store};
 
 /// Ids read: the prompt, then each after it, one a step.
 const IDS: usize = 32;
@@ -80,11 +80,17 @@ fn logits_of_each_step_are_written() {
     let gpu = driven_by(settings.section::<metal::Tuning>().unwrap().driver());
     let slots = settings.section::<link::Tuning>().unwrap().slots();
     let link = ThunderboltRdma::from_env().with_slots(slots);
+    let cache = store::Tuning::read(&mut settings).unwrap().cache();
+    let lookahead = settings.section::<guesses::Tuning>().unwrap().guesser();
+    let placed = settings.section::<placement::Tuning>().unwrap();
+    let linked = LinkedExperts::over(link).placed_by(placed);
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&folder, &tensors).stored_as::<Affine>())
         .on(&gpu)
         .with_settings(settings)
-        .with_experts(|experts| experts.provided_by(LinkedExperts::over(link)))
+        .with_experts(|experts| {
+            (experts.cached_in(cache).guessed_by(lookahead)).provided_by(linked)
+        })
         .build()
         .unwrap();
 

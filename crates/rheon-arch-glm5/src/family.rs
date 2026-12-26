@@ -235,13 +235,13 @@ pub struct Stored<B: Backend, Q: FromFiles, S> {
     _saved: Option<Saved>,
 }
 
-/// Builds the experts of the model of `tensors` on `backend` as the engines do, run as `options` say, in the store that `store` makes as
-/// `settings` say, for a rank that runs every one that they hold: all of the model's, or a rank's own.
+/// Builds the experts of the model of `tensors` on `backend` as the engines do, run as `options` say, in the store that `store` makes, for
+/// a rank that runs every one that they hold: all of the model's, or a rank's own.
 pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T>>(
     backend: Arc<B>,
     tensors: &Tensors<T, impl Form<Quant = Q>>,
     options: &ModelSettings,
-    (store, settings): (S, &S::Settings),
+    store: S,
 ) -> Result<Stored<B, Q, S::Store>> {
     let (config, _) = tensors.config::<Glm5>().map_err(Error::request)?;
     let (opened, catalog) = cataloged_in_part::<Glm5, Q, T>(tensors, options)?;
@@ -252,7 +252,7 @@ pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>, T
         view: &opened.experts.tensors,
     };
     let every: Vec<ExpertKey> = catalog.keys().collect();
-    let made = S::make(store.open(files, settings)?, &backend, &every, settings)?;
+    let made = S::make(store.open(files)?, &backend, &every)?;
     Ok(Stored {
         backend,
         catalog,
@@ -289,8 +289,9 @@ mod tests {
         builder::{BuildError, BuildResult, ModelError, sections::RoutedSettings},
         family::Model as _,
         settings::{Error as SettingsError, Layers},
-        testing::cores,
     };
+
+    use rheon_tuning::{guesses, placement, store};
 
     use super::*;
     use rheon_testing::cause;
@@ -300,30 +301,36 @@ mod tests {
 
     fn read(layers: Layers) -> BuildResult<Read> {
         let mut settings = layers.settings()?;
-        let build = RoutedSettings::read(&mut settings, cores().reference().id())?;
+        let build = RoutedSettings::read(&mut settings)?;
         let migrate = settings.section()?;
         Ok((build, migrate, settings.unread()))
     }
 
     #[test]
-    fn the_reference_reads_with_a_hosts_room_and_leaves_the_links() {
+    fn the_reference_is_read_but_for_what_a_program_tunes() {
         let reference = || Layers::new().toml(REFERENCE);
-        let with_room = || reference().set("store.gib", 40.into()).unwrap();
-        let (build, migrate, unread) = read(with_room()).unwrap();
-        // A program tunes its links by the rest.
-        assert_eq!(unread, ["link"]);
-        assert_eq!(build.parts.guesses.ahead, [8, 6, 4, 2]);
+        // What a program tunes, with a host's room, which is its own.
+        let with_room = reference().change("store.gib=40").unwrap();
+        let mut settings = with_room.settings().unwrap();
+        store::Tuning::read(&mut settings).unwrap();
+        settings.section::<placement::Tuning>().unwrap();
+        let guesses: guesses::Tuning = settings.section().unwrap();
+        assert_eq!(guesses.ahead, [8, 6, 4, 2]);
+        assert_eq!(settings.unread(), ["engine", "link", "migrate", "model"]);
+
+        // The rest.
+        let (build, migrate, unread) = read(reference()).unwrap();
+        assert_eq!(unread, ["guesses", "link", "placement", "store"]);
         assert_eq!(build.options.profile, Rounding::Native);
         assert!(build.options.drafts);
-        // A host's room is its own: without it, nothing is read. A rounding that doesn't exist isn't either.
-        assert!(read(reference()).is_err());
-        assert!(read(with_room().change("model.profile=fast").unwrap()).is_err());
+        // A rounding that doesn't exist isn't read.
+        assert!(read(reference().change("model.profile=fast").unwrap()).is_err());
         // Copies are paletted unless the source's matrices are kept.
         assert_eq!(migrate.encoding.as_deref(), Some("paletted"));
-        let (_, kept, _) = read(with_room().change("migrate.encoding=plain").unwrap()).unwrap();
+        let (_, kept, _) = read(reference().change("migrate.encoding=plain").unwrap()).unwrap();
         assert_eq!(kept.encoding.as_deref(), Some("plain"));
         // The setting that `encoding` replaced is refused, naming it.
-        let got = read(with_room().change("migrate.palette=false").unwrap()).map(drop);
+        let got = read(reference().change("migrate.palette=false").unwrap()).map(drop);
         assert_matches!(
             &got,
             Err(BuildError::Settings(SettingsError::Removed {
@@ -335,10 +342,9 @@ mod tests {
 
     #[test]
     fn without_a_preset_it_rounds_natively_and_its_extra_layer_doesnt_guess() {
-        let (build, ..) = read(Layers::new().set("store.gib", 1.into()).unwrap()).unwrap();
+        let (build, ..) = read(Layers::new()).unwrap();
         assert_eq!(build.options.profile, Rounding::Native);
         assert!(!build.options.drafts);
-        assert_eq!(build.parts.guesses.ahead, [0; 0]);
     }
 
     #[test]

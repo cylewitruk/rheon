@@ -29,7 +29,7 @@ rest is in [the crate's documentation](src/lib.rs).
 From `tests/builder.rs`:
 
 ```rust,ignore
-use rheon::{Engine, cluster::Host, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_mlx::Affine, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_glm5::family::{Glm5, REFERENCE};
 
 let tensors = Checkpoint::read(&dir)?;
@@ -37,7 +37,8 @@ let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&cores)
-    .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
+    .with_settings(Layers::new().toml(REFERENCE).settings()?)
+    .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .build()?;
 ```
 

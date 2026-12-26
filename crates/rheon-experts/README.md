@@ -43,7 +43,7 @@ let leases = store.request(0, &[1, 2, 3], Priority::Demand)?;
 leases[0].loaded().wait_host()?;
 ```
 
-Through the builder, a rule of one's own is `experts.cached_in(EqualSlots::default().evicted_by(rule))`, a reader `.read_by(maker)`, and a way to load `.loaded_by(strategy)`
+Through the builder, a rule of one's own is `experts.cached_in(EqualSlots::with_room(gib(40)).evicted_by(rule))`, a reader `.read_by(maker)`, and a way to load `.loaded_by(strategy)`
 ([`choices.rs`](../rheon/tests/choices.rs)). The rest is in [the crate's documentation](src/lib.rs).
 
 ## State

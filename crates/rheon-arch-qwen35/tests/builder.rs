@@ -9,7 +9,9 @@ use std::{fs, path::Path, sync::Arc, thread};
 
 use rheon::{
     Backend as _, Dense, Engine, ExpertKey, QuantFormat, Sequence,
-    builder::{BuildResult, LinkedExperts, ServedExperts},
+    builder::{
+        BuildResult, LinkedExperts, ServedExperts, guesser::Lookahead, placement::HelperShare,
+    },
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{ConfigSource, Tensors},
@@ -23,11 +25,10 @@ use rheon::{
     safetensors::{Checkpoint, Safetensors, write},
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
-    settings::{Layers, Settings},
     testing::{
         cores,
         given::{Configs, holds_given_config, sourced, stepped},
-        picks, worker,
+        picks, slots, worker,
     },
     transport::inproc,
 };
@@ -69,15 +70,8 @@ fn config(dir: &Path) -> Config {
     serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap()
 }
 
-/// Settings with room for every expert, and each of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    let room = ["store.gib=1", "store.slots=32"];
-    let changes = room.iter().chain(changes);
-    let layers = changes.fold(Layers::new(), |layers, change| {
-        layers.change(change).unwrap()
-    });
-    layers.settings().unwrap()
-}
+/// Slots for every expert.
+const EVERY: u32 = 32;
 
 /// The model of the checkpoint `tensors` in `dir`, stored in `format`, made by its `load`, every expert resident.
 fn by_hand<Q: QuantFormat>(
@@ -169,22 +163,23 @@ fn a_qwen35_through_the_builder_is_the_one_its_load_builds() {
     assert!(tokens.len() > 4 * 40, "{} bytes", tokens.len());
 
     // Every expert held: its logits, stepped by hand, and its tokens.
-    let built = |changes: &[&str]| {
+    let built = |room, ahead: &[usize]| {
+        let lookahead = Lookahead::ahead(ahead.iter().copied());
         Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .on(&cores())
-            .with_settings(settings(changes))
+            .with_experts(|experts| experts.cached_in(slots(room)).guessed_by(lookahead))
             .build()
             .unwrap()
     };
-    let mut ready = built(&[]);
+    let mut ready = built(EVERY, &[]);
     let model = ready.engine().model();
     assert_eq!(scores(model, model.config(), model.state().unwrap()), want);
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), tokens);
     ready.finish(Ok(())).unwrap();
 
     // Room for a layer's experts and a few more, read as routes pick them and guessed ahead: its tokens.
-    let mut ready = built(&["store.slots=10", "load.stay=false", "guesses.ahead=[2, 1]"]);
+    let mut ready = built(10, &[2, 1]);
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), tokens);
     assert!(ready.guessed().is_some_and(|[guessed, _]| guessed > 0));
     ready.finish(Ok(())).unwrap();
@@ -198,8 +193,9 @@ fn two_qwen35_ranks_in_one_process_are_one() {
         Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
             .on(&cores())
+            .with_experts(|experts| experts.cached_in(slots(EVERY)))
     };
-    let mut ready = built().with_settings(settings(&[])).build().unwrap();
+    let mut ready = built().build().unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
 
@@ -207,20 +203,15 @@ fn two_qwen35_ranks_in_one_process_are_one() {
     let (requester, server) = inproc::link();
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let helper = [
-                "store.slots=10",
-                "load.stay=false",
-                "placement.helper_share=0.5",
-            ];
-            let helper = settings(&helper);
             let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
-            worker(&cores(), ServedExperts::of_model::<family::Qwen35>(tensors))
-                .with_settings(helper)
-                .run_over(server)
+            let experts = ServedExperts::of_model::<family::Qwen35>(tensors).cached_in(slots(10));
+            worker(&cores(), experts).run_over(server)
         });
         let routing = built()
-            .with_settings(settings(&["placement.helper_share=0.5"]))
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+            .with_experts(|experts| {
+                let share = HelperShare::of(0.5);
+                experts.provided_by(LinkedExperts::over(requester).placed_by(share))
+            })
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -239,7 +230,7 @@ macro_rules! built {
         let mut ready = Engine::for_model::<family::Qwen35>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<$format>())
             .on(&cores())
-            .with_settings(settings(&[]))
+            .with_experts(|experts| experts.cached_in(slots(EVERY)))
             .build()
             .unwrap();
         let model = ready.engine().model();
@@ -281,7 +272,7 @@ fn given(dir: &Path, source: ConfigSource<Config>) -> BuildResult<Vec<u8>> {
     let builder = Engine::for_model::<family::Qwen35>()
         .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_settings(settings(&[]));
+        .with_experts(|experts| experts.cached_in(slots(EVERY)));
     let mut ready = sourced(builder, source).build()?;
     let model = ready.engine().model();
     let mut got = stepped(

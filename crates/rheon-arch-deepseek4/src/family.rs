@@ -116,22 +116,25 @@ impl<C: Alike<DeepSeekChoices>> Specced for DeepSeek4<C> {
 
 #[cfg(test)]
 mod tests {
-    use rheon::testing::cores;
     use serde_json::json;
 
     use super::{family::Model as _, *};
 
     #[test]
-    fn the_tuning_reads_and_leaves_the_links() {
+    fn the_tuning_is_read_but_for_what_a_program_tunes() {
         use rheon::{builder::sections::RoutedSettings, settings::Layers};
+        use rheon_tuning::{guesses, placement, store};
 
         let mut settings = Layers::new().toml(TUNING).settings().unwrap();
-        let read = RoutedSettings::<DeepSeek4>::read(&mut settings, cores().reference().id());
+        let read = RoutedSettings::<DeepSeek4>::read(&mut settings);
         let read = read.unwrap();
-        // A program tunes its links by the rest.
-        assert_eq!(settings.unread(), ["link"]);
         assert_eq!(read.tables.unwrap().on_disk, Some(true));
-        assert_eq!(read.parts.guesses.ahead, Vec::<usize>::new());
+
+        store::Tuning::read(&mut settings).unwrap();
+        settings.section::<placement::Tuning>().unwrap();
+        let guesses: guesses::Tuning = settings.section().unwrap();
+        assert_eq!(guesses.ahead, [0; 0]);
+        assert_eq!(settings.unread(), ["link"]);
     }
 
     #[test]

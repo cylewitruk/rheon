@@ -72,7 +72,7 @@ use std::{
 
 use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
-    builder::{ReadyAlone, RoutedModel, sections::EngineSettings},
+    builder::{ReadyAlone, RoutedModel, sections::EngineSettings, store::EqualSlots},
     cluster::{Device, InMemory},
     decoder::spec::{Resolved, Running},
     family::{Family as _, Tensors},
@@ -312,7 +312,7 @@ cut_model!(rheon::cpu::Backend, rheon::metal::Backend);
 /// with the backend as `$b`, the model as `$model` and the chunk the engine reads a prompt in as `$chunk`; then let go.
 macro_rules! on_cut {
     ($device:expr, |$b:ident, $model:ident, $chunk:ident| $body:expr) => {{
-        let (dir, mut settings) = cut_settings();
+        let (dir, mut settings, every) = cut_settings();
         let $chunk = settings.section::<EngineSettings>().unwrap().chunk;
         // SAFETY: nothing changes the cut's files while the test runs.
         let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();
@@ -320,6 +320,7 @@ macro_rules! on_cut {
             .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
             .on(&$device)
             .with_settings(settings)
+            .with_experts(|experts| experts.cached_in(EqualSlots::with_slots(every)))
             .build()
             .unwrap();
         let engine = ready.engine();
@@ -349,20 +350,13 @@ fn cut_spec(c: &Config) -> Resolved<DeepSeekChoices> {
     spec.resolve().unwrap()
 }
 
-/// The cut's folder, and the settings it's built with: every expert held, none staying.
-fn cut_settings() -> (PathBuf, Settings) {
+/// The cut's folder, the settings it's built with, and how many experts it has.
+fn cut_settings() -> (PathBuf, Settings, u32) {
     let dir = path("DEEPSEEK_V41_CUT");
     let counted = cut_config();
     let experts = counted.layers.len() * counted.experts.routed;
-    let changes = [
-        format!("store.slots={experts}"),
-        "load.stay=false".to_owned(),
-    ];
-    let mut layers = Layers::new().toml(TUNING);
-    for change in &changes {
-        layers = layers.change(change).unwrap();
-    }
-    (dir, layers.settings().unwrap())
+    let settings = Layers::new().toml(TUNING).settings().unwrap();
+    (dir, settings, u32::try_from(experts).unwrap())
 }
 
 fn cpu() -> rheon::cpu::Backend {
@@ -1997,7 +1991,7 @@ impl<B: Runs> Watch<B> for Followed<'_, '_, '_> {
 
 /// The cut's settings, its spec, and the params of its attention's states, numbered as the spec numbers them.
 fn states() -> (Config, Resolved<DeepSeekChoices>, States) {
-    let (dir, _) = cut_settings();
+    let (dir, ..) = cut_settings();
     let document = cut_document();
     let c = DeepSeek4Family::config(&document).unwrap();
     let resolved = cut_spec(&c);

@@ -338,6 +338,13 @@ impl PartialEq for RemoteDevice {
 
 impl Eq for RemoteDevice {}
 
+/// By its host and itself: `shelf.gpu`.
+impl fmt::Display for RemoteDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.host(), self.name())
+    }
+}
+
 impl fmt::Debug for RemoteDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = format!("{}.{}", self.host(), self.name);
@@ -472,6 +479,14 @@ impl<D> Device<D, NoMemory> {
 }
 
 impl<D, M> Device<D, M> {
+    /// Which device it is, whatever drives it.
+    pub fn id(&self) -> DeviceId {
+        DeviceId {
+            said: self.said.clone(),
+            place: self.place,
+        }
+    }
+
     /// The host that has it.
     pub fn host(&self) -> Host<Local> {
         Host {
@@ -492,10 +507,7 @@ impl<D: Driver + Clone> Device<D, InMemory> {
     /// What stands for it wherever it is named without being borrowed.
     pub fn reference(&self) -> DeviceRef<D> {
         DeviceRef {
-            id: DeviceId {
-                said: self.said.clone(),
-                place: self.place,
-            },
+            id: self.id(),
             driver: self.driver.clone(),
             is: PhantomData,
         }
@@ -598,6 +610,13 @@ impl PartialEq for DeviceId {
 }
 
 impl Eq for DeviceId {}
+
+/// By its host and itself: `desk.gpu`.
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.host(), self.name())
+    }
+}
 
 impl fmt::Debug for DeviceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -8,7 +8,7 @@
 use rheon::{
     builder::TextError,
     chat::{ConfigError as ChatConfigError, Error as ChatError},
-    testing::cores,
+    testing::{cores, slots},
 };
 use rheon_testing::cause;
 use std::{
@@ -18,7 +18,7 @@ use std::{
 
 use rheon::{
     Engine,
-    builder::{ReadyAlone, text::Chat},
+    builder::{ReadyAlone, guesser::Lookahead, store::EqualSlots, text::Chat},
     chat::{
         Choosing, Conversation, Finish, Format as _, Problem, Reply, Request, Settings,
         testing::{self as made, Scripted},
@@ -38,6 +38,8 @@ use rheon_arch_glm5::{
 };
 use rheon_testing::{fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
+
+use crate::builder::reference_guesses;
 
 /// Ids decoded after each prompt, at most.
 const NEW: usize = 8;
@@ -61,12 +63,10 @@ fn expected() -> Value {
     read(&text_fixture("text.json"))
 }
 
-/// The reference's tuning, with room for every expert, without its extra layer.
+/// The reference's tuning, without its extra layer.
 fn settings() -> settings::Settings {
-    let mut layers = Layers::new().toml(REFERENCE);
-    for change in ["store.gib=1", "store.slots=15", "model.drafts=false"] {
-        layers = layers.change(change).unwrap();
-    }
+    let layers = Layers::new().toml(REFERENCE);
+    let layers = layers.change("model.drafts=false").unwrap();
     layers.settings().unwrap()
 }
 
@@ -122,6 +122,7 @@ fn a_conversations_ids_are_those_transformers_gives() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
         .unwrap();
@@ -149,11 +150,13 @@ fn a_conversations_ids_are_those_transformers_gives() {
 fn chatting(
     made: &Made,
     tensors: Checkpoint<Vec<u8>>,
-) -> ReadyAlone<Backend, Glm5, Affine, Checkpoint<Vec<u8>>, Chat<chat::Glm5>> {
+) -> ReadyAlone<Backend, Glm5, Affine, Checkpoint<Vec<u8>>, Chat<chat::Glm5>, EqualSlots, Lookahead>
+{
     Engine::for_model::<Glm5>()
         .with_tensors(Tensors::new(&made.0, tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
         .unwrap()
@@ -226,6 +229,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text()
         .build()
         .map(drop)
@@ -236,6 +240,7 @@ fn raw_text_takes_no_template_and_replies_as_chat_does() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_tokenizer()
         .build()
         .unwrap();
@@ -270,6 +275,7 @@ fn raw_text_ends_as_the_engine_says() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_tokenizer()
         .build()
         .unwrap();
@@ -318,6 +324,7 @@ fn ids_take_no_text_files_and_reply_as_chat_does() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .build()
         .unwrap();
     let (prompt, want) = chat_reply("plain");
@@ -388,6 +395,7 @@ fn text_files_with_other_ends_are_refused() {
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
         .on(&cores())
         .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(slots(15)).guessed_by(reference_guesses()))
         .with_text_from(&text.0)
         .build()
         .map(drop)

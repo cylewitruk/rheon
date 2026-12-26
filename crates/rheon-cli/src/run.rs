@@ -691,7 +691,7 @@ pub fn helped(
     let mut rank = json!({
         "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
         "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
-        "room": served.room, "link": served.link,
+        "room": served.room, "stays": served.stays, "link": served.link,
     });
     if let Some(device) = device {
         rank["device"] = device;
@@ -937,6 +937,7 @@ mod tests {
             marks: vec![],
             layers: vec![],
             guessed: None,
+            stays: false,
             read: vec![],
             reads: vec![],
             in_place: 0,

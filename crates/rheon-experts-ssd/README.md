@@ -8,7 +8,7 @@ memory, or to make reading them faster.
 
 - **`Disks`** is a `Reader` (`rheon-experts`' trait) over the sources added to it: folders of safetensors files (`Safetensors`:
   the checkpoint, a plain mirror, a rank's folder) and contiguous copies (`Contiguous`), each checked against the catalog. The
-  builder's default store is an `OnDemand` over it, its sources named in `store.sources`. To read otherwise, implement `Reader`
+  builder's caches read from it unless told otherwise, their sources named by `Disks::of`. To read otherwise, implement `Reader`
   (and the builder's `MakeReader`): [`choices.rs`](../rheon/tests/choices.rs)' `InMemory` puts a `Hosted` tier in front of
   `Disks`.
 - **`contiguous`** writes a copy (`write`, `write_with`), checks it from its headers (`check`) and reads it all against its source

@@ -9,7 +9,7 @@ use rheon::{
     family::Tensors,
     quant_fp::BlockFloat,
     safetensors::Checkpoint,
-    testing::{device_of, loads_routed},
+    testing::{device_of, loads_routed, slots},
 };
 use rheon_arch_deepseek4::family::DeepSeek4;
 
@@ -24,6 +24,7 @@ macro_rules! builds_on {
             let ids = Engine::for_model::<DeepSeek4>()
                 .with_tensors(folder.clone().stored_as::<BlockFloat>())
                 .on(&device_of(backend))
+                .with_experts(|experts| experts.cached_in(slots(40)))
                 .build()?;
             ids.finish(Ok(())).map_err(Into::into)
         };

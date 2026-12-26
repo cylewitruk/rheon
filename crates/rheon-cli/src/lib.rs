@@ -22,16 +22,14 @@ use rheon::{
         DenseEngine, ExpertBackend, HasExperts, LinkedExperts, MakeRequesting, Purpose,
         RoutedBackend, RoutedEngine, RoutedModel, ServedExperts, Slot, Worker,
         detect::{self, Visit},
-        guesser::Routers,
-        placement::ByUse,
+        guesser::{Lookahead, Routers},
         provider::LinkedTo,
-        sections::{CacheSettings, DenseSettings, EveryPart, LayoutSettings, RoutedSettings},
-        store::FromSettings,
+        sections::{DenseSettings, RoutedSettings},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
     },
     chat::{Defaults, Format as _},
-    cluster::{Device, DeviceId, InMemory},
+    cluster::{Device, InMemory},
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
         Tensors,
@@ -54,7 +52,10 @@ use rheon_transport_jaccl::{
     PeerLink, Routed,
     builder::{OpensRdma, Rdma, RoutedRdma},
 };
-use rheon_tuning::{link, presets};
+use rheon_tuning::{
+    guesses, link, placement, presets,
+    store::{self, AnyCache},
+};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -226,7 +227,7 @@ impl Head {
 pub trait Configured: Listed {
     /// Reads every setting the model has here, whatever the command, so that what is left is nobody's; the files they name, and the
     /// link's settings (their defaults for a model that has no link).
-    fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure>;
+    fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure>;
 }
 
 /// The commands, for a model on backend `B`, its tensors, which are given opened, stored in format `Q`, its ranks linked as `K` finds.
@@ -447,8 +448,12 @@ where
             let link = serving_peer(routed, opens)?;
             let report = run::helper_report(run, &head.files)?;
 
+            let mut settings = settings;
+            let (cache, guesser, _) = ExpertTuning::read(&mut settings)?.chosen();
             let tensors = tensors.stored_as::<Affine>();
-            let experts = ServedExperts::of_model::<M>(tensors).cached_in(FromSettings::default());
+            let experts = ServedExperts::of_model::<M>(tensors)
+                .cached_in(cache)
+                .guessed_by(guesser);
             let served = Worker::on(&device.host())
                 .serving(&device, experts)
                 .with_settings(settings)
@@ -456,6 +461,31 @@ where
 
             run::helped(&served, report, head, head.adapter.get().cloned(), io)
         }
+    }
+}
+
+/// What a model's settings say of its experts.
+struct ExpertTuning {
+    /// What keeps them.
+    store: store::Tuning,
+    /// What guesses them.
+    guesses: guesses::Tuning,
+    /// Who runs which.
+    placement: placement::Tuning,
+}
+
+impl ExpertTuning {
+    fn read(settings: &mut Settings) -> Result<Self, Failure> {
+        Ok(Self {
+            store: store::Tuning::read(settings)?,
+            guesses: settings.section()?,
+            placement: settings.section()?,
+        })
+    }
+
+    /// What keeps the experts, what guesses them, and what places them.
+    fn chosen(self) -> (AnyCache, Lookahead, placement::Tuning) {
+        (self.store.cache(), self.guesses.guesser(), self.placement)
     }
 }
 
@@ -495,7 +525,7 @@ where
     }
     let adapter = Arc::new(OnceLock::new());
     let device = B::device(command, &mut settings, &adapter)?;
-    let (mut files, link) = M::read(&mut settings, device.reference().id())?;
+    let (mut files, link) = M::read(&mut settings)?;
     files.writes.extend(B::writes(device.driver()));
     let options = M::options(&mut settings)?;
     let role = match command {
@@ -636,15 +666,15 @@ macro_rules! routed {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings, device: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
-                let build = RoutedSettings::<Self, EveryPart<CacheSettings<LayoutSettings>>>::read(settings, device)?;
+            fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure> {
+                RoutedSettings::<Self>::read(settings)?;
                 // Its migration's too, so that one file serves every command.
                 settings.section::<MigrateSettings>()?;
-                let store = build.parts.store;
+                let ExpertTuning { store, placement, .. } = ExpertTuning::read(settings)?;
                 let record = store.store.record.map(|path| ("store.record", path));
                 let files = Files {
-                    reads: store.reader.sources,
-                    routing_reads: build.parts.placement.uses.into_iter().collect(),
+                    reads: store.store.sources,
+                    routing_reads: placement.uses.into_iter().collect(),
                     writes: record.into_iter().collect(),
                 };
                 Ok((files, settings.section()?))
@@ -656,59 +686,60 @@ macro_rules! routed {
             B: Platform + Blocks + RoutedBackend<<Self as ExpertSource<Q>>::Experts>,
             Q: FromFiles,
             Self: LoadRouted<B, Q> + MigrateExperts<Q>,
-            <RoutedModel<B, Self, Q, Checkpoint<Mmap>, FromSettings> as Architecture<B>>::State: SequenceState,
-            <<RoutedModel<B, Self, Q, Checkpoint<Mmap>, FromSettings> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
+            <RoutedModel<B, Self, Q, Checkpoint<Mmap>, AnyCache> as Architecture<B>>::State: SequenceState,
+            <<RoutedModel<B, Self, Q, Checkpoint<Mmap>, AnyCache> as Architecture<B>>::State as SequenceState>::Checkpoint: Clone,
             <<Self as ExpertSource<Q>>::Experts as Experts>::By:
                 RunsExperts<B, <Self as ExpertSource<Q>>::Experts>,
             Slot: ChoosingOn<B>,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, (), FromSettings>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, <B::Link as MakeRequesting<B>>::Link>, FromSettings>: Timing,
-            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, RoutedOf<K>>, FromSettings>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, (), AnyCache, Lookahead>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, <B::Link as MakeRequesting<B>>::Link>, AnyCache, Lookahead>: Timing,
+            RoutedEngine<B, Self, Q, Checkpoint<Mmap>, LinkedTo<B, RoutedOf<K>>, AnyCache, Lookahead>: Timing,
         {
             fn run(
                 run: &Run,
                 tensors: Mapped,
-                settings: Settings,
+                mut settings: Settings,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
                 let tensors = tensors.stored_as::<Q>();
-                let builder = |tensors, settings| {
+                let (cache, guesser, placed) = ExpertTuning::read(&mut settings)?.chosen();
+                let builder = |tensors, settings, cache, guesser| {
                     Engine::for_model::<Self>()
                         .with_tensors(tensors)
                         .on(&device)
                         .with_settings(settings)
-                        .with_experts(|experts| experts.cached_in(FromSettings::default()))
+                        .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
                 };
-                let worker = |tensors| {
-                    let experts = ServedExperts::of_model::<Self>(tensors).cached_in(FromSettings::default());
+                let worker = |tensors, cache, guesser| {
+                    let experts = ServedExperts::of_model::<Self>(tensors).cached_in(cache).guessed_by(guesser);
                     Worker::on(&device.host()).serving(&device, experts)
                 };
                 let routed = if run.role == Role::Alone { None } else { routed_by::<K>(&head.link)? };
                 match (run.role, routed) {
-                    (Role::Alone, _) => paths!(builder(tensors, settings), run, head, io, chat),
+                    (Role::Alone, _) => paths!(builder(tensors, settings, cache, guesser), run, head, io, chat),
                     (Role::Lead, Some((routed, opens))) => {
                         let links = RoutedRdma::peers_by(routed, opens);
-                        let provider = LinkedExperts::over(links).placed_by(ByUse);
-                        let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
+                        let provider = LinkedExperts::over(links).placed_by(placed);
+                        let builder = builder(tensors, settings, cache, guesser).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Lead, None) => {
-                        let provider = LinkedExperts::over(linked::<B>(&head.link, run.role)?).placed_by(ByUse);
-                        let builder = builder(tensors, settings).with_experts(|experts| experts.provided_by(provider));
+                        let provider = LinkedExperts::over(linked::<B>(&head.link, run.role)?).placed_by(placed);
+                        let builder = builder(tensors, settings, cache, guesser).with_experts(|experts| experts.provided_by(provider));
                         paths!(builder, run, head, io, chat)
                     }
                     (Role::Helper, Some((routed, opens))) => {
                         let link = serving_peer(routed, opens)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker(tensors).with_settings(settings).run_over(link)?;
+                        let served = worker(tensors, cache, guesser).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                     (Role::Helper, None) => {
                         let link = linked::<B>(&head.link, run.role)?;
                         let report = run::helper_report(run, &head.files)?;
-                        let served = worker(tensors).with_settings(settings).run_over(link)?;
+                        let served = worker(tensors, cache, guesser).with_settings(settings).run_over(link)?;
                         run::helped(&served, report, head, head.adapter.get().cloned(), io)
                     }
                 }
@@ -717,11 +748,12 @@ macro_rules! routed {
             fn serve(
                 serve: &Serve,
                 tensors: Mapped,
-                settings: Settings,
+                mut settings: Settings,
                 device: Target<B>,
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
+                let (cache, guesser, placed) = ExpertTuning::read(&mut settings)?.chosen();
                 let text = text_of(serve.text.as_ref(), &serve.model).to_path_buf();
                 let format = <Self as HasText>::format(&text, Fallback::ConfigJson)?;
                 let ends = format.defaults().end_ids().to_vec();
@@ -735,8 +767,8 @@ macro_rules! routed {
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
-                                    let provider = LinkedExperts::over(links).placed_by(ByUse);
-                                    experts.cached_in(FromSettings::default()).provided_by(provider)
+                                    let provider = LinkedExperts::over(links).placed_by(placed);
+                                    experts.cached_in(cache).guessed_by(guesser).provided_by(provider)
                                 })
                                 .build()?)
                         })
@@ -751,8 +783,8 @@ macro_rules! routed {
                                 .on(&device)
                                 .with_settings(settings)
                                 .with_experts(|experts| {
-                                    let provider = LinkedExperts::over(link).placed_by(ByUse);
-                                    experts.cached_in(FromSettings::default()).provided_by(provider)
+                                    let provider = LinkedExperts::over(link).placed_by(placed);
+                                    experts.cached_in(cache).guessed_by(guesser).provided_by(provider)
                                 })
                                 .build()?)
                         })
@@ -763,7 +795,7 @@ macro_rules! routed {
                                 .with_tensors(tensors.stored_as::<Q>())
                                 .on(&device)
                                 .with_settings(settings)
-                                .with_experts(|experts| experts.cached_in(FromSettings::default()))
+                                .with_experts(|experts| experts.cached_in(cache).guessed_by(guesser))
                                 .build()?)
                         })
                     }),
@@ -809,7 +841,7 @@ macro_rules! dense {
         }
 
         impl Configured for $model {
-            fn read(settings: &mut Settings, _: &DeviceId) -> Result<(Files, link::Tuning), Failure> {
+            fn read(settings: &mut Settings) -> Result<(Files, link::Tuning), Failure> {
                 DenseSettings::<Self>::read(settings)?;
                 Ok((Files::default(), link::Tuning::default()))
             }

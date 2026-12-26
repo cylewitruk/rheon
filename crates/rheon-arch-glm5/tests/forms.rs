@@ -11,6 +11,8 @@ use rheon::{
     DType, Dense, Engine, Listed as _, TensorFile,
     builder::{
         LinkedExperts, ServedExperts,
+        placement::HelperShare,
+        store::Disks,
         tensors::{VisitForm, find_form},
     },
     family::{Migrate as _, Tensors},
@@ -20,7 +22,7 @@ use rheon::{
     testing::{
         cores,
         forms::{copies, folder, paletted, renamed, stacked},
-        picks, worker,
+        picks, slots, worker,
     },
     transport::inproc,
 };
@@ -29,18 +31,20 @@ use rheon_arch_glm5::{
     testing::{document, folder as glm5_folder},
 };
 use rheon_testing::{folder::Folder, values};
+
+use crate::builder::reference_guesses;
 use serde_json::{Value, json};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 6] = [1, 7, 3, 2, 8, 4];
 
-/// The reference's tuning, with room for every expert, its extra layer not guessing.
+/// Slots for every expert.
+const EVERY: u32 = 20;
+
+/// The reference's tuning, its extra layer not guessing.
 fn layers() -> Layers {
-    let mut layers = Layers::new().toml(REFERENCE);
-    for change in ["store.gib=1", "store.slots=20", "model.drafts=false"] {
-        layers = layers.change(change).unwrap();
-    }
-    layers
+    let layers = Layers::new().toml(REFERENCE);
+    layers.change("model.drafts=false").unwrap()
 }
 
 fn settings() -> Settings {
@@ -56,6 +60,11 @@ macro_rules! says {
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<$form>())
             .on(&cores())
             .with_settings(settings())
+            .with_experts(|experts| {
+                experts
+                    .cached_in(slots(EVERY))
+                    .guessed_by(reference_guesses())
+            })
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, 8);
@@ -126,14 +135,12 @@ fn a_stacked_folders_experts_are_copied_under_the_familys_names() {
     <Glm5>::migrate(&opened, &options, &migrate, &copy, None).unwrap();
     <Glm5>::verify(&opened, &options, &migrate, &copy).unwrap();
     let want = says!(&stacked.0, Dense);
-    let sources = [copy.to_str().unwrap().into()];
-    let settings = layers()
-        .set("store.sources", Value::Array(sources.into()))
-        .unwrap();
+    let copied = slots(EVERY).read_by(Disks::of([&copy]));
     let mut ready = Engine::for_model::<Glm5>()
         .with_tensors(opened)
         .on(&cores())
-        .with_settings(settings.settings().unwrap())
+        .with_settings(settings())
+        .with_experts(|experts| experts.cached_in(copied).guessed_by(reference_guesses()))
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, 8);
@@ -170,7 +177,9 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
                     &cores(),
                     ServedExperts::of_model::<Glm5>(
                         Tensors::new(&helper.0, &helper_tensors).stored_as::<Dense>(),
-                    ),
+                    )
+                    .cached_in(slots(EVERY))
+                    .guessed_by(reference_guesses()),
                 )
                 .with_settings(settings())
                 .run_over(answers)
@@ -179,7 +188,14 @@ fn a_rank_serves_from_a_folder_of_experts_and_routers_alone() {
                 .with_tensors(Tensors::new(&lead.0, &lead_tensors).stored_as::<Dense>())
                 .on(&cores())
                 .with_settings(settings())
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+                .with_experts(|experts| {
+                    experts
+                        .cached_in(slots(EVERY))
+                        .guessed_by(reference_guesses())
+                })
+                .with_experts(|experts| {
+                    experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+                })
                 .build()
                 .unwrap();
             let got = picks(ready.engine(), &PROMPT, 8);
@@ -205,7 +221,9 @@ macro_rules! two_say {
                     &cores(),
                     ServedExperts::of_model::<Glm5>(
                         Tensors::new(helper, &helper_tensors).stored_as::<$form>(),
-                    ),
+                    )
+                    .cached_in(slots(EVERY))
+                    .guessed_by(reference_guesses()),
                 )
                 .with_settings(settings())
                 .run_over(answers)
@@ -214,7 +232,14 @@ macro_rules! two_say {
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .on(&cores())
                 .with_settings(settings())
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+                .with_experts(|experts| {
+                    experts
+                        .cached_in(slots(EVERY))
+                        .guessed_by(reference_guesses())
+                })
+                .with_experts(|experts| {
+                    experts.provided_by(LinkedExperts::over(asks).placed_by(HelperShare::of(0.5)))
+                })
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, 8);
@@ -458,17 +483,18 @@ fn copies_open_wherever_their_folder_keeps_the_model() {
                 copy
             };
             assert_eq!(says!(&copied(true), Dense), want, "{case}");
-            let sources = [copied(false).to_str().unwrap().into()];
+            let sources = Disks::of([copied(false)]);
             for to in prefixes {
                 let model = folder("glm5-second", &config, &renamed(&file, |name| at(to, name)));
                 let tensors = Checkpoint::read(&model.0).unwrap();
-                let settings = layers()
-                    .set("store.sources", Value::Array(sources.clone().into()))
-                    .unwrap();
+                let store = slots(EVERY).read_by(sources.clone());
                 let built = Engine::for_model::<Glm5>()
                     .with_tensors(Tensors::new(&model.0, &tensors).stored_as::<Dense>())
                     .on(&cores())
-                    .with_settings(settings.settings().unwrap())
+                    .with_settings(settings())
+                    .with_experts(|experts| {
+                        experts.cached_in(store).guessed_by(reference_guesses())
+                    })
                     .build();
                 let mut ready = built.unwrap_or_else(|error| panic!("{case} beside {to}: {error}"));
                 let got = picks(ready.engine(), &PROMPT, 8);
@@ -539,6 +565,11 @@ fn options_that_guess_migrate_a_folder_without_a_layer_that_does() {
         .with_tensors(opened)
         .on(&cores())
         .with_settings(drafting.settings().unwrap())
+        .with_experts(|experts| {
+            experts
+                .cached_in(slots(EVERY))
+                .guessed_by(reference_guesses())
+        })
         .build()
         .map(drop);
     std::assert_matches!(cause(&got.unwrap_err()), ConfigError::MissingDraft);

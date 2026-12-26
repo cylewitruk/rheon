@@ -19,7 +19,8 @@ use rheon::{
     DType, Dense, Engine, Error, FromFiles, TensorDesc, TensorFile, TensorSource as _,
     builder::{
         BuildResult,
-        store::{EqualSlots, Given},
+        placement::HelperShare,
+        store::{Disks, EqualSlots, Given},
         tensors::{FormatError, VisitForm, find_form},
     },
     family::{
@@ -46,6 +47,8 @@ use rheon_arch_qwen4::{
 use rheon_testing::{folder::Folder, values};
 use serde_json::{Value, json};
 
+use crate::builder::held;
+
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 /// Tokens decoded after it, at most.
@@ -54,11 +57,9 @@ const NEW: usize = 12;
 /// run, as four steps of `bf16` at a logit between 8 and 16.
 const LIMIT: f32 = 0.25;
 
-/// The tuning, with room for every expert.
+/// The tuning.
 fn settings() -> Settings {
-    let layers = Layers::new().toml(TUNING).change("store.gib=1");
-    let layers = layers.unwrap().change("store.slots=40").unwrap();
-    layers.settings().unwrap()
+    Layers::new().toml(TUNING).settings().unwrap()
 }
 
 /// The made-up model of `kind`, its tensors and its `config.json`.
@@ -81,16 +82,27 @@ fn opened(dir: &Path, experts: Option<&Path>) -> Tensors<Checkpoint<Vec<u8>>> {
     }
 }
 
-/// An engine of the model `$model` in `$dir`, stored as `$form`, its experts read from `$experts` if given.
+/// An engine of the model `$model` in `$dir`, stored as `$form`, its experts read from `$experts` if given, and kept as `$store` says: all of
+/// them, by default.
 macro_rules! run {
-    ($model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {{
+    (Qwen4Moe, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
+        run!(Qwen4Moe in held(), $form, $dir, $experts, $settings, |$engine| $with)
+    };
+    ($model:ident in $store:expr, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
+        run!(@$model, $form, $dir, $experts, $settings, |builder| builder
+            .with_experts(|experts| experts.cached_in($store)), |$engine| $with)
+    };
+    ($model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {
+        run!(@$model, $form, $dir, $experts, $settings, |builder| builder, |$engine| $with)
+    };
+    (@$model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$builder:ident| $step:expr, |$engine:ident| $with:expr) => {{
         let (dir, experts): (&Path, Option<&Path>) = ($dir, $experts);
         let opened = opened(dir, experts).stored_as::<$form>();
-        let built = Engine::for_model::<$model>()
+        let $builder = Engine::for_model::<$model>()
             .with_tensors(opened)
             .on(&cores())
-            .with_settings($settings)
-            .build();
+            .with_settings($settings);
+        let built = $step.build();
         built.and_then(|mut ready| {
             let $engine = ready.engine();
             let got = $with;
@@ -108,7 +120,7 @@ macro_rules! given {
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(opened)
             .on(&cores())
-            .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
+            .with_experts(|experts| experts.cached_in(held().read_by(Given)))
             .with_settings(settings())
             .build()
             .unwrap();
@@ -450,7 +462,8 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, Bu
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<Qwen4Moe>(of(helper, &helper_experts));
+            let experts =
+                ServedExperts::of_model::<Qwen4Moe>(of(helper, &helper_experts)).cached_in(held());
             worker(&cores(), experts)
                 .with_settings(settings())
                 .run_over(answers)
@@ -460,7 +473,10 @@ fn two_ranks(model: &Path, lead: &Path, helper: &Path) -> (BuildResult<Said>, Bu
             .with_tensors(of(lead, &lead_experts))
             .on(&cores())
             .with_settings(settings())
-            .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+            .with_experts(|experts| {
+                let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                experts.cached_in(held()).provided_by(linked)
+            })
             .build()
             .and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
@@ -616,7 +632,8 @@ macro_rules! two_folders {
                     &cores(),
                     ServedExperts::of_model::<Qwen4Moe>(
                         Tensors::new(helper, &helper_tensors).stored_as::<$form>(),
-                    ),
+                    )
+                    .cached_in(held()),
                 )
                 .with_settings(settings())
                 .run_over(answers)
@@ -625,7 +642,10 @@ macro_rules! two_folders {
                 .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<$form>())
                 .on(&cores())
                 .with_settings(settings())
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
+                .with_experts(|experts| {
+                    let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                    experts.cached_in(held()).provided_by(linked)
+                })
                 .build();
             let got = built.and_then(|mut ready| {
                 let got = said(ready.engine(), &PROMPT, NEW);
@@ -921,17 +941,8 @@ fn a_checkpoint_kept_elsewhere_is_a_source_of_experts() {
         )
         .unwrap();
         let model = folder("qwen4-beside", &config, &stack(&file));
-        let settings = Layers::new()
-            .toml(TUNING)
-            .set(
-                "store.sources",
-                Value::Array(vec![source.0.to_str().unwrap().into()]),
-            )
-            .and_then(|layers| layers.change("store.gib=1"))
-            .and_then(|layers| layers.change("store.slots=40"))
-            .and_then(Layers::settings)
-            .unwrap();
-        let got = run!(Qwen4Moe, Dense, &model.0, None, settings, |engine| picks(
+        let store = reading(&source.0);
+        let got = run!(Qwen4Moe in store, Dense, &model.0, None, settings(), |engine| picks(
             engine, &PROMPT, NEW
         ));
         assert_eq!(got.unwrap(), want);
@@ -970,15 +981,8 @@ fn a_copy_of_experts_serves_a_model_kept_elsewhere() {
                 |engine| picks(engine, &PROMPT, NEW)
             );
             assert_eq!(got.expect(&case), want, "{case}");
-            let sources = [copy.to_str().unwrap().into()];
-            let settings = Layers::new()
-                .toml(TUNING)
-                .set("store.sources", Value::Array(sources.into()))
-                .and_then(|layers| layers.change("store.gib=1"))
-                .and_then(|layers| layers.change("store.slots=40"))
-                .and_then(Layers::settings)
-                .unwrap();
-            let got = run!(Qwen4Moe, Dense, &model.0, None, settings, |engine| picks(
+            let store = reading(&copy);
+            let got = run!(Qwen4Moe in store, Dense, &model.0, None, settings(), |engine| picks(
                 engine, &PROMPT, NEW
             ));
             assert_eq!(got.expect(&case), want, "{case}, as a source");
@@ -986,18 +990,9 @@ fn a_copy_of_experts_serves_a_model_kept_elsewhere() {
     }
 }
 
-/// The tuning with room for every expert, and each of `sources` to read them from.
-fn reading(sources: &[&Path]) -> Settings {
-    let sources: Vec<Value> = sources
-        .iter()
-        .map(|dir| dir.to_str().unwrap().into())
-        .collect();
-    let layers = Layers::new()
-        .toml(TUNING)
-        .set("store.sources", Value::Array(sources));
-    let layers = layers.and_then(|layers| layers.change("store.gib=1"));
-    let layers = layers.and_then(|layers| layers.change("store.slots=40"));
-    layers.and_then(Layers::settings).unwrap()
+/// Every expert held, read from `source`.
+fn reading(source: &Path) -> EqualSlots {
+    held().read_by(Disks::of([source]))
 }
 
 /// A stacked folder and its copy, whose experts are each on their own, stand in for each other: as a source, as a folder of experts, and
@@ -1028,7 +1023,7 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
         assert!(wrote.experts.len() > 1);
         for (model, other) in [(&original.0, &copy), (&copy, &original.0)] {
             let case = format!("{tag}: {} beside {}", other.display(), model.display());
-            let got = run!(Qwen4Moe, Dense, model, None, reading(&[other]), |engine| {
+            let got = run!(Qwen4Moe in reading(other), Dense, model, None, settings(), |engine| {
                 picks(engine, &PROMPT, NEW)
             });
             assert_eq!(got.expect(&case), want, "{case}, as a source");
@@ -1065,9 +1060,8 @@ fn a_stacked_folder_and_its_unstacked_copy_stand_in_for_each_other() {
 fn a_layer_that_guesses_counts_as_read_where_it_is_loaded() {
     let (file, config) = made("moe");
     let layers = |guessing: &str| {
-        let layers = Layers::new().toml(TUNING).change("store.gib=1").unwrap();
-        let layers = layers.change("store.slots=40").unwrap();
-        let layers = layers
+        let layers = Layers::new()
+            .toml(TUNING)
             .change(&format!("model.guessing={guessing}"))
             .unwrap();
         layers.settings().unwrap()

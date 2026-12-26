@@ -249,6 +249,7 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     assert_eq!(settings["store"]["layout"], "equal");
     assert_eq!(settings["guesses"]["ahead"], json!([8, 6, 4, 2]));
     assert_eq!(settings["load"]["stay"], false);
+    assert_eq!(told["rank"]["stays"], false);
     assert_eq!(settings["migrate"]["encoding"], "paletted");
     let link = json!({
         "large_frames": 33, "small_frames": [5, 9], "routed_frames": 9, "measure": false,
@@ -260,6 +261,7 @@ fn a_report_has_the_settings_as_read_and_names_those_nothing_reads() {
     let routed = qwen4_folder_of("moe", |_| false);
     let told = reported(&routed, &["--set", "store.gib=1"]);
     assert_eq!(told["settings"]["tables"]["on_disk"], true);
+    assert_eq!(told["rank"]["stays"], true);
     assert_eq!(told["unread"], json!([]));
     // One without reads no store.
     let dense = qwen4_folder_of("dense", |_| false);
@@ -692,18 +694,13 @@ fn every_command_refuses_a_setting_that_is_gone() {
         ("migrate", &["--to", at(&copy)]),
         ("verify", &["--to", at(&copy)]),
     ] {
-        for (gone, now) in [
-            ("store.copies=[\"a\"]", "store.sources"),
-            ("migrate.palette=true", "migrate.encoding"),
-        ] {
-            let args = [
-                &[command, "--model", at(&qwen4.0), "--set", "store.gib=1"],
-                rest,
-                &["--set", gone],
-            ];
-            let refused = program(&args.concat(), "").outcome.unwrap_err().to_string();
-            assert!(refused.contains(now), "{command} {gone}: {refused}");
-        }
+        let args = [
+            &[command, "--model", at(&qwen4.0), "--set", "store.gib=1"],
+            rest,
+            &["--set", "migrate.palette=true"],
+        ];
+        let refused = program(&args.concat(), "").outcome.unwrap_err().to_string();
+        assert!(refused.contains("migrate.encoding"), "{command}: {refused}");
     }
 }
 
@@ -1560,7 +1557,7 @@ fn routed_ids(affine_helper: bool) {
         };
         if affine_helper && rank == 3 {
             args.extend(["--backend", "vulkan"].map(str::to_owned));
-            args.extend(["--set", "devices.cores.store.layout=arena"].map(str::to_owned));
+            args.extend(["--set", "store.layout=arena"].map(str::to_owned));
         }
         if let Some(report) = report_files.get(rank / 2).filter(|_| rank % 2 == 1) {
             args.extend(["--report".to_owned(), at(report).to_owned()]);

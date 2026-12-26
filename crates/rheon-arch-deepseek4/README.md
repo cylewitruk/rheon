@@ -32,7 +32,7 @@ n-gram tables are read from disk, by token ids.
 From `tests/builder.rs`, with `rheon`'s features `backend-cpu` and `quant-fp`:
 
 ```rust,ignore
-use rheon::{Engine, cluster::Host, cpu::Cpu, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers};
+use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, family::Tensors, quant_fp::BlockFloat, safetensors::Checkpoint, settings::Layers};
 use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 
 let tensors = Checkpoint::read(&dir)?;
@@ -40,7 +40,8 @@ let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<DeepSeek4>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<BlockFloat>())
     .on(&cores)
-    .with_settings(Layers::new().toml(TUNING).change("store.gib=1")?.settings()?)
+    .with_settings(Layers::new().toml(TUNING).settings()?)
+    .with_experts(|experts| experts.cached_in(EqualSlots::with_room(gib(1))))
     .build()?;
 ```
 

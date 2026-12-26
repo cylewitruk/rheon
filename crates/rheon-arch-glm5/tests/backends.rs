@@ -9,7 +9,7 @@ use rheon::{
     family::Tensors,
     quant_mlx::Affine,
     safetensors::Checkpoint,
-    testing::{device_of, loads_routed, worker},
+    testing::{device_of, loads_routed, slots, worker},
     transport::inproc,
 };
 use rheon_arch_glm5::family::{Glm5, Glm53Flash};
@@ -26,23 +26,27 @@ macro_rules! builds_on {
             let ids = Engine::for_model::<Glm5>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(15)))
                 .build()?;
             ids.finish(Ok(()))?;
             let raw = Engine::for_model::<Glm5>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(15)))
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))?;
             let release = Engine::for_model::<Glm53Flash>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(15)))
                 .with_text()
                 .build()?;
             release.finish(Ok(()))?;
             let chat = Engine::for_model::<Glm5>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(15)))
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
@@ -50,13 +54,15 @@ macro_rules! builds_on {
             let routing = Engine::for_model::<Glm5>()
                 .with_tensors(folder.clone().stored_as::<$form>())
                 .on(&device_of(backend.clone()))
+                .with_experts(|experts| experts.cached_in(slots(15)))
                 .with_text()
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .build()?;
             routing.finish(Ok(()))?;
             worker(
                 &device_of(backend),
-                ServedExperts::of_model::<Glm5>(folder.clone().stored_as::<$form>()),
+                ServedExperts::of_model::<Glm5>(folder.clone().stored_as::<$form>())
+                    .cached_in(slots(15)),
             )
             .run_over(answers)
             .map(drop)

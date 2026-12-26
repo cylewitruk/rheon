@@ -175,14 +175,8 @@ mod macos {
     };
     use rheon::{
         ExpertKey, Experts,
+        builder::store::{Cache, Disks, ExpertFiles, Faded, MakeLayout, MakeReader, layout},
         builder::{Opens as _, Purpose},
-        builder::{
-            sections::{CacheSettings, LoadSettings, SourceSettings, StaySettings},
-            store::{
-                Arena, Cache, Disks, EqualSlots, ExpertFiles, Faded, MakeLayout, MakeReader,
-                SizedSlots,
-            },
-        },
         experts_ssd as ssd,
         experts_store::{
             self as experts, Clearing, Reader, Recording, SlotSize, SourceReader,
@@ -193,11 +187,14 @@ mod macos {
         quant_mlx::Affine,
         records::COPY_BLOCK,
         safetensors::{Checkpoint, Mmap},
-        settings::{Layers, Sections as _},
+        settings::Layers,
     };
     use rheon_arch_glm5::family::{self as glm5, Glm5};
     use rheon_bench::stats::Draws;
-    use rheon_tuning::{metal::Tuning, presets};
+    use rheon_tuning::{
+        metal, presets,
+        store::{Load, Room, Store},
+    };
     use serde_json::{Value, json};
 
     /// The replay could not complete.
@@ -233,20 +230,15 @@ mod macos {
     type Recorded = (Option<Vec<Line>>, Option<Mix>);
 
     /// Opens the experts' disks, and resizes their records.
-    struct Resize(Option<Mix>);
+    struct Resize(Disks, Option<Mix>);
 
     impl<X: Experts, T> MakeReader<X, T> for Resize {
-        type Settings = SourceSettings;
         type Reader = Resized<ssd::Disks<X>>;
 
-        fn open(
-            self,
-            files: ExpertFiles<'_, X, T>,
-            settings: &SourceSettings,
-        ) -> rheon::Result<Self::Reader> {
+        fn open(self, files: ExpertFiles<'_, X, T>) -> rheon::Result<Self::Reader> {
             let keys: Vec<ExpertKey> = files.catalog.keys().collect();
-            let disks = Disks.open(files, settings)?;
-            Resized::new(disks, &keys, self.0.as_ref())
+            let Self(disks, mix) = self;
+            Resized::new(disks.open(files)?, &keys, mix.as_ref())
         }
     }
 
@@ -280,12 +272,15 @@ mod macos {
         }
         let mut settings = layers.settings()?;
         let options = <Glm5>::options(&mut settings)?;
-        let mut store: CacheSettings = CacheSettings::read(&mut settings)?;
-        // The replay's own recording stays in memory: the input's file is never its output. It asks for what it loads.
-        store.store.record = None;
-        store.loading.load = LoadSettings::default();
-        store.stay = StaySettings::default();
-        let gpu = settings.section::<Tuning>()?.driver();
+        let (room, store): (Room, Store) = (settings.section()?, settings.section()?);
+        // Read, so that a wrong value is refused, and set aside: the replay asks for what it loads.
+        settings.section::<Load>()?;
+        // Its own recording stays in memory: the input's file is never its output.
+        let store = Store {
+            record: None,
+            ..store
+        };
+        let gpu = settings.section::<metal::Tuning>()?.driver();
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
         let tensors = Tensors::new(&args.model, checkpoint).stored_as::<Affine>();
@@ -316,20 +311,25 @@ mod macos {
             Some(Sizes::HotWide) => Some(Mix::HotWide(used.ok_or(ReplayError::Uses)?)),
             Some(Sizes::HotNarrow) => Some(Mix::HotNarrow(used.ok_or(ReplayError::Uses)?)),
         };
-        let resize = Resize(mix.clone());
+        let resize = Resize(store.disks(), mix.clone());
+        let load = Load::default();
         let on = (args, (live, mix), awake);
         match args.lay {
             Lay::Equal => {
-                let maker = EqualSlots::default().read_by(resize);
-                made((backend, &tensors, &options), (maker, &store), on)
+                let maker = store.cache(&load, layout::Equal(room.budget()), resize);
+                made((backend, &tensors, &options), maker, on)
             }
             Lay::Packed => {
-                let maker = Arena::default().read_by(resize);
-                made((backend, &tensors, &options), (maker, &store), on)
+                let maker = store.cache(&load, layout::Arena::of(room.budget()), resize);
+                made((backend, &tensors, &options), maker, on)
             }
             Lay::Least => {
-                let maker = Arena::default().clearing(Clearing::Least).read_by(resize);
-                made((backend, &tensors, &options), (maker, &store), on)
+                let arena = layout::Arena {
+                    budget: room.budget(),
+                    clearing: Clearing::Least,
+                };
+                let maker = store.cache(&load, arena, resize);
+                made((backend, &tensors, &options), maker, on)
             }
             Lay::Classes => {
                 let path = args.classes.as_ref().ok_or(ReplayError::Classes)?;
@@ -339,16 +339,8 @@ mod macos {
                     bytes: pages * COPY_BLOCK,
                     slots,
                 });
-                let maker = SizedSlots::of(classes).read_by(resize);
-                let store = CacheSettings {
-                    layout: (),
-                    store: store.store,
-                    reader: store.reader,
-                    eviction: store.eviction,
-                    stay: store.stay,
-                    loading: store.loading,
-                };
-                made((backend, &tensors, &options), (maker, &store), on)
+                let maker = store.cache(&load, layout::Sized(classes.collect()), resize);
+                made((backend, &tensors, &options), maker, on)
             }
         }
     }
@@ -360,10 +352,10 @@ mod macos {
             &Tensors<Checkpoint<Mmap>, impl Form<Quant = Affine>>,
             &glm5::ModelSettings,
         ),
-        (maker, settings): (Cache<L, Faded, Resize>, &CacheSettings<L::Settings>),
+        maker: Cache<L, Faded, Resize>,
         (args, live, awake): (&Args, Recorded, Option<Awake>),
     ) -> Result<(), Box<dyn Error>> {
-        let stored = glm5::stored(backend, tensors, options, (maker, settings))?;
+        let stored = glm5::stored(backend, tensors, options, maker)?;
         replay(args, live, &stored, awake)
     }
 
