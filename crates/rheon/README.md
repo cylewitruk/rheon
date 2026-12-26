@@ -58,17 +58,21 @@ Two ranks over a link in one process: a worker serves experts, and an engine rou
 ```rust,ignore
 let (requester, server) = inproc::link();
 // On a thread of its own:
-let experts = Tensors::new(helper, helper_tensors).stored_as::<Dense>();
+let tensors = Tensors::new(helper, helper_tensors).stored_as::<Dense>();
+let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(EqualSlots::with_slots(4));
 Worker::on(&desk)
-    .serving(&cores, ServedExperts::of_model::<MadeUpRouted>(experts))
-    .with_settings(helper_settings)
+    .serving(&cores, experts)
     .run_over(server)?;
 // Here:
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(lead, lead_tensors).stored_as::<Dense>())
     .on(&cores)
-    .with_settings(lead_settings)
-    .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
+    .with_experts(|experts| {
+        experts
+            .cached_in(EqualSlots::with_slots(8).loaded_by(OnDemand::new().with_preload()))
+            .guessed_by(Lookahead::ahead([2]))
+            .provided_by(LinkedExperts::over(requester).placed_by(HelperShare::of(0.5)))
+    })
     .build()?;
 ```
 
@@ -82,8 +86,12 @@ let cores = desk.device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&gpu)
-    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
-    .with_settings(settings)
+    .with_experts(|experts| {
+        let beside = LocalExperts::on(&cores).cached_in(EqualSlots::with_room(gib(8)));
+        experts
+            .cached_in(EqualSlots::with_room(gib(20)))
+            .provided_by(ExpertPool::over(OwnDevice).and(beside).placed_by(HelperShare::of(0.3)))
+    })
     .build()?;
 ```
 
@@ -100,7 +108,11 @@ desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&gpu)
-    .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
+    .with_experts(|experts| {
+        experts
+            .cached_in(EqualSlots::with_room(gib(30)))
+            .provided_by(ExpertPool::over(OwnDevice).and(&other).placed_by(HelperShare::of(0.5)))
+    })
     .connecting(JacclRouted::new())
     .joined_at(Listen::tcp("0.0.0.0:7000"))
     .build()?;
@@ -112,8 +124,7 @@ shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk
 
 let worker = Worker::on(&shelf)
     .connecting(JacclRouted::new())
-    .serving(&gpu, ServedExperts::of_model::<MadeUpRouted>(experts))
-    .with_settings(settings)
+    .serving(&gpu, ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(EqualSlots::with_room(gib(30))))
     .start(Join::to("192.168.1.10:7000"))?;
 worker.wait()?;
 ```
@@ -168,9 +179,10 @@ let mut ready = Engine::composed(spec)
   tensors are left alone, and of a folder only what its `config.json` says of quantization is read. It ends a reply at its spec's
   stops.
 - **Settings are layered** (`rheon::settings::Layers`: a preset, a host's file, changes) and read strictly: what nothing reads is
-  reported. Without settings each part takes its defaults, but a routed model's store has none for its room (`store.gib`). The
-  builder reads `tables` for a model whose type may have tables (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) and hands its
+  reported. They say how steps run and what a family's options are. The builder reads `tables` for a model whose type may have tables (Qwen4 with experts, DeepSeek-V4.1, a spec of n-grams) and hands its
   loading what opens them: rows from the files of its folder, unless `tables.on_disk` is `false` or there is no folder.
-- **A backend is tuned by its driver,** in code: `Metal::new().with_keepalive(…)`, `Cuda::ordinal(0).with_packed_scratch(…)`. No settings
-  reach it.
+- **A routed model's store is said,** with its room: `cached_in(EqualSlots::with_room(gib(40)))`. Without one it doesn't compile. Nothing is
+  guessed unless a guesser is chosen.
+- **Each part is tuned by its own methods,** in code: `Metal::new().with_keepalive(…)`, `OnDemand::new().with_readers(12)`. No settings reach
+  a backend, a link, a store, a guesser or a placement.
 - **`testing`** brings `rheon-testing`, which isn't published; it is for tests.

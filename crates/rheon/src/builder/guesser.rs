@@ -1,6 +1,6 @@
 //! What makes a guesser of the experts that a rank's layers will ask for, for the builder's
 //! [`guessed_by`](super::ExpertChoices::guessed_by): [`MakeGuesser`], over any store, for any model it reads what it needs of.
-//! [`Lookahead`] is the one a builder takes unless told otherwise, and reads the model's [`Routers`]; [`NoGuesses`] makes none.
+//! [`Lookahead`] reads the model's [`Routers`]; [`NoGuesses`], which a builder takes unless told otherwise, makes none.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -8,19 +8,16 @@ use rheon_core::{Backend, ExpertStore, FromFiles, Guesses, Result, TensorSource}
 use rheon_layers::moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{self as predict, Accuracy, Far, Gate, Order};
-use rheon_settings::Sections;
+use serde::{Deserialize, Serialize};
 
-use super::{
-    family::ExpertSource,
-    sections::{GuessRows, GuessSettings},
-};
+use super::family::ExpertSource;
 
 /// The routers of a model with routed experts, its matrices stored in format `Q`, as a guesser that reads them takes them: those of
 /// the layers it may guess, each ranking as the model's route does.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` gives a guesser no routers",
     label = "its guesser reads the model's routers",
-    note = "`Lookahead` reads the model's routers: a family's model implements `rheon::builder::guesser::Routers`; otherwise choose a guesser that reads none, or `without_guesses()`"
+    note = "`Lookahead` reads the model's routers: a family's model implements `rheon::builder::guesser::Routers`; otherwise choose a guesser that reads none, or none"
 )]
 pub trait Routers<Q: FromFiles>: ExpertSource<Q> {
     /// How its routers score.
@@ -64,13 +61,11 @@ pub struct GuessFor<'a, S> {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` doesn't make a guesser of `{M}` over the store `{S}` on the backend `{B}`",
     label = "chosen with `guessed_by`",
-    note = "a guesser's maker implements `rheon::builder::guesser::MakeGuesser`, as `Lookahead` does; `without_guesses()` takes none"
+    note = "a guesser's maker implements `rheon::builder::guesser::MakeGuesser`, as `Lookahead` does; `NoGuesses` makes none"
 )]
 pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static, M: ExpertSource<Q>, Q: FromFiles>:
     Sized
 {
-    /// What it reads of the settings.
-    type Settings: Sections;
     /// The guesser.
     type Guesses: Guesses + 'static;
 
@@ -79,7 +74,6 @@ pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static, M: ExpertSource<Q
         self,
         rank: &GuessFor<'_, S>,
         model: &M::Prepared<T>,
-        settings: &Self::Settings,
     ) -> Result<Option<Self::Guesses>>;
 
     /// How many experts `guesses` guessed, and how many of them weren't loaded yet. By default none.
@@ -95,9 +89,94 @@ pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static, M: ExpertSource<Q
     }
 }
 
+/// Which rows of a step experts are guessed from, and how many for each.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GuessRows {
+    /// The first, with all of the layers' counts.
+    First,
+    /// Every row, in turns, sharing the counts.
+    Turns,
+    /// Every row, in turns, each with the counts.
+    Each,
+}
+
 /// Makes the guesser that runs later layers' routers on the rows an earlier layer's saw ([`predict::Lookahead`]).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Lookahead;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lookahead {
+    counts: Vec<usize>,
+    rows: GuessRows,
+    all_from: usize,
+    late: bool,
+    accuracy: bool,
+}
+
+impl Lookahead {
+    /// Guesses so many experts of each of the next layers, from each row of a step; of no layer, it guesses nothing. A step of 128 rows
+    /// or more asks for all of the next layer's instead.
+    pub fn ahead(counts: impl IntoIterator<Item = usize>) -> Self {
+        Self {
+            counts: counts.into_iter().collect(),
+            rows: GuessRows::Each,
+            all_from: 128,
+            late: true,
+            accuracy: false,
+        }
+    }
+
+    /// Guesses from those rows of a step that `rows` says.
+    #[must_use]
+    pub const fn with_rows(mut self, rows: GuessRows) -> Self {
+        self.rows = rows;
+        self
+    }
+
+    /// Asks for all of the next layer's experts in a step of `rows` rows or more.
+    #[must_use]
+    pub const fn with_all_from(mut self, rows: usize) -> Self {
+        self.all_from = rows;
+        self
+    }
+
+    /// Gives up a guess that comes once its layer has asked, rather than hold it until the next layer asks.
+    #[must_use]
+    pub const fn without_late_guesses(mut self) -> Self {
+        self.late = false;
+        self
+    }
+
+    /// Measures each row's best experts of the next layers against what those layers pick, on the rank that runs the model.
+    #[must_use]
+    pub const fn with_accuracy(mut self) -> Self {
+        self.accuracy = true;
+        self
+    }
+
+    /// Experts guessed for each of the next layers.
+    pub fn counts(&self) -> &[usize] {
+        &self.counts
+    }
+
+    /// The rows of a step that are guessed from.
+    pub const fn rows(&self) -> GuessRows {
+        self.rows
+    }
+
+    /// Rows from which a step asks for all of the next layer's experts.
+    pub const fn all_from(&self) -> usize {
+        self.all_from
+    }
+
+    /// Whether a guess that comes late is held.
+    pub const fn keeps_late_guesses(&self) -> bool {
+        self.late
+    }
+
+    /// Whether its guesses are measured.
+    pub const fn measures_accuracy(&self) -> bool {
+        self.accuracy
+    }
+}
 
 impl<B, S, M, Q> MakeGuesser<B, S, M, Q> for Lookahead
 where
@@ -106,29 +185,27 @@ where
     M: Routers<Q>,
     Q: FromFiles,
 {
-    type Settings = GuessSettings;
     type Guesses = predict::Lookahead<B, S>;
 
-    /// None if `guesses.ahead` names no layers, or the rank's experts stay, as splitting would land layers that run from the route on
+    /// None if it guesses of no layer, or the rank's experts stay, as splitting would land layers that run from the route on
     /// the device. The routers are read only when it guesses.
     fn guesser<T: TensorSource>(
         self,
         rank: &GuessFor<'_, S>,
         model: &M::Prepared<T>,
-        settings: &GuessSettings,
     ) -> Result<Option<Self::Guesses>> {
-        if rank.stays || settings.ahead.is_empty() {
+        if rank.stays || self.counts.is_empty() {
             return Ok(None);
         }
         let this = rank.rank;
         let far = Far {
-            counts: settings.ahead.clone(),
-            every_row: settings.rows != GuessRows::First,
-            per_row: settings.rows == GuessRows::Each,
-            many: settings.many,
-            keep_late: settings.keep_late,
+            counts: self.counts,
+            every_row: self.rows != GuessRows::First,
+            per_row: self.rows == GuessRows::Each,
+            many: self.all_from,
+            keep_late: self.late,
             // Measured on the rank that routes, which sees every pick.
-            measure: (settings.measure && this == rank.placement.routing()).then_some(rank.top),
+            measure: (self.accuracy && this == rank.placement.routing()).then_some(rank.top),
         };
         let owns = |key| rank.placement.owner(key) == this;
         let (store, routers) = (Arc::clone(rank.store), M::routers(model)?);
@@ -157,14 +234,12 @@ where
     M: ExpertSource<Q>,
     Q: FromFiles,
 {
-    type Settings = ();
     type Guesses = ();
 
     fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
         _: &M::Prepared<T>,
-        (): &(),
     ) -> Result<Option<()>> {
         Ok(None)
     }

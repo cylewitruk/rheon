@@ -4,9 +4,6 @@ use rheon_core::{
     Backend, Completion as _, ExpertKey, ExpertStore, Priority, Result, budget::bytes,
 };
 use rheon_experts::{self as experts, Keep, Reader, Room};
-use rheon_settings::Sections;
-
-use crate::builder::sections::OnDemandSettings;
 
 /// How experts get into a cache's slots, and when ([`Cache::loaded_by`](super::Cache::loaded_by)): what threads read them, in what order,
 /// and what is loaded before anyone asks. [`OnDemand`] is the one a cache takes unless told otherwise.
@@ -74,14 +71,12 @@ use crate::builder::sections::OnDemandSettings;
 /// }
 ///
 /// impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
-///     type Settings = ();
 ///     type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> = Neighbours<B, R, K, L>;
 ///
 ///     fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
 ///         self,
 ///         cache: OnDemand<B, R, K, L>,
 ///         owned: &[ExpertKey],
-///         (): &(),
 ///     ) -> Result<Neighbours<B, R, K, L>> {
 ///         Ok(Neighbours {
 ///             cache: cache.with_workers(4)?,
@@ -103,8 +98,6 @@ use crate::builder::sections::OnDemandSettings;
     note = "a loading strategy implements `rheon::builder::store::LoadingStrategy`, as `OnDemand` does"
 )]
 pub trait LoadingStrategy<B: Backend>: Sized {
-    /// What it reads of the settings.
-    type Settings: Sections;
     /// The store that the engine asks, over a cache that reads by `R`, evicts by `K` and has its slots in `L`.
     type Store<R, K, L>: ExpertStore<B> + 'static
     where
@@ -114,8 +107,7 @@ pub trait LoadingStrategy<B: Backend>: Sized {
 
     /// Of the cache's `slots`, if they are a fixed number, those that it leaves for any expert that a step asks for, which is all that whoever
     /// places experts counts on: fewer if it holds some for good, and none said if it can't tell. By default all.
-    fn slots(&self, slots: usize, settings: &Self::Settings) -> Option<usize> {
-        let _ = settings;
+    fn slots(&self, slots: usize) -> Option<usize> {
         Some(slots)
     }
 
@@ -125,7 +117,6 @@ pub trait LoadingStrategy<B: Backend>: Sized {
         self,
         cache: experts::OnDemand<B, R, K, L>,
         owned: &[ExpertKey],
-        settings: &Self::Settings,
     ) -> Result<Self::Store<R, K, L>>
     where
         R: Reader + 'static,
@@ -140,13 +131,97 @@ pub trait LoadingStrategy<B: Backend>: Sized {
         L: Room<B> + 'static;
 }
 
-/// Loads an expert when it is asked for, by a step that needs it or a guess that one will, with threads that read; and first, if
-/// `load.preload`, as many of those the rank runs as there is room for.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct OnDemand;
+/// Loads an expert when it is asked for, by a step that needs it or a guess that one will, with threads that read; and first, if it is
+/// [to](Self::with_preload), as many of those the rank runs as there is room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnDemand {
+    piece_kib: usize,
+    soonest_first: bool,
+    guess_readers: usize,
+    readers: usize,
+    preloads: bool,
+}
+
+impl Default for OnDemand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OnDemand {
+    /// With 12 threads, each of which reads 512 KiB before it takes the most urgent piece, and nothing loaded first.
+    pub const fn new() -> Self {
+        Self {
+            piece_kib: 512,
+            soonest_first: false,
+            guess_readers: 0,
+            readers: 12,
+            preloads: false,
+        }
+    }
+
+    /// Has a thread read `size` KiB before it takes the most urgent piece; 0 reads whole tensors.
+    #[must_use]
+    pub const fn with_piece_kib(mut self, size: usize) -> Self {
+        self.piece_kib = size;
+        self
+    }
+
+    /// Has threads read the guess that is needed soonest first, rather than the oldest.
+    #[must_use]
+    pub const fn with_soonest_first(mut self) -> Self {
+        self.soonest_first = true;
+        self
+    }
+
+    /// Lets at most `threads` read guesses at a time, which leaves the others for what is needed; 0 lets them all.
+    #[must_use]
+    pub const fn with_guess_readers(mut self, threads: usize) -> Self {
+        self.guess_readers = threads;
+        self
+    }
+
+    /// Reads with `threads` threads.
+    #[must_use]
+    pub const fn with_readers(mut self, threads: usize) -> Self {
+        self.readers = threads;
+        self
+    }
+
+    /// Loads the experts that the rank runs before anyone asks, as many as there is room for, layer by layer.
+    #[must_use]
+    pub const fn with_preload(mut self) -> Self {
+        self.preloads = true;
+        self
+    }
+
+    /// KiB that a thread reads before it takes the most urgent piece.
+    pub const fn piece_kib(&self) -> usize {
+        self.piece_kib
+    }
+
+    /// Whether the guess that is needed soonest is read first.
+    pub const fn is_soonest_first(&self) -> bool {
+        self.soonest_first
+    }
+
+    /// The most threads that read guesses at a time; 0 for all.
+    pub const fn guess_readers(&self) -> usize {
+        self.guess_readers
+    }
+
+    /// Threads that read.
+    pub const fn readers(&self) -> usize {
+        self.readers
+    }
+
+    /// Whether experts are loaded before anyone asks.
+    pub const fn preloads(&self) -> bool {
+        self.preloads
+    }
+}
 
 impl<B: Backend> LoadingStrategy<B> for OnDemand {
-    type Settings = OnDemandSettings;
     type Store<R, K, L>
         = experts::OnDemand<B, R, K, L>
     where
@@ -158,21 +233,19 @@ impl<B: Backend> LoadingStrategy<B> for OnDemand {
         self,
         cache: experts::OnDemand<B, R, K, L>,
         owned: &[ExpertKey],
-        settings: &OnDemandSettings,
     ) -> Result<experts::OnDemand<B, R, K, L>>
     where
         R: Reader + 'static,
         K: Keep + 'static,
         L: Room<B> + 'static,
     {
-        let reads = &settings.reads;
         let store = cache
-            .with_pieces(bytes(reads.piece_kb, 1024)?)
-            .with_soonest(reads.soonest)
-            .with_guessing(reads.guess_readers)
-            .with_workers(reads.readers)?;
+            .with_pieces(bytes(self.piece_kib, 1024)?)
+            .with_soonest(self.soonest_first)
+            .with_guessing(self.guess_readers)
+            .with_workers(self.readers)?;
 
-        if settings.load.preload {
+        if self.preloads {
             preload(&store, owned, store.room_for(owned)?)?;
         }
         Ok(store)

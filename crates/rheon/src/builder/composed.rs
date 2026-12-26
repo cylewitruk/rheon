@@ -21,9 +21,9 @@
 //! no experts to choose for:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, decoder::spec::{Composed, Spec}, mixers::Attention};
+//! # use rheon::{Engine, builder::store::EqualSlots, decoder::spec::{Composed, Spec}, mixers::Attention};
 //! # fn composed(spec: Spec<Composed<Attention>>) {
-//! let builder = Engine::composed(spec).with_experts(|experts| experts.without_guesses());
+//! let builder = Engine::composed(spec).with_experts(|experts| experts.cached_in(EqualSlots::with_slots(8)));
 //! # }
 //! ```
 //!
@@ -90,13 +90,14 @@ use super::{
         self, ExpertParts, ExpertSource, Form, LoadRouted, Loaded, Loading, Opened, Reads, Tensors,
         has_tables,
     },
+    guesser::NoGuesses,
     guesser::{MakeGuesser, Routers},
     joined::{NoLinks, Reaches},
     opened,
     parts::ExpertError,
     parts::{self, Ending},
     routing,
-    sections::{self, ComposedRoutedSettings, ComposedSettings, Own, Validation},
+    sections::{self, ComposedRoutedSettings, ComposedSettings, Validation},
     store::{EqualSlots, Faded, Given, MakeStore},
     tensors::Dir,
     with_provider,
@@ -115,15 +116,12 @@ pub type ReadyComposed<B, C, Q> = ReadyOn<B, ComposedModel<B, C, Q>>;
 
 /// A model composed in code with routed experts, of choices `C`, its matrices stored in format `Q` among tensors `T`, alone and ready,
 /// its store made by `S` and its guesser by `G`.
-pub type ReadyComposedRouted<B, C, Q, T, S = GivenStore, G = super::Lookahead> =
+pub type ReadyComposedRouted<B, C, Q, T, S = GivenStore, G = NoGuesses> =
     ReadyAlone<B, Spec<C>, Q, T, (), S, G>;
 
-/// What makes the store of a model composed in code unless told otherwise: experts loaded when they are asked for, read from the tensors
-/// it is given, kept as uses fade.
+/// What makes a store of experts that are read from the tensors that a builder is given, loaded when they are asked for and kept as uses
+/// fade: `EqualSlots::with_room(…).read_by(Given)`.
 pub type GivenStore = EqualSlots<Faded, Given>;
-
-/// What is chosen about a model composed in code's experts unless told otherwise: [`GivenStore`], and guessing ahead.
-pub type ComposedChoices = ExpertChoices<GivenStore>;
 
 /// The experts of a model composed in code with choices `C`, stored in format `Q`.
 pub type ExpertsOf<C, Q> = <Spec<C> as ExpertSource<Q>>::Experts;
@@ -327,7 +325,7 @@ where
         G,
     >;
 
-    /// Reads the engine's and its parts' settings; opens the device and starts what provides its experts; resolves the
+    /// Reads the engine's settings; opens the device and starts what provides its experts; resolves the
     /// spec, and opens the tensors by the names it gives them, every matrix it loads and every record of its experts held against the
     /// format; makes the catalog of its experts, its store and its guesser; loads the model; makes the engine, which ends a reply at the
     /// spec's stops. Fails for a folder of experts of their own, which it doesn't read.
@@ -344,24 +342,19 @@ where
             provider,
             reaches,
         } = experts;
-        let provider = reaches.around(provider);
+        let provider = reaches.around(provider, &mut settings)?;
         provider.check()?;
-        let providing = provider.settings(&mut settings, device.id())?;
-        let read = ComposedRoutedSettings::<Own<(S::Settings, G::Settings)>>::read(
-            &mut settings,
-            device.id(),
-            has_tables::<C>(),
-        )?;
+        let read = ComposedRoutedSettings::read(&mut settings, has_tables::<C>())?;
         no_folder_of_experts(&tensors)?;
         let tables = sections::opener(read.tables.as_ref(), tensors.dir.folder())?;
         let made = opened(&device, Purpose::Experts)?;
-        with_provider(device.id(), made, provider, &providing, |made, stage| {
+        let steps = (device.id(), read.engine.chunk);
+        with_provider(steps, made, provider, |made, stage| {
             let own = RankFiles::of_spec(spec, &tensors, read.build.validation)?;
             let own = own.with_links(R::Links::default());
             // No folder's end tokens nor text: the spec's stops alone.
             let text = (Ending::Own, (), (|(), _| Ok(())) as fn(&(), &[u32]) -> BuildResult<()>);
-            let parts = (device.id(), &read.parts, &providing);
-            let parts = (parts, (&read.engine, &tables));
+            let parts = (device.id(), &read.engine, &tables);
             let chosen = (store, guesser);
             routing::<B, Spec<C>, F::Quant, T, _, _, R::Provider<P>, _, S, G>(
                 &own, parts, made, stage, text, chosen,

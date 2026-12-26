@@ -1,19 +1,31 @@
-//! What assigns experts to ranks, for [`LinkedExperts::placed_by`](super::LinkedExperts::placed_by): [`AssignExperts`],
-//! [`HelperShare`], the one a builder takes unless told otherwise, and [`ByUse`], the most used first.
+//! What assigns experts to the devices and ranks that can run them, for [`LinkedExperts::placed_by`](super::LinkedExperts::placed_by) and
+//! [`ExpertPool::placed_by`](super::ExpertPool::placed_by): [`AssignExperts`], [`HelperShare`], the one that they take unless told otherwise,
+//! and [`ByUse`], the most used first.
+//!
+//! A device is told apart by the handle that its host gave for it, whatever it is called:
+//!
+//! ```
+//! use rheon::{builder::placement::{ByUse, HelperShare}, cluster::Host};
+//!
+//! let desk = Host::local("desk");
+//! let card = desk.device("card");
+//!
+//! let _ = ByUse::read_from("uses.json")
+//!     .with_room_on(&card, 128)
+//!     .otherwise(HelperShare::of(0.5).with_weight(&card, 2.0));
+//! ```
 
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
 };
 
+use rheon_cluster::{Device, DeviceId, RemoteDevice};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_parallel_expert::Placement;
 pub use rheon_parallel_expert::{CannotRun, Offer};
-use rheon_settings::Sections;
-
-use super::sections::PlacementSettings;
 
 /// Failures assigning experts to ranks.
 #[derive(Debug, thiserror::Error)]
@@ -54,9 +66,64 @@ pub enum PlacementError {
         /// Number of ranks.
         ranks: usize,
     },
+    /// Something is said of what no expert can be given to.
+    #[error("{0} has a weight or a room, and no expert can be given to it")]
+    NoTarget(String),
     /// An owner can't run what it is given.
     #[error("{0}")]
     CannotRun(#[from] CannotRun),
+}
+
+/// Who an expert can be given to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// A device of this host.
+    Device(DeviceId),
+    /// One of another host, which has joined.
+    Remote(RemoteDevice),
+    /// A rank over a link, by its number among all targets.
+    Rank(u16),
+    /// What a provider of one's own calls so.
+    Other(String),
+}
+
+/// As reports and errors name it: a device by its host and itself.
+impl fmt::Display for Who {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Device(device) => device.fmt(f),
+            Self::Remote(device) => device.fmt(f),
+            Self::Rank(rank) => write!(f, "link.{rank}"),
+            Self::Other(name) => f.write_str(name),
+        }
+    }
+}
+
+impl From<DeviceId> for Who {
+    fn from(device: DeviceId) -> Self {
+        Self::Device(device)
+    }
+}
+
+impl<D, M> From<&Device<D, M>> for Who {
+    fn from(device: &Device<D, M>) -> Self {
+        Self::Device(device.id())
+    }
+}
+
+impl From<&RemoteDevice> for Who {
+    fn from(device: &RemoteDevice) -> Self {
+        Self::Remote(device.clone())
+    }
+}
+
+/// Something that experts can be given to.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    /// Who it is; none for the model's own device where it takes no part.
+    pub who: Option<&'a Who>,
+    /// What it could run.
+    pub offer: &'a Offer,
 }
 
 /// The target that runs each expert, by layer and number: a rank, of [`LinkedExperts`](super::LinkedExperts).
@@ -69,49 +136,68 @@ pub type Owners = BTreeMap<u16, Vec<u16>>;
     note = "what assigns experts implements `rheon::builder::placement::AssignExperts`, as `HelperShare` does"
 )]
 pub trait AssignExperts {
-    /// What it reads of the settings.
-    type Settings: Sections;
-
-    /// An owner for every expert of `catalog`, one of the targets that `offers` lists by their number, each with what it says that it could
-    /// run; 0 is the model's own device, and the others are ranks. Building fails if an expert has no owner or one that isn't there, or if a
+    /// An owner for every expert of `catalog`, one of `targets` by its number, each of which says what it could run; 0 is the model's own device, and the others are ranks. Building fails if an expert has no owner or one that isn't there, or if a
     /// target can't run what it is given, by what it offers ([`can_run`](rheon_parallel_expert::can_run)). In a [pool](super::ExpertPool)
     /// offers say all that they can; without one, only what each target holds.
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        offers: &[Offer],
-        settings: &Self::Settings,
+        targets: &[Target<'_>],
     ) -> Result<Owners>;
 }
 
-/// The rank that routes runs the experts it holds, but for a share of them (`placement.helper_share`), spread evenly over every layer's;
-/// the others run the rest, each expert on one that holds it, spread over them evenly or by their `placement.weights`. A target that
-/// says it can't run an expert isn't given it, unless none that holds it can.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HelperShare;
+/// The rank that routes runs the experts it holds, but for a share of them, spread evenly over every layer's; the others run the rest,
+/// each expert on one that holds it, spread over them evenly or by their weights. A target that says it can't run an expert isn't given
+/// it, unless none that holds it can.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HelperShare {
+    share: f64,
+    weights: Vec<(Who, f64)>,
+}
+
+impl HelperShare {
+    /// The others run `share`, from 0 to 1, of the experts that the rank that routes holds, and those that it lacks.
+    pub const fn of(share: f64) -> Self {
+        Self {
+            share,
+            weights: Vec::new(),
+        }
+    }
+
+    /// Of the experts that several of the others hold, `who` runs as many as `weight` says against theirs. Once one has a weight, the others
+    /// have none unless they are given one, and one without, or with one that isn't a finite positive number, runs none of them unless no
+    /// holder of one has a weight.
+    #[must_use]
+    pub fn with_weight(mut self, who: impl Into<Who>, weight: f64) -> Self {
+        set(&mut self.weights, who.into(), weight);
+        self
+    }
+
+    /// The share that the others run of what the rank that routes holds.
+    pub const fn share(&self) -> f64 {
+        self.share
+    }
+}
 
 impl AssignExperts for HelperShare {
-    type Settings = PlacementSettings;
-
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        offers: &[Offer],
-        settings: &PlacementSettings,
+        targets: &[Target<'_>],
     ) -> Result<Owners> {
+        let weights = by_target(&self.weights, targets)?;
         let owner = |key: ExpertKey| {
             // Where nobody can run it, one that holds it says why.
-            let mut among = targets(offers, |offer| offer.takes(key));
+            let mut among = those(targets, |offer| offer.takes(key));
             if among.is_empty() {
-                among = targets(offers, |offer| offer.holds.contains(&key));
+                among = those(targets, |offer| offer.holds.contains(&key));
             }
             match &*among {
-                [0, ..] if !in_share(key, settings.helper_share) => 0,
+                [0, ..] if !in_share(key, self.share) => 0,
                 [0, others @ ..] | others => {
-                    let chosen = if settings.weights.is_empty() {
-                        one_of(key, others)
-                    } else {
-                        weighted(key, others, &settings.weights)
+                    let chosen = match &weights {
+                        Some(weights) => weighted(key, others, weights),
+                        None => one_of(key, others),
                     };
                     chosen.unwrap_or(0)
                 }
@@ -126,42 +212,73 @@ impl AssignExperts for HelperShare {
     }
 }
 
-/// The experts that a recorded run used (`placement.uses`), the most used first, each to the first rank, by number, that holds it, can
-/// run it, and has room for it among those it runs so (`placement.rooms`, or without it as many as the slots that a target says it has);
-/// the rest, those that the recording doesn't tell of among them, as [`HelperShare`] places them. Without a recording, all are.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ByUse;
+/// The experts that a recorded run used, the most used first, each to the first target that holds it, can run it, and has room for it among
+/// those it runs so; the rest, those that the recording doesn't tell of among them, as a [`HelperShare`] places them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ByUse {
+    uses: PathBuf,
+    rooms: Vec<(Who, usize)>,
+    rest: HelperShare,
+}
+
+impl ByUse {
+    /// By the JSON file `path` of how often each expert was picked, `[[layer, expert, count], …]`, as the report of a rank that routes gives
+    /// them (`picks_layer_expert_count`), for the layers of which another rank ran a part. The rest goes as [`HelperShare`] places it by
+    /// default.
+    pub fn read_from(path: impl Into<PathBuf>) -> Self {
+        Self {
+            uses: path.into(),
+            rooms: Vec::new(),
+            rest: HelperShare::default(),
+        }
+    }
+
+    /// Gives `who` at most `experts` for their use. Once one has a room, the others have none unless they are given one; without any, each has as
+    /// many as it says that its store has slots, and none where it doesn't say, as an arena and a linked rank don't.
+    #[must_use]
+    pub fn with_room_on(mut self, who: impl Into<Who>, experts: usize) -> Self {
+        set(&mut self.rooms, who.into(), experts);
+        self
+    }
+
+    /// Places the rest as `share` says.
+    #[must_use]
+    pub fn otherwise(mut self, share: HelperShare) -> Self {
+        self.rest = share;
+        self
+    }
+
+    /// The file it goes by.
+    pub fn uses(&self) -> &Path {
+        &self.uses
+    }
+}
 
 impl AssignExperts for ByUse {
-    type Settings = PlacementSettings;
-
     fn assign<X: Experts>(
         self,
         catalog: &ExpertCatalog<X>,
-        offers: &[Offer],
-        settings: &PlacementSettings,
+        targets: &[Target<'_>],
     ) -> Result<Owners> {
-        let mut owners = HelperShare.assign(catalog, offers, settings)?;
-        let Some(path) = &settings.uses else {
-            return Ok(owners);
-        };
+        let rooms = by_target(&self.rooms, targets)?;
+        let mut owners = self.rest.assign(catalog, targets)?;
 
         // The most used first; those used as often, by layer and number.
-        let mut used: Vec<_> = (read_uses(path)?.into_iter())
+        let mut used: Vec<_> = (read_uses(&self.uses)?.into_iter())
             .filter(|&(_, count)| count > 0)
             .collect();
         used.sort_by_key(|&(key, count)| (Reverse(count), key.layer, key.expert));
 
-        let slots = || offers.iter().map(|offer| offer.slots.unwrap_or(0));
-        let mut rooms = (settings.rooms.clone()).unwrap_or_else(|| slots().collect());
+        let slots = || targets.iter().map(|target| target.offer.slots.unwrap_or(0));
+        let mut rooms = rooms.unwrap_or_else(|| slots().collect());
         for (key, _) in used {
             // None for an expert that this model doesn't have.
             let owner = (owners.get_mut(&key.layer))
                 .and_then(|ranks| ranks.get_mut(usize::from(key.expert)));
             let kept = (0..=u16::MAX)
-                .zip(offers)
+                .zip(targets)
                 .zip(&mut rooms)
-                .find(|((_, offer), room)| **room > 0 && offer.takes(key));
+                .find(|((_, target), room)| **room > 0 && target.offer.takes(key));
             if let (Some(owner), Some(((rank, _), room))) = (owner, kept) {
                 *owner = rank;
                 *room -= 1;
@@ -171,11 +288,35 @@ impl AssignExperts for ByUse {
     }
 }
 
-/// The targets, by number, whose offer is one of those that `which` says.
-fn targets(offers: &[Offer], which: impl Fn(&Offer) -> bool) -> Vec<u16> {
-    let ranks = (0..=u16::MAX).zip(offers);
+/// Says `value` of `who` in `said`, in place of what was said of it before.
+fn set<T>(said: &mut Vec<(Who, T)>, who: Who, value: T) {
+    said.retain(|(other, _)| *other != who);
+    said.push((who, value));
+}
+
+/// What `said` says of each of `targets`, by its number, nothing for one that it doesn't name; none if it names nobody. Fails if it names one
+/// that is no target.
+fn by_target<T: Copy + Default>(
+    said: &[(Who, T)],
+    targets: &[Target<'_>],
+) -> Result<Option<Vec<T>>> {
+    if said.is_empty() {
+        return Ok(None);
+    }
+    let mut values = vec![T::default(); targets.len()];
+    for (who, value) in said {
+        let at = targets.iter().position(|target| target.who == Some(who));
+        let at = at.ok_or_else(|| Error::request(PlacementError::NoTarget(who.to_string())))?;
+        values[at] = *value;
+    }
+    Ok(Some(values))
+}
+
+/// Those of `targets`, by number, whose offer is one that `which` says.
+fn those(targets: &[Target<'_>], which: impl Fn(&Offer) -> bool) -> Vec<u16> {
+    let ranks = (0..=u16::MAX).zip(targets);
     ranks
-        .filter_map(|(rank, offer)| which(offer).then_some(rank))
+        .filter_map(|(rank, target)| which(target.offer).then_some(rank))
         .collect()
 }
 
@@ -300,8 +441,25 @@ mod tests {
 
     use rheon_testing::folder::Folder;
 
+    use rheon_cluster::Host;
+    use rheon_testing::cause;
+
     use super::*;
-    use crate::migrate::fixture::catalog;
+    use crate::{builder::provider::assigned, migrate::fixture::catalog};
+
+    /// The model's device, and a rank for every other of `count` targets.
+    fn targets(count: usize) -> Vec<Option<Who>> {
+        let gpu = Host::local("desk").device("gpu").id();
+        let ranks = (1..).map(Who::Rank);
+        let who = std::iter::once(gpu.into()).chain(ranks);
+        who.take(count).map(Some).collect()
+    }
+
+    /// The owners that `placed` gives the fixture's two experts of layer 0, of targets that offer `offers`.
+    fn owners(placed: impl AssignExperts, offers: &[Offer]) -> Vec<u16> {
+        let who = targets(offers.len());
+        assigned(placed, &catalog(), (&who, offers)).unwrap()[&0].clone()
+    }
 
     #[test]
     fn a_share_is_spread_over_every_layer() {
@@ -319,12 +477,7 @@ mod tests {
         let held: Vec<Offer> = (held.iter())
             .map(|held| Offer::holding(held.iter().map(|&expert| ExpertKey { layer: 0, expert })))
             .collect();
-        let settings = PlacementSettings {
-            helper_share: share,
-            ..PlacementSettings::default()
-        };
-        let owners = HelperShare.assign(&catalog(), &held, &settings).unwrap();
-        owners[&0].clone()
+        owners(HelperShare::of(share), &held)
     }
 
     #[test]
@@ -355,31 +508,20 @@ mod tests {
             slots: Some(2),
             ..Offer::holding([key(0), key(1)])
         };
-        let owners = |offers: &[Offer], share| {
-            let settings = PlacementSettings {
-                helper_share: share,
-                ..PlacementSettings::default()
-            };
-            HelperShare.assign(&catalog(), offers, &settings).unwrap()[&0].clone()
-        };
-        assert_eq!(owners(&[offer(&[1]), offer(&[])], 0.0), [0, 1]);
-        assert_eq!(owners(&[offer(&[]), offer(&[1])], 1.0), [1, 0]);
-        assert_eq!(owners(&[offer(&[]), offer(&[0]), offer(&[1])], 1.0), [2, 1]);
+        let shared = |offers: &[Offer], share| owners(HelperShare::of(share), offers);
+        assert_eq!(shared(&[offer(&[1]), offer(&[])], 0.0), [0, 1]);
+        assert_eq!(shared(&[offer(&[]), offer(&[1])], 1.0), [1, 0]);
+        assert_eq!(shared(&[offer(&[]), offer(&[0]), offer(&[1])], 1.0), [2, 1]);
         // Neither can run the second: the one that would be given it if both could.
-        assert_eq!(owners(&[offer(&[1]), offer(&[1])], 0.0), [0, 0]);
-        assert_eq!(owners(&[Offer::default(), offer(&[1])], 0.0), [1, 1]);
+        assert_eq!(shared(&[offer(&[1]), offer(&[1])], 0.0), [0, 0]);
+        assert_eq!(shared(&[Offer::default(), offer(&[1])], 0.0), [1, 1]);
 
         // Nor however much it is used.
         let folder = Folder::new("refused");
         let uses = folder.path().join("uses.json");
         fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
-        let settings = PlacementSettings {
-            uses: Some(uses),
-            ..PlacementSettings::default()
-        };
         let offers = [offer(&[1]), offer(&[])];
-        let owners = ByUse.assign(&catalog(), &offers, &settings).unwrap();
-        assert_eq!(owners[&0], [0, 1]);
+        assert_eq!(owners(ByUse::read_from(uses), &offers), [0, 1]);
     }
 
     #[test]
@@ -409,16 +551,52 @@ mod tests {
         assert!(huge.abs_diff(6_912) < 6_912 / 20, "{huge}");
         assert_eq!(count(&[0.0, f64::INFINITY, -1.0, 1.0], 3), 13_824);
 
-        // The weights reach the builder's placement through its settings.
+        // By whom each is given to: the others, once one has a weight, have none.
         let both = (0..2).map(|expert| ExpertKey { layer: 0, expert });
         let held = vec![Offer::holding(both); 3];
-        let settings = PlacementSettings {
-            helper_share: 1.0,
-            weights: vec![0.0, 0.0, 1.0],
-            ..PlacementSettings::default()
+        let share = HelperShare::of(1.0).with_weight(Who::Rank(2), 1.0);
+        assert_eq!(owners(share.clone(), &held), [2, 2]);
+        // Said again, the last holds.
+        let other = share.with_weight(Who::Rank(1), 3.0);
+        let other = other.with_weight(Who::Rank(2), 0.0);
+        assert_eq!(owners(other, &held), [1, 1]);
+    }
+
+    /// Whatever is said of somebody that no expert can be given to is refused, by name, as is what is said of the model's device where that
+    /// takes no part. One device is another if their handles aren't the same, whatever they are called.
+    #[test]
+    fn what_is_said_of_no_target_is_refused() {
+        let desk = Host::local("desk");
+        let (gpu, cores) = (desk.device("gpu"), desk.device("cores"));
+        let namesake = Host::local("desk").device("cores");
+        let folder = Folder::new("nobody");
+        let uses = folder.path().join("uses.json");
+        fs::write(&uses, "[]").unwrap();
+
+        let both = (0..2).map(|expert| ExpertKey { layer: 0, expert });
+        let held = vec![Offer::holding(both); 2];
+        let beside = [None, Some(Who::from(&cores))];
+        let place = |placed: ByUse| {
+            let owners = assigned(placed, &catalog(), (&beside, &held));
+            owners.map(|owners| owners[&0].clone())
         };
-        let owners = HelperShare.assign(&catalog(), &held, &settings).unwrap();
-        assert_eq!(owners[&0], [2, 2]);
+        let by_use = || ByUse::read_from(&uses);
+        assert_eq!(place(by_use().with_room_on(&cores, 1)).unwrap(), [0, 0]);
+        for (nobody, name) in [
+            (Who::from(&gpu), "desk.gpu"),
+            (Who::from(&namesake), "desk.cores"),
+            (Who::Rank(1), "link.1"),
+            (Who::Other("npu".into()), "npu"),
+        ] {
+            let weighted = HelperShare::default().with_weight(nobody.clone(), 1.0);
+            for placed in [
+                by_use().with_room_on(nobody, 1),
+                by_use().otherwise(weighted),
+            ] {
+                let error = place(placed).unwrap_err();
+                assert_matches!(cause(&error), PlacementError::NoTarget(who) if who == name);
+            }
+        }
     }
 
     #[test]
@@ -428,51 +606,54 @@ mod tests {
         let folder = Folder::new("uses");
         let uses = folder.path().join("uses.json");
         fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
-        let place = |rooms: Vec<usize>, uses: Option<&Path>| {
-            let settings = PlacementSettings {
-                helper_share: 1.0,
-                weights: vec![0.0, 0.0, 1.0],
-                uses: uses.map(ToOwned::to_owned),
-                rooms: Some(rooms),
-            };
-            ByUse.assign(&catalog(), &held, &settings).unwrap()[&0].clone()
+        let gpu = Host::local("desk").device("gpu").id();
+        let who = [
+            Some(Who::from(gpu.clone())),
+            Some(Who::Rank(1)),
+            Some(Who::Rank(2)),
+        ];
+        let of = |placed: ByUse, offers: &[Offer]| {
+            assigned(placed, &catalog(), (&who, offers)).unwrap()[&0].clone()
         };
+        let roomy = |rooms: &[usize]| {
+            let by_use = ByUse::read_from(&uses);
+            who.iter()
+                .flatten()
+                .zip(rooms)
+                .fold(by_use, |by_use, (who, &room)| {
+                    by_use.with_room_on(who.clone(), room)
+                })
+        };
+        // The rest goes to the last.
+        let rest = || HelperShare::of(1.0).with_weight(Who::Rank(2), 1.0);
+        let place = |rooms: &[usize]| of(roomy(rooms).otherwise(rest()), &held);
 
         // The most used to the first rank with room; the next to the next.
-        assert_eq!(place(vec![0, 1, 1], Some(&uses)), [2, 1]);
-        assert_eq!(place(vec![2], Some(&uses)), [0, 0]);
-        // What no room keeps goes where the share and weights say; as does all of it without uses.
-        assert_eq!(place(vec![0, 1], Some(&uses)), [2, 1]);
-        assert_eq!(place(vec![], Some(&uses)), [2, 2]);
-        assert_eq!(place(vec![0, 1, 1], None), [2, 2]);
+        assert_eq!(place(&[0, 1, 1]), [2, 1]);
+        assert_eq!(place(&[2]), [0, 0]);
+        // What no room keeps goes where the share and weights say.
+        assert_eq!(place(&[0, 1]), [2, 1]);
+        assert_eq!(place(&[0]), [2, 2]);
 
         // Without rooms, as many as each says that it has slots.
         let slots = [None, Some(1), Some(2)].map(|slots| Offer {
             slots,
             ..held[0].clone()
         });
-        let place_in = |rooms: Option<Vec<usize>>| {
-            let settings = PlacementSettings {
-                uses: Some(uses.clone()),
-                rooms,
-                ..PlacementSettings::default()
-            };
-            ByUse.assign(&catalog(), &slots, &settings).unwrap()[&0].clone()
-        };
-        assert_eq!(place_in(None), [2, 1]);
-        assert_eq!(place_in(Some(vec![0, 0, 1])), [0, 2]);
-        // An empty list gives nobody any.
-        assert_eq!(place_in(Some(vec![])), [0, 0]);
+        assert_eq!(of(roomy(&[]), &slots), [2, 1]);
+        assert_eq!(of(roomy(&[0, 0, 1]), &slots), [0, 2]);
+        // Said of one, the others have none.
+        assert_eq!(of(roomy(&[0]), &slots), [0, 0]);
 
         // Room is for what was used alone: what a recording doesn't tell of, or tells was never used, goes as without one, and what
         // this model doesn't have takes none.
         fs::write(&uses, "[]").unwrap();
-        assert_eq!(place(vec![0, 2], Some(&uses)), [2, 2]);
+        assert_eq!(place(&[0, 2]), [2, 2]);
         fs::write(&uses, "[[7, 0, 9], [0, 9, 9], [0, 1, 1], [0, 0, 0]]").unwrap();
-        assert_eq!(place(vec![0, 1], Some(&uses)), [2, 1]);
+        assert_eq!(place(&[0, 1]), [2, 1]);
         // Counts of two runs, one after the other, are added: expert 0's 2 and 4 are more than expert 1's 5.
         fs::write(&uses, "[[0, 0, 2], [0, 1, 5], [0, 0, 4]]").unwrap();
-        assert_eq!(place(vec![0, 1], Some(&uses)), [1, 2]);
+        assert_eq!(place(&[0, 1]), [1, 2]);
     }
 
     #[test]

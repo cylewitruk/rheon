@@ -6,11 +6,10 @@
 
 use rheon::{
     builder::{
-        BuildError, ExpertChoices, LinkedExperts, ServedExperts,
+        BuildError, LinkedExperts, ServedExperts,
         placement::{CannotRun, PlacementError},
     },
     parallel_expert::ObservationError,
-    settings::Error as SettingsError,
     testing::{chosen, cores, worker},
 };
 use rheon_testing::cause;
@@ -32,14 +31,14 @@ use rheon::{
     ExpertStore, Experts, FromFiles, Guesses, Lease, Need, Observing, Priority, Result, Routing,
     TensorSource,
     builder::{
-        guesser::{GuessFor, MakeGuesser, NoGuesses},
-        placement::{AssignExperts, HelperShare, Offer, Owners},
-        sections::{CacheSettings, FadingSettings, LayoutSettings, RoomSettings, SourceSettings},
+        guesser::{GuessFor, GuessRows, Lookahead, MakeGuesser, NoGuesses},
+        placement::{AssignExperts, HelperShare, Owners, Target},
         store::{
-            Arena, Disks, EqualSlots, ExpertFiles, Faded, LoadingStrategy, Made, MakeReader,
-            MakeStore, OnDemand, SizedSlots,
+            Arena, Disks, ExpertFiles, Faded, LoadingStrategy, Made, MakeReader, MakeStore,
+            OnDemand, SizedSlots,
         },
     },
+    cluster::gib,
     experts_ssd as ssd,
     experts_store::{
         self as experts, Fading, Hosted, Keep, Most, Popular, Popularity, Reader, Recent, Resident,
@@ -47,14 +46,12 @@ use rheon::{
     },
     family::{ExpertSource, Tensors},
     safetensors::Checkpoint,
-    settings::{Layers, Section, Sections as _, Settings},
     testing::{
-        Config, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET, WithoutRouters, folder_of,
-        let_go, picks,
+        Config, MadeUpRouted, MadeUpStaying, ROUTED, WithoutRouters, folder_of, let_go, picks,
+        slots,
     },
     transport::inproc,
 };
-use serde::{Deserialize, Serialize};
 
 /// Failure produced by this test fixture.
 #[derive(Debug, thiserror::Error)]
@@ -80,28 +77,17 @@ const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 
-/// `preset` with each of `changes`.
-fn settings_of(preset: &'static str, changes: &[&str]) -> Settings {
-    let layers = (changes.iter()).try_fold(Layers::new().toml(preset), |layers, change| {
-        layers.change(change)
-    });
-    layers.unwrap().settings().unwrap()
-}
+/// Slots for every expert.
+const EVERY: u32 = 12;
 
-/// The made-up family's preset with each of `changes`.
-fn settings(changes: &[&str]) -> Settings {
-    settings_of(ROUTED_PRESET, changes)
-}
-
-/// The model `$model` in `$dir` alone, with `$settings` and what `$choose` chooses: its picks.
+/// The model `$model` in `$dir` alone, with what `$choose` chooses: its picks.
 macro_rules! alone {
-    ($model:ty, $dir:expr, $settings:expr, $choose:expr) => {{
+    ($model:ty, $dir:expr, $choose:expr) => {{
         let tensors = Checkpoint::read($dir).unwrap();
         let mut ready = Engine::for_model::<$model>()
             .with_tensors(Tensors::new($dir, &tensors).stored_as::<Dense>())
             .on(&cores())
             .with_experts($choose)
-            .with_settings($settings)
             .build()
             .unwrap();
         let got = picks(ready.engine(), &PROMPT, NEW);
@@ -110,13 +96,12 @@ macro_rules! alone {
     }};
 }
 
-/// Two ranks over the folders `$lead` and `$helper`, both with `$settings` and what `$choose` chooses, and who runs what as `$place`
-/// says: the routing rank's picks, and what the serving rank did, or why each failed.
+/// Two ranks over the folders `$lead` and `$helper`, both with what `$choose` chooses, and who runs what as `$place` says: the routing rank's picks, and what the serving rank did, or why each failed.
 macro_rules! two_ranks {
-    (($lead:expr, $helper:expr), $settings:expr, $choose:expr, $place:expr) => {
-        two_ranks!(MadeUpRouted: ($lead, $helper), $settings, $choose, $place)
+    (($lead:expr, $helper:expr), $choose:expr, $place:expr) => {
+        two_ranks!(MadeUpRouted: ($lead, $helper), $choose, $place)
     };
-    ($model:ty: ($lead:expr, $helper:expr), $settings:expr, $choose:expr, $place:expr) => {{
+    ($model:ty: ($lead:expr, $helper:expr), $choose:expr, $place:expr) => {{
         let (asks, answers) = inproc::link();
         let (lead, helper): (&Path, &Path) = ($lead, $helper);
         let (tensors, theirs) = (
@@ -127,14 +112,13 @@ macro_rules! two_ranks {
             let serving = scope.spawn(|| {
                 let tensors = Tensors::new(helper, &theirs).stored_as::<Dense>();
                 let experts = chosen(ServedExperts::of_model::<$model>(tensors), $choose);
-                worker(&cores(), experts).with_settings($settings).run_over(answers)
+                worker(&cores(), experts).run_over(answers)
             });
             let routing = Engine::for_model::<$model>()
                 .with_tensors(Tensors::new(lead, &tensors).stored_as::<Dense>())
                 .on(&cores())
                 .with_experts($choose)
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks).placed_by($place)))
-                .with_settings($settings)
                 .build()
                 .and_then(|mut ready| {
                     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -145,20 +129,19 @@ macro_rules! two_ranks {
     }};
 }
 
-/// The picks of the builder's own choices.
+/// The picks with room for every expert and the builder's own choices otherwise.
 fn by_default(dir: &Path) -> Vec<u8> {
-    alone!(MadeUpRouted, dir, settings(&[]), |experts| experts)
+    alone!(MadeUpRouted, dir, |experts| experts.cached_in(slots(EVERY)))
 }
 
-/// Checks that `$choose`'s choices give the tokens of the builder's own, alone and over two ranks that each run half of the experts,
-/// with `$settings`.
+/// Checks that `$choose`'s choices give the tokens of the builder's own, alone and over two ranks that each run half of the experts.
 macro_rules! same_tokens {
-    ($settings:expr, $choose:expr) => {{
+    ($choose:expr) => {{
         let made = MadeUpRouted::folder();
         let want = by_default(&made.0);
-        let got = alone!(MadeUpRouted, &made.0, $settings, $choose);
+        let got = alone!(MadeUpRouted, &made.0, $choose);
         assert_eq!(got, want);
-        let (got, served) = two_ranks!((&made.0, &made.0), $settings, $choose, HelperShare);
+        let (got, served) = two_ranks!((&made.0, &made.0), $choose, HelperShare::of(0.5));
         assert_eq!(got.unwrap(), want);
         let served = served.unwrap();
         assert!(served.answered > 0, "{served:?}");
@@ -184,14 +167,14 @@ fn popular() -> Popular<Recent> {
 #[test]
 fn a_store_keeps_by_the_rule_it_is_given() {
     // Room for a layer's experts, so that what is kept matters.
-    let short = || settings(&["store.slots=6", "store.fading=[8.0, 32.0, 0.2]"]);
-    same_tokens!(short(), |experts| experts
-        .cached_in(EqualSlots::default().evicted_by(Faded)));
-    same_tokens!(short(), |experts| experts
-        .cached_in(EqualSlots::default().evicted_by(Recent::default())));
-    let served = same_tokens!(short(), |experts| experts
-        .cached_in(EqualSlots::default().evicted_by(popular()))
-        .without_guesses());
+    let faded = || {
+        Faded::new()
+            .with_half_lives(4.0, 16.0)
+            .with_slow_weight(0.5)
+    };
+    same_tokens!(|experts| experts.cached_in(slots(6).evicted_by(faded())));
+    same_tokens!(|experts| experts.cached_in(slots(6).evicted_by(Recent::default())));
+    let served = same_tokens!(|experts| experts.cached_in(slots(6).evicted_by(popular())));
     assert_eq!(served.guessed, None);
     assert_eq!(served.room[0], 6);
 }
@@ -201,20 +184,17 @@ fn a_store_keeps_by_the_rule_it_is_given() {
 struct InMemory(usize);
 
 impl<X: Experts, T> MakeReader<X, T> for InMemory {
-    type Settings = SourceSettings;
     type Reader = Hosted<ssd::Disks<X>>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &SourceSettings) -> Result<Self::Reader> {
-        let disks = Disks.open(files, settings)?;
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Reader> {
+        let disks = Disks::default().open(files)?;
         Ok(Hosted::new(disks, self.0))
     }
 }
 
 #[test]
 fn a_store_reads_with_the_reader_it_is_given() {
-    let short = || settings(&["store.slots=6"]);
-    let served = same_tokens!(short(), |experts| experts
-        .cached_in(EqualSlots::default().read_by(InMemory(1 << 20))));
+    let served = same_tokens!(|experts| experts.cached_in(slots(6).read_by(InMemory(1 << 20))));
     // It doesn't say what it read.
     assert_eq!(served.read, [0; 0]);
 }
@@ -224,7 +204,6 @@ fn a_store_reads_with_the_reader_it_is_given() {
 struct InTurn;
 
 impl<B: Backend> LoadingStrategy<B> for InTurn {
-    type Settings = ();
     type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> =
         experts::OnDemand<B, R, K, L>;
 
@@ -232,7 +211,6 @@ impl<B: Backend> LoadingStrategy<B> for InTurn {
         self,
         cache: experts::OnDemand<B, R, K, L>,
         _: &[ExpertKey],
-        (): &(),
     ) -> Result<Self::Store<R, K, L>> {
         Ok(cache)
     }
@@ -290,7 +268,6 @@ impl<B: Backend, R: Reader, K: Keep, L: Room<B>> ExpertStore<B> for Neighbours<B
 }
 
 impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
-    type Settings = ();
     type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> =
         Neighbours<B, R, K, L>;
 
@@ -298,7 +275,6 @@ impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
         self,
         cache: experts::OnDemand<B, R, K, L>,
         owned: &[ExpertKey],
-        (): &(),
     ) -> Result<Self::Store<R, K, L>> {
         Ok(Neighbours {
             cache: cache.with_workers(2)?,
@@ -315,19 +291,9 @@ impl<B: Backend> LoadingStrategy<B> for WithNeighbours {
     }
 }
 
-/// Loads every expert that the rank runs before it starts, one after another, and holds them all: `all.most` at the most.
-#[derive(Clone, Default)]
-struct AllFirst;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct AllSettings {
-    /// The most experts it loads.
-    most: usize,
-}
-
-impl Section for AllSettings {
-    const NAME: &'static str = "all";
-}
+/// Loads every expert that the rank runs before it starts, one after another, and holds them all: so many at the most.
+#[derive(Clone)]
+struct AllFirst(usize);
 
 /// The store that it makes, which nothing leaves.
 struct Loaded<B: Backend, R, K, L> {
@@ -361,19 +327,18 @@ impl<B: Backend, R: Reader, K: Keep, L: Room<B>> ExpertStore<B> for Loaded<B, R,
 }
 
 impl<B: Backend> LoadingStrategy<B> for AllFirst {
-    type Settings = AllSettings;
     type Store<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static> = Loaded<B, R, K, L>;
 
     fn start<R: Reader + 'static, K: Keep + 'static, L: Room<B> + 'static>(
         self,
         cache: experts::OnDemand<B, R, K, L>,
         owned: &[ExpertKey],
-        settings: &AllSettings,
     ) -> Result<Self::Store<R, K, L>> {
-        if owned.len() > settings.most {
+        let Self(most) = self;
+        if owned.len() > most {
             return Err(Error::request(FixtureError::Capacity {
                 actual: owned.len(),
-                limit: settings.most,
+                limit: most,
             }));
         }
         let mut all = Vec::new();
@@ -427,11 +392,10 @@ struct Broken;
 struct ReadsNone<X: Experts>(ssd::Disks<X>);
 
 impl<X: Experts, T> MakeReader<X, T> for Broken {
-    type Settings = SourceSettings;
     type Reader = ReadsNone<X>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &SourceSettings) -> Result<Self::Reader> {
-        Disks.open(files, settings).map(ReadsNone)
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Reader> {
+        Disks::default().open(files).map(ReadsNone)
     }
 }
 
@@ -453,41 +417,38 @@ impl<X: Experts> Reader for ReadsNone<X> {
 /// one that is done before the engine starts.
 #[test]
 fn a_cache_loads_by_the_strategy_it_is_given() {
-    let short = || settings(&["store.slots=6"]);
-    same_tokens!(short(), |experts| experts
-        .cached_in(EqualSlots::default().loaded_using::<InTurn>()));
-    same_tokens!(short(), |experts| experts
-        .cached_in(Arena::default().loaded_by(InTurn)));
+    same_tokens!(|experts| experts.cached_in(slots(6).loaded_using::<InTurn>()));
+    same_tokens!(|experts| experts.cached_in(Arena::with_slots(6).loaded_by(InTurn)));
 
     let count = Arc::new(AtomicUsize::new(0));
-    same_tokens!(short(), |experts| experts
-        .cached_in(Arena::default().loaded_by(WithNeighbours(Arc::clone(&count))))
-        .without_guesses());
+    same_tokens!(|experts| experts
+        .cached_in(Arena::with_slots(6).loaded_by(WithNeighbours(Arc::clone(&count)))));
     assert!(count.load(Ordering::Relaxed) > 0);
 
     // It tells the rule how many rows use an expert, as the cache alone would.
     let rows = Arc::new(AtomicUsize::new(0));
-    same_tokens!(short(), |experts| experts.cached_in(
-        EqualSlots::default()
+    same_tokens!(|experts| experts.cached_in(
+        slots(6)
             .evicted_by(SeesRows(Recent::default(), Arc::clone(&rows)))
             .loaded_by(WithNeighbours(Arc::clone(&count)))
     ));
     assert!(rows.load(Ordering::Relaxed) > 1);
 
-    let all = settings(&["store.slots=12", "all.most=12"]);
-    let served = same_tokens!(all.clone(), |experts| experts
-        .cached_in(EqualSlots::default().loaded_using::<AllFirst>()));
+    let served = same_tokens!(|experts| experts.cached_in(slots(EVERY).loaded_by(AllFirst(12))));
     assert!(served.read[0] > 0);
 
     // What it loaded first stays, so where the backend routes on the device no route lands.
     let made = MadeUpStaying::folder();
-    let want = alone!(MadeUpStaying, &made.0, settings(&[]), |experts| experts);
+    let want = alone!(MadeUpStaying, &made.0, |experts| experts
+        .cached_in(slots(EVERY)));
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpStaying>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(Arena::default().loaded_by(AllFirst)))
-        .with_settings(settings(&["store.gib=1", "all.most=12", "load.stay=true"]))
+        .with_experts(|experts| {
+            let arena = Arena::with_room(gib(1)).with_experts_staying();
+            experts.cached_in(arena.loaded_by(AllFirst(12)))
+        })
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
@@ -495,7 +456,7 @@ fn a_cache_loads_by_the_strategy_it_is_given() {
     ready.finish(Ok(())).unwrap();
 }
 
-/// What a strategy reads of the settings it may refuse, and what it can't load fails the build, which leaves a recording that is there as it
+/// A strategy may refuse what it is asked for, and what it can't load fails the build, which leaves a recording that is there as it
 /// was.
 #[test]
 fn a_strategy_that_fails_fails_the_build() {
@@ -503,13 +464,13 @@ fn a_strategy_that_fails_fails_the_build() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let record = made.0.join("store.jsonl");
     fs::write(&record, "of before").unwrap();
-    let failure = |given: &[&str], broken: bool| {
-        let record = format!("store.record={:?}", record.to_str().unwrap());
+    let failure = |most, broken: bool| {
         let engine = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .on(&cores())
-            .with_settings(settings(&[given, &["store.slots=12", &record]].concat()));
-        let cache = EqualSlots::default().loaded_using::<AllFirst>();
+            .on(&cores());
+        let cache = slots(EVERY)
+            .loaded_by(AllFirst(most))
+            .with_recording(&record);
         let built = if broken {
             let cache = cache.read_using::<Broken>();
             let engine = engine.with_experts(|experts| experts.cached_in(cache));
@@ -526,13 +487,13 @@ fn a_strategy_that_fails_fails_the_build() {
     };
 
     std::assert_matches!(
-        cause(&failure(&["all.most=11"], false)),
+        cause(&failure(11, false)),
         FixtureError::Capacity {
             actual: 12,
             limit: 11
         }
     );
-    let unread = failure(&["all.most=12"], true);
+    let unread = failure(12, true);
     let unread: &io::Error = cause(&unread);
     assert_eq!(unread.kind(), io::ErrorKind::UnexpectedEof);
 }
@@ -548,80 +509,34 @@ fn a_rank_without_experts_has_no_slots() {
             slots: 12,
         }])
     };
-    let given = || settings(&["placement.helper_share=1.0"]);
     let (got, served) = two_ranks!(
         (&made.0, &made.0),
-        given(),
         |experts| experts.cached_in(sizes()),
-        HelperShare
+        HelperShare::of(1.0)
     );
     assert_eq!(got.unwrap(), want);
     assert_eq!(served.unwrap().room, [1, 12 << 20]);
 }
 
-/// What only loading on demand reads isn't read for another strategy, so that a report names it.
-#[test]
-fn a_strategys_settings_are_its_own() {
-    let given = || settings_of("[store]\ngib = 1\nreaders = 3\n[load]\npreload = true", &[]);
-
-    let mut on_demand = given();
-    let read = <CacheSettings>::read(&mut on_demand).unwrap();
-    assert!(read.loading.reads.readers == 3 && read.loading.load.preload);
-    assert_eq!(on_demand.unread(), [""; 0]);
-
-    let mut other = given();
-    CacheSettings::<RoomSettings, FadingSettings, SourceSettings, ()>::read(&mut other).unwrap();
-    assert_eq!(other.unread(), ["load.preload", "store.readers"]);
-
-    // So are a layout's, as the device that has it says.
-    let given = "[store]\nlayout = \"arena\"\ngib = 1\nsizes = [{ kib = 1, slots = 2 }]\n[devices.gpu.store]\nlayout = \"sized\"";
-    let mut host = settings_of(given, &[]);
-    let read = CacheSettings::<LayoutSettings>::read(&mut host).unwrap();
-    std::assert_matches!(read.layout, LayoutSettings::Arena(_));
-    assert_eq!(host.unread(), ["devices", "store.sizes"]);
-    let mut device = settings_of(given, &[]);
-    let read = device.over("devices", "gpu", CacheSettings::<LayoutSettings>::read);
-    std::assert_matches!(read.unwrap().layout, LayoutSettings::Sized(sizes) if sizes.sizes.len() == 1);
-    assert_eq!(device.unread(), ["store.gib"]);
-}
-
 /// Every layout gives the same, whether its parts are given or named.
 #[test]
 fn a_cache_lies_as_its_name_says() {
-    let short = || settings(&["store.slots=6"]);
-    let made = MadeUpRouted::folder();
-    let named = alone!(
-        MadeUpRouted,
-        &made.0,
-        short(),
-        ExpertChoices::cached_using::<Arena>
-    );
-    assert_eq!(named, by_default(&made.0));
-    same_tokens!(short(), |experts| experts.cached_in(
-        Arena::default()
+    same_tokens!(|experts| experts.cached_in(Arena::with_slots(6)));
+    same_tokens!(|experts| experts.cached_in(
+        Arena::with_slots(6)
             .evicted_using::<Faded>()
             .read_using::<Disks>()
             .loaded_using::<OnDemand>()
     ));
 
     let sizes = [(1 << 20, 6), (1 << 10, 0)].map(|(bytes, slots)| SlotSize { bytes, slots });
-    let served = same_tokens!(short(), |experts| experts.cached_in(SizedSlots::of(sizes)));
+    let served = same_tokens!(|experts| experts.cached_in(SizedSlots::of(sizes)));
     assert_eq!(served.room, [1, 6 << 20]);
 }
 
-/// Holds every expert its rank runs for good: as many as `resident.most`.
+/// Holds every expert its rank runs for good: so many at the most.
 #[derive(Clone)]
-struct Every;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct EverySettings {
-    /// The most experts it holds.
-    most: usize,
-}
-
-impl Section for EverySettings {
-    const NAME: &'static str = "resident";
-}
+struct Every(usize);
 
 /// The store that [`Every`] makes, and its room.
 struct EveryStore<B: Backend>(Resident<B>, [usize; 2]);
@@ -637,32 +552,30 @@ impl<B: Backend> ExpertStore<B> for EveryStore<B> {
 }
 
 impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Every {
-    type Settings = EverySettings;
-    type Opened = ssd::Disks<X>;
+    type Opened = (ssd::Disks<X>, Self);
     type Store = EveryStore<B>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, _: &EverySettings) -> Result<ssd::Disks<X>> {
-        Disks.open(files, &SourceSettings::default())
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Opened> {
+        Ok((Disks::default().open(files)?, self))
     }
 
-    fn has(opened: &ssd::Disks<X>, key: ExpertKey) -> bool {
+    fn has((opened, _): &Self::Opened, key: ExpertKey) -> bool {
         opened.has(key)
     }
 
-    fn size(opened: &ssd::Disks<X>, owned: &[ExpertKey], _: &EverySettings) -> Result<[usize; 2]> {
+    fn size((opened, _): &Self::Opened, owned: &[ExpertKey]) -> Result<[usize; 2]> {
         Ok([owned.len(), opened.size()])
     }
 
     fn make(
-        opened: ssd::Disks<X>,
+        (opened, Self(most)): Self::Opened,
         backend: &Arc<B>,
         owned: &[ExpertKey],
-        settings: &EverySettings,
     ) -> Result<Made<EveryStore<B>>> {
-        if owned.len() > settings.most {
+        if owned.len() > most {
             return Err(Error::request(FixtureError::Capacity {
                 actual: owned.len(),
-                limit: settings.most,
+                limit: most,
             }));
         }
         let room = [owned.len(), opened.size()];
@@ -680,50 +593,32 @@ impl<B: Backend, X: Experts, T> MakeStore<B, X, T> for Every {
 }
 
 #[test]
-fn a_store_of_its_own_is_told_what_its_rank_runs_and_reads_its_own_settings() {
-    // No `[store]`: nothing reads one.
-    let resident = || {
-        settings_of(
-            "[resident]\nmost = 12\n[placement]\nhelper_share = 0.5",
-            &[],
-        )
-    };
-    let served = same_tokens!(resident(), |experts| experts.cached_in(Every));
+fn a_store_of_ones_own_is_told_what_its_rank_runs() {
+    let served = same_tokens!(|experts| experts.cached_in(Every(12)));
     // The serving rank holds what the placement gives it, and no more.
     assert!((1..12).contains(&served.room[0]), "{served:?}");
     // Its experts stay: where the backend routes on the device, no route lands; and none is guessed.
     let made = MadeUpStaying::folder();
-    let want = alone!(MadeUpStaying, &made.0, settings(&[]), |experts| experts);
-    let guessing = settings_of("[resident]\nmost = 12\n[guesses]\nahead = [3]", &[]);
+    let want = alone!(MadeUpStaying, &made.0, |experts| experts
+        .cached_in(slots(EVERY)));
     let tensors = Checkpoint::read(&made.0).unwrap();
     let mut ready = Engine::for_model::<MadeUpStaying>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.cached_in(Every))
-        .with_settings(guessing)
+        .with_experts(|experts| (experts.cached_in(Every(12))).guessed_by(Lookahead::ahead([3])))
         .build()
         .unwrap();
     assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
     assert_eq!((ready.room()[0], ready.guessed()), (12, None));
     assert_eq!(ready.landings().unwrap()[0], 0);
     ready.finish(Ok(())).unwrap();
-    // Its settings are read before anything else is, and what it refuses fails the build.
-    let build = |given: &'static str| {
-        let refused = Engine::for_model::<MadeUpStaying>()
-            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
-            .on(&cores())
-            .with_experts(|experts| experts.cached_in(Every))
-            .with_settings(settings_of(given, &[]))
-            .build()
-            .map(drop);
-        refused.unwrap_err()
-    };
-    std::assert_matches!(
-        build(""),
-        BuildError::Settings(SettingsError::Setting { path, .. })
-            if path == "resident"
-    );
-    let error = build("[resident]\nmost = 11");
+    // What it refuses fails the build.
+    let refused = Engine::for_model::<MadeUpStaying>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .on(&cores())
+        .with_experts(|experts| experts.cached_in(Every(11)))
+        .build();
+    let error = refused.map(drop).unwrap_err();
     std::assert_matches!(
         cause(&error),
         FixtureError::Capacity {
@@ -760,14 +655,12 @@ where
     M: ExpertSource<Q>,
     Q: FromFiles,
 {
-    type Settings = ();
     type Guesses = Watching;
 
     fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
         _: &M::Prepared<T>,
-        (): &(),
     ) -> Result<Option<Watching>> {
         Ok(Some(Watching::default()))
     }
@@ -778,26 +671,31 @@ where
 }
 
 #[test]
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "as a caller writes it"
-)]
 fn a_rank_guesses_with_what_it_is_given_or_not_at_all() {
-    let guessing = || settings(&["guesses.ahead=[3]", "guesses.many=1"]);
-    let served = same_tokens!(guessing(), |experts| experts.guessed_by(Watch));
+    let served = same_tokens!(|experts| experts.cached_in(slots(EVERY)).guessed_by(Watch));
     let [asked, _] = served.guessed.expect("a guesser");
     assert_eq!(
         asked, served.answered as u64,
         "a request asks for a layer's"
     );
-    // It is told to guess ahead, and isn't asked to.
-    let served = same_tokens!(guessing(), |experts| experts.without_guesses());
+
+    // It guesses ahead if it is told to, whichever rows it goes by, and by default not at all.
+    for rows in [GuessRows::First, GuessRows::Turns, GuessRows::Each] {
+        let ahead = || {
+            Lookahead::ahead([3])
+                .with_rows(rows)
+                .without_late_guesses()
+                .with_accuracy()
+        };
+        let served = same_tokens!(|experts| experts.cached_in(slots(EVERY)).guessed_by(ahead()));
+        assert!(served.guessed.is_some(), "{rows:?}");
+    }
+    let served = same_tokens!(|experts| experts.cached_in(slots(EVERY)));
     assert_eq!(served.guessed, None);
 }
 
 #[test]
 fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
-    let guessing = || settings(&["guesses.ahead=[3]", "guesses.many=1"]);
     let made = MadeUpRouted::folder();
     let want = by_default(&made.0);
 
@@ -806,8 +704,7 @@ fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
     let mut ready = Engine::for_model::<WithoutRouters<MadeUpRouted>>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.guessed_by(Watch))
-        .with_settings(guessing())
+        .with_experts(|experts| experts.cached_in(slots(EVERY)).guessed_by(Watch))
         .build()
         .unwrap();
     let got = picks(ready.engine(), &PROMPT, NEW);
@@ -818,9 +715,8 @@ fn a_guesser_that_reads_no_router_guesses_for_a_model_without_routers() {
 
     let (got, served) = two_ranks!(
         WithoutRouters<MadeUpRouted>: (&made.0, &made.0),
-        guessing(),
-        |experts| experts.guessed_by(Watch),
-        HelperShare
+        |experts| experts.cached_in(slots(EVERY)).guessed_by(Watch),
+        HelperShare::of(0.5)
     );
     assert_eq!(got.unwrap(), want);
     // Over two ranks: on the rank that serves, of each request.
@@ -892,14 +788,12 @@ where
     M: ExpertSource<Q>,
     Q: FromFiles,
 {
-    type Settings = ();
     type Guesses = Observer;
 
     fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
         _: &M::Prepared<T>,
-        (): &(),
     ) -> Result<Option<Observer>> {
         Ok(Some(Observer {
             made: self,
@@ -953,19 +847,17 @@ macro_rules! guessed_on_two {
         let folder = || Tensors::new(&made.0, &tensors).stored_as::<Dense>();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                worker(
-                    &cores(),
-                    ServedExperts::of_model::<MadeUpRouted>(folder()).guessed_by($helper),
-                )
-                .with_settings(settings(&[]))
-                .run_over(answers)
+                let experts = ServedExperts::of_model::<MadeUpRouted>(folder());
+                let experts = experts.cached_in(slots(EVERY)).guessed_by($helper);
+                worker(&cores(), experts).run_over(answers)
             });
             let routing = Engine::for_model::<MadeUpRouted>()
                 .with_tensors(folder())
                 .on(&cores())
-                .with_experts(|experts| experts.guessed_by($lead))
-                .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
-                .with_settings(settings(&[]))
+                .with_experts(|experts| {
+                    let linked = LinkedExperts::over(asks).placed_by(HelperShare::of(0.5));
+                    (experts.cached_in(slots(EVERY)).guessed_by($lead)).provided_by(linked)
+                })
                 .build()
                 .and_then(|mut ready| {
                     picks(ready.engine(), &PROMPT, NEW);
@@ -986,8 +878,7 @@ fn a_guesser_whose_gates_dont_fit_the_routers_rows_is_refused_when_built_unless_
     let built = Engine::for_model::<MadeUpRouted>()
         .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
         .on(&cores())
-        .with_experts(|experts| experts.guessed_by(REFUSING))
-        .with_settings(settings(&[]))
+        .with_experts(|experts| experts.cached_in(slots(EVERY)).guessed_by(REFUSING))
         .build();
     std::assert_matches!(
         cause(&built.map(drop).unwrap_err()),
@@ -1050,9 +941,7 @@ fn whole_routes_are_shown_on_the_rank_that_routes_and_optional_elsewhere() {
 struct Written(Owners);
 
 impl AssignExperts for Written {
-    type Settings = ();
-
-    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Offer], (): &()) -> Result<Owners> {
+    fn assign<X: Experts>(self, _: &ExpertCatalog<X>, _: &[Target<'_>]) -> Result<Owners> {
         Ok(self.0)
     }
 }
@@ -1065,8 +954,7 @@ fn experts_run_where_a_placement_written_out_says() {
     let uneven = written([vec![0, 1, 1, 0, 1, 0], vec![1; 6]]);
     let (got, served) = two_ranks!(
         (&made.0, &made.0),
-        settings(&[]),
-        |experts| experts,
+        |experts| experts.cached_in(slots(EVERY)),
         uneven.clone()
     );
     assert_eq!(got.unwrap(), want);
@@ -1079,8 +967,7 @@ fn experts_run_where_a_placement_written_out_says() {
         let placed = written(owners);
         let (got, served) = two_ranks!(
             (lead, &made.0),
-            settings(&[]),
-            |experts| experts,
+            |experts| experts.cached_in(slots(EVERY)),
             placed.clone()
         );
         let_go(served);

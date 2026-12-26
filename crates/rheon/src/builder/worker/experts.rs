@@ -20,21 +20,32 @@ use crate::{
     builder::{
         BuildResult, ConfigSource, ExpertBackend, HasExperts, NoGuesses, OfFolder, RankFiles,
         ServingLink, StoreError,
-        composed::{GivenStore, SpecFiles},
+        composed::SpecFiles,
         error,
         family::{self, ConfigOf, Form, Model, OptionsOf, Tensors},
-        guesser::{Lookahead, MakeGuesser},
+        guesser::MakeGuesser,
         provider::{self, OwnExperts, Room, SharedExperts, StoredExperts},
         remote::EXPERTS,
-        sections::{BuildSettings, EngineSettings, Own, Parts as _, TableSettings, Validation},
-        store::{BySource, EqualSlots, Given, Made, MakeStore, layout},
+        sections::{BuildSettings, EngineSettings, TableSettings, Validation},
+        store::{BySource, Made, MakeStore, NoStore},
     },
     ranks,
 };
 
 /// A model's experts, for a [`Worker`](super::Worker) to serve: `O` is what opens the model's files. Which of them it runs it is told by the
-/// host that runs the model. They come from the store that `S` makes, guessed by what `G` makes.
-pub struct ServedExperts<O, S = EqualSlots, G = Lookahead> {
+/// host that runs the model. They come from the store that `S` makes, which it has to be [told](Self::cached_in), guessed by what `G` makes.
+///
+/// Without a store they aren't a service:
+///
+/// ```compile_fail,E0277
+/// # use rheon::{Dense, builder::{ServedExperts, Worker}, cluster::{Device, InMemory}, cpu::Cpu, family::Tensors};
+/// # use rheon::{safetensors::Checkpoint, testing::MadeUpRouted, transport::inproc::Server};
+/// # fn storeless(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Server) {
+/// let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.stored_as::<Dense>());
+/// let served = Worker::on(&cores.host()).serving(cores, experts).run_over(link);
+/// # }
+/// ```
+pub struct ServedExperts<O, S = NoStore, G = NoGuesses> {
     model: O,
     store: S,
     guesser: G,
@@ -57,19 +68,20 @@ impl<T, F> ServedExperts<Tensors<T, F>> {
                 config: ConfigSource::Read,
                 tensors,
             },
-            store: EqualSlots::laid_out(layout::Equal),
-            guesser: Lookahead,
+            store: NoStore,
+            guesser: NoGuesses,
         }
     }
 }
 
-impl<C: Choices, T, F, D> ServedExperts<SpecFiles<C, T, F, D>, GivenStore> {
-    /// Of the model that `spec` describes, read from `tensors` unless its store says otherwise.
-    pub fn of_spec(spec: Spec<C>, tensors: Tensors<T, F, D>) -> Self {
+impl<C: Choices, T, F, D> ServedExperts<SpecFiles<C, T, F, D>> {
+    /// Of the model that `spec` describes, among `tensors`. A store reads those with [`Given`](crate::builder::store::Given), and the files of
+    /// their folder, if they have one, otherwise.
+    pub const fn of_spec(spec: Spec<C>, tensors: Tensors<T, F, D>) -> Self {
         Self {
             model: SpecFiles::new(spec, tensors),
-            store: EqualSlots::default().read_by(Given),
-            guesser: Lookahead,
+            store: NoStore,
+            guesser: NoGuesses,
         }
     }
 }
@@ -101,11 +113,6 @@ impl<O, S, G> ServedExperts<O, S, G> {
         }
     }
 
-    /// Holds them [in](Self::cached_in) the store that the default `N` makes.
-    pub fn cached_using<N: Default>(self) -> ServedExperts<O, N, G> {
-        self.cached_in(N::default())
-    }
-
     /// Guesses which of them later layers will ask for with what `guesser` makes ([`MakeGuesser`]).
     pub fn guessed_by<N>(self, guesser: N) -> ServedExperts<O, S, N> {
         ServedExperts {
@@ -113,11 +120,6 @@ impl<O, S, G> ServedExperts<O, S, G> {
             store: self.store,
             guesser,
         }
-    }
-
-    /// Guesses none.
-    pub fn without_guesses(self) -> ServedExperts<O, S, NoGuesses> {
-        self.guessed_by(NoGuesses)
     }
 }
 
@@ -165,13 +167,10 @@ where
     }
 }
 
-/// What served experts read of the settings: the model's options, how its files are held to the other host's, and what makes the store and
-/// the guesser.
-pub struct ServedSettings<O, S, G> {
+/// What served experts read of the settings: the model's options, and how its files are held to the other host's.
+pub struct ServedSettings<O> {
     options: O,
     validation: Validation,
-    store: S,
-    guesser: G,
 }
 
 /// Experts that are ready to be served: their files `E`, and what makes the store and the guesser, `S` and `G`, each time that they are.
@@ -218,9 +217,11 @@ pub struct Served {
     pub layers: Vec<(u16, u64, u64, u64)>,
     /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
     pub guessed: Option<[u64; 2]>,
-    /// Bytes read from each source, in the order of `store.sources`.
+    /// Whether the store held the experts for good.
+    pub stays: bool,
+    /// Bytes read from each source, in the order that the reader was told them.
     pub read: Vec<u64>,
-    /// The store's reads from each source, by how, in the order of `store.sources`.
+    /// The store's reads from each source, by how, in the same order.
     pub reads: Vec<SourceReads>,
     /// Requests read where they landed.
     pub in_place: u64,
@@ -250,12 +251,12 @@ where
     const NAME: &'static str = EXPERTS;
     const PURPOSE: Purpose = Purpose::Experts;
 
-    type Settings = ServedSettings<O::Options, S::Settings, G::Settings>;
+    type Settings = ServedSettings<O::Options>;
     type Ready = ReadyExperts<E, S, G>;
     type Serving = ServingExperts<S::Opened, S::Store, G::Guesses, B::Queue>;
     type Did = Served;
 
-    fn settings(&self, settings: &mut Settings, device: &DeviceId) -> BuildResult<Self::Settings> {
+    fn settings(&self, settings: &mut Settings, _: &DeviceId) -> BuildResult<Self::Settings> {
         let options = O::options(settings)?;
         // One file of settings serves every role, so those that only the host that runs the model uses are read too.
         settings.section::<EngineSettings>()?;
@@ -263,12 +264,9 @@ where
             settings.section::<TableSettings>()?;
         }
         let BuildSettings { validation } = settings.section()?;
-        let Own((store, guesser)) = Own::read(settings, device)?;
         Ok(ServedSettings {
             options,
             validation,
-            store,
-            guesser,
         })
     }
 
@@ -276,7 +274,7 @@ where
     fn prepare(self, settings: &Self::Settings) -> BuildResult<Self::Ready> {
         let files = self.model.open(&settings.options, settings.validation)?;
         let catalog = Arc::new(files.catalog()?);
-        drop(files.open::<B, S>(&catalog, self.store.clone(), &settings.store)?);
+        drop(files.open::<B, S>(&catalog, self.store.clone())?);
         Ok(ReadyExperts {
             quantized: parallel::quantized(&catalog)?,
             files,
@@ -289,10 +287,10 @@ where
     fn begin(
         ready: &Self::Ready,
         on: &ServiceDevice<'_, B>,
-        settings: &Self::Settings,
+        _: &Self::Settings,
     ) -> BuildResult<Self::Serving> {
         let (files, catalog) = (&ready.files, &ready.catalog);
-        let opened = files.open::<B, S>(catalog, ready.store.clone(), &settings.store)?;
+        let opened = files.open::<B, S>(catalog, ready.store.clone())?;
         Ok(ServingExperts {
             has: Has::of(catalog, |key| S::has(&opened, key))?,
             opened: RefCell::new(Some(opened)),
@@ -309,7 +307,7 @@ where
         serving: &mut Self::Serving,
         on: &ServiceDevice<'_, B>,
         link: &L,
-        settings: &Self::Settings,
+        _: &Self::Settings,
     ) -> BuildResult<()> {
         let ReadyExperts {
             files,
@@ -332,7 +330,7 @@ where
             let opened = opened.borrow();
             let opened = opened.as_ref();
             let opened = opened.ok_or_else(|| Error::contract(OrderError::Told))?;
-            let offer = files.offer::<B, S>((on.backend, catalog), opened, &settings.store);
+            let offer = files.offer::<B, S>((on.backend, catalog), opened);
             Ok(has
                 .clone()
                 .offering(&offer.map_err(error::serving_failure)?))
@@ -354,8 +352,8 @@ where
             let runs = (&told.placement, told.rank);
             // Before the store takes its room.
             let owned: Vec<ExpertKey> = told.placement.keys_of(told.rank).collect();
-            let size = S::size(&opened, &owned, &settings.store)?;
-            let room = Room::of_store(on.id, size, S::records(&settings.store));
+            let size = S::size(&opened, &owned)?;
+            let room = Room::of_store(on.id, size, S::records(&opened));
             match on.rows {
                 Some(rows) => {
                     let most = provider::exchanged(files, catalog, owned, rows)?;
@@ -370,11 +368,11 @@ where
             }
 
             let made = files
-                .store::<B, S>((on.backend, catalog), opened, runs, &settings.store)
+                .store::<B, S>((on.backend, catalog), opened, runs)
                 .map_err(error::serving_failure)?;
             // Kept from now on, so that what it records is saved whatever comes next.
             let made = kept.insert(made);
-            let guessing = files.guesser(made, guesser.clone(), runs, &settings.guesser)?;
+            let guessing = files.guesser(made, guesser.clone(), runs)?;
             Ok((Arc::clone(&made.store), guessing))
         };
         let (requests, guesses) = ranks::serving::<L::Reads, _, _, _, _, _>(
@@ -409,13 +407,14 @@ where
         made.as_ref().map_or(Ok(()), Made::save)?;
 
         let (answered, guessed, in_place, link) = answered.ok_or(StoreError::Missing)?;
-        let Made { store, .. } = made.ok_or(StoreError::Missing)?;
+        let Made { store, stays, .. } = made.ok_or(StoreError::Missing)?;
         let BySource { bytes, reads } = S::read(&store);
         Ok(Served {
             answered,
             marks: marks.means(),
             layers: marks.layers(),
             guessed,
+            stays,
             read: bytes,
             reads,
             in_place,

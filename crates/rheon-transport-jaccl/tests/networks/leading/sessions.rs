@@ -20,8 +20,7 @@ use rheon::builder::{
     joined::told::{Ends, tell},
     network::{Closed, Connects, ConnectsOn, Control, Member, Wiring},
     parts::trusting,
-    sections::SourceSettings,
-    store::{self, EqualSlots, ExpertFiles, MakeReader},
+    store::{self, EqualSlots, ExpertFiles, MakeReader, OnDemand},
     worker::{HearsEnds, SessionEnded, WorkerError, WorkerHandle},
 };
 use rheon::{
@@ -97,11 +96,11 @@ where
 }
 
 impl Cluster {
-    /// The model's experts, as this cluster's folder has them.
-    fn experts(&self) -> ServedExperts<ModelFiles<MadeUpRouted, Checkpoint<Vec<u8>>, AsDense>> {
+    /// The model's experts, as this cluster's folder has them, all of them loaded first.
+    fn experts(&self) -> MadeUpExperts {
         let checkpoint = Checkpoint::read(self.dir()).unwrap();
         let tensors = Tensors::new(self.dir(), checkpoint).stored_as::<Dense>();
-        ServedExperts::of_model::<MadeUpRouted>(tensors)
+        ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(preloaded())
     }
 
     /// The host `name` started, with `service` on its GPU.
@@ -109,7 +108,7 @@ impl Cluster {
     where
         S: Service<Backend, Did: Send> + Send + 'static,
     {
-        self.starts_with(name, service, &["load.preload=true"])
+        self.starts_with(name, service, &[])
     }
 
     /// The same, with `changes` to its settings.
@@ -121,7 +120,7 @@ impl Cluster {
         let handle = Worker::on(self.host(name))
             .connecting(self.kinds())
             .serving(&self.gpu(name), service)
-            .with_settings(routed_settings(changes))
+            .with_settings(settings(changes))
             .on_session_ended(hears)
             .start(self.join());
         Started {
@@ -153,6 +152,13 @@ impl Cluster {
 
 type ModelFiles<M, T, F> = rheon::builder::worker::ModelFiles<M, T, F>;
 type AsDense = rheon::family::StoredAs<Dense>;
+type MadeUpExperts =
+    ServedExperts<ModelFiles<MadeUpRouted, Checkpoint<Vec<u8>>, AsDense>, EqualSlots>;
+
+/// Room for every expert, all loaded first.
+fn preloaded() -> EqualSlots {
+    slots(EVERY).loaded_by(OnDemand::new().with_readers(2).with_preload())
+}
 
 /// The tower's worker, whose cable the desk's leads to.
 fn pair_of() -> Cluster {
@@ -163,10 +169,8 @@ fn pair_of() -> Cluster {
 macro_rules! leads_the_tower {
     ($cluster:expr, $share:expr) => {{
         let there = of("tower");
-        let share = format!("placement.helper_share={}", $share);
-        let built = leads!($cluster, &[&share], |desk| {
-            ExpertPool::over(desk).and(&there)
-        });
+        let pool = ExpertPool::over(OwnDevice).and(&there);
+        let built = leads!($cluster, &[], pool.placed_by(HelperShare::of($share)));
         says_the_same!($cluster, built);
     }};
 }
@@ -176,11 +180,11 @@ macro_rules! leads_the_tower {
 fn a_worker_goes_from_one_session_to_the_next() {
     let cluster = pair_of();
     let worker = cluster.starts("tower", cluster.experts());
-    let runs = |share: &str| {
+    let runs = |share: f64| {
         leads_the_tower!(cluster, share);
         worker.served()
     };
-    let [all, half] = ["1.0", "0.5"].map(runs);
+    let [all, half] = [1.0, 0.5].map(runs);
     assert!(all.answered > 0 && half.answered > 0);
     // Each session's store is its own: this one was read into anew.
     assert!(half.read[0] > 0, "{half:?}");
@@ -240,18 +244,18 @@ fn a_worker_goes_on_after_each_way_that_a_leader_goes() {
         fabric: Arc::clone(&cluster.fabric),
         listener: cluster.listener.try_clone().unwrap(),
     };
-    assert!(leads!(other, &[], |_| &there).is_err());
+    assert!(leads!(other, &[], &there).is_err());
     assert!(worker.lost().contains("settings differ"));
 
     // While it runs: let go of, and failing.
-    drop(leads!(cluster, &[], |_| &there).unwrap());
+    drop(leads!(cluster, &[], &there).unwrap());
     assert!(worker.lost().contains("host desk failed"));
-    let ready = leads!(cluster, &[], |_| &there).unwrap();
+    let ready = leads!(cluster, &[], &there).unwrap();
     let failed = Err::<(), _>(rheon::Error::Abandoned);
     assert!(ready.finish(failed).is_err());
     assert!(worker.lost().contains("host desk failed"));
 
-    leads_the_tower!(cluster, "1.0");
+    leads_the_tower!(cluster, 1.0);
     assert!(worker.served().answered > 0);
     worker.stop().0.unwrap();
     all_let_go(&cluster.fabric);
@@ -367,11 +371,10 @@ struct HeldUp(Sender<()>, Arc<AtomicBool>);
 struct HeldUpReader<R>(R, HeldUp);
 
 impl<X: Experts, T> MakeReader<X, T> for HeldUp {
-    type Settings = SourceSettings;
     type Reader = HeldUpReader<Disks<X>>;
 
-    fn open(self, files: ExpertFiles<'_, X, T>, settings: &SourceSettings) -> Result<Self::Reader> {
-        Ok(HeldUpReader(store::Disks.open(files, settings)?, self))
+    fn open(self, files: ExpertFiles<'_, X, T>) -> Result<Self::Reader> {
+        Ok(HeldUpReader(store::Disks::default().open(files)?, self))
     }
 }
 
@@ -420,14 +423,16 @@ fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     drop(connected);
     assert!(tower.lost().contains("never mind"));
     let there = of("tower");
-    says_the_same!(cluster, leads!(cluster, &trusts, |_| &there));
-    tower.served();
+    let pool = ExpertPool::over(OwnDevice).and(&there);
+    let built = leads!(cluster, &trusts, pool.placed_by(HelperShare::of(0.5)));
+    says_the_same!(cluster, built);
+    assert!(tower.served().answered > 0);
     tower.stop().0.unwrap();
 
     let cluster = Cluster::of(&["desk", "tower", "shelf"], &cables);
     let (reads, reading) = mpsc::channel();
     let goes_on = Arc::new(AtomicBool::new(false));
-    let held_up = EqualSlots::default().read_by(HeldUp(reads, Arc::clone(&goes_on)));
+    let held_up = preloaded().read_by(HeldUp(reads, Arc::clone(&goes_on)));
     let tower = cluster.starts("tower", cluster.experts().cached_in(held_up));
     // Also if this fails: it waits for the worker, and that for its store.
     let _goes_on = GoesOn(Arc::clone(&goes_on));
@@ -438,9 +443,8 @@ fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     });
     let there = ["tower", "shelf"].map(of);
     let leads = || {
-        leads!(cluster, &["placement.helper_share=1.0"], |desk| {
-            ExpertPool::over(desk).and(&there[0]).and(&there[1])
-        })
+        let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
+        leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)))
     };
     let lost = leads().map(drop).unwrap_err().to_string();
     assert!(lost.contains("enough"), "{lost}");
@@ -469,9 +473,8 @@ fn a_worker_that_goes_and_comes_back_finds_the_others_there() {
     let shelf = cluster.starts("shelf", cluster.experts());
     let there = ["tower", "shelf"].map(of);
     let leads = || {
-        leads!(cluster, &["placement.helper_share=1.0"], |desk| {
-            ExpertPool::over(desk).and(&there[0]).and(&there[1])
-        })
+        let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
+        leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)))
     };
     let stopped = "host tower failed: it was stopped";
 
@@ -506,7 +509,6 @@ fn a_worker_that_waits_is_stopped_at_once() {
     let worker = Worker::on(cluster.host("tower"))
         .connecting(cluster.kinds())
         .serving(&cluster.gpu("tower"), cluster.experts())
-        .with_settings(routed_settings(&[]))
         .start(Join::to(at))
         .unwrap();
     // Another thread waits for it meanwhile.
@@ -629,7 +631,7 @@ fn a_worker_that_is_stopped_ends_what_it_does_first() {
         stopper.stop();
     });
     let there = of("tower");
-    let refused = leads!(cluster, &[], |_| &there).map(drop).unwrap_err();
+    let refused = leads!(cluster, &[], &there).map(drop).unwrap_err();
     let refused = refused.to_string();
     assert!(
         refused.contains("host tower failed: it was stopped"),
@@ -670,7 +672,7 @@ fn ends_with_its_device_used(how: &str) {
     let tower = cluster.starts("tower", Beside(cluster.experts(), hooks));
     let (stopper, fabric) = (tower.handle.stopper(), Arc::clone(&cluster.fabric));
     let there = of("tower");
-    let ready = leads!(cluster, &[], |_| &there).unwrap();
+    let ready = leads!(cluster, &[], &there).unwrap();
     match how {
         "went well" => {
             // The leader hears it from the worker, which had yet to say that it was done.
@@ -731,17 +733,16 @@ impl Opens for Counted {
     }
 }
 
-/// The worker on the host that has `device`, one of `cluster`'s, started with its experts there, and `changes` to its settings.
+/// The worker on the host that has `device`, one of `cluster`'s, started with its experts there, kept in `store`.
 fn starts_on(
     cluster: &Cluster,
     device: &Device<Counted, InMemory>,
-    changes: &[&str],
+    store: EqualSlots,
     ended: impl HearsEnds<Served> + FnMut(SessionEnded<Served>) + Send + 'static,
 ) -> BuildResult<WorkerHandle> {
     Worker::on(&device.host())
         .connecting(cluster.kinds())
-        .serving(device, cluster.experts())
-        .with_settings(routed_settings(changes))
+        .serving(device, cluster.experts().cached_in(store))
         .on_session_ended(ended)
         .start(cluster.join())
 }
@@ -755,18 +756,25 @@ fn what_is_wrong_on_its_own_host_fails_a_worker_as_it_starts() {
         let driver = Counted(Arc::default(), fails);
         tower.device(name).driven_by(driver).host_memory()
     };
-    let fails = |device: &Device<Counted, InMemory>, changes: &[&str]| {
-        let started = starts_on(&cluster, device, changes, |_| ());
+    let fails = |device: &Device<Counted, InMemory>, store: EqualSlots| {
+        let started = starts_on(&cluster, device, store, |_| ());
         started.map(drop).unwrap_err()
     };
-    let broken = fails(&device("broken", true), &[]);
+    let broken = fails(&device("broken", true), preloaded());
     assert_matches!(broken, BuildError::Component(rheon::Error::Abandoned));
 
     let device = device("gpu", false);
-    let nowhere = fails(&device, &["store.sources=[\"not/a/folder\"]"]);
+    let nowhere = fails(
+        &device,
+        preloaded().read_by(store::Disks::of(["not/a/folder"])),
+    );
     assert!(nowhere.to_string().contains("not/a/folder"), "{nowhere}");
-    let wrong = fails(&device, &["store.gib=\"plenty\""]);
-    assert!(wrong.to_string().contains("plenty"), "{wrong}");
+
+    let worker = Worker::on(tower).connecting(cluster.kinds());
+    let worker = worker.serving(&cluster.gpu("tower"), cluster.experts());
+    let worker = worker.with_settings(settings(&["cluster.connect_s=\"plenty\""]));
+    let wrong = worker.start(cluster.join()).map(drop).unwrap_err();
+    assert!(wrong.to_string().contains("cluster.connect_s"), "{wrong}");
 
     let worker = Worker::on(cluster.host("tower")).connecting(cluster.kinds());
     let worker = worker.serving(&cluster.gpu("desk"), cluster.experts());
@@ -793,18 +801,19 @@ fn a_worker_that_isnt_asked_goes_on_too() {
     let (hears_shelf, shelf) = hears();
     let device = cluster.host("shelf").device("counted");
     let device = device.driven_by(opened.clone()).host_memory();
-    let unasked = starts_on(&cluster, &device, &[], hears_shelf).unwrap();
+    let unasked = starts_on(&cluster, &device, preloaded(), hears_shelf).unwrap();
     let attic = cluster.starts("attic", cluster.experts());
     // Once, to see that it can be.
     assert_eq!(opened.0.load(Ordering::Relaxed), 1);
 
     let there = of("attic");
     for _ in 0..2 {
-        let built = leads!(cluster, &[], |desk| ExpertPool::over(desk).and(&there));
+        let pool = ExpertPool::over(OwnDevice).and(&there);
+        let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(0.5)));
         says_the_same!(cluster, built);
         assert_matches!(tower.recv_timeout(SOON), Ok(SessionEnded::Unasked));
         assert_matches!(shelf.recv_timeout(SOON), Ok(SessionEnded::Unasked));
-        attic.served();
+        assert!(attic.served().answered > 0);
     }
     assert_eq!(opened.0.load(Ordering::Relaxed), 1);
 
@@ -840,7 +849,7 @@ fn a_worker_that_is_refused_hears_so_once() {
     for why in ["not today", "not today", "nor tomorrow"] {
         refuses(&cluster.listener, why);
     }
-    leads_the_tower!(cluster, "1.0");
+    leads_the_tower!(cluster, 1.0);
     for why in ["not today", "nor tomorrow"] {
         let refused = tower.next();
         assert_matches!(refused, SessionEnded::Refused(said) if said.to_string().contains(why));
@@ -942,12 +951,11 @@ fn a_worker_whose_network_is_held_cant_go_on() {
                 ..Watched::of(&cluster)
             })
             .serving(&cluster.gpu("tower"), cluster.experts())
-            .with_settings(routed_settings(&[]))
             .on_session_ended(hears)
             .start(cluster.join())
             .unwrap();
         let there = of("tower");
-        let ready = leads!(cluster, &[], |_| &there).unwrap();
+        let ready = leads!(cluster, &[], &there).unwrap();
         let ends = if is_stopped {
             on_thread(move || tower.stop())
         } else {
@@ -996,7 +1004,6 @@ fn goes_at(step: &'static str) {
     let tower = Worker::on(cluster.host("tower"))
         .connecting(kind)
         .serving(&cluster.gpu("tower"), cluster.experts())
-        .with_settings(routed_settings(&[]))
         .start(cluster.join())
         .unwrap();
     let stopper = tower.stopper();
@@ -1013,9 +1020,8 @@ fn goes_at(step: &'static str) {
         });
     });
     let there = of("tower");
-    let built = leads!(cluster, &["placement.helper_share=1.0"], |desk| {
-        ExpertPool::over(desk).and(goes).and(&there)
-    });
+    let pool = ExpertPool::over(OwnDevice).and(goes).and(&there);
+    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
     let error = built.map(drop).unwrap_err().to_string();
     let expected = "host tower failed: it was stopped";
     assert!(error.contains(expected), "{step}: {error}");
@@ -1040,9 +1046,8 @@ fn a_link_by_hand_that_goes_beside_hosts_that_joined_is_named_itself() {
     });
 
     let there = of("tower");
-    let built = leads!(cluster, &["placement.helper_share=1.0"], |_| {
-        ExpertPool::over(linked).and(goes).and(&there)
-    });
+    let pool = ExpertPool::over(linked).and(goes).and(&there);
+    let built = leads!(cluster, &[], pool.placed_by(HelperShare::of(1.0)));
     let error = built.map(drop).unwrap_err().to_string();
     assert!(error.starts_with("rank 1: send placement"), "{error}");
     // Which the host that joined hears of.
@@ -1058,7 +1063,7 @@ fn a_panic_on_a_workers_thread_is_whoever_waits_for_its() {
     let panics = |_: SessionEnded<Served>| panic!("out of ink");
     let device = cluster.host("tower").device("counted");
     let device = device.driven_by(Counted::default()).host_memory();
-    let tower = starts_on(&cluster, &device, &[], panics).unwrap();
+    let tower = starts_on(&cluster, &device, preloaded(), panics).unwrap();
     drop(cluster.gathers());
     let waited = panic::catch_unwind(AssertUnwindSafe(|| tower.wait()));
     let why = waited.unwrap_err();
