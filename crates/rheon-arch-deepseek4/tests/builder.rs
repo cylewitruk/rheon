@@ -1069,7 +1069,7 @@ fn a_config_that_doesnt_hold_together_is_refused_before_tensors_are_opened() {
         // Alone, and serving, over tensors that hold nothing.
         let tensors = Tensors::new(&made.0, &none).stored_as::<BlockFloat>();
         let alone = Engine::for_model::<DeepSeek4>()
-            .with_tensors(tensors)
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_settings(settings(&["store.slots=40"]))
             .override_config(config.clone())

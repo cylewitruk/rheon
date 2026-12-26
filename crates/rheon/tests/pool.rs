@@ -60,7 +60,7 @@ macro_rules! built {
         let dir: &Path = $dir;
         let tensors = Checkpoint::read(dir).unwrap();
         Engine::for_model::<MadeUpRouted>()
-            .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+            .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
             .on($device)
             .with_experts($choose)
             .with_settings($settings)

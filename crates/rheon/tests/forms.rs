@@ -97,13 +97,13 @@ macro_rules! says {
 }
 
 /// Tensors in memory, of which no form is said.
-type Read<'a> = Tensors<'a, Checkpoint<Vec<u8>>>;
+type Read<'a> = Tensors<&'a Checkpoint<Vec<u8>>>;
 
-fn affine(tensors: Read<'_>) -> Tensors<'_, Checkpoint<Vec<u8>>, StoredAs<Affine>> {
+fn affine(tensors: Read<'_>) -> Tensors<&Checkpoint<Vec<u8>>, StoredAs<Affine>> {
     tensors.stored_as::<Affine>()
 }
 
-fn plain(tensors: Read<'_>) -> Tensors<'_, Checkpoint<Vec<u8>>, StoredAs<Dense>> {
+fn plain(tensors: Read<'_>) -> Tensors<&Checkpoint<Vec<u8>>, StoredAs<Dense>> {
     tensors.stored_as::<Dense>()
 }
 

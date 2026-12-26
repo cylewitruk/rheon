@@ -3,7 +3,7 @@
 //!
 //! ```ignore
 //! let mut ready = rheon::Engine::composed(spec)
-//!     .with_tensors(Tensors::of(&source).stored_as::<Dense>())
+//!     .with_tensors(Tensors::of(source).stored_as::<Dense>())
 //!     .on(gpu)
 //!     .build()?;
 //! ```
@@ -54,7 +54,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem,
-    path::Path,
     sync::Arc,
 };
 
@@ -131,7 +130,7 @@ pub type ExpertsOf<C, Q> = <Spec<C> as ExpertSource<Q>>::Experts;
 
 /// Whether a model composed in code is dense ([`DenseKind`]) or routes to experts ([`RoutedKind`]): how the rank that runs it builds, of tensors `T`
 /// stored as `F` says in the folder `D` or none, with what `E` chooses about its experts.
-pub trait SpecKind<'a, V, C: Choices, T, F, D, E> {
+pub trait SpecKind<V, C: Choices, T, F, D, E> {
     /// What it builds.
     type Ready;
 
@@ -139,23 +138,23 @@ pub trait SpecKind<'a, V, C: Choices, T, F, D, E> {
     fn built(
         spec: Spec<C>,
         device: DeviceRef<V>,
-        tensors: Tensors<'a, T, F, D>,
+        tensors: Tensors<T, F, D>,
         settings: Settings,
         experts: E,
     ) -> BuildResult<Self::Ready>;
 }
 
-impl<'a, V, C, T, F, D, E> Build<DeviceRef<V>, Tensors<'a, T, F, D>, NoText, E> for Spec<C>
+impl<V, C, T, F, D, E> Build<DeviceRef<V>, Tensors<T, F, D>, NoText, E> for Spec<C>
 where
     C: Choices,
-    <C::Experts as ExpertsChoice>::Kind: SpecKind<'a, V, C, T, F, D, E>,
+    <C::Experts as ExpertsChoice>::Kind: SpecKind<V, C, T, F, D, E>,
 {
-    type Ready = <<C::Experts as ExpertsChoice>::Kind as SpecKind<'a, V, C, T, F, D, E>>::Ready;
+    type Ready = <<C::Experts as ExpertsChoice>::Kind as SpecKind<V, C, T, F, D, E>>::Ready;
 
     fn build(
         self,
         device: DeviceRef<V>,
-        tensors: Tensors<'a, T, F, D>,
+        tensors: Tensors<T, F, D>,
         settings: Settings,
         NoText: NoText,
         experts: E,
@@ -164,7 +163,7 @@ where
     }
 }
 
-impl<'a, V, B, C, T, F, D, E> SpecKind<'a, V, C, T, F, D, E> for DenseKind
+impl<V, B, C, T, F, D, E> SpecKind<V, C, T, F, D, E> for DenseKind
 where
     V: Opens<Backend = B>,
     B: Prepare + BestTokens + ReadBack,
@@ -194,12 +193,12 @@ where
     fn built(
         spec: Spec<C>,
         device: DeviceRef<V>,
-        tensors: Tensors<'a, T, F, D>,
+        tensors: Tensors<T, F, D>,
         mut settings: Settings,
         _: E,
     ) -> BuildResult<Self::Ready> {
         let own = ComposedSettings::<B>::read(&mut settings, device.id(), has_tables::<C>())?;
-        no_folder_of_experts(tensors.experts)?;
+        no_folder_of_experts(&tensors)?;
         let tables = sections::opener(own.tables.as_ref(), tensors.dir.folder())?;
 
         let resolved = spec.resolve()?;
@@ -217,7 +216,7 @@ where
             resolved,
             Arc::clone(&backend),
             &format,
-            source,
+            &*source,
             &mut with,
         )?;
 
@@ -295,18 +294,18 @@ where
     }
 }
 
-impl<'a, V, B, C, T, F, D, S, G, P, R> SpecKind<'a, V, C, T, F, D, ExpertChoices<S, G, P, R>>
+impl<V, B, C, T, F, D, S, G, P, R> SpecKind<V, C, T, F, D, ExpertChoices<S, G, P, R>>
     for RoutedKind
 where
     V: Opens<Backend = B>,
     B: RoutedBackend<ExpertsOf<C, F::Quant>>,
     C: Choices,
     Spec<C>: FromSpec<F::Quant> + LoadRouted<B, F::Quant>,
-    T: Listed + 'a,
+    T: Listed,
     F: Form,
-    D: Dir + 'a,
+    D: Dir,
     R: Reaches<B>,
-    R::Provider<P>: ExpertProvider<B, RankFiles<'a, Spec<C>, F::Quant, T, OfSpec, R::Links>>,
+    R::Provider<P>: ExpertProvider<B, RankFiles<Spec<C>, F::Quant, T, OfSpec, R::Links>>,
     S: MakeStore<B, ExpertsOf<C, F::Quant>, T>,
     G: MakeGuesser<B, S::Store, Spec<C>, F::Quant>,
     <RoutedModel<B, Spec<C>, F::Quant, T, S> as Architecture<B>>::State: SequenceState,
@@ -322,7 +321,7 @@ where
         T,
         <R::Provider<P> as ExpertProvider<
             B,
-            RankFiles<'a, Spec<C>, F::Quant, T, OfSpec, R::Links>,
+            RankFiles<Spec<C>, F::Quant, T, OfSpec, R::Links>,
         >>::Running,
         (),
         S,
@@ -336,7 +335,7 @@ where
     fn built(
         spec: Spec<C>,
         device: DeviceRef<V>,
-        tensors: Tensors<'a, T, F, D>,
+        tensors: Tensors<T, F, D>,
         mut settings: Settings,
         experts: ExpertChoices<S, G, P, R>,
     ) -> BuildResult<Self::Ready> {
@@ -354,7 +353,7 @@ where
             device.id(),
             has_tables::<C>(),
         )?;
-        no_folder_of_experts(tensors.experts)?;
+        no_folder_of_experts(&tensors)?;
         let tables = sections::opener(read.tables.as_ref(), tensors.dir.folder())?;
         let made = opened(&device, &read.backend)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
@@ -373,28 +372,28 @@ where
 }
 
 /// The tensors of a model composed in code of choices `C`, whose experts are served ([`ServedExperts::of_spec`](super::ServedExperts::of_spec)).
-pub struct SpecFiles<'a, C: Choices, T, F, D> {
+pub struct SpecFiles<C: Choices, T, F, D> {
     spec: Spec<C>,
-    tensors: Tensors<'a, T, F, D>,
+    tensors: Tensors<T, F, D>,
 }
 
-impl<'a, C: Choices, T, F, D> SpecFiles<'a, C, T, F, D> {
+impl<C: Choices, T, F, D> SpecFiles<C, T, F, D> {
     /// Those of `spec`.
-    pub const fn new(spec: Spec<C>, tensors: Tensors<'a, T, F, D>) -> Self {
+    pub const fn new(spec: Spec<C>, tensors: Tensors<T, F, D>) -> Self {
         Self { spec, tensors }
     }
 }
 
-impl<'a, C, T, F, D> ServedModel for SpecFiles<'a, C, T, F, D>
+impl<C, T, F, D> ServedModel for SpecFiles<C, T, F, D>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<F::Quant, Choices = C>,
-    T: Listed + 'a,
+    T: Listed,
     F: Form,
-    D: Dir + 'a,
+    D: Dir,
 {
     type Options = ();
-    type Files = RankFiles<'a, Spec<C>, F::Quant, T, OfSpec>;
+    type Files = RankFiles<Spec<C>, F::Quant, T, OfSpec>;
 
     fn has_tables(&self) -> bool {
         has_tables::<C>()
@@ -405,7 +404,7 @@ where
     }
 
     fn open(self, (): &(), level: Validation) -> BuildResult<Self::Files> {
-        no_folder_of_experts(self.tensors.experts)?;
+        no_folder_of_experts(&self.tensors)?;
         RankFiles::of_spec(self.spec, &self.tensors, level)
     }
 }
@@ -413,14 +412,14 @@ where
 /// What is said of a model composed in code beside its tensors: nothing, as its spec, which these are prepared with, says it all.
 pub struct OfSpec;
 
-impl<'a, C: Choices, T: Listed + 'a, Q: FromFiles> RankFiles<'a, Spec<C>, Q, T, OfSpec>
+impl<C: Choices, T: Listed, Q: FromFiles> RankFiles<Spec<C>, Q, T, OfSpec>
 where
     Spec<C>: FromSpec<Q>,
 {
     /// Those of `tensors`, opened as [`FromSpec::open`] opens them for `spec`, its rows' type known, held to the others as `level` says.
     fn of_spec(
         spec: Spec<C>,
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
+        tensors: &Tensors<T, impl Form<Quant = Q>, impl Dir>,
         level: Validation,
     ) -> BuildResult<Self> {
         let prepared = spec.open(tensors)?;
@@ -433,11 +432,11 @@ where
     }
 }
 
-impl<'a, C, T, Q, N> RankFiles<'a, Spec<C>, Q, T, OfSpec, N>
+impl<C, T, Q, N> RankFiles<Spec<C>, Q, T, OfSpec, N>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<Q, Choices = C>,
-    T: TensorSource + 'a,
+    T: TensorSource,
     Q: FromFiles,
 {
     /// The spec, as ranks compare it.
@@ -447,11 +446,11 @@ where
 }
 
 /// Its spec, as ranks compare it; nothing besides.
-impl<'a, C, T, Q, N> Agreement for RankFiles<'a, Spec<C>, Q, T, OfSpec, N>
+impl<C, T, Q, N> Agreement for RankFiles<Spec<C>, Q, T, OfSpec, N>
 where
     C: ComparedChoices,
     Spec<C>: FromSpec<Q, Choices = C>,
-    T: TensorSource + 'a,
+    T: TensorSource,
     Q: FromFiles,
 {
     fn told(&self) -> Result<Value> {
@@ -468,8 +467,8 @@ where
 }
 
 /// Fails for a folder of experts of their own, which a model composed in code doesn't read.
-fn no_folder_of_experts<T>(experts: Option<(&Path, &T)>) -> BuildResult<()> {
-    match experts {
+fn no_folder_of_experts<T, F, D>(tensors: &Tensors<T, F, D>) -> BuildResult<()> {
+    match tensors.experts {
         Some(_) => Err(ModelError::ExpertFolder("a model composed in code").into()),
         None => Ok(()),
     }
@@ -509,39 +508,34 @@ pub trait FromSpec<Q: FromFiles>: ExpertSource<Q> + Sized {
 
     /// It, of `tensors` opened as a family's folder is: resolved, its rows' type known, as it says or as its ends are stored; its experts'
     /// records named as it names them, in place of the family's.
-    fn prepare<'a, T: TensorSource + 'a>(
-        self,
-        tensors: Opened<'a, T, Q>,
-    ) -> Result<Self::Prepared<'a, T>>;
+    fn prepare<T: TensorSource>(self, tensors: Opened<T, Q>) -> Result<Self::Prepared<T>>;
 
     /// It, of `tensors` opened by the names it gives them ([`Opened::described`]): every matrix that it loads, and every record of its
     /// experts, held against the format; its rows' type known.
-    fn open<'a, T: Listed + 'a>(
+    fn open<T: Listed>(
         self,
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
-    ) -> Result<Self::Prepared<'a, T>>;
+        tensors: &Tensors<T, impl Form<Quant = Q>, impl Dir>,
+    ) -> Result<Self::Prepared<T>>;
 
     /// It resolved, its rows' type known.
-    fn resolved<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
-    ) -> &'p Resolved<Self::Choices>;
+    fn resolved<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Resolved<Self::Choices>;
 }
 
 /// A spec of choices `C` resolved, its rows' type known, and the tensors `T` it was prepared of, stored in format `Q`: what a model
 /// composed in code is on no backend.
-pub struct SpecSource<'a, C: Choices, T, Q> {
+pub struct SpecSource<C: Choices, T, Q> {
     resolved: Arc<Resolved<C>>,
-    opened: Opened<'a, T, Q>,
+    opened: Opened<T, Q>,
 }
 
-impl<'a, C: Choices, T, Q> SpecSource<'a, C, T, Q> {
+impl<C: Choices, T, Q> SpecSource<C, T, Q> {
     /// The resolved spec, which the model it loads shares.
     pub const fn resolved(&self) -> &Arc<Resolved<C>> {
         &self.resolved
     }
 
     /// The tensors.
-    pub const fn opened(&self) -> &Opened<'a, T, Q> {
+    pub const fn opened(&self) -> &Opened<T, Q> {
         &self.opened
     }
 }
@@ -559,16 +553,14 @@ where
     E: 'static,
 {
     type Experts = Set<K, Q, E>;
-    type Prepared<'a, T: TensorSource + 'a> = SpecSource<'a, C, T, Q>;
+    type Prepared<T: TensorSource> = SpecSource<C, T, Q>;
 
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p SpecSource<'a, C, T, Q>,
-    ) -> &'p Opened<'a, T, Q> {
+    fn opened<T: TensorSource>(prepared: &SpecSource<C, T, Q>) -> &Opened<T, Q> {
         &prepared.opened
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &SpecSource<'a, C, T, Q>,
+    fn catalog<T: TensorSource>(
+        prepared: &SpecSource<C, T, Q>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>> {
         // The records' names as the spec named them when it was prepared, each layer's settings the spec's.
@@ -584,17 +576,17 @@ where
     }
 
     /// Those of the parts that run: experts declared and run nowhere are only records, as a migration takes them.
-    fn runs<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>, key: ExpertKey) -> bool {
+    fn runs<T: TensorSource>(prepared: &SpecSource<C, T, Q>, key: ExpertKey) -> bool {
         prepared.resolved.runs_experts(key.layer)
     }
 
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p SpecSource<'a, C, T, Q>,
+    fn arithmetic<'p, T: TensorSource + 'p>(
+        prepared: &'p SpecSource<C, T, Q>,
     ) -> &'p impl ExpertArithmetic<Self::Experts> {
         &*prepared.resolved
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>) -> usize {
+    fn top<T: TensorSource>(prepared: &SpecSource<C, T, Q>) -> usize {
         prepared.resolved.routes().map_or(0, |routes| routes.top)
     }
 }
@@ -617,10 +609,7 @@ where
 {
     type Choices = C;
 
-    fn prepare<'a, T: TensorSource + 'a>(
-        self,
-        tensors: Opened<'a, T, Q>,
-    ) -> Result<SpecSource<'a, C, T, Q>> {
+    fn prepare<T: TensorSource>(self, tensors: Opened<T, Q>) -> Result<SpecSource<C, T, Q>> {
         let resolved = self.resolve()?.typed(&tensors.format, &tensors.tensors)?;
         // One description of the records, the spec's, for the catalog and whatever else reads them by name.
         let mut tensors = tensors;
@@ -636,10 +625,10 @@ where
     }
 
     /// Each tensor read as the spec reads it: a matrix it loads, an expert's of its records, a table's, or nothing.
-    fn open<'a, T: Listed + 'a>(
+    fn open<T: Listed>(
         self,
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>, impl Dir + 'a>,
-    ) -> Result<SpecSource<'a, C, T, Q>> {
+        tensors: &Tensors<T, impl Form<Quant = Q>, impl Dir>,
+    ) -> Result<SpecSource<C, T, Q>> {
         let resolved = self.resolve()?;
         let (names, records) = ((resolved.names(), resolved.tables()), resolved.records()?);
         let read_as = |tensor: &str| reads::<Q>(&names, Some(&records), tensor);
@@ -654,9 +643,7 @@ where
         })
     }
 
-    fn resolved<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p SpecSource<'a, C, T, Q>,
-    ) -> &'p Resolved<C> {
+    fn resolved<T: TensorSource>(prepared: &SpecSource<C, T, Q>) -> &Resolved<C> {
         &prepared.resolved
     }
 }
@@ -677,8 +664,8 @@ where
     type Pick = R::Pick;
 
     /// None for a route that picks by tokens: a guesser has none, and guesses nothing of it.
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &SpecSource<'a, C, T, Q>,
+    fn routers<T: TensorSource>(
+        prepared: &SpecSource<C, T, Q>,
     ) -> Result<BTreeMap<u16, Gate<R::Score, R::Pick>>> {
         if <R::Pick as Pick>::TOKENS {
             return Ok(BTreeMap::new());
@@ -695,7 +682,7 @@ where
         family::gates(routers, spec.experts, logits)
     }
 
-    fn order<'a, T: TensorSource + 'a>(prepared: &SpecSource<'a, C, T, Q>) -> Order {
+    fn order<T: TensorSource>(prepared: &SpecSource<C, T, Q>) -> Order {
         Order::listed(prepared.resolved.experts_order())
     }
 }
@@ -724,16 +711,16 @@ where
 {
     type Model<S: ExpertStore<B> + 'static> = Built<C, B, Q, Arc<S>, DiskRows>;
 
-    fn devices<'a, T: TensorSource + 'a>(
-        prepared: &SpecSource<'a, C, T, Q>,
+    fn devices<T: TensorSource>(
+        prepared: &SpecSource<C, T, Q>,
         visit: &mut impl VisitDevices,
     ) -> Result<()> {
         prepared.resolved.devices(visit)
     }
 
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &SpecSource<'a, C, T, Q>,
+        prepared: &SpecSource<C, T, Q>,
         experts: ExpertParts<Set<K, Q, E>, S>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {

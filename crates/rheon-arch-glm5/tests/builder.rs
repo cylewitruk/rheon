@@ -86,7 +86,7 @@ fn experts_loaded_first_or_held_for_good_change_no_byte() {
 /// it failed.
 fn fails_after_linking(
     helper: &Path,
-    lead: &Tensors<'_, Checkpoint<Vec<u8>>>,
+    lead: &Tensors<&Checkpoint<Vec<u8>>>,
     text: Option<&Path>,
     settings: impl Fn() -> Settings + Sync,
 ) -> BuildError {
@@ -106,7 +106,7 @@ fn fails_after_linking(
         });
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<Glm5>()
-            .with_tensors(lead.stored_as::<Affine>())
+            .with_tensors(lead.clone().stored_as::<Affine>())
             .on(&cores())
             .with_settings(settings());
         let routing = match text {

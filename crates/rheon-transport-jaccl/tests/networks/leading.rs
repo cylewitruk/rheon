@@ -156,7 +156,7 @@ macro_rules! leads {
         let checkpoint = Checkpoint::read(cluster.dir()).unwrap();
         let choose = $choose;
         Engine::for_model::<MadeUpRouted>()
-            .with_tensors(Tensors::new(cluster.dir(), &checkpoint).stored_as::<Dense>())
+            .with_tensors(Tensors::new(cluster.dir(), checkpoint).stored_as::<Dense>())
             .on(&desk)
             .with_experts(|experts| experts.provided_by(choose(&desk)))
             .connecting(cluster.kinds())

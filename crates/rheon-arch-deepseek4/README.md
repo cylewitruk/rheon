@@ -40,7 +40,7 @@ use rheon_arch_deepseek4::family::{DeepSeek4, TUNING};
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<DeepSeek4>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<BlockFloat>())
     .on(&cores)
     .with_settings(Layers::new().toml(TUNING).change("store.gib=1")?.settings()?)
     .build()?;

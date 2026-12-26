@@ -13,7 +13,7 @@
 //! let gpu = desk.device("gpu").driven_by(Metal).host_memory();
 //!
 //! let mut ready = rheon::Engine::for_model::<M>()
-//!     .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+//!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
 //!     .on(&gpu)
 //!     .with_settings(Layers::new().toml(TUNING).file(&host).settings()?)
 //!     .build()?;
@@ -46,7 +46,7 @@
 //! let builder = Engine::for_model::<MadeUp>().on(&cores);
 //! ```
 //!
-//! ```compile_fail,E0599
+//! ```compile_fail,E0308
 //! # use rheon::{Engine, cluster::Host, testing::MadeUp};
 //! let builder = Engine::for_model::<MadeUp>().on(&Host::remote("tower").device("gpu"));
 //! ```
@@ -56,7 +56,7 @@
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
-//! # fn no_device(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! # fn no_device(tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let ready = Engine::for_model::<MadeUp>().with_tensors(tensors.stored_as::<Dense>()).build();
 //! # }
 //! ```
@@ -122,7 +122,7 @@
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 //! # use rheon::{layers::base::{BestTokens, ChooseTokens}, testing::{MadeUpRouted, RoutedOps}, transport::inproc::Requester};
-//! # fn bare<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Requester)
+//! # fn bare<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Requester)
 //! # where
 //! #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens>,
 //! # {
@@ -392,7 +392,7 @@ impl<D> Given<step::Device> for On<D> {
     }
 }
 
-impl<T, F, D> Given<step::Tensors> for Tensors<'_, T, F, D> {
+impl<T, F, D> Given<step::Tensors> for Tensors<T, F, D> {
     type Value = Self;
 
     fn given(self) -> Self {
@@ -405,8 +405,8 @@ impl<M, V, X, E> Builder<M, Unset, V, X, E> {
     /// ([`Tensors::new`]), a composed model's of a folder or without one ([`Tensors::of`]).
     pub fn with_tensors<T: Listed, F: Form, D: Dir>(
         self,
-        tensors: Tensors<'_, T, F, D>,
-    ) -> Builder<M, Tensors<'_, T, F, D>, V, X, E> {
+        tensors: Tensors<T, F, D>,
+    ) -> Builder<M, Tensors<T, F, D>, V, X, E> {
         Builder {
             model: self.model,
             tensors,
@@ -635,7 +635,7 @@ pub trait Build<D, T, X, E> {
 
 /// Whether a model is dense or routes to experts: how the rank that runs it builds, of tensors `T` stored as `F` says, reading its text files as `X`
 /// says, with what `E` chooses about its experts.
-pub trait Kind<'a, D, M: Model, T, F, X, E> {
+pub trait Kind<D, M: Model, T, F, X, E> {
     /// What it builds.
     type Ready;
 
@@ -643,7 +643,7 @@ pub trait Kind<'a, D, M: Model, T, F, X, E> {
     fn built(
         config: ConfigSource<ConfigOf<M>>,
         device: DeviceRef<D>,
-        tensors: Tensors<'a, T, F>,
+        tensors: Tensors<T, F>,
         settings: Settings,
         text: X,
         experts: E,
@@ -656,17 +656,17 @@ pub struct Dense;
 /// A model with routed experts.
 pub struct Routed;
 
-impl<'a, D, M, T, F, X, E> Build<DeviceRef<D>, Tensors<'a, T, F>, X, E> for OfFamily<M>
+impl<D, M, T, F, X, E> Build<DeviceRef<D>, Tensors<T, F>, X, E> for OfFamily<M>
 where
     M: Model,
-    M::Kind: Kind<'a, D, M, T, F, X, E>,
+    M::Kind: Kind<D, M, T, F, X, E>,
 {
-    type Ready = <M::Kind as Kind<'a, D, M, T, F, X, E>>::Ready;
+    type Ready = <M::Kind as Kind<D, M, T, F, X, E>>::Ready;
 
     fn build(
         self,
         device: DeviceRef<D>,
-        tensors: Tensors<'a, T, F>,
+        tensors: Tensors<T, F>,
         settings: Settings,
         text: X,
         experts: E,
@@ -741,7 +741,7 @@ where
     }
 }
 
-impl<'a, D, B, M, T, F, X, E> Kind<'a, D, M, T, F, X, E> for Dense
+impl<D, B, M, T, F, X, E> Kind<D, M, T, F, X, E> for Dense
 where
     D: Opens<Backend = B>,
     B: Prepare + BestTokens + ReadBack,
@@ -758,7 +758,7 @@ where
     fn built(
         config: ConfigSource<ConfigOf<M>>,
         device: DeviceRef<D>,
-        tensors: Tensors<'a, T, F>,
+        tensors: Tensors<T, F>,
         mut settings: Settings,
         text: X,
         _: E,
@@ -767,11 +767,11 @@ where
         let options = &read.options;
         tensors.read_by::<M>()?;
         let chosen = tensors.chosen::<M>(config, options)?;
-        let text = text.read(tensors.dir, &chosen)?;
-        let tables = sections::opener(read.tables.as_ref(), Some(tensors.dir))?;
+        let text = text.read(&tensors.dir, &chosen)?;
+        let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
         let (backend, mut devices) = opened(&device, &read.backend)?;
 
-        let ending = chosen.ending(tensors.dir);
+        let ending = chosen.ending(&tensors.dir);
         let Chosen {
             running, document, ..
         } = chosen;
@@ -1008,15 +1008,15 @@ where
     }
 }
 
-impl<'a, D, B, M, T, F, X, S, G, P, C> Kind<'a, D, M, T, F, X, ExpertChoices<S, G, P, C>> for Routed
+impl<D, B, M, T, F, X, S, G, P, C> Kind<D, M, T, F, X, ExpertChoices<S, G, P, C>> for Routed
 where
     D: Opens<Backend = B>,
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, F::Quant> + FromFolder<F::Quant>,
-    T: Listed + 'a,
+    T: Listed,
     F: Form,
     C: Reaches<B>,
-    C::Provider<P>: ExpertProvider<B, RankFiles<'a, M, F::Quant, T, OfFolder<M>, C::Links>>,
+    C::Provider<P>: ExpertProvider<B, RankFiles<M, F::Quant, T, OfFolder<M>, C::Links>>,
     X: TextFiles<M>,
     S: MakeStore<B, M::Experts, T>,
     G: MakeGuesser<B, S::Store, M, F::Quant>,
@@ -1026,24 +1026,25 @@ where
     <M::Experts as Experts>::By: RunsExperts<B, M::Experts>,
     Slot: ChoosingOn<B>,
 {
-    type Ready = ReadyRouted<
-        B,
-        M,
-        F::Quant,
-        T,
-        <C::Provider<P> as ExpertProvider<
+    type Ready =
+        ReadyRouted<
             B,
-            RankFiles<'a, M, F::Quant, T, OfFolder<M>, C::Links>,
-        >>::Running,
-        X::Text,
-        S,
-        G,
-    >;
+            M,
+            F::Quant,
+            T,
+            <C::Provider<P> as ExpertProvider<
+                B,
+                RankFiles<M, F::Quant, T, OfFolder<M>, C::Links>,
+            >>::Running,
+            X::Text,
+            S,
+            G,
+        >;
 
     fn built(
         config: ConfigSource<ConfigOf<M>>,
         device: DeviceRef<D>,
-        tensors: Tensors<'a, T, F>,
+        tensors: Tensors<T, F>,
         mut settings: Settings,
         text: X,
         experts: ExpertChoices<S, G, P, C>,
@@ -1061,7 +1062,7 @@ where
             &mut settings,
             device.id(),
         )?;
-        let tables = sections::opener(read.tables.as_ref(), Some(tensors.dir))?;
+        let tables = sections::opener(read.tables.as_ref(), Some(&tensors.dir))?;
         let made = opened(&device, &read.backend)?;
         with_provider(device.id(), made, provider, &providing, |made, stage| {
             tensors.read_by::<M>()?;
@@ -1069,9 +1070,9 @@ where
             let own = RankFiles::of(&tensors, (config, &read.options), level)?;
             let own = own.with_links(C::Links::default());
             let chosen = &own.said.chosen;
-            let text = text.read(tensors.dir, chosen)?;
+            let text = text.read(&tensors.dir, chosen)?;
             let text = (
-                chosen.ending(tensors.dir),
+                chosen.ending(&tensors.dir),
                 text,
                 X::agrees as fn(&_, &[u32]) -> BuildResult<()>,
             );
@@ -1156,22 +1157,22 @@ where
 /// The files of a rank of a model with routed experts, read once: `W` is what they, or code, say of the model beside its tensors.
 ///
 /// `N` is what it has of links to other hosts, which join only once the files are read.
-pub struct RankFiles<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a, W, N = NoLinks> {
-    source: Source<'a, M, Q, T>,
+pub struct RankFiles<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource, W, N = NoLinks> {
+    source: Source<M, Q, T>,
     said: W,
     links: N,
     /// How this rank is held to the others, if there are any.
     validation: Validation,
 }
 
-impl<'a, M, Q, T, W> RankFiles<'a, M, Q, T, W>
+impl<M, Q, T, W> RankFiles<M, Q, T, W>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
 {
     /// The same, with `links`.
-    fn with_links<N>(self, links: N) -> RankFiles<'a, M, Q, T, W, N> {
+    fn with_links<N>(self, links: N) -> RankFiles<M, Q, T, W, N> {
         RankFiles {
             source: self.source,
             said: self.said,
@@ -1181,23 +1182,23 @@ where
     }
 }
 
-impl<'a, M, Q, T, W, L> HasLinks<L> for RankFiles<'a, M, Q, T, W, LinksTo<L>>
+impl<M, Q, T, W, L> HasLinks<L> for RankFiles<M, Q, T, W, LinksTo<L>>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
 {
     fn links(&self) -> &LinksTo<L> {
         &self.links
     }
 }
 
-impl<'a, B, M, Q, T, W, L> JoinedExperts<B> for RankFiles<'a, M, Q, T, W, LinksTo<L>>
+impl<B, M, Q, T, W, L> JoinedExperts<B> for RankFiles<M, Q, T, W, LinksTo<L>>
 where
     B: Backend,
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
     L: Requesting<B>,
     Self: Agreement,
 {
@@ -1208,11 +1209,11 @@ where
     }
 }
 
-impl<'a, M, Q, T, W, N> OwnExperts for RankFiles<'a, M, Q, T, W, N>
+impl<M, Q, T, W, N> OwnExperts for RankFiles<M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
 {
     type Experts = M::Experts;
 
@@ -1230,11 +1231,11 @@ where
     }
 }
 
-impl<'a, M, Q, T, W, N> StoredExperts for RankFiles<'a, M, Q, T, W, N>
+impl<M, Q, T, W, N> StoredExperts for RankFiles<M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
 {
     type Tensors = T;
     type Model = M;
@@ -1312,11 +1313,11 @@ where
     }
 }
 
-impl<'a, M, Q, T, W, N> SharedExperts for RankFiles<'a, M, Q, T, W, N>
+impl<M, Q, T, W, N> SharedExperts for RankFiles<M, Q, T, W, N>
 where
     M: ExpertSource<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
     Self: Agreement,
 {
     fn agreement(&self) -> BuildResult<Vec<u8>> {
@@ -1353,11 +1354,11 @@ where
 pub type Merged<X> = (ExpertCatalog<X>, BTreeMap<u16, Has>);
 
 /// The tensors of a model with routed experts, read once: what the model prepared of them.
-struct Source<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> {
-    prepared: M::Prepared<'a, T>,
+struct Source<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> {
+    prepared: M::Prepared<T>,
 }
 
-impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q, T> {
+impl<M: ExpertSource<Q>, Q: FromFiles, T: TensorSource> Source<M, Q, T> {
     /// The arithmetic that its experts' format carries, which ranks must share.
     fn arithmetic(&self) -> Numbers {
         M::opened(&self.prepared).experts.format.arithmetic()
@@ -1443,7 +1444,7 @@ impl<'a, M: ExpertSource<Q>, Q: FromFiles, T: TensorSource + 'a> Source<'a, M, Q
         let experts = &M::opened(&self.prepared).experts;
         let files = ExpertFiles {
             catalog: Arc::clone(catalog),
-            dir: experts.dir,
+            dir: experts.dir.as_deref(),
             ways: &experts.ways,
             view: &experts.tensors,
         };
@@ -1515,11 +1516,11 @@ pub struct OfFolder<M: Model> {
     options: OptionsOf<M>,
 }
 
-impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> RankFiles<'a, M, Q, T, OfFolder<M>> {
+impl<M: FromFolder<Q>, Q: FromFiles, T: Listed> RankFiles<M, Q, T, OfFolder<M>> {
     /// Those of `tensors`, of the config that `said` selects, prepared as its options say, to run the model, held to the others as `level`
     /// says.
     fn of(
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         said: (ConfigSource<ConfigOf<M>>, &OptionsOf<M>),
         level: Validation,
     ) -> BuildResult<Self> {
@@ -1528,7 +1529,7 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> RankFiles<'a, M, Q, T, 
 
     /// The same, to serve its experts ([`FromFolder::prepare_serving`]).
     fn serving(
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         said: (ConfigSource<ConfigOf<M>>, &OptionsOf<M>),
         level: Validation,
     ) -> BuildResult<Self> {
@@ -1538,14 +1539,14 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> RankFiles<'a, M, Q, T, 
     /// Those of `tensors`, of the config `config` selects, chosen and checked before any tensor is opened, prepared by `prepare` as
     /// `options` say.
     fn read(
-        tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         (config, options): (ConfigSource<ConfigOf<M>>, &OptionsOf<M>),
         level: Validation,
         prepare: impl FnOnce(
-            Opened<'a, T, Q>,
+            Opened<T, Q>,
             (ConfigOf<M>, &Value),
             &OptionsOf<M>,
-        ) -> Result<M::Prepared<'a, T>>,
+        ) -> Result<M::Prepared<T>>,
     ) -> BuildResult<Self> {
         let chosen = tensors.chosen::<M>(config, options)?;
         let Chosen {
@@ -1566,11 +1567,11 @@ impl<'a, M: FromFolder<Q>, Q: FromFiles, T: Listed + 'a> RankFiles<'a, M, Q, T, 
 }
 
 /// The model, as its family tells it, and what it shares beside it, its options among it.
-impl<'a, M, Q, T, N> Agreement for RankFiles<'a, M, Q, T, OfFolder<M>, N>
+impl<M, Q, T, N> Agreement for RankFiles<M, Q, T, OfFolder<M>, N>
 where
     M: family::Told<Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
 {
     fn told(&self) -> Result<Value> {
         let OfFolder { chosen, options } = &self.said;
@@ -1593,8 +1594,8 @@ where
     clippy::type_complexity,
     reason = "the rank that runs the model, as its parts make it"
 )]
-fn routing<'a, B, M, Q, T, W, N, P, X, S, G>(
-    own: &RankFiles<'a, M, Q, T, W, N>,
+fn routing<B, M, Q, T, W, N, P, X, S, G>(
+    own: &RankFiles<M, Q, T, W, N>,
     ((device, Own((stored, guessing)), providing), (settings, tables, others)): (
         (&DeviceId, &Own<(S::Settings, G::Settings)>, &P::Settings),
         (&EngineSettings, &DiskTables, &mut Settings),
@@ -1608,8 +1609,8 @@ where
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
-    P: ExpertProvider<B, RankFiles<'a, M, Q, T, W, N>>,
+    T: TensorSource,
+    P: ExpertProvider<B, RankFiles<M, Q, T, W, N>>,
     S: MakeStore<B, M::Experts, T>,
     G: MakeGuesser<B, S::Store, M, Q>,
     <RoutedModel<B, M, Q, T, S> as Architecture<B>>::State: SequenceState,
@@ -1691,9 +1692,9 @@ where
     clippy::type_complexity,
     reason = "the routing rank, as its parts make it"
 )]
-fn engine<'a, B, M, Q, T, R, S, G>(
+fn engine<B, M, Q, T, R, S, G>(
     host: &Host<B, M::Experts, S::Store>,
-    prepared: &M::Prepared<'a, T>,
+    prepared: &M::Prepared<T>,
     (ending, agrees): (Ending<'_>, impl FnOnce(&[u32]) -> BuildResult<()>),
     (placement, provider, guesses): (Placement, Arc<R>, GuesserOf<B, M, Q, T, S, G>),
     (settings, with): (&EngineSettings, &mut Loading<'_>),
@@ -1702,7 +1703,7 @@ where
     B: RoutedBackend<M::Experts>,
     M: LoadRouted<B, Q>,
     Q: FromFiles,
-    T: TensorSource + 'a,
+    T: TensorSource,
     R: Provides<B>,
     S: MakeStore<B, M::Experts, T>,
     G: MakeGuesser<B, S::Store, M, Q>,

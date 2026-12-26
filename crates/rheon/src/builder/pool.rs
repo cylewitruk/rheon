@@ -22,7 +22,7 @@
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 //! # fn unable<D: Opens<Backend: Backend>>(
 //! #     (cores, npu): (&Device<Cpu, InMemory>, &Device<D, InMemory>),
-//! #     tensors: Tensors<'_, Checkpoint<Vec<u8>>>,
+//! #     tensors: Tensors<Checkpoint<Vec<u8>>>,
 //! # ) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())

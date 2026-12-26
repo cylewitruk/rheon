@@ -425,15 +425,15 @@ fn settings(slots: usize, more: &[&str]) -> Settings {
 #[test]
 fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_and_over_two_ranks()
 {
-    let file = weights();
-    let stepped = by_hand(&file);
+    let tensors = Tensors::of(weights()).stored_as::<Dense>();
+    let stepped = by_hand(&tensors.source);
     // A cut is scored by the trunk's head, a decoded token by the layer that guesses' too.
     let scored: Vec<usize> = stepped.iter().map(Vec::len).collect();
     assert_eq!(scored, [4 * VOCAB, 3 * VOCAB, 2 * VOCAB, 2 * VOCAB]);
 
     // Alone.
     let mut ready = Engine::composed(spec())
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(tensors.clone())
         .on(&cores())
         .with_settings(settings(12, &[]))
         .build()
@@ -450,15 +450,12 @@ fn a_model_of_every_newer_piece_composed_in_code_is_the_one_made_by_hand_alone_a
         let serving = scope.spawn(|| {
             let shelf = cores();
             Worker::on(&shelf.host())
-                .serving(
-                    &shelf,
-                    ServedExperts::of_spec(spec(), Tensors::of(&file).stored_as::<Dense>()),
-                )
+                .serving(&shelf, ServedExperts::of_spec(spec(), tensors.clone()))
                 .with_settings(settings(8, &[]))
                 .run_over(answer)
         });
         let routing = Engine::composed(spec())
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_experts(|experts| experts.provided_by(LinkedExperts::over(vec![ask])))
             .with_settings(settings(8, &["placement.helper_share=0.5"]))

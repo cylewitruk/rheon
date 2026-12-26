@@ -14,7 +14,15 @@ use rheon::{
     testing::cores,
 };
 use rheon_testing::cause;
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, fs, iter, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs, iter,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use rheon::{
     Backend as _, CombineOrder, DType, Dense, Drive, Engine, Listed, ProductKey, Sequence,
@@ -400,7 +408,7 @@ fn the_engine_reads_its_settings() {
     let tensors = Tensors::of(&file).stored_as::<Dense>();
 
     // Read in chunks of three, as an engine made by hand that reads as many.
-    let mut ready = built!(spec(&[]), tensors, settings(&["engine.chunk=3"])).unwrap();
+    let mut ready = built!(spec(&[]), tensors.clone(), settings(&["engine.chunk=3"])).unwrap();
     assert_eq!(
         picks(ready.engine(), &PROMPT, NEW),
         by_hand(spec(&[]), &file, 3)
@@ -412,6 +420,29 @@ fn the_engine_reads_its_settings() {
         got.map(drop),
         Err(BuildError::Scheduler(SettingsError::ZeroChunk))
     );
+}
+
+/// Tensors given away go once the engine is built, unless it reads its experts from them.
+#[test]
+fn tensors_go_once_nothing_reads_them() {
+    let tensors = Tensors::of(weights()).stored_as::<Dense>();
+    let held = Arc::downgrade(&tensors.source);
+    let ready = built!(spec(&[]), tensors, Settings::default()).unwrap();
+    assert_eq!(held.strong_count(), 0);
+    ready.finish(Ok(())).unwrap();
+
+    // Those of a model with experts go with its engine, once the store's threads have ended.
+    let tensors = Tensors::of(routed_weights()).stored_as::<Dense>();
+    let held = Arc::downgrade(&tensors.source);
+    let room = settings(&["store.gib=1", "store.slots=8"]);
+    let ready = built!(routed(), tensors, room).unwrap();
+    assert!(held.strong_count() > 0);
+    ready.finish(Ok(())).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while held.strong_count() > 0 {
+        assert!(Instant::now() < end, "still held");
+        thread::yield_now();
+    }
 }
 
 #[test]
@@ -809,14 +840,14 @@ fn a_routed_models_matrices_are_held_against_what_the_files_say_by_any_name_the_
             alias,
         };
         let mut ready =
-            built!(routed(), Tensors::of(&unsaid).stored_as::<Affine>(), room()).unwrap();
+            built!(routed(), Tensors::of(unsaid).stored_as::<Affine>(), room()).unwrap();
         picks(ready.engine(), &PROMPT, NEW);
         ready.finish(Ok(())).unwrap();
         let said: Calling<TensorFile> = Aliased {
             source: said,
             alias,
         };
-        let got = built!(routed(), Tensors::of(&said).stored_as::<Affine>(), room());
+        let got = built!(routed(), Tensors::of(said).stored_as::<Affine>(), room());
         let error = got.err().expect("refused");
         std::assert_matches!(cause(&error), MetadataError::Dense { name, .. } if name == plain);
     }
@@ -856,7 +887,7 @@ fn experts_that_run_nowhere_keep_their_records_and_hold_no_router_against_the_fo
             .unwrap()
             .contains("unused.mlp.experts.0.gate_proj")
     );
-    let mut ready = built!(unused(), Tensors::of(&file).stored_as::<Dense>(), room()).unwrap();
+    let mut ready = built!(unused(), Tensors::of(file).stored_as::<Dense>(), room()).unwrap();
     picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
 }
@@ -869,7 +900,12 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
         .filter_map(|(name, _)| name.strip_suffix(".weight"));
     let matrices: Vec<&str> = matrices.collect();
     let plain = Arc::new(file.clone());
-    let mut ready = built!(routed(), Tensors::of(&plain).stored_as::<Dense>(), room()).unwrap();
+    let mut ready = built!(
+        routed(),
+        Tensors::of(Arc::clone(&plain)).stored_as::<Dense>(),
+        room()
+    )
+    .unwrap();
     let want = picks(ready.engine(), &PROMPT, NEW);
     ready.finish(Ok(())).unwrap();
 
@@ -889,7 +925,7 @@ fn a_config_exempts_a_routed_models_plain_matrices_by_any_name_the_source_calls_
             source: checkpoint,
             alias: |name: &str| Some(format!("alias.{name}")),
         };
-        let tensors = Tensors::new(&made.0, &aliased).stored_as::<Affine>();
+        let tensors = Tensors::new(&made.0, aliased).stored_as::<Affine>();
         let mut ready = built!(routed(), tensors, room()).unwrap();
         assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
         ready.finish(Ok(())).unwrap();
@@ -1055,7 +1091,7 @@ fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
 
     // Without a folder, its tables are read into memory; said to be on disk, it is refused.
     let tensors = Tensors::of(&file).stored_as::<Dense>();
-    let mut ready = built!(tokened(), tensors, Settings::default()).unwrap();
+    let mut ready = built!(tokened(), tensors.clone(), Settings::default()).unwrap();
     assert_eq!(logits!(ready.engine().model()), want);
     assert_eq!(ready.table_reads().gathers, 0);
     let refused = built!(tokened(), tensors, settings(&["tables.on_disk=true"]));
@@ -1071,7 +1107,7 @@ fn a_model_composed_with_ngrams_reads_its_tables_as_its_settings_say() {
         (&["tables.threads=2"], true),
         (&["tables.on_disk=false"], false),
     ] {
-        let mut ready = built!(tokened(), folder, settings(changes)).unwrap();
+        let mut ready = built!(tokened(), folder.clone(), settings(changes)).unwrap();
         assert_eq!(logits!(ready.engine().model()), want, "{changes:?}");
         assert_eq!(ready.table_reads().gathers > 0, from_disk, "{changes:?}");
     }

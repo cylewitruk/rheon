@@ -227,7 +227,7 @@ fn through_the_builder_it_is_the_model_built_in_code() {
 
     let (config, weights) = (config(), checkpoint());
     let mut ready = Engine::composed(spec(&config).unwrap())
-        .with_tensors(Tensors::of(&weights).stored_as::<Dense>())
+        .with_tensors(Tensors::of(weights.clone()).stored_as::<Dense>())
         .on(&cores())
         .with_settings(
             Layers::new()

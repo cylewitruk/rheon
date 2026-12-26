@@ -19,10 +19,10 @@ type Source = Checkpoint<Vec<u8>>;
 /// The builder's steps over DeepSeek-V4.1 on a backend, alone, taking ids. Compiled for the backend, and never run.
 macro_rules! builds_on {
     ($backend:ty) => {
-        const _: fn($backend, Tensors<'_, Source>) -> BuildResult<()> = |backend, folder| {
+        const _: fn($backend, Tensors<Source>) -> BuildResult<()> = |backend, folder| {
             loads_routed::<$backend, DeepSeek4, BlockFloat>();
             let ids = Engine::for_model::<DeepSeek4>()
-                .with_tensors(folder.stored_as::<BlockFloat>())
+                .with_tensors(folder.clone().stored_as::<BlockFloat>())
                 .on(&device_of(backend))
                 .build()?;
             ids.finish(Ok(())).map_err(Into::into)

@@ -410,7 +410,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// ```
 /// # use rheon::{Dense, builder::{BuildResult, Opens, ServedExperts, Worker}, cluster::{Device, InMemory}, family::Tensors};
 /// # use rheon::{safetensors::Checkpoint, testing::{ExpertOps, MadeUpRouted}, transport::inproc::Server};
-/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
+/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Server) -> BuildResult<()>
 /// # where
 /// #     D: Opens<Backend: ExpertOps>,
 /// # {
@@ -426,7 +426,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// ```compile_fail,E0277
 /// # use rheon::{Dense, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::testing::{ExpertOps, MadeUpRouted};
-/// # fn alone<D: Opens<Backend: ExpertOps>>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+/// # fn alone<D: Opens<Backend: ExpertOps>>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 /// let ready = Engine::for_model::<MadeUpRouted>()
 ///     .with_tensors(tensors.stored_as::<Dense>())
 ///     .on(gpu)
@@ -440,7 +440,7 @@ impl<Q: QuantFormat, B: Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add> RoutedO
 /// # use rheon::{Dense, DenseLayout, ReadBack, builder::{Opens, ServedExperts, Worker}, cluster::{Device, InMemory}};
 /// # use rheon::{family::Tensors, safetensors::Checkpoint};
 /// # use rheon::{layers::{base::Reads, moe::MoeCombine}, testing::MadeUpRouted, transport::inproc::Server};
-/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, link: Server)
+/// # fn serving<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, link: Server)
 /// # where
 /// #     D: Opens<Backend: ReadBack + MoeCombine + Reads<DenseLayout>>,
 /// # {
@@ -977,7 +977,7 @@ impl<B: Ops<Q>, Q: FromFiles> LoadDense<B, Q> for MadeUp {
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        tensors: &Opened<'_, T, Q>,
+        tensors: &Opened<T, Q>,
         config: Config,
         _: &Options,
         _: &mut Loading<'_>,
@@ -1089,8 +1089,8 @@ impl Sizes for RoutedSizes {
 pub type MadeUpRelease = Release<RoutedSizes>;
 
 /// A folder of the model with routed experts, read once.
-pub struct Prepared<'a, T, Q> {
-    folder: Opened<'a, T, Q>,
+pub struct Prepared<T, Q> {
+    folder: Opened<T, Q>,
     /// Its config, as it runs.
     config: Config,
     /// What both ranks must share, but the config.
@@ -1099,42 +1099,40 @@ pub struct Prepared<'a, T, Q> {
 
 impl<Q: FromFiles, W: 'static> ExpertSource<Q> for MadeUpWith<W> {
     type Experts = Experts<Q>;
-    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
+    type Prepared<T: TensorSource> = Prepared<T, Q>;
 
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
-    ) -> &'p Opened<'a, T, Q> {
+    fn opened<T: TensorSource>(prepared: &Prepared<T, Q>) -> &Opened<T, Q> {
         &prepared.folder
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
+    fn catalog<T: TensorSource>(
+        prepared: &Prepared<T, Q>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Experts<Q>>> {
         catalog(&prepared.config, &prepared.folder.experts.format, source)
     }
 
-    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T, Q>, _: ExpertKey) -> bool {
+    fn runs<T: TensorSource>(_: &Prepared<T, Q>, _: ExpertKey) -> bool {
         true
     }
 
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T, Q>,
+    fn arithmetic<'p, T: TensorSource + 'p>(
+        prepared: &'p Prepared<T, Q>,
     ) -> &'p impl ExpertArithmetic<Experts<Q>> {
         &prepared.config
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
+    fn top<T: TensorSource>(prepared: &Prepared<T, Q>) -> usize {
         prepared.config.top
     }
 }
 
 impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
-    fn prepare<'a, T: TensorSource + 'a>(
-        folder: Opened<'a, T, Q>,
+    fn prepare<T: TensorSource>(
+        folder: Opened<T, Q>,
         (config, _): (Config, &Value),
         options: &Options,
-    ) -> Result<Prepared<'a, T, Q>> {
+    ) -> Result<Prepared<T, Q>> {
         let model = serde_json::to_value(options).map_err(Error::request)?;
         Ok(Prepared {
             folder,
@@ -1143,7 +1141,7 @@ impl<Q: FromFiles, W: 'static> FromFolder<Q> for MadeUpWith<W> {
         })
     }
 
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+    fn shared<T: TensorSource>(prepared: &Prepared<T, Q>) -> Value {
         prepared.shared.clone()
     }
 }
@@ -1156,8 +1154,8 @@ impl<Q: FromFiles, W: 'static> Routers<Q> for MadeUpWith<W> {
     type Pick = Best;
 
     /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T, Q>,
+    fn routers<T: TensorSource>(
+        prepared: &Prepared<T, Q>,
     ) -> Result<BTreeMap<u16, Gate<Softmax, Best>>> {
         let experts = prepared.config.experts;
         (routers(&prepared.config, &prepared.folder.tensors)?.into_iter())
@@ -1169,9 +1167,9 @@ impl<Q: FromFiles, W: 'static> Routers<Q> for MadeUpWith<W> {
 impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeUpWith<W> {
     type Model<S: ExpertStore<B> + 'static> = RoutedModel<B, Arc<S>, W, Q>;
 
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Prepared<'a, T, Q>,
+        prepared: &Prepared<T, Q>,
         parts: ExpertParts<Experts<Q>, S>,
         _: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {
@@ -1190,7 +1188,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// # use rheon::{Dense, DenseLayout, Engine, builder::{BuildResult, Opens}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) -> BuildResult<()>
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) -> BuildResult<()>
 /// # where
 /// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
@@ -1209,7 +1207,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// # use rheon::{Dense, DenseLayout, Engine, builder::Opens, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
 /// # where
 /// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
@@ -1226,7 +1224,7 @@ impl<B: RoutedOps<Q>, Q: FromFiles, W: Routing<B, Q>> LoadRouted<B, Q> for MadeU
 /// # use rheon::{Dense, DenseLayout, Engine, builder::{Opens, guesser::Lookahead}, cluster::{Device, InMemory}, family::Tensors, safetensors::Checkpoint};
 /// # use rheon::layers::base::{BestTokens, ChooseTokens, Reads};
 /// # use rheon::testing::{MadeUpRouted, RoutedOps, WithoutRouters};
-/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>)
+/// # fn alone<D>(gpu: &Device<D, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>)
 /// # where
 /// #     D: Opens<Backend: RoutedOps + BestTokens + ChooseTokens + Reads<DenseLayout>>,
 /// # {
@@ -1269,68 +1267,66 @@ impl<M: family::Model> family::Model for WithoutRouters<M> {
 
 impl<M: ExpertSource<Q>, Q: FromFiles> ExpertSource<Q> for WithoutRouters<M> {
     type Experts = M::Experts;
-    type Prepared<'a, T: TensorSource + 'a> = M::Prepared<'a, T>;
+    type Prepared<T: TensorSource> = M::Prepared<T>;
 
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
-    ) -> &'p Opened<'a, T, Q> {
+    fn opened<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Opened<T, Q> {
         M::opened(prepared)
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn catalog<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>> {
         M::catalog(prepared, source)
     }
 
-    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+    fn runs<T: TensorSource>(prepared: &Self::Prepared<T>, key: ExpertKey) -> bool {
         M::runs(prepared, key)
     }
 
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
+    fn arithmetic<'p, T: TensorSource + 'p>(
+        prepared: &'p Self::Prepared<T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts> {
         M::arithmetic(prepared)
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+    fn top<T: TensorSource>(prepared: &Self::Prepared<T>) -> usize {
         M::top(prepared)
     }
 }
 
 impl<M: FromFolder<Q>, Q: FromFiles> FromFolder<Q> for WithoutRouters<M> {
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
+    fn prepare<T: TensorSource>(
+        tensors: Opened<T, Q>,
         config: (ConfigOf<M>, &Value),
         options: &OptionsOf<M>,
-    ) -> Result<Self::Prepared<'a, T>> {
+    ) -> Result<Self::Prepared<T>> {
         M::prepare(tensors, config, options)
     }
 
-    fn prepare_serving<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
+    fn prepare_serving<T: TensorSource>(
+        tensors: Opened<T, Q>,
         config: (ConfigOf<M>, &Value),
         options: &OptionsOf<M>,
-    ) -> Result<Self::Prepared<'a, T>> {
+    ) -> Result<Self::Prepared<T>> {
         M::prepare_serving(tensors, config, options)
     }
 
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+    fn shared<T: TensorSource>(prepared: &Self::Prepared<T>) -> Value {
         M::shared(prepared)
     }
 }
 
 impl<M: Told<Q>, Q: FromFiles> Told<Q> for WithoutRouters<M> {
-    fn told<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn told<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         chosen: (&Chosen<ConfigOf<M>>, &OptionsOf<M>),
     ) -> Result<Value> {
         M::told(prepared, chosen)
     }
 
-    fn agrees<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn agrees<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         chosen: &Chosen<ConfigOf<M>>,
         theirs: &Value,
     ) -> Result<()> {
@@ -1341,16 +1337,16 @@ impl<M: Told<Q>, Q: FromFiles> Told<Q> for WithoutRouters<M> {
 impl<B: Backend, Q: FromFiles, M: LoadRouted<B, Q>> LoadRouted<B, Q> for WithoutRouters<M> {
     type Model<S: ExpertStore<B> + 'static> = M::Model<S>;
 
-    fn devices<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn devices<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         visit: &mut impl VisitDevices,
     ) -> Result<()> {
         M::devices(prepared, visit)
     }
 
-    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+    fn load<T: TensorSource, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Self::Prepared<'a, T>,
+        prepared: &Self::Prepared<T>,
         parts: ExpertParts<Self::Experts, S>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<S>>> {

@@ -127,7 +127,7 @@ fn over(
             mut links,
         } = connected;
         let checkpoint = Checkpoint::read(&dir).unwrap();
-        let tensors = Tensors::new(&dir, &checkpoint).stored_as::<Dense>();
+        let tensors = Tensors::new(&*dir, checkpoint).stored_as::<Dense>();
         let settings = routed_settings(&["placement.helper_share=1.0"]);
 
         if own.name != "desk" {

@@ -520,13 +520,14 @@ fn picked_by_hand(spec: Spec<Landing>, file: &TensorFile) -> Vec<u8> {
 #[test]
 fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_built_by_hand() {
     let c = Config::routed();
-    let file = Arc::new(weights(&c));
+    let tensors = Tensors::of(weights(&c)).stored_as::<Dense>();
+    let file = &*tensors.source;
     let every = c.layers * c.experts;
 
     // Its experts read from the tensors given, all held, routes landing on the host and staying on the device: logits and kept rows.
-    let want = composed(spec::<Landing, _, _, _>(&c), &file).unwrap();
+    let want = composed(spec::<Landing, _, _, _>(&c), file).unwrap();
     let mut ready = Engine::composed(spec::<Landing, _, _, _>(&c))
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(tensors.clone())
         .on(&cores())
         .with_settings(settings(every, &[]))
         .build()
@@ -535,9 +536,9 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
     assert_eq!(steps(model, model.config(), model.state().unwrap()), want);
     ready.finish(Ok(())).unwrap();
 
-    let want = composed(spec::<Staying, _, _, _>(&c), &file).unwrap();
+    let want = composed(spec::<Staying, _, _, _>(&c), file).unwrap();
     let mut ready = Engine::composed(spec::<Staying, _, _, _>(&c))
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(tensors.clone())
         .on(&cores())
         .with_settings(settings(every, &[]))
         .build()
@@ -548,11 +549,11 @@ fn a_model_with_routed_experts_composed_in_code_through_the_builder_is_the_one_b
 
     // Its tokens, every expert held, then room for a layer's and one more, read as routes pick them and guessed ahead in the order
     // the spec runs them, numbered out of order.
-    let want = picked_by_hand(spec::<Landing, _, _, _>(&c), &file);
+    let want = picked_by_hand(spec::<Landing, _, _, _>(&c), file);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
     let picked = |spec: Spec<Landing>, slots, changes: &[&str]| {
         let mut ready = Engine::composed(spec)
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
@@ -584,7 +585,7 @@ fn experts_run_by_parts_are_carried_through_the_builder_and_its_catalog() {
     // Through the builder, every expert held.
     let built = |slots, changes: &[&str]| {
         Engine::composed(spec::<InParts, _, _, _>(&c))
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
@@ -630,7 +631,7 @@ fn experts_run_by_parts_of_settings_their_steps_cant_run_are_refused_when_built(
         );
 
         let built = Engine::composed(spec_of::<InParts, _, _, _>(&c, &described))
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
             .with_settings(settings(every, &[]))
             .build()
@@ -660,7 +661,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
     macro_rules! built {
         ($spec:expr) => {
             Engine::composed($spec)
-                .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+                .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
                 .on(&cores())
                 .with_settings(settings(every, &["placement.helper_share=1.0"]))
         };
@@ -677,7 +678,7 @@ fn a_rank_that_runs_none_of_its_experts_by_parts_isnt_refused_what_its_steps_can
     let (requester, server) = inproc::link();
     let (routing, serving) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let tensors = Tensors::of(&file).stored_as::<Dense>();
+            let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
             let spec = spec_of::<Landing, _, _, _>(&c, &described);
             worker(&cores(), ServedExperts::of_spec(spec, tensors))
                 .with_settings(settings(every, &["placement.helper_share=1.0"]))
@@ -717,7 +718,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
         (host, gpu)
     });
     let [(_, desk), (shelf, there)] = &hosts;
-    let tensors = || Tensors::of(&file).stored_as::<Dense>();
+    let tensors = || Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
     let engine = || {
         Engine::composed(spec::<Landing, _, _, _>(&c))
             .with_tensors(tensors())
@@ -761,7 +762,7 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     let every = c.layers * c.experts;
 
     // A guesser has no token: it has no gates of the route, and no table is made for it.
-    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
     let prepared = FromSpec::open(spec::<Tabled, _, _, _>(&c), &tensors).unwrap();
     let gates = <Spec<Tabled> as Routers<Dense>>::routers(&prepared).unwrap();
     assert_eq!(gates.len(), 0);
@@ -769,7 +770,7 @@ fn a_route_by_a_table_of_tokens_is_guessed_nothing_of_and_runs_through_the_build
     // Through the builder, every expert held; then read as routes pick them, guesses asked for, none made.
     let built = |slots, changes: &[&str]| {
         Engine::composed(spec::<Tabled, _, _, _>(&c))
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&cores())
             .with_settings(settings(slots, changes))
             .build()
@@ -804,7 +805,7 @@ fn layers_started_early_from_the_fused_route_through_the_builder_are_the_ones_bu
     // the tensors given and kept, layers started early with them.
     let want = composed(spec_of::<FusedLanding, _, _, _>(&c, &picking(&c)), &file).unwrap();
     let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
         .with_experts(|experts| {
             experts.cached_in(EqualSlots::default().evicted_by(KeepAll).read_by(Given))
@@ -831,7 +832,7 @@ fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
     let run = |room, layers: Vec<Vec<u16>>| {
         let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
         let mut ready = Engine::composed(spec_of::<FusedEarly, _, _, _>(&c, &picking(&c)))
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&gpu)
             .with_experts(|experts| {
                 let local = LocalExperts::on(&beside).cached_in(store());
@@ -863,7 +864,7 @@ fn experts_without_a_folder_arent_read_from_disks() {
     let c = Config::routed();
     let file = Arc::new(weights(&c));
     let got = Engine::composed(spec::<Landing, _, _, _>(&c))
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
         .with_experts(|experts| experts.cached_in(EqualSlots::default().evicted_by(Faded)))
         .with_settings(settings(c.layers * c.experts, &[]))
@@ -1539,7 +1540,7 @@ fn route_picks(c: &Config, (matrix, bias): (&[f32], &Vec<f32>), row: &[f32]) -> 
 fn a_guessers_gates_rank_as_the_route_does_by_the_bias_it_picks_by_too() {
     let c = Config::routed();
     let file = Arc::new(with_bias(&weights(&c), &c));
-    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
     let prepared = FromSpec::open(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &tensors).unwrap();
     let gates = <Spec<Landing> as Routers<Dense>>::routers(&prepared).unwrap();
 
@@ -1581,7 +1582,7 @@ fn a_bias_is_read_as_stored_and_a_matrix_under_its_name_is_none_the_spec_reads()
         file.insert(name, desc, vec![0; c.experts * 4]).unwrap();
     }
     let file = Arc::new(file);
-    let tensors = Tensors::of(&file).stored_as::<Dense>();
+    let tensors = Tensors::of(Arc::clone(&file)).stored_as::<Dense>();
     FromSpec::open(spec_of::<Landing, _, _, _>(&c, &picking(&c)), &tensors).unwrap();
 }
 
@@ -1652,7 +1653,7 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         };
     }
     let alone = |spec: Spec<Landing>, file: &TensorFile| {
-        built!(spec, file).build().and_then(|mut ready| {
+        built!(spec, file.clone()).build().and_then(|mut ready| {
             let got = picks(ready.engine(), &PROMPT, NEW);
             ready.finish(Ok(got)).map_err(Into::into)
         })
@@ -1678,12 +1679,12 @@ fn records_alone_may_be_missing_whole_but_not_in_part_on_a_rank_alone_or_between
         let (requester, server) = inproc::link();
         thread::scope(|scope| {
             let serving = scope.spawn(|| {
-                let tensors = Tensors::of(&helper).stored_as::<Dense>();
+                let tensors = Tensors::of(helper.clone()).stored_as::<Dense>();
                 worker(&cores(), ServedExperts::of_spec(with_records(&c), tensors))
                     .with_settings(settings(every, &[]))
                     .run_over(server)
             });
-            let routing = built!(with_records(&c), &lead)
+            let routing = built!(with_records(&c), lead.clone())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
                 .build()
                 .and_then(|mut ready| {
@@ -1727,7 +1728,7 @@ fn records_alone_need_a_device_that_holds_them_and_no_more() {
         let store = || EqualSlots::default().evicted_by(KeepAll).read_by(Given);
         let slots = format!("devices.{name}.store.slots=3");
         let built = Engine::composed(with_records(&c))
-            .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+            .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
             .on(&gpu)
             .with_experts(|experts| {
                 let local = LocalExperts::on(&narrow).cached_in(store());

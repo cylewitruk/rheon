@@ -412,17 +412,17 @@ fn a_device_runs_experts_and_a_mixer() {
             "placement.helper_share=0.5",
         ])
     };
-    let want = said!(on!(&gpu, routed(), &file, room()));
+    let want = said!(on!(&gpu, routed(), file.clone(), room()));
 
     let there = || routed_of::<Elsewhere<Cpu, Attention>>(|| attention(true).on(&cores));
-    assert_eq!(said!(on!(&gpu, there(), &file, room())), want);
+    assert_eq!(said!(on!(&gpu, there(), file.clone(), room())), want);
 
     // Experts on two devices are read from a folder.
     let made = Made::new("composed-elsewhere");
     save(&made.0, &file);
     let checkpoint = Arc::new(Checkpoint::read(&made.0).unwrap());
     let mut ready = Engine::composed(there())
-        .with_tensors(Tensors::new(&made.0, &checkpoint).stored_as::<Dense>())
+        .with_tensors(Tensors::new(&made.0, checkpoint).stored_as::<Dense>())
         .on(&gpu)
         .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
         .with_settings(room())

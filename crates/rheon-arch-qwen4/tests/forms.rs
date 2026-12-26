@@ -13,7 +13,7 @@ use rheon::{
     testing::{cores, rejection, worker},
 };
 use rheon_testing::cause;
-use std::{assert_matches, error::Error as _, fs, path::Path, sync::Arc, thread};
+use std::{assert_matches, error::Error as _, fs, path::Path, thread};
 
 use rheon::{
     DType, Dense, Engine, Error, FromFiles, TensorDesc, TensorFile, TensorSource as _,
@@ -71,16 +71,21 @@ fn made(kind: &str) -> (TensorFile, String) {
     (file.to_file().unwrap(), config)
 }
 
+/// The tensors of the folder `dir`, and of the experts' folder `experts` if given.
+fn opened(dir: &Path, experts: Option<&Path>) -> Tensors<Checkpoint<Vec<u8>>> {
+    let read = |dir| Checkpoint::read(dir).unwrap();
+    let tensors = Tensors::new(dir, read(dir));
+    match experts {
+        Some(experts) => tensors.experts_from(experts, read(experts)),
+        None => tensors,
+    }
+}
+
 /// An engine of the model `$model` in `$dir`, stored as `$form`, its experts read from `$experts` if given.
 macro_rules! run {
     ($model:ty, $form:ty, $dir:expr, $experts:expr, $settings:expr, |$engine:ident| $with:expr) => {{
         let (dir, experts): (&Path, Option<&Path>) = ($dir, $experts);
-        let tensors = Checkpoint::read(dir).unwrap();
-        let apart = experts.map(|dir| Checkpoint::read(dir).unwrap());
-        let opened = Tensors {
-            experts: experts.zip(apart.as_ref()),
-            ..Tensors::new(dir, &tensors).stored_as::<$form>()
-        };
+        let opened = opened(dir, experts).stored_as::<$form>();
         let built = Engine::for_model::<$model>()
             .with_tensors(opened)
             .on(&cores())
@@ -95,16 +100,11 @@ macro_rules! run {
 }
 
 /// What the model with experts in `$dir`, stored as `$form`, of their own folder `$experts` if given, says with its experts read from the
-/// tensors it is given, which it holds in an `Arc`, and not from their files.
+/// tensors it is given, and not from their files.
 macro_rules! given {
     ($form:ty, $dir:expr, $experts:expr) => {{
         let (dir, experts): (&Path, Option<&Path>) = ($dir, $experts);
-        let tensors = Arc::new(Checkpoint::read(dir).unwrap());
-        let apart = experts.map(|dir| Arc::new(Checkpoint::read(dir).unwrap()));
-        let opened = Tensors {
-            experts: experts.zip(apart.as_ref()),
-            ..Tensors::new(dir, &tensors).stored_as::<$form>()
-        };
+        let opened = opened(dir, experts).stored_as::<$form>();
         let mut ready = Engine::for_model::<Qwen4Moe>()
             .with_tensors(opened)
             .on(&cores())
@@ -498,13 +498,8 @@ impl<Q: FromFiles> VisitForm<Q> for Name {
 #[test]
 fn the_folder_its_experts_are_read_from_tells_its_form() {
     let made = Apart::new();
-    let model = Checkpoint::read(&made.model.0).unwrap();
     let find = |experts: Option<&Path>, named: Option<&str>| {
-        let apart = experts.map(|dir| Checkpoint::read(dir).unwrap());
-        let tensors = Tensors {
-            experts: experts.zip(apart.as_ref()),
-            ..Tensors::new(&made.model.0, &model)
-        };
+        let tensors = opened(&made.model.0, experts);
         let (config, _) = tensors.config::<Qwen4Moe>().unwrap();
         find_form::<Qwen4Moe, (Dense, Affine), _, _>(
             &tensors,

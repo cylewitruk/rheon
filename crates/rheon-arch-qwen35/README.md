@@ -60,7 +60,7 @@ use rheon_arch_qwen35::family::Qwen35;
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<Qwen35>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
     .with_settings(Layers::new().change("store.gib=1")?.settings()?)
     .build()?;

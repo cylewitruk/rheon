@@ -122,7 +122,7 @@ fn a_folders_generation_ends_replace_its_models_and_a_composed_one_keeps_its_sto
         serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap()).unwrap();
     let composed = || {
         let spec = llama::spec(&config).unwrap();
-        let built = Engine::composed(spec).with_tensors(folder);
+        let built = Engine::composed(spec).with_tensors(folder.clone());
         built.on(&cores()).build().unwrap()
     };
 
@@ -145,7 +145,7 @@ fn a_folders_generation_ends_replace_its_models_and_a_composed_one_keeps_its_sto
     fs::write(made.0.join("generation_config.json"), generation).unwrap();
 
     let mut family = Engine::for_model::<Llama>()
-        .with_tensors(folder)
+        .with_tensors(folder.clone())
         .on(&cores())
         .build()
         .unwrap();

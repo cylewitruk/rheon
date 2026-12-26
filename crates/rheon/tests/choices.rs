@@ -758,10 +758,10 @@ where
     type Settings = ();
     type Guesses = Watching;
 
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
-        _: &M::Prepared<'a, T>,
+        _: &M::Prepared<T>,
         (): &(),
     ) -> Result<Option<Watching>> {
         Ok(Some(Watching::default()))
@@ -890,10 +890,10 @@ where
     type Settings = ();
     type Guesses = Observer;
 
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
-        _: &M::Prepared<'a, T>,
+        _: &M::Prepared<T>,
         (): &(),
     ) -> Result<Option<Observer>> {
         Ok(Some(Observer {

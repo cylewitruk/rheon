@@ -45,7 +45,7 @@
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, builder::ServedExperts, family::Tensors, safetensors::Checkpoint, testing::MadeUp};
-//! # fn dense(tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! # fn dense(tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let experts = ServedExperts::of_model::<MadeUp>(tensors.stored_as::<Dense>());
 //! # }
 //! ```

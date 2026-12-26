@@ -48,7 +48,7 @@ let tensors = Checkpoint::read(&dir)?;
 let desk = Host::local("desk");
 let cores = desk.device("cores").driven_by(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUp>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
     .with_settings(Layers::new().change("engine.chunk=3")?.settings()?)
     .build()?;
@@ -61,14 +61,14 @@ Two ranks over a link in one process: a worker serves experts, and an engine rou
 ```rust,ignore
 let (requester, server) = inproc::link();
 // On a thread of its own:
-let experts = Tensors::new(helper, &helper_tensors).stored_as::<Dense>();
+let experts = Tensors::new(helper, helper_tensors).stored_as::<Dense>();
 Worker::on(&desk)
     .serving(&cores, ServedExperts::of_model::<MadeUpRouted>(experts))
     .with_settings(helper_settings)
     .run_over(server)?;
 // Here:
 let mut ready = Engine::for_model::<MadeUpRouted>()
-    .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(lead, lead_tensors).stored_as::<Dense>())
     .on(&cores)
     .with_settings(lead_settings)
     .with_experts(|experts| experts.provided_by(LinkedExperts::over(requester)))
@@ -83,7 +83,7 @@ let gpu = desk.device("gpu").driven_by(Metal).host_memory();
 let cores = desk.device("cores").driven_by(Cpu).host_memory();
 
 let mut ready = Engine::for_model::<MadeUpRouted>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&gpu)
     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&cores)))
     .with_settings(settings)
@@ -101,7 +101,7 @@ let other = shelf.device("gpu");
 desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
 
 let mut ready = Engine::for_model::<MadeUpRouted>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&gpu)
     .with_experts(|experts| experts.provided_by(ExpertPool::over(&gpu).and(&other)))
     .connecting(JacclRouted)
@@ -125,7 +125,7 @@ A model composed in code, over tensors in memory (`tests/composed.rs`):
 
 ```rust,ignore
 let mut ready = Engine::composed(spec)
-    .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+    .with_tensors(Tensors::of(file).stored_as::<Dense>())
     .on(&cores)
     .build()?;
 ```

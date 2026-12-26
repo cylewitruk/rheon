@@ -334,7 +334,7 @@ macro_rules! over_ranks {
                                 &shelf,
                                 ServedExperts::of_spec(
                                     spec,
-                                    Tensors::of(&file).stored_as::<Dense>(),
+                                    Tensors::of(Arc::clone(&file)).stored_as::<Dense>(),
                                 ),
                             )
                             .with_settings(settings)
@@ -343,7 +343,7 @@ macro_rules! over_ranks {
                 })
                 .collect();
             let routing = Engine::composed(spec)
-                .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+                .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
                 .on(&cores())
                 .with_experts(|experts| experts.provided_by(LinkedExperts::over(asks)))
                 .with_settings(settings)
@@ -385,7 +385,7 @@ fn refused(got: (BuildResult<Gave>, Vec<BuildResult<Served>>), named: &[&str]) {
 fn a_routed_model_composed_in_code_is_one_alone_and_over_ranks_of_uneven_budgets() {
     let file = Arc::new(weights());
     let mut ready = Engine::composed(spec::<Softmaxed>(SAME))
-        .with_tensors(Tensors::of(&file).stored_as::<Dense>())
+        .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())
         .on(&cores())
         .with_settings(settings(1, 12, &[]))
         .build()

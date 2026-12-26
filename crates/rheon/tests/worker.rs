@@ -198,7 +198,8 @@ fn asked<T>(
     let (requester, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).without_guesses();
+            let experts =
+                ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).without_guesses();
             worker(&cores(), experts)
                 .with_settings(settings)
                 .run_over(answers)
@@ -280,7 +281,7 @@ fn what_a_store_has_room_for_is_said_only_if_asked() {
     let (requester, answers) = inproc::link();
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone());
             let settings = routed_settings(&changes);
             worker(&cores(), experts)
                 .with_settings(settings)
@@ -350,7 +351,7 @@ fn a_worker_over_a_pair_reads_requests_where_they_land() {
     let tensors = Tensors::new(&made.0, &tensors).stored_as::<Dense>();
     let engine = |settings| {
         Engine::for_model::<MadeUpRouted>()
-            .with_tensors(tensors)
+            .with_tensors(tensors.clone())
             .on(&cores())
             .with_settings(settings)
     };
@@ -366,7 +367,7 @@ fn a_worker_over_a_pair_reads_requests_where_they_land() {
         in_process_zero_copy(slots, [(); 2].map(|()| Arc::new(Backend::new()))).unwrap();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
+            let experts = ServedExperts::of_model::<MadeUpRouted>(tensors.clone());
             worker(&cores(), experts)
                 .with_settings(routed_settings(&[]))
                 .run_over(Made(answers))

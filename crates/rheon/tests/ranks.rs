@@ -120,7 +120,7 @@ macro_rules! over_ranks {
                 .map(|(&Rank(dir, changes), link)| {
                     scope.spawn(move || {
                         let tensors = $open(dir);
-                        let tensors = Tensors::new(dir, &tensors).stored_as::<$form>();
+                        let tensors = Tensors::new(dir, tensors).stored_as::<$form>();
                         let experts = ServedExperts::of_model::<MadeUpRouted>(tensors);
                         worker(&cores(), chosen(experts, $choose))
                             .with_settings(settings(changes))
@@ -129,7 +129,7 @@ macro_rules! over_ranks {
                 })
                 .collect();
             let routing = Engine::for_model::<MadeUpRouted>()
-                .with_tensors(Tensors::new(lead.0, &tensors).stored_as::<$form>())
+                .with_tensors(Tensors::new(lead.0, tensors).stored_as::<$form>())
                 .on(&cores())
                 .with_experts($choose)
                 .with_experts(|experts| {

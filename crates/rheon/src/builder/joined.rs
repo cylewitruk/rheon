@@ -25,7 +25,7 @@
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, builder::ExpertPool, cluster::{Cpu, Device, Host, InMemory}};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
-//! # fn unjoined(cores: &Device<Cpu, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>) {
+//! # fn unjoined(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>) {
 //! let there = Host::remote("tower").device("gpu");
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
@@ -40,7 +40,7 @@
 //! ```compile_fail,E0277
 //! # use rheon::{Dense, Engine, builder::network::Connects, cluster::{Cpu, Device, InMemory}};
 //! # use rheon::{family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
-//! # fn nowhere<K: Connects>(cores: &Device<Cpu, InMemory>, tensors: Tensors<'_, Checkpoint<Vec<u8>>>, kinds: K) {
+//! # fn nowhere<K: Connects>(cores: &Device<Cpu, InMemory>, tensors: Tensors<Checkpoint<Vec<u8>>>, kinds: K) {
 //! let ready = Engine::for_model::<MadeUpRouted>()
 //!     .with_tensors(tensors.stored_as::<Dense>())
 //!     .on(cores)

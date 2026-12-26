@@ -97,7 +97,7 @@ fn given(
     settings: Settings,
 ) -> (Vec<u8>, Option<u64>) {
     let mut ready = Engine::for_model::<MadeUpRouted>()
-        .with_tensors(Tensors::new(dir, tensors).stored_as::<Dense>())
+        .with_tensors(Tensors::new(dir, Arc::clone(tensors)).stored_as::<Dense>())
         .on(&cores())
         .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
         .with_settings(settings)
@@ -218,7 +218,7 @@ fn experts_read_from_the_tensors_given_are_those_read_from_its_files() {
         .build()
         .unwrap();
     let mut held = Engine::for_model::<MadeUpRouted>()
-        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .with_tensors(Tensors::new(&made.0, tensors.clone()).stored_as::<Dense>())
         .on(&cores())
         .with_experts(|experts| experts.cached_in(EqualSlots::default().read_by(Given)))
         .with_settings(room())
@@ -286,6 +286,28 @@ macro_rules! built {
             .with_settings($settings)
             .build()
     };
+}
+
+/// Experts are read from the folder's files by the store itself, so the tensors go before the engine runs.
+#[test]
+fn tensors_go_once_an_engine_that_reads_its_folder_is_built() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut lent = built!(made, tensors, settings(&[])).unwrap();
+    let want = picks(lent.engine(), &PROMPT, NEW);
+    lent.finish(Ok(())).unwrap();
+
+    let tensors = Tensors::new(&made.0, tensors).stored_as::<Dense>();
+    let held = Arc::downgrade(&tensors.source);
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(tensors)
+        .on(&cores())
+        .with_settings(settings(&[]))
+        .build()
+        .unwrap();
+    assert_eq!(held.strong_count(), 0);
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    ready.finish(Ok(())).unwrap();
 }
 
 #[test]
@@ -383,7 +405,8 @@ fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() 
     let tensors = Checkpoint::read(&made.0).unwrap();
     // None at all, or none of the room: refused before anything is read, the folder's config included.
     let nowhere = Tensors::new(Path::new("nowhere"), &tensors);
-    let builder = || Engine::for_model::<MadeUpRouted>().with_tensors(nowhere.stored_as::<Dense>());
+    let builder =
+        || Engine::for_model::<MadeUpRouted>().with_tensors(nowhere.clone().stored_as::<Dense>());
     let none = builder().on(&cores()).build().map(drop);
     let chunk = Layers::new().change("engine.chunk=3").unwrap();
     let roomless = (builder().with_settings(chunk.settings().unwrap()))
@@ -617,7 +640,7 @@ fn two_ranks_guessing_ahead_are_one() {
 /// given, that fails: it has linked first, tells the other rank to stop, then closes the link. Why it failed.
 fn fails_after_linking(
     helper: &Path,
-    lead: &Tensors<'_, Checkpoint<Vec<u8>>>,
+    lead: &Tensors<&Checkpoint<Vec<u8>>>,
     text: Option<&Path>,
 ) -> BuildError {
     let (asks, answers) = inproc::link();
@@ -636,7 +659,7 @@ fn fails_after_linking(
         });
         let link = Watched(asks, Arc::clone(&seen));
         let builder = Engine::for_model::<MadeUpRouted>()
-            .with_tensors(lead.stored_as::<Dense>())
+            .with_tensors(lead.clone().stored_as::<Dense>())
             .on(&cores())
             .with_settings(settings(&[]));
         let routing = match text {

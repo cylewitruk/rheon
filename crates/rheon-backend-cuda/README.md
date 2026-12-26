@@ -26,7 +26,7 @@ use rheon_arch_glm5::family::{Glm5, REFERENCE};
 let tensors = Checkpoint::read(&dir)?;
 let gpu = Host::local("desk").device("gpu").driven_by(Cuda::ordinal(0)).own_memory();
 let mut ready = Engine::for_model::<Glm5>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Affine>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)
     .with_settings(Layers::new().toml(REFERENCE).change("store.gib=1")?.settings()?)
     .build()?;

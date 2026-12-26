@@ -140,7 +140,7 @@ impl<Q: FromFiles, S: Sizes<Model: Migrate<Q>>> Migrate<Q> for Release<S> {
     type Experts = <S::Model as Migrate<Q>>::Experts;
 
     fn every_expert<T: TensorSource>(
-        tensors: &Opened<'_, T, Q>,
+        tensors: &Opened<T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
     ) -> Result<ExpertCatalog<Self::Experts>> {
@@ -149,7 +149,7 @@ impl<Q: FromFiles, S: Sizes<Model: Migrate<Q>>> Migrate<Q> for Release<S> {
 
     /// As its model does, of a folder of the release's sizes.
     fn migrate<T: Listed>(
-        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         options: &OptionsOf<Self>,
         settings: &MigrateSettings,
         dest: &Path,
@@ -161,7 +161,7 @@ impl<Q: FromFiles, S: Sizes<Model: Migrate<Q>>> Migrate<Q> for Release<S> {
 
     /// As its model does, of a folder of the release's sizes.
     fn verify<T: Listed>(
-        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+        tensors: &Tensors<T, impl Form<Quant = Q>>,
         options: &OptionsOf<Self>,
         settings: &MigrateSettings,
         dest: &Path,
@@ -176,7 +176,7 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        tensors: &Opened<'_, T, Q>,
+        tensors: &Opened<T, Q>,
         config: ConfigOf<Self>,
         options: &OptionsOf<Self>,
         with: &mut Loading<'_>,
@@ -187,68 +187,66 @@ impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadDense<B, Q>>> LoadDense<B, Q>
 
 impl<Q: FromFiles, S: Sizes<Model: ExpertSource<Q>>> ExpertSource<Q> for Release<S> {
     type Experts = <S::Model as ExpertSource<Q>>::Experts;
-    type Prepared<'a, T: TensorSource + 'a> = <S::Model as ExpertSource<Q>>::Prepared<'a, T>;
+    type Prepared<T: TensorSource> = <S::Model as ExpertSource<Q>>::Prepared<T>;
 
-    fn opened<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
-    ) -> &'p Opened<'a, T, Q> {
+    fn opened<T: TensorSource>(prepared: &Self::Prepared<T>) -> &Opened<T, Q> {
         S::Model::opened(prepared)
     }
 
-    fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn catalog<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         source: &impl TensorSource,
     ) -> Result<ExpertCatalog<Self::Experts>> {
         S::Model::catalog(prepared, source)
     }
 
-    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+    fn runs<T: TensorSource>(prepared: &Self::Prepared<T>, key: ExpertKey) -> bool {
         S::Model::runs(prepared, key)
     }
 
-    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
+    fn arithmetic<'p, T: TensorSource + 'p>(
+        prepared: &'p Self::Prepared<T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts> {
         S::Model::arithmetic(prepared)
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+    fn top<T: TensorSource>(prepared: &Self::Prepared<T>) -> usize {
         S::Model::top(prepared)
     }
 }
 
 impl<Q: FromFiles, S: Sizes<Model: FromFolder<Q>>> FromFolder<Q> for Release<S> {
-    fn prepare<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
+    fn prepare<T: TensorSource>(
+        tensors: Opened<T, Q>,
         config: (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<'a, T>> {
+    ) -> Result<Self::Prepared<T>> {
         S::Model::prepare(tensors, config, options)
     }
 
-    fn prepare_serving<'a, T: TensorSource + 'a>(
-        tensors: Opened<'a, T, Q>,
+    fn prepare_serving<T: TensorSource>(
+        tensors: Opened<T, Q>,
         config: (ConfigOf<Self>, &Value),
         options: &OptionsOf<Self>,
-    ) -> Result<Self::Prepared<'a, T>> {
+    ) -> Result<Self::Prepared<T>> {
         S::Model::prepare_serving(tensors, config, options)
     }
 
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+    fn shared<T: TensorSource>(prepared: &Self::Prepared<T>) -> Value {
         S::Model::shared(prepared)
     }
 }
 
 impl<Q: FromFiles, S: Sizes<Model: Told<Q>>> Told<Q> for Release<S> {
-    fn told<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn told<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         chosen: (&Chosen<ConfigOf<Self>>, &OptionsOf<Self>),
     ) -> Result<Value> {
         S::Model::told(prepared, chosen)
     }
 
-    fn agrees<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn agrees<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         chosen: &Chosen<ConfigOf<Self>>,
         theirs: &Value,
     ) -> Result<()> {
@@ -260,13 +258,13 @@ impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
     type Score = <S::Model as Routers<Q>>::Score;
     type Pick = <S::Model as Routers<Q>>::Pick;
 
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn routers<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
         S::Model::routers(prepared)
     }
 
-    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
+    fn order<T: TensorSource>(prepared: &Self::Prepared<T>) -> Order {
         S::Model::order(prepared)
     }
 }
@@ -274,16 +272,16 @@ impl<Q: FromFiles, S: Sizes<Model: Routers<Q>>> Routers<Q> for Release<S> {
 impl<B: Backend, Q: FromFiles, S: Sizes<Model: LoadRouted<B, Q>>> LoadRouted<B, Q> for Release<S> {
     type Model<E: ExpertStore<B> + 'static> = <S::Model as LoadRouted<B, Q>>::Model<E>;
 
-    fn devices<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn devices<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
         visit: &mut impl VisitDevices,
     ) -> Result<()> {
         S::Model::devices(prepared, visit)
     }
 
-    fn load<'a, T: TensorSource + 'a, E: ExpertStore<B> + 'static>(
+    fn load<T: TensorSource, E: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Self::Prepared<'a, T>,
+        prepared: &Self::Prepared<T>,
         parts: ExpertParts<Self::Experts, E>,
         with: &mut Loading<'_>,
     ) -> Result<Loaded<B, Self::Model<E>>> {

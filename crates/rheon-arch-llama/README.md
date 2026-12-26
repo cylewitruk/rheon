@@ -36,7 +36,7 @@ use rheon_arch_llama::family::Llama;
 let tensors = Checkpoint::read(&dir)?;
 let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
 let mut built = Engine::for_model::<Llama>()
-    .with_tensors(Tensors::new(&dir, &tensors).stored_as::<Dense>())
+    .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
     .build()?;
 ```

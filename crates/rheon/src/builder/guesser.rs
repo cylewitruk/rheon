@@ -33,13 +33,13 @@ pub trait Routers<Q: FromFiles>: ExpertSource<Q> {
         clippy::type_complexity,
         reason = "the gates, as the guesser takes them"
     )]
-    fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
+    fn routers<T: TensorSource>(
+        prepared: &Self::Prepared<T>,
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
 
     /// The order in which a step runs its layers of experts, by which a guesser counts how far ahead a layer is. By default, by
     /// rising number, each number a place.
-    fn order<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Order {
+    fn order<T: TensorSource>(prepared: &Self::Prepared<T>) -> Order {
         let _ = prepared;
         Order::numeric()
     }
@@ -75,10 +75,10 @@ pub trait MakeGuesser<B: Backend, S: ExpertStore<B> + 'static, M: ExpertSource<Q
     type Guesses: Guesses + 'static;
 
     /// Makes it for `rank`, of the model's folder as `model` read it; none if there is nothing to guess.
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         rank: &GuessFor<'_, S>,
-        model: &M::Prepared<'a, T>,
+        model: &M::Prepared<T>,
         settings: &Self::Settings,
     ) -> Result<Option<Self::Guesses>>;
 
@@ -111,10 +111,10 @@ where
 
     /// None if `guesses.ahead` names no layers, or the rank's experts stay, as splitting would land layers that run from the route on
     /// the device. The routers are read only when it guesses.
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         rank: &GuessFor<'_, S>,
-        model: &M::Prepared<'a, T>,
+        model: &M::Prepared<T>,
         settings: &GuessSettings,
     ) -> Result<Option<Self::Guesses>> {
         if rank.stays || settings.ahead.is_empty() {
@@ -160,10 +160,10 @@ where
     type Settings = ();
     type Guesses = ();
 
-    fn guesser<'a, T: TensorSource + 'a>(
+    fn guesser<T: TensorSource>(
         self,
         _: &GuessFor<'_, S>,
-        _: &M::Prepared<'a, T>,
+        _: &M::Prepared<T>,
         (): &(),
     ) -> Result<Option<()>> {
         Ok(None)
