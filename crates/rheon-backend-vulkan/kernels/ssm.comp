@@ -52,15 +52,10 @@ void normalizeKeys(uint64_t i) {
     }
 }
 
-// log(1+exp(x)) = max(x,0) + 2*atanh(e/(2+e)), e = exp(-abs(x)).
-// The series argument is at most 1/3, and no subtraction loses a tiny e.
+// Reduce to a nonpositive exponent, including for large positive inputs.
 float softplus(float x) {
     if (isnan(x)) return x;
-    float e=portableExp(-abs(x));
-    precise float z=e/(2.0+e), square=z*z;
-    precise float p=1.0/15.0;
-    for (int k=13;k>0;k-=2) p=1.0/float(k)+square*p;
-    precise float value=max(x,0.0)+(2.0*z)*p;
+    precise float value = max(x,0.0)+logOnePlus(portableExp(-abs(x)));
     return value;
 }
 

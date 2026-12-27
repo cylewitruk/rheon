@@ -23,6 +23,8 @@ fn embedded_shaders_match_manifest() {
             Kernel::Attention => "attn",
             Kernel::Matrix => "matrix",
             Kernel::Route => "route",
+            Kernel::Training => "training",
+            Kernel::AttentionBack => "attention_back",
         };
         entries.push((format!("{name}.spv"), Sha256::digest(kernel.module())));
     }

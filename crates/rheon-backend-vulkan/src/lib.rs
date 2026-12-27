@@ -1,4 +1,4 @@
-//! Vulkan inference and expert serving on Linux. Buffers live in coherent, mapped device memory.
+//! Vulkan inference, LoRA training and expert serving on Linux. Buffers live in coherent, mapped device memory.
 //! Each batch retains all its expert leases until completion.
 //!
 //! A lease cannot be copied into an untracked alias.
@@ -28,6 +28,7 @@ mod resident;
 mod route;
 mod ssm;
 mod streams;
+mod training;
 
 use std::{ops::Range, sync::Arc};
 
@@ -97,6 +98,12 @@ impl Backend {
     pub fn inference(index: usize) -> Result<Self> {
         let backend = Self::on(index)?;
         for kernel in dispatch::Kernel::ALL {
+            if matches!(
+                kernel,
+                dispatch::Kernel::Training | dispatch::Kernel::AttentionBack
+            ) {
+                continue;
+            }
             backend.device.forward(kernel)?;
         }
         Ok(backend)

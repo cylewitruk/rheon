@@ -1,0 +1,232 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "gradients.glsl"
+
+// Each operation receives its buffers, integer dimensions and floats in Call order.
+float scalar(uint at) {
+    return uintBitsToFloat(pc.arg[at]);
+}
+
+float f32(uint slot, uint64_t i) {
+    return loadValue(pc.ptr[slot],i,0);
+}
+
+// Continue each weight's sum across successive batches in row order.
+void foldWeight(uint64_t i) {
+    uint rows = pc.arg[0], inputs = pc.arg[1], outputs = pc.arg[2], kind = pc.arg[3];
+    uint64_t x = i%inputs, dy = i/inputs;
+    precise float sum = f32(2,i);
+    for (uint64_t r=0; r<rows; ++r)
+        sum += f32(1,r*outputs+dy)*loadValue(pc.ptr[0],r*inputs+x,kind);
+    storeValue(pc.ptr[2],i,sum,0);
+}
+
+// Interpolate the first moment from the nearer endpoint, as in the CPU optimizer.
+void adam(uint64_t i) {
+    float g = f32(1,i), m = f32(2,i), w = scalar(0);
+    precise float d = g-m;
+    precise float first = w < 0.5 ? m+w*d : g-d*(1.0-w);
+    precise float second = f32(3,i)*scalar(1)+scalar(2)*g*g;
+    precise float value = f32(0,i)+(-scalar(3)*first)/(sqrt(second)/scalar(4)+scalar(5));
+    storeValue(pc.ptr[4],i,first,0);
+    storeValue(pc.ptr[5],i,second,0);
+    storeValue(pc.ptr[6],i,value,0);
+}
+
+// One invocation owns a row. The unweighted variant binds dy in both input slots.
+void normBack(uint64_t i) {
+    uint width = pc.arg[0], groups = pc.arg[1], kind = pc.arg[2];
+    uint64_t row = i*width, group = (i%max(groups,1u))*width;
+    precise float square = 0.0, inner = 0.0;
+    for (uint j=0; j<width; ++j) {
+        float v = loadValue(pc.ptr[0],row+j,kind);
+        precise float g = f32(2,row+j);
+        if (groups != 0) g *= f32(1,group+j);
+        square += v*v;
+        inner += g*v;
+    }
+    precise float inv = 1.0/sqrt(square/float(width)+scalar(4));
+    precise float cubed = inv*inv*inv, mean = inner/float(width);
+    for (uint j=0; j<width; ++j) {
+        precise float g = f32(2,row+j);
+        if (groups != 0) g *= f32(1,group+j);
+        precise float dx = inv*g-loadValue(pc.ptr[0],row+j,kind)*cubed*mean;
+        contribute(pc.ptr[3],row+j,dx,pc.arg[3]!=0);
+    }
+}
+
+void swigluBack(uint64_t i) {
+    float g = activation(0,i), u = activation(1,i), dy = f32(2,i);
+    float cap = roundedValue(scalar(5));
+    bool bounded = pc.arg[4]!=0;
+    bool gateKept = !bounded || g < cap;
+    bool upKept = !bounded || (u > -cap && u < cap);
+    if (bounded) {
+        g = g > cap ? cap : g;
+        u = u > cap ? cap : (u < -cap ? -cap : u);
+    }
+    // The F32 factor and gate derivative use the same sigmoid. BF16 uses
+    // the forward's table before the optional intermediate rounding.
+    bool table = pc.arg[0]==1;
+    float s = 0.0;
+    if (gateKept || (upKept && !table)) s = unaryValue(2,g,0,0,0,0);
+    precise float dg = gateKept ? dy*u*siluSlope(g,s) : 0.0;
+    precise float du = 0.0;
+    if (upKept) {
+        precise float factor = table ? f32(5,floatBitsToUint(g)>>16) : (isnan(g) ? g : g*s);
+        du = dy*(pc.arg[3]!=0 ? roundedValue(factor) : factor);
+    }
+    contribute(pc.ptr[3],i,dg,pc.arg[1]!=0);
+    contribute(pc.ptr[4],i,du,pc.arg[2]!=0);
+}
+
+// Adapter down and up projections have the same row-major weight layout.
+void project(uint64_t i) {
+    uint inputs = pc.arg[0], outputs = pc.arg[1];
+    uint64_t w = (i%outputs)*inputs, x = (i/outputs)*inputs;
+    precise float sum = -0.0;
+    for (uint j=0; j<inputs; ++j)
+        sum += f32(1,w+j)*loadValue(pc.ptr[0],x+j,pc.arg[2]);
+    precise float result = sum*scalar(3);
+    storeValue(pc.ptr[2],i,result,0);
+}
+
+// A pair or triple shares one activation load, even for different adapter ranks.
+void stacked(uint64_t i, uint terms) {
+    uint inputs = pc.arg[0], stride = max(pc.arg[2],max(pc.arg[3],pc.arg[4]));
+    uint64_t row = i/stride, r = i%stride;
+    uint64_t xBase = row*inputs, wBase = r*inputs;
+    precise float sums[3] = float[3](-0.0,-0.0,-0.0);
+    for (uint j=0; j<inputs; ++j) {
+        float x = loadValue(pc.ptr[0],xBase+j,pc.arg[1]);
+        for (uint t=0; t<terms; ++t) {
+            bool live = r < pc.arg[2+t];
+            if (live) sums[t] += f32(1+t,live ? wBase+j : 0)*x;
+        }
+    }
+    for (uint t=0; t<terms; ++t) {
+        uint rank = pc.arg[2+t];
+        if (r < rank) storeValue(pc.ptr[1+terms+t],row*rank+r,sums[t],0);
+    }
+}
+
+void rankBack(uint64_t i) {
+    uint inputs = pc.arg[0], outputs = pc.arg[1];
+    uint64_t g = (i/inputs)*outputs, col = i%inputs;
+    precise float sum = -0.0;
+    for (uint64_t j=0; j<outputs; ++j)
+        sum += (f32(0,g+j)*scalar(3))*f32(1,j*inputs+col);
+    contribute(pc.ptr[2],i,sum,pc.arg[2]!=0);
+}
+
+// A finite denominator is at least one. Split off its exponent and use
+// the softplus series for the mantissa. The high part of ln(2) scales exactly.
+float logDenominator(float sum) {
+    if (isnan(sum) || isinf(sum)) return sum;
+    uint bits = floatBitsToUint(sum);
+    float exponent = float(int(bits>>23)-127);
+    precise float offset = uintBitsToFloat((bits&0x7fffffu)|0x3f800000u)-1.0;
+    precise float value = exponent*0.693359375+(logOnePlus(offset)-exponent*0.00021219444005469);
+    return value;
+}
+
+// Forward and backward share the same compensated softmax denominator.
+void tokenStats(uint64_t i) {
+    uint width = pc.arg[0], kind = pc.arg[1];
+    uint64_t base = i*width, at = 2*i;
+    // A masked row contributes positive zero even for nonfinite logits.
+    // Accumulating that zero still matters for a previous negative zero.
+    float dp = 0.0, ds = 0.0;
+    if (pc.arg[2]!=0) {
+        dp = f32(2,at);
+        ds = f32(2,at+1);
+        if (dp==0.0 && ds==0.0) {
+            for (uint j=0; j<width; ++j) {
+                // Some drivers fold x + 0 to x even under signed-zero preservation.
+                precise float g = 0.0;
+                if (pc.arg[3]!=0) g = f32(3,base+j)+0.0;
+                storeValue(pc.ptr[3],base+j,floatBitsToUint(g)==0x80000000u ? 0.0 : g,0);
+            }
+            return;
+        }
+    }
+    uint target = Word(pc.ptr[1]+i*4).value;
+    float top = loadValue(pc.ptr[0],base,kind);
+    for (uint j=1; j<width; ++j) {
+        float v = loadValue(pc.ptr[0],base+j,kind);
+        if (v > top || isnan(v)) top = v;
+    }
+    precise float sum = 0.0, error = 0.0;
+    for (uint j=0; j<width; ++j) {
+        precise float centered = loadValue(pc.ptr[0],base+j,kind)-top;
+        precise float term = portableExp(centered)-error;
+        precise float next = sum+term;
+        error = (next-sum)-term;
+        sum = next;
+    }
+    if (pc.arg[2]==0) {
+        float normalizer = logDenominator(sum);
+        precise float logp = (loadValue(pc.ptr[0],base+target,kind)-top)-normalizer;
+        precise float total = isinf(top) ? top : top+normalizer;
+        storeValue(pc.ptr[3],at,logp,0);
+        storeValue(pc.ptr[3],at+1,total,0);
+        return;
+    }
+    for (uint j=0; j<width; ++j) {
+        precise float centered = loadValue(pc.ptr[0],base+j,kind)-top;
+        float e = portableExp(centered);
+        precise float p = e/sum, g = 0.0;
+        if (dp!=0.0) g += dp*(float(j==target)-p);
+        if (ds!=0.0) g += ds*(isinf(top) ? e : p);
+        contribute(pc.ptr[3],base+j,g,pc.arg[3]!=0);
+    }
+}
+
+void main() {
+    EACH(i) {
+        switch (pc.op) {
+        case 0: storeValue(pc.ptr[0],i,0.0,0); break;
+        case 1: contribute(pc.ptr[1],i,f32(0,i),pc.arg[0]!=0); break;
+        case 2: foldWeight(i); break;
+        case 3: adam(i); break;
+        case 4: normBack(i); break;
+        case 5: {
+            uint op = pc.arg[2];
+            // LoRA scales dy for its folds. The derivative is independent of x.
+            precise float dx = f32(1,i);
+            if (op == 6) dx *= scalar(3);
+            else if (op != 0 && op != 7)
+                dx = slope(activation(0,i),dx,op,roundedValue(scalar(3)),roundedValue(scalar(4)));
+            contribute(pc.ptr[2],i,dx,pc.arg[1]!=0);
+            break;
+        }
+        case 6: {
+            precise float dx = f32(1,i)*activation(0,i/pc.arg[2]);
+            contribute(pc.ptr[2],i,dx,pc.arg[1]!=0);
+            break;
+        }
+        case 7: {
+            uint width = pc.arg[2];
+            precise float sum = -0.0;
+            for (uint64_t j=i*width; j<(i+1)*width; ++j) sum += f32(1,j)*activation(0,j);
+            contribute(pc.ptr[2],i,sum,pc.arg[1]!=0);
+            break;
+        }
+        case 8: swigluBack(i); break;
+        case 9: project(i); break;
+        case 10: stacked(i,2); break;
+        case 11: stacked(i,3); break;
+        case 12: rankBack(i); break;
+        case 13: tokenStats(i); break;
+        case 14: {
+            // A zero adapter must leave the base activation's sign of zero intact.
+            float term = f32(0,i);
+            if (term!=0.0) {
+                precise float sum = activation(1,i)+term;
+                storeValue(pc.ptr[1],i,sum,pc.arg[0]);
+            }
+            break;
+        }
+        }
+    }
+}

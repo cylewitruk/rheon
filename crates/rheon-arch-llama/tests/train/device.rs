@@ -89,3 +89,13 @@ fn cuda_update_and_resume() {
         rheon_backend_cuda::Backend::new().unwrap()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn vulkan_update_and_resume() {
+    check_update!(
+        rheon_backend_vulkan::Backend,
+        rheon_backend_vulkan::Backend::new().unwrap()
+    );
+}

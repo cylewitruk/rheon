@@ -9,7 +9,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, fused::task, palette}
 
 use crate::{
     Backend, Batch, Buffer, VulkanError,
-    base::{Matrix, Upload},
+    base::{Addend, Matrix, Upload},
     dispatch::{Binding, Kernel, activation, indirect, kind, mismatch, read, table, word, write},
 };
 
@@ -239,7 +239,7 @@ pub fn products(
     batch: &mut Batch,
     usage: Usage,
     matrices: &[Matrix],
-    bias: Option<&Buffer>,
+    addend: Option<Addend<'_>>,
     x: &Buffer,
     out: &Buffer,
     output: DType,
@@ -248,7 +248,10 @@ pub fn products(
         .first()
         .ok_or_else(|| mismatch("empty group"))?
         .shape;
-    let transpose = usage.operation == Operation::Transposed;
+    // The activation dtype determines weight rounding. The incoming gradient stays f32.
+    let backward = usage.operation == Operation::LinearBack;
+    let input = if backward { DType::F32 } else { usage.dtype };
+    let transpose = backward || usage.operation == Operation::Transposed;
     let embed = usage.operation == Operation::Embedding;
     let [to, from] = if transpose || embed {
         [shape[1], shape[0]]
@@ -263,7 +266,7 @@ pub fn products(
     let rows = if embed {
         TensorDesc::count_rows(DType::U32, 1, x.0.len)?
     } else {
-        TensorDesc::count_rows(usage.dtype, width(from)?, x.0.len)?
+        TensorDesc::count_rows(input, width(from)?, x.0.len)?
     };
     TensorDesc::new(output, [rows, width(to)?]).check_bytes(out.0.len)?;
     let mut held = Vec::new();
@@ -295,15 +298,21 @@ pub fn products(
         Kernel::Matrix,
         rows * width(to)?,
         u32::from(embed),
-        &[write(out), read(x), read(&weights), bias.and_then(read)],
         &[
-            activation(usage.dtype)?,
+            write(out),
+            read(x),
+            read(&weights),
+            addend.and_then(Addend::binding),
+        ],
+        &[
+            activation(input)?,
             word(from)?,
             word(to)?,
             word(groups)?,
             u32::from(transpose),
             arithmetic_code(usage.arithmetic),
             activation(output)?,
+            u32::from(matches!(addend, Some(Addend::Gradient))),
         ],
         &held,
     )

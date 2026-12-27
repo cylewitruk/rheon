@@ -1,0 +1,152 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "gradients.glsl"
+
+// One sequence from rheon_gpu_backward::attention. Positions and offsets stay 64 bit.
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Sequence {
+    uint64_t q, keys, values, dy, norms, ranges, steps, byHead, means, dst;
+    uint64_t kind, at, start, rows, heads, keyHeads, dk, dv, nsteps, mode, add;
+    uint64_t first, keyStart, valueStart, scaleBits;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Offset {
+    uint64_t value;
+};
+
+// Replay a prefix to recover the input of a nonlinear score operation.
+float replay(Sequence p, float raw, uint64_t end, uint64_t head, float distance) {
+    precise float x = raw;
+    for (uint64_t s=0; s<end; ++s) {
+        uint64_t step = p.steps+s*16;
+        uint op = Word(step).value;
+        if (op >= 12) {
+            uint index = Word(step+12).value;
+            float by = loadValue(p.byHead,index*p.heads+head,0);
+            x += op == 12 ? by : by*distance;
+        } else {
+            float a = loadValue(step,1,0), b = loadValue(step,2,0);
+            x = unaryValue(min(op,8u),x,a,a,b,op&3u);
+        }
+    }
+    return x;
+}
+
+// A stopped derivative suppresses the entire contribution, even for NaN operands.
+bool scoreBack(Sequence p, float raw, uint64_t head, float distance, inout float derivative) {
+    precise float g = derivative;
+    for (uint64_t s=p.nsteps; s>0; --s) {
+        uint64_t step = p.steps+(s-1)*16;
+        uint op = Word(step).value;
+        // Offset, distance and copy have unit slope. A scale's derivative
+        // needs only its multiplier, regardless of the preceding transforms.
+        if (op >= 12 || op == 7 || op == 0) continue;
+        if (op == 6) {
+            g *= loadValue(step,1,0);
+            continue;
+        }
+        float x = replay(p,raw,s-1,head,distance);
+        float factor = slope(x,1.0,op,loadValue(step,1,0),loadValue(step,2,0));
+        if ((op == 3 || op >= 9) && factor == 0.0) return false;
+        g *= factor;
+    }
+    derivative = g;
+    return true;
+}
+
+// Mode 0 saves E[dWeight]. Each other invocation owns up to eight channels
+// of one dQ, dK or dV head, so no reduction uses unordered atomic adds.
+void attentionBack(Sequence p, uint64_t i) {
+    bool query = p.mode < 2;
+    uint kind = uint(p.kind);
+    float scale = uintBitsToFloat(uint(p.scaleBits));
+    uint64_t width = p.mode == 3 ? p.dv : p.dk;
+    uint64_t tiles = p.mode == 0 ? 1 : (width+7)/8;
+    uint64_t tile = i%tiles*8, owner = i/tiles, share = p.heads/p.keyHeads;
+    uint64_t row = query ? owner/p.heads : 0;
+    uint64_t head = query ? owner%p.heads : (owner%p.keyHeads)*share;
+    uint64_t kv = head/share, key = owner/p.keyHeads;
+    precise float sums[8];
+    for (uint c=0; c<8; ++c) sums[c] = 0.0;
+
+    for (uint64_t r=row; r<(query ? row+1 : p.rows); ++r) {
+        uint64_t from = Offset(p.ranges+r*8).value;
+        uint64_t to = Offset(p.ranges+(r+1)*8).value;
+        // All heads sharing a key see the same ranges. For dK and dV each
+        // matching range contributes this same key once, in order, per head.
+        uint64_t count = (to-from)/2;
+        if (!query) {
+            count = 0;
+            for (uint64_t j=from; j<to; j+=2) {
+                uint64_t begin = Offset(p.ranges+j*8).value;
+                uint64_t end = Offset(p.ranges+(j+1)*8).value;
+                if (begin <= key && key < end) ++count;
+            }
+            if (count == 0) continue;
+        }
+        for (uint64_t h=head; h<head+(query ? 1 : share); ++h) {
+            uint64_t pos = (p.at+r)*p.heads+h;
+            float top = loadValue(p.norms,2*pos,0);
+            float total = loadValue(p.norms,2*pos+1,0);
+            float mean = 0.0;
+            if (p.mode == 1 || p.mode == 2) mean = loadValue(p.means,r*p.heads+h,0);
+            for (uint64_t n=0; n<count; ++n) {
+                uint64_t begin = key, end = key+1;
+                if (query) {
+                    uint64_t j = from+2*n;
+                    begin = Offset(p.ranges+j*8).value;
+                    end = Offset(p.ranges+(j+1)*8).value;
+                }
+                for (uint64_t k=begin; k<end; ++k) {
+                    uint64_t keyAt = ((p.keyStart+k)*p.keyHeads+kv)*p.dk;
+                    precise float dotProduct = 0.0;
+                    for (uint64_t c=0; c<p.dk; ++c)
+                        dotProduct += loadValue(p.q,pos*p.dk+c,kind)*loadValue(p.keys,keyAt+c,kind);
+
+                    precise float raw = dotProduct*scale;
+                    float distance = 0.0, score = raw;
+                    if (p.nsteps != 0) {
+                        uint64_t a = p.start+r, b = p.first+k;
+                        distance = a >= b ? float(a-b) : -float(b-a);
+                        score = replay(p,raw,p.nsteps,h,distance);
+                    }
+                    precise float centered = score-top;
+                    precise float weight = portableExp(centered)/total;
+                    if (p.mode == 3) {
+                        for (uint c=0; c<8 && tile+c<p.dv; ++c)
+                            sums[c] += weight*loadValue(p.dy,pos*p.dv+tile+c,0);
+                        continue;
+                    }
+
+                    uint64_t valueAt = ((p.valueStart+k)*p.keyHeads+kv)*p.dv;
+                    precise float dw = 0.0;
+                    for (uint64_t c=0; c<p.dv; ++c)
+                        dw += loadValue(p.values,valueAt+c,kind)*loadValue(p.dy,pos*p.dv+c,0);
+                    if (p.mode == 0) {
+                        sums[0] += weight*dw;
+                        continue;
+                    }
+
+                    precise float ds = weight*(dw-mean);
+                    if (p.nsteps != 0 && !scoreBack(p,raw,h,distance,ds)) continue;
+                    ds *= scale;
+                    for (uint c=0; c<8 && tile+c<p.dk; ++c) {
+                        float v = query ? loadValue(p.keys,keyAt+tile+c,kind)
+                                        : loadValue(p.q,pos*p.dk+tile+c,kind);
+                        sums[c] += ds*v;
+                    }
+                }
+            }
+        }
+    }
+    if (p.mode == 0) {
+        storeValue(p.dst,owner,sums[0],0);
+    } else {
+        uint64_t base = (query ? p.at*p.heads+owner : owner)*width;
+        for (uint c=0; c<8 && tile+c<width; ++c)
+            contribute(p.dst,base+tile+c,sums[c],p.add!=0);
+    }
+}
+
+void main() {
+    EACH(i) attentionBack(Sequence(pc.ptr[0]),i);
+}

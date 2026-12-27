@@ -1,14 +1,26 @@
 //! The same layer contracts used by the reference and other device backends.
 #![cfg(target_os = "linux")]
 
+use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_backend_vulkan::Backend;
-use rheon_core::{Completion as _, DType, Queue as _, ReadBack, TensorDesc};
-use rheon_layers::attn::{BlockOrder, PickBest, PickParams};
+use rheon_backend_vulkan::{Backend, Projection};
+use rheon_core::{Completion as _, DType, Dense, Queue as _, ReadBack, TensorDesc};
+use rheon_layers::{
+    attn::{BlockOrder, PickBest, PickParams},
+    base::{
+        AddAt, AddTerm, Contribution, Keep, LowRank, Stacked, TokenStats as _, TokenStatsBack as _,
+        load,
+    },
+    ffn::{
+        FeedForward, SwigluArithmetic, SwigluBack as _, SwigluParams, SwigluRounding,
+        SwigluWeights, scalar,
+    },
+};
 use rheon_testing::{
     contract::picked,
-    device::{upload, upload_bytes},
-    ops::Pair,
+    device::{self, upload, upload_bytes},
+    ops::{Pair, backward},
+    values,
 };
 
 /// Compare the device with the CPU using identical inputs.
@@ -16,6 +28,278 @@ fn pair() -> Pair<Backend, Cpu> {
     Pair {
         device: Backend::new().unwrap(),
         cpu: Cpu::new(),
+    }
+}
+
+rheon_testing::backward_ops!(pair(), #[ignore = "needs a Vulkan device"]);
+
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn affine_and_paletted_gradients() {
+    rheon_quant_mlx::testing::affine::gradients(&pair());
+}
+
+/// Add FP32 terms to rounded base values.
+fn added<B: AddTerm + ReadBack>(
+    backend: &B,
+    dtype: DType,
+    before: &[f32],
+    terms: &[f32],
+) -> Vec<u8> {
+    let mut out = upload(backend, dtype, before);
+    let terms = upload(backend, DType::F32, terms);
+    device::run(backend, |batch| {
+        backend.add_term(batch, dtype, &terms, &mut out)
+    })
+    .unwrap();
+    device::read_bytes(backend, &out)
+}
+
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn adapter_addition_preserves_zero_and_rounds_once() {
+    let pair = pair();
+    let before = [
+        0.,
+        -0.,
+        -0.,
+        1.,
+        -1.,
+        1.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MIN_POSITIVE / 2.,
+        -f32::MIN_POSITIVE / 2.,
+    ];
+    let terms = [-0., 0., -0., 0.00391, 0.00391, -0.999, 0., -0., 0., -0., 0.];
+
+    for dtype in values::TYPES {
+        values::within_steps(
+            dtype,
+            &added(&pair.device, dtype, &before, &terms),
+            &added(&pair.cpu, dtype, &before, &terms),
+            0,
+            "adapter addition",
+        );
+    }
+}
+
+/// Nonzero terms must preserve subnormal inputs and results on a strict device.
+#[test]
+#[ignore = "needs a Vulkan device with f32 denormal preservation"]
+fn subnormal_adapter_addition() {
+    let pair = pair();
+    let tiny = f32::MIN_POSITIVE / 4.;
+    let before = [tiny, -tiny, 4. * tiny];
+    let terms = [tiny, -tiny, -tiny];
+
+    for dtype in values::TYPES {
+        assert_eq!(
+            added(&pair.device, dtype, &before, &terms),
+            added(&pair.cpu, dtype, &before, &terms)
+        );
+    }
+}
+
+/// Stacked adapters can reuse their two input projections during backward.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn stacked_feed_keeps_requested_projections() {
+    let b = Backend::new().unwrap();
+    for dtype in values::TYPES {
+        let params = SwigluParams {
+            dtype,
+            hidden: 2,
+            intermediate: 3,
+            clamp: None,
+            stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
+        };
+        let weights = SwigluWeights {
+            gate: device::seeded_matrix(&b, dtype, [3, 2], 1),
+            up: device::seeded_matrix(&b, dtype, [3, 2], 2),
+            down: device::seeded_matrix(&b, dtype, [2, 3], 3),
+        };
+        let gate = device::low_rank(&b, &[1., 0.], &[1.; 3], 1, 1.);
+        let up = device::low_rank(&b, &[0., 1.], &[1.; 3], 1, 1.);
+        let terms = SwigluWeights {
+            gate: Some((&gate, AddAt::Rounded)),
+            up: Some((&up, AddAt::Rounded)),
+            down: None,
+        };
+        let x = upload(&b, dtype, &[1., 2., 3., 4.]);
+        let mut keep = Keep::wanting(["gate".to_owned(), "up".to_owned()]);
+        let arithmetic = SwigluWeights::default();
+        let got = device::output(&b, &params.rows(2), |batch, out| {
+            FeedForward::<Dense>::feed_forward_kept::<Stacked<LowRank>>(
+                &b,
+                batch,
+                &params,
+                &weights,
+                &arithmetic,
+                &terms,
+                &x,
+                (out, &mut keep),
+            )
+        })
+        .unwrap();
+        let plain = device::output(&b, &params.rows(2), |batch, out| {
+            FeedForward::<Dense>::feed_forward_with::<Stacked<LowRank>>(
+                &b,
+                batch,
+                &params,
+                &weights,
+                &arithmetic,
+                &terms,
+                &x,
+                out,
+            )
+        })
+        .unwrap();
+
+        assert_eq!(got, plain);
+        for (name, expected) in [("gate", [1., 3.]), ("up", [2., 4.])] {
+            let h = keep.get(name).unwrap();
+            assert_eq!(
+                device::read_bytes(&b, h),
+                values::bytes(DType::F32, &expected)
+            );
+        }
+    }
+}
+
+/// Check transposed reads across the odd row and column tails of both pair schedules.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn paired_projections_fold_in_order() {
+    for projection in [Projection::PairRows, Projection::PairColumns] {
+        let mut pair = pair();
+        pair.device = pair.device.with_projection(projection);
+        backward::products_fold_in_order(&pair);
+    }
+}
+
+/// With unit incoming gradients, dUp is the forward SiLU factor for every BF16 bit pattern.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn swiglu_up_gradient_uses_forward_table() {
+    let backend = Backend::new().unwrap();
+    let bits: Vec<_> = (0..=u16::MAX).map(u16::to_le_bytes).collect();
+    let gates = upload_bytes(&backend, bits.as_flattened());
+    let up = upload(&backend, DType::BF16, &vec![1.; bits.len()]);
+    let dy = upload(&backend, DType::F32, &vec![1.; bits.len()]);
+    let mut dg = device::f32s(&backend, bits.len());
+    let mut du = device::f32s(&backend, bits.len());
+
+    for rounding in [SwigluRounding::Once, SwigluRounding::Twice] {
+        let params = SwigluParams {
+            dtype: DType::BF16,
+            hidden: 1,
+            intermediate: bits.len(),
+            clamp: None,
+            stacked: false,
+            arithmetic: SwigluArithmetic {
+                rounding,
+                ..SwigluArithmetic::DEFAULT
+            },
+        };
+        device::run(&backend, |batch| {
+            backend.swiglu_back(
+                batch,
+                &params,
+                [&gates, &up],
+                &dy,
+                [
+                    Contribution::written(&mut dg),
+                    Contribution::written(&mut du),
+                ],
+            )
+        })
+        .unwrap();
+
+        let expected: Vec<_> = (0..=u16::MAX)
+            .map(|bits| {
+                let s = scalar::silu(bf16::from_bits(bits).to_f32());
+                match rounding {
+                    SwigluRounding::Once => s,
+                    SwigluRounding::Twice => bf16::from_f32(s).to_f32(),
+                }
+            })
+            .collect();
+        values::within_steps(
+            DType::F32,
+            &device::read_bytes(&backend, &du),
+            &values::bytes(DType::F32, &expected),
+            0,
+            &format!("BF16 dUp, {rounding:?}"),
+        );
+    }
+}
+
+/// Zero seeds suppress nonfinite logits. A zero contribution still adds to negative zero.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn masked_logits_contribute_positive_zero() {
+    let backend = Backend::new().unwrap();
+    let ids = load::u32s(&backend, &[1]).unwrap();
+    let seeds = upload(&backend, DType::F32, &[0., -0.]);
+    for dtype in values::TYPES {
+        let scores = upload(
+            &backend,
+            dtype,
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        );
+        let mut sum = upload(&backend, DType::F32, &[-0., -2., 3.]);
+        let mut first = upload(&backend, DType::F32, &[1.; 3]);
+        device::run(&backend, |batch| {
+            for dst in [
+                Contribution::written(&mut first),
+                Contribution::added(&mut sum),
+            ] {
+                backend.token_stats_back(batch, dtype, 3, [&scores, &ids], &seeds, dst)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            device::read_bytes(&backend, &first),
+            values::bytes(DType::F32, &[0.; 3])
+        );
+        assert_eq!(
+            device::read_bytes(&backend, &sum),
+            values::bytes(DType::F32, &[0., -2., 3.])
+        );
+    }
+}
+
+/// Exercise logarithms near one and across powers of two without any exp approximation error.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn token_stats_at_normalizer_boundaries() {
+    let backend = Backend::new().unwrap();
+    let target = load::u32s(&backend, &[0]).unwrap();
+    for width in [1, 2, 3, 31, 32, 33, 65535, 65536, 65537] {
+        let scores = device::f32s(&backend, width);
+        let mut stats = device::f32s(&backend, 2);
+        device::run(&backend, |batch| {
+            backend.token_stats(batch, DType::F32, width, [&scores, &target], &mut stats)
+        })
+        .unwrap();
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "fixture widths fit exactly in f32"
+        )]
+        let expected = (width as f32).ln();
+        values::within_steps(
+            DType::F32,
+            &device::read_bytes(&backend, &stats),
+            &values::bytes(DType::F32, &[0.0 - expected, expected]),
+            2,
+            &format!("normalizer {width}"),
+        );
     }
 }
 

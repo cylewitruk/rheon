@@ -36,8 +36,7 @@ void main() {
             outputValue(i,weightValue(m,token*outputs+col,true));
         } else {
             precise float sum=product(m,row*inputs,col,inputs,outputs,pc.arg[4]!=0,pc.arg[5]);
-            if ((pc.present&8u)!=0) sum+=optionalFloat(3,col,0.0);
-            storeValue(pc.ptr[0],i,sum,pc.arg[6]);
+            finishProduct(i,col,sum,pc.arg[6]);
         }
     }
 }

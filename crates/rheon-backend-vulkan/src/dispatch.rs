@@ -27,11 +27,15 @@ pub enum Kernel {
     Matrix,
     /// Router scores, route ordering and combine.
     Route,
+    /// Adapter products, gradients, loss and optimizer updates.
+    Training,
+    /// Attention gradients over variable source ranges.
+    AttentionBack,
 }
 
 impl Kernel {
     /// Pipeline construction order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Streams,
         Self::Index,
         Self::Recurrent,
@@ -40,12 +44,20 @@ impl Kernel {
         Self::Attention,
         Self::Matrix,
         Self::Route,
+        Self::Training,
+        Self::AttentionBack,
     ];
 
     /// The smallest storage width each module accesses.
     pub fn available(self, short: bool, byte: bool) -> bool {
         match self {
-            Self::Recurrent | Self::Streams | Self::Base | Self::Attention | Self::Route => short,
+            Self::Recurrent
+            | Self::Streams
+            | Self::Base
+            | Self::Attention
+            | Self::Route
+            | Self::Training
+            | Self::AttentionBack => short,
             Self::Copy => byte,
             Self::Matrix | Self::Index => short && byte,
         }
@@ -58,7 +70,9 @@ impl Kernel {
             | Kernel::Streams
             | Kernel::Base
             | Kernel::Attention
-            | Kernel::Route => "16-bit operands",
+            | Kernel::Route
+            | Kernel::Training
+            | Kernel::AttentionBack => "16-bit operands",
             Kernel::Copy => "byte copies",
             Kernel::Matrix | Kernel::Index => "8-bit and 16-bit operands",
         }
@@ -74,6 +88,8 @@ impl Kernel {
             Self::Attention => include_bytes!(concat!(env!("OUT_DIR"), "/attn.spv")),
             Self::Matrix => include_bytes!(concat!(env!("OUT_DIR"), "/matrix.spv")),
             Self::Route => include_bytes!(concat!(env!("OUT_DIR"), "/route.spv")),
+            Self::Training => include_bytes!(concat!(env!("OUT_DIR"), "/training.spv")),
+            Self::AttentionBack => include_bytes!(concat!(env!("OUT_DIR"), "/attention_back.spv")),
             Self::Copy => include_bytes!(concat!(env!("OUT_DIR"), "/copy.spv")),
         }
     }
@@ -169,6 +185,23 @@ impl HostCheck for Check {
     }
 }
 
+/// Snapshot validated IDs so gathers and token statistics read exactly the checked bytes.
+pub fn checked_tokens(
+    backend: &Backend,
+    batch: &mut Batch,
+    ids: &Buffer,
+    limit: usize,
+) -> Result<Buffer> {
+    owns(backend, &ids.0)?;
+    let checked = backend.alloc_unset(&TensorDesc::new(DType::U8, [ids.0.len]))?;
+    batch.check(Check::Tokens {
+        source: Arc::clone(&ids.0),
+        checked: Arc::clone(&checked.0),
+        limit,
+    });
+    Ok(checked)
+}
+
 /// A checked dispatch with the scalar layout in kernels/forward.glsl.
 pub struct Dispatch {
     pub kernel: Kernel,
@@ -242,7 +275,9 @@ pub fn indirect(
 ) -> Result<()> {
     backend.device.forward(kernel)?;
     let mut push = [0; 128];
-    let mut memory = Vec::with_capacity(bindings.len() + extra.len());
+    // Reserve the retained fallback address when the push block is partially filled.
+    let mut memory =
+        Vec::with_capacity(bindings.len() + extra.len() + usize::from(bindings.len() < 8));
     assert!(bindings.len() <= 8 && args.len() <= 12);
     let mut present = 0u32;
     // Some drivers speculate physical loads across uniform branches. Back

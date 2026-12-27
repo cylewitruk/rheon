@@ -121,6 +121,10 @@ void attend(uint64_t i, bool scores) {
         total += portableExp(centered)-correction;
     }
     storeValue(pc.ptr[0],at,total,0);
+    if ((pc.present & 16u) != 0) {
+        storeValue(pc.ptr[4],2*q,top,0);
+        storeValue(pc.ptr[4],2*q+1,total,0);
+    }
 }
 
 // A header holds start, count, logical place, and output row. Picks follow

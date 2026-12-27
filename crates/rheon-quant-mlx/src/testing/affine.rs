@@ -151,15 +151,20 @@ fn gradient<B: ReadBack + LinearBack<Affine>>(
     let matrix = b.matrix(tensors).unwrap();
     let [outputs, inputs] = b.shape(&matrix);
     let dy = device::upload(b, DType::F32, &pattern(3 * outputs, 8));
-    device::output(b, &TensorDesc::new(DType::F32, [3, inputs]), |batch, dx| {
-        b.linear_back(
-            batch,
-            dtype,
-            arithmetic,
-            &matrix,
-            &dy,
-            Contribution::written(dx),
-        )
+    let mut first = device::f32s(b, 3 * inputs);
+    let mut sum = device::upload(b, DType::F32, &pattern(3 * inputs, 9));
+    device::run(b, |batch| {
+        for dst in [
+            Contribution::written(&mut first),
+            Contribution::added(&mut sum),
+        ] {
+            b.linear_back(batch, dtype, arithmetic, &matrix, &dy, dst)?;
+        }
+        Ok(())
     })
-    .unwrap()
+    .unwrap();
+
+    let mut result = device::read_bytes(b, &first);
+    result.extend(device::read_bytes(b, &sum));
+    result
 }

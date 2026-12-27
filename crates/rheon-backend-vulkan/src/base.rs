@@ -1,6 +1,6 @@
 //! Matrix uploads, products, gathers, row operations and dense blocks.
 
-use std::{slice, sync::Arc};
+use std::slice;
 
 use rheon_core::{
     CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _, QuantFormat,
@@ -11,10 +11,13 @@ use rheon_core::{
 use rheon_layers::{
     base::{
         Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, ChoosingOn as _, CopyRows,
-        Elementwise, Embedding, LayerNorm, Linear, NormParams, OnHost, Operation, Reads, RmsNorm,
-        RmsNormOnce, Unary, Usage, check_layer_norm,
+        Elementwise, Embedding, Keep, LayerNorm, Linear, NormParams, OnHost, Operation, Reads,
+        RmsNorm, RmsNormOnce, Term, Unary, Usage, check_layer_norm,
     },
-    ffn::{FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluWeights},
+    ffn::{
+        FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms, SwigluWeights,
+        swiglu_with,
+    },
     residual::{
         NormRounding, Plain, PlainParams, PlainWeights, Residual, check_merge, check_start,
         plain_exit,
@@ -25,7 +28,10 @@ use rheon_sample::Chooser;
 
 use crate::{
     Backend, Batch, Buffer, Projection, VulkanError,
-    dispatch::{Check, Kernel, activation, dispatch, kind, mismatch, owns, read, word, write},
+    dispatch::{
+        Binding, Kernel, activation, checked_tokens, dispatch, kind, mismatch, owns, read, word,
+        write,
+    },
     matrix::{self, Packed},
 };
 
@@ -93,7 +99,26 @@ impl Reads<DenseLayout> for Backend {
     }
 }
 
-/// One invocation per dot product, including the optional f32 bias before rounding.
+/// What a product adds after the last term of each dot product.
+#[derive(Clone, Copy)]
+pub enum Addend<'a> {
+    /// A forward bias broadcast across rows.
+    Bias(&'a Buffer),
+    /// The existing f32 gradient at the same row and column.
+    Gradient,
+}
+
+impl<'a> Addend<'a> {
+    /// A gradient already has a write binding for its destination.
+    pub fn binding(self) -> Binding<'a> {
+        match self {
+            Self::Bias(bias) => read(bias),
+            Self::Gradient => None,
+        }
+    }
+}
+
+/// Each product finishes its sum before adding a bias or a prior gradient.
 #[expect(clippy::too_many_arguments, reason = "matrix operation and bindings")]
 pub fn product(
     backend: &Backend,
@@ -102,7 +127,7 @@ pub fn product(
     arithmetic: WeightArithmetic,
     transposed: bool,
     matrix: &Matrix,
-    bias: Option<&Buffer>,
+    addend: Option<Addend<'_>>,
     [x, out]: [&Buffer; 2],
     output: DType,
 ) -> Result<()> {
@@ -113,13 +138,13 @@ pub fn product(
     };
     let rows = TensorDesc::count_rows(dtype, from, x.byte_len())?;
     TensorDesc::new(output, [rows, to]).check_bytes(out.byte_len())?;
-    if let Some(b) = bias {
+    if let Some(Addend::Bias(b)) = addend {
         TensorDesc::new(DType::F32, [to]).check_bytes(b.byte_len())?;
     }
     if matrix.packed.is_some() {
         let op = if transposed {
             Operation::Transposed
-        } else if bias.is_some() {
+        } else if addend.is_some() {
             Operation::Biased
         } else {
             Operation::Forward
@@ -129,7 +154,7 @@ pub fn product(
             batch,
             Usage::new(op, dtype, arithmetic),
             slice::from_ref(matrix),
-            bias,
+            addend,
             x,
             out,
             output,
@@ -150,7 +175,7 @@ pub fn product(
             write(out),
             read(x),
             read(&matrix.weight),
-            bias.and_then(read),
+            addend.and_then(Addend::binding),
         ],
         &[
             activation(dtype)?,
@@ -160,6 +185,7 @@ pub fn product(
             u32::from(transposed),
             activation(output)?,
             word(rows)?,
+            u32::from(matches!(addend, Some(Addend::Gradient))),
         ],
     )
 }
@@ -254,7 +280,7 @@ impl<Q: Upload> BiasedLinear<Q> for Backend {
             arithmetic,
             false,
             matrix,
-            Some(bias),
+            Some(Addend::Bias(bias)),
             [x, out],
             dtype,
         )
@@ -270,17 +296,11 @@ impl<Q: Upload> Embedding<Q> for Backend {
         tokens: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        owns(self, &tokens.0)?;
         let [limit, width] = matrix.shape;
         let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
         TensorDesc::new(dtype, [rows, width]).check_bytes(out.byte_len())?;
-        let checked = self.alloc_unset(&TensorDesc::new(DType::U32, [rows]))?;
         batch.atomically(|batch| {
-            batch.check(Check::Tokens {
-                source: Arc::clone(&tokens.0),
-                checked: Arc::clone(&checked.0),
-                limit,
-            });
+            let checked = checked_tokens(self, batch, tokens, limit)?;
             if matrix.packed.is_some() {
                 let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
                 return matrix::products(
@@ -679,6 +699,20 @@ where
                 out,
             )
         })
+    }
+
+    fn feed_forward_kept<T: Term<Self>>(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Buffer,
+        (out, keep): (&mut Buffer, &mut Keep<Self>),
+    ) -> Result<()> {
+        let layer = (params, weights, arithmetic, terms);
+        swiglu_with::<Self, Q, T>(self, batch, layer, x, out, Some(keep))
     }
 }
 

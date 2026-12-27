@@ -114,9 +114,6 @@ fn steps<'a, B: CopyRows>(
             .map_err(|_| Error::mismatch(Invalid::Steps))?;
         words.extend([op, lo.to_bits(), hi.to_bits(), index]);
     }
-    if words.is_empty() {
-        words.push(0);
-    }
     let settings = load::u32s(b, &words)?;
     let by_head = join(b, batch, DType::F32, heads, &values, values.len())?;
     Ok((settings, by_head))
@@ -196,7 +193,15 @@ pub fn backward<S: Sources, B: Dispatch + CopyRows>(
     let t = kind(p.dtype)?;
     let [q, norms] = saved;
     batch.atomically(|batch| {
-        let (settings, by_head) = steps(b, batch, combining, p.heads)?;
+        // With no score transforms neither binding is read. Reuse the valid,
+        // aligned normalization buffer instead of allocating two dummy tensors.
+        let prepared = (!combining.steps.is_empty())
+            .then(|| steps(b, batch, combining, p.heads))
+            .transpose()?;
+        let (settings, by_head) = match &prepared {
+            Some((words, heads)) => (words, heads.buffer()),
+            None => (norms, norms),
+        };
         let mut at = 0;
         for (seq, g) in sequences.iter().zip(gradients.sequences) {
             let scored = gradients.queries.is_some() || g.keys.is_some();
@@ -232,8 +237,8 @@ pub fn backward<S: Sources, B: Dispatch + CopyRows>(
                 dy,
                 norms,
                 &ranges,
-                &settings,
-                by_head.buffer(),
+                settings,
+                by_head,
                 norms, // Unused by the mean and value-only passes.
             ];
             let mut read = Read {
