@@ -7,7 +7,7 @@ unknown keys are listed, so that a typo is never silently ignored.
 ## Where it fits
 
 `Layers` collects the layers; a later one wins, tables are merged and other values replaced. They are read whole into one struct
-(`Layers::read`), or merged into `Settings` (`Layers::settings`), from which each part reads the `Section` it owns by its name.
+(`Layers::read`), which may be a table that is layered again (`Layers::table`), or merged into `Settings` (`Layers::settings`), from which each part reads the `Section` it owns by its name.
 
 It knows nothing of rheon's engine and depends on no other rheon crate, and the engine doesn't depend on it.
 [`rheon-cli`](../rheon-cli) defines the sections that configure an engine, and layers presets, files and the command line's changes; `rheon-bench` reads its cases with it, and `rheon-cluster`'s tests their hosts.

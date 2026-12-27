@@ -13,8 +13,8 @@ use rheon_core::{
     ExpertCatalog, Experts, ParamKey, ParamUse, ProductKey, Queue, ReadBack, RecordArithmetic,
     Result, Scoring, SequenceState, TensorDesc,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, Mix, PlanCtx, Scored, Stage, StateUse, StepPlan,
-        StepShape, Training, ValueId, ValueKind,
+        Bindings, Block, Bound, Effect, Grads, Lane, Mix, PlanCtx, Scored, Stage, StateUse,
+        StepPlan, StepShape, Training, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::{Boundary, Cut},
@@ -22,7 +22,7 @@ use rheon_core::{
 use rheon_layers::{
     base::{ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within},
     moe::RouteBoundary,
-    residual::{MixReads, Residual, ResidualKind, Streams},
+    residual::{KindGrads, MixReads, Residual, ResidualKind, Streams},
 };
 use rheon_mixers::{Passed, TokenMixer, TokenMixerSlots};
 use rheon_states::{Held, Or, Paired, Pairing, RowTensor, State, States, pair};
@@ -810,6 +810,7 @@ where
             picks: false,
             fed: M::Join::FED,
             declared: M::declared(&config),
+            residual: M::Shortcut::GRADS,
         };
         let scoring = (Scored::Every, None);
         let plan = plan::<B>(&layout, guessing.as_ref(), shape, &settings, scoring)?;
@@ -1275,6 +1276,7 @@ where
             picks: cx.picked(),
             fed: M::Join::FED,
             declared: M::declared(config),
+            residual: M::Shortcut::GRADS,
         };
         let layout = M::layout_ref(config)?;
         plan(
@@ -2271,6 +2273,8 @@ struct Settings<'d, H, S, A> {
     fed: Fed,
     /// The declaration each part of its trunk runs ([`Model::declared`]).
     declared: &'d [u32],
+    /// What a backward does with its residual's forwards.
+    residual: KindGrads,
 }
 
 /// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, as `settings` say. A prompt chunk scores
@@ -2349,7 +2353,8 @@ fn plan<B: Backend>(
     // The mix that the merge reads, if it reads one.
     let last = parts.last.filter(|_| reads.merge);
     if let Some(training) = training {
-        return statistics(plan, (streams, last), training, settings.declared);
+        let kept = (settings.declared, settings.residual);
+        return statistics(plan, (streams, last), training, kept);
     }
     let draft = match guessing {
         Some(guessing) => Some((first_draft_part(layout)?, guessing)),
@@ -2645,12 +2650,13 @@ fn enter<B: Backend>(
 }
 
 /// Ends a training plan on its `streams`, merged by `mix` if the residual reads one: every row's statistics against targets, as
-/// `training` asks, and its stages that train marked. The layer that guesses trains with its own step.
+/// `training` asks, its stages that train marked by the parts' declarations, and its residual's stages as `residual` says. The layer
+/// that guesses trains with its own step.
 fn statistics<B: Backend>(
     mut plan: StepPlan<B>,
     streams: (ValueId, Option<ValueId>),
     training: &Training,
-    declared: &[u32],
+    (declared, residual): (&[u32], KindGrads),
 ) -> Result<StepPlan<B>> {
     let [row] = merge(&mut plan, 0, streams, &[]);
     let targets = plan.input(ValueKind::Tokens);
@@ -2660,8 +2666,33 @@ fn statistics<B: Backend>(
     };
     push::<B, 1>(&mut plan, head, &[row, targets], &[]);
     train(&mut plan, &training.uses, declared)?;
+    declare_residual(&mut plan, residual)?;
     plan.for_training();
     Ok(plan)
+}
+
+/// Declares what the backwards of `plan`'s residual stages do with their forwards, as `residual` says.
+fn declare_residual<B: Backend>(plan: &mut StepPlan<B>, residual: KindGrads) -> Result<()> {
+    for at in 0..plan.stages().len() {
+        let stage = &plan.stages()[at];
+        let own = || stage.grads.clone();
+        let grads = match stage.block {
+            Block::ResidualExit { .. } => {
+                let mut grads = own();
+                grads.reads_inputs[..2].copy_from_slice(&residual.exit_reads);
+                grads
+            }
+            Block::ResidualEnter {
+                previous: false, ..
+            } => Grads {
+                again: residual.entry_again,
+                ..own()
+            },
+            _ => continue,
+        };
+        plan.declare(at, grads)?;
+    }
+    Ok(())
 }
 
 /// Marks the stages of `plan` that run the products `uses` names as using them: a part's mixer or feed, its own terms' and those

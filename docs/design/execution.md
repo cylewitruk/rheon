@@ -143,8 +143,8 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   shape mismatch or unsupported operation. Backend alternatives belong inside that owner.
   Decoder loading, composition, plan checks and execution have separate causes. `Error::Layer` adds the
   model's layer number while preserving the underlying failure and its effect on health.
-- **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
-  unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
+- **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered, or
+  that reader takes it to go on in its memory, unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
 
 ### Cuts and landings
 
@@ -157,7 +157,8 @@ A router's route is produced on the device during the step. `Drive::cuts` says w
   finishes the host's gather and binds its buffer. The MoE block's lowering then requests local expert reads, and the
   exchange's lowering sends requests to peers. After the callback, the step waits on the segment, and what follows waits on it too.
 - **`Cut::Submit`**: the next segment follows at once in queue order and runs even if this one fails, so it may write
-  only the step's own buffers. At most three such segments run ahead of the host by default (`Step::run_ahead`).
+  only the step's own buffers. At most three such segments run ahead of the host by default (`Step::run_ahead`). A training step's
+  forward and backward are [cut so](training.md#a-step-in-segments) to hold less scratch memory at once.
 - **Routes that stay on the device.** `Bound::DeviceRoute` and `MoeRouted` run a layer's experts from a route the host
   never reads; then the router needs no landing. A layer does so when all of its experts are loaded and stay (`Lists`), as
   it is decided before the picks are known, and the backend's kernels compute their arithmetic (`MoeRouted::takes`). A list holds the experts' leases and a table of their addresses; a pick that

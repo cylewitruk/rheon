@@ -115,7 +115,7 @@ type Identity = (u64, u64);
 pub fn open_outputs(
     named: &[(&'static str, &Path)],
     reads: &[&Path],
-    kept: &[(&'static str, &Path)],
+    kept: &[(&str, &Path)],
 ) -> Result<Opened, Failure> {
     let of = |meta: &fs::Metadata| (meta.dev(), meta.ino());
     let mut mapped = HashSet::new();
@@ -132,61 +132,61 @@ pub fn open_outputs(
             }
         }
     }
-    let mut seen: Vec<(&'static str, Identity)> = Vec::new();
-    let mut check = |name: &'static str, path: &Path, at: Identity| {
+    let mut seen: Vec<(String, Identity)> = Vec::new();
+    let mut check = |name: &str, path: &Path, at: Identity| {
+        let name = name.to_owned();
         if mapped.contains(&at) {
             return Err(OutputError::Read(name, path.to_owned()));
         }
         if let Some((other, _)) = seen.iter().find(|(_, other)| *other == at) {
-            return Err(OutputError::Alias(other, name, path.to_owned()));
+            return Err(OutputError::Alias(other.clone(), name, path.to_owned()));
         }
         seen.push((name, at));
         Ok(())
     };
     // Opens `path`, made new by this if it can be (and then its own to remove), else as it is; and checks it.
-    let mut open =
-        |name: &'static str, path: &Path, made: &mut Made| -> Result<(File, bool), Failure> {
-            let failed = |error: io::Error| OutputError::Open(name, path.to_owned(), error);
-            // A dangling link's target is made new, as the path itself would be.
-            let target = dangling(path).unwrap_or_else(|| path.to_owned());
-            let file = match OpenOptions::new()
+    let mut open = |name: &str, path: &Path, made: &mut Made| -> Result<(File, bool), Failure> {
+        let failed = |error: io::Error| OutputError::Open(name.to_owned(), path.to_owned(), error);
+        // A dangling link's target is made new, as the path itself would be.
+        let target = dangling(path).unwrap_or_else(|| path.to_owned());
+        let file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(file) => {
+                made.0.push(target);
+                file
+            }
+            // An existing file, or a link to one: opened through it.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (OpenOptions::new())
                 .write(true)
-                .create_new(true)
-                .open(&target)
-            {
-                Ok(file) => {
-                    made.0.push(target);
-                    file
-                }
-                // An existing file, or a link to one: opened through it.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (OpenOptions::new())
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)
-                    .map_err(failed)?,
-                Err(error) => return Err(failed(error).into()),
-            };
-            let meta = file.metadata().map_err(failed)?;
-            check(name, path, (meta.dev(), meta.ino()))?;
-            Ok((file, meta.is_file()))
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(failed)?,
+            Err(error) => return Err(failed(error).into()),
         };
+        let meta = file.metadata().map_err(failed)?;
+        check(name, path, (meta.dev(), meta.ino()))?;
+        Ok((file, meta.is_file()))
+    };
     // The outputs, then the files the engine writes, made if they don't exist so that two names of one file not made yet are seen;
     // their writers open them again. What this made is removed if it fails, so that a retry finds what was there before.
     let (mut files, mut made) = (Vec::new(), Made::default());
-    let all =
-        (named.iter().map(|named| (named, true))).chain(kept.iter().map(|kept| (kept, false)));
-    for (&(name, path), output) in all {
+    for &(name, path) in named {
         match open(name, path, &mut made) {
-            Ok((file, regular)) if output => files.push((name, file, regular)),
-            Ok(_) => {}
+            Ok((file, regular)) => files.push((name, file, regular)),
             Err(error) => return Err(made.undone(error)),
         }
+    }
+    for &(name, path) in kept {
+        open(name, path, &mut made).map_err(|error| made.undone(error))?;
     }
     let mut emptied = Vec::new();
     for (name, file, regular) in files {
         if regular && let Err(error) = file.set_len(0) {
-            return Err(made.undone(OutputError::Truncate(name, error).into()));
+            return Err(made.undone(OutputError::Truncate(name.to_owned(), error).into()));
         }
         emptied.push((name, file));
     }
@@ -680,6 +680,15 @@ pub fn helper_report(run: &Run, files: &Files) -> Result<Option<File>, Failure> 
     Ok(take(&mut opened, "--report"))
 }
 
+/// What a rank that served experts did, for a report.
+pub fn did(served: &Served) -> Value {
+    json!({
+        "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
+        "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
+        "room": served.room, "stays": served.stays, "link": served.link,
+    })
+}
+
 /// What a helper did, written to `file`, its report, else standard error.
 pub fn helped(
     served: &Served,
@@ -688,11 +697,7 @@ pub fn helped(
     device: Option<Value>,
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
-    let mut rank = json!({
-        "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-        "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
-        "room": served.room, "stays": served.stays, "link": served.link,
-    });
+    let mut rank = did(served);
     if let Some(device) = device {
         rank["device"] = device;
     }
@@ -715,6 +720,7 @@ mod tests {
     use super::*;
     use crate::{
         args::{Model, Role},
+        hosts::Plan,
         settings::link,
     };
     use rheon::{Dense, builder::ReadyDense, cpu};
@@ -932,6 +938,8 @@ mod tests {
             link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
+            adapters: Vec::new(),
+            plan: Plan::default(),
         };
         let served = Served {
             answered: 1,
@@ -990,6 +998,8 @@ mod tests {
             link: link::Tuning::default(),
             affinity: Value::Null,
             adapter: Arc::default(),
+            adapters: Vec::new(),
+            plan: Plan::default(),
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut io = Io {

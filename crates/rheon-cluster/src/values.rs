@@ -91,6 +91,8 @@ struct Said(Arc<Mutex<Of>>);
 /// What has been said of a host. Things keep the order they are made in, and the places that has, also where two have one name.
 struct Of {
     name: String,
+    /// The kinds of network that it connects; none if that isn't said.
+    networks: Vec<String>,
     memory: Option<Gib>,
     devices: Vec<(String, OfDevice)>,
     controllers: Vec<String>,
@@ -105,22 +107,18 @@ struct Of {
 /// What has been said of a device.
 #[derive(Default)]
 struct OfDevice {
-    driver: Option<(&'static str, Map<String, Value>)>,
+    /// Its name, and the options that tell which device it is.
+    driver: Option<(String, Map<String, Value>)>,
     memory: Option<Memory>,
 }
 
 impl Said {
     fn new(name: String) -> Self {
-        Self(Arc::new(Mutex::new(Of {
+        let host = description::Host {
             name,
-            memory: None,
-            devices: Vec::new(),
-            controllers: Vec::new(),
-            ports: Vec::new(),
-            disks: Vec::new(),
-            lanes: Vec::new(),
-            wrong: None,
-        })))
+            ..description::Host::default()
+        };
+        Self(Arc::new(Mutex::new(host.into())))
     }
 
     /// Nothing from outside this module runs while it is held, nor is another host's taken: either could wait for it.
@@ -185,7 +183,7 @@ impl Of {
 
         Ok(description::Host {
             name: self.name.clone(),
-            networks: Vec::new(),
+            networks: self.networks.clone(),
             memory_gib: self.memory,
             devices,
             controllers: self.controllers.clone(),
@@ -200,6 +198,31 @@ impl Of {
     }
 }
 
+/// All that a description says.
+impl From<description::Host> for Of {
+    fn from(host: description::Host) -> Self {
+        let devices = host.devices.into_iter().map(|(name, device)| {
+            let said = OfDevice {
+                driver: Some((device.backend, device.options)),
+                memory: Some(device.memory),
+            };
+            (name, said)
+        });
+        let disks = host.disks.into_iter().map(|(name, at)| (name, Some(at)));
+        Self {
+            name: host.name,
+            networks: host.networks,
+            memory: host.memory_gib,
+            devices: devices.collect(),
+            controllers: host.controllers,
+            ports: host.ports.into_iter().collect(),
+            disks: disks.collect(),
+            lanes: Vec::new(),
+            wrong: None,
+        }
+    }
+}
+
 impl OfDevice {
     /// The device, called `name`.
     fn description(&self, name: &str) -> Result<description::Device, DescriptionError> {
@@ -208,7 +231,7 @@ impl OfDevice {
         let unsaid = || DescriptionError::Memory(name.to_owned());
         let memory = self.memory.ok_or_else(unsaid)?;
         Ok(description::Device {
-            backend: backend.to_owned(),
+            backend,
             memory,
             options,
         })
@@ -224,6 +247,71 @@ impl Host<Local> {
     /// The host that this program runs on, which others know by `name`.
     pub fn local(name: impl Into<String>) -> Self {
         Self::new(name.into())
+    }
+
+    /// The host that this program runs on, as `description` has it, such as one read from a file. Its devices are had by
+    /// [`driven`](Self::driven).
+    ///
+    /// ```
+    /// use rheon_cluster::{Host, testing::MadeUp};
+    ///
+    /// # let desk = Host::local("desk");
+    /// # desk.device("gpu").driven_by(MadeUp(1)).host_memory();
+    /// # let read = desk.description()?;
+    /// let desk = Host::described(read.clone());
+    /// let gpu = desk.driven("gpu", MadeUp(1))?;
+    ///
+    /// assert!(desk.has(&gpu.id()));
+    /// assert_eq!(desk.description()?, read);
+    /// // The file means another.
+    /// assert!(desk.driven("gpu", MadeUp(0)).is_err());
+    /// # Ok::<_, rheon_cluster::Error>(())
+    /// ```
+    pub fn described(description: description::Host) -> Self {
+        Self {
+            said: Said(Arc::new(Mutex::new(description.into()))),
+            at: PhantomData,
+        }
+    }
+
+    /// Its device `name`, which is [described](Self::described) already and which `driver` drives. Fails if there is none, or if its description
+    /// means another driver's, or another of the driver's: what the description leaves out is as `driver` says it.
+    pub fn driven<D: Driver>(&self, name: &str, driver: D) -> Result<Device<D, InMemory>> {
+        let options = options_of(&driver)?;
+        let mut of = self.said.lock();
+        let place = of.devices.iter().position(|(other, _)| other == name);
+        let place = place.ok_or_else(|| NameError::Unknown {
+            of: "device",
+            name: name.to_owned(),
+        })?;
+
+        let device = &mut of.devices[place].1;
+        let said = device.description(name)?;
+        if said.backend != D::NAME {
+            return Err(DescriptionError::OtherDriver {
+                device: name.to_owned(),
+                backend: said.backend,
+                driver: D::NAME,
+            }
+            .into());
+        }
+        let other = (said.options.into_iter()).find(|(name, said)| options.get(name) != Some(said));
+        if let Some((option, said)) = other {
+            return Err(DescriptionError::OtherDevice {
+                device: name.to_owned(),
+                driver: D::NAME,
+                said: format!("{option} = {said}"),
+            }
+            .into());
+        }
+
+        device.driver = Some((said.backend, options));
+        Ok(Device {
+            said: self.said.clone(),
+            place,
+            driver,
+            is: PhantomData,
+        })
     }
 
     /// The memory that may be used of it, for all its devices that work in it.
@@ -280,7 +368,8 @@ impl Host<Local> {
         self.said.is(&device.said)
     }
 
-    /// What it says of itself, as it is now, but for the [kinds of network](description::Host::connecting) that its program can connect.
+    /// What it says of itself, as it is now. Which [kinds of network](description::Host::connecting) its program can connect it says only if it
+    /// was [described](Self::described) with some.
     /// Fails if something was said wrong, twice, or not at all.
     pub fn description(&self) -> Result<description::Host> {
         self.said.description()
@@ -429,19 +518,30 @@ pub struct Device<D = NoDriver, M = NoMemory> {
 /// What a device is, by its type. It takes and gives its driver, so that no type that a compiler could widen `D` to stands for it.
 type Is<D, M> = fn(D) -> (D, M);
 
+/// What tells the device that `driver` drives. Fails if a device has another use for the name of an option.
+fn options_of<D: Driver>(driver: &D) -> Result<Map<String, Value>, DescriptionError> {
+    let options = driver.options();
+    let taken = ["backend", "memory", "own_memory_gib"];
+    match taken.into_iter().find(|name| options.contains_key(*name)) {
+        Some(option) => Err(DescriptionError::DriverOption {
+            driver: D::NAME,
+            option,
+        }),
+        None => Ok(options),
+    }
+}
+
 impl<M> Device<NoDriver, M> {
     /// What drives it, and which of the devices that it drives this is.
     pub fn driven_by<D: Driver>(self, driver: D) -> Device<D, M> {
-        let options = driver.options();
-        let taken = ["backend", "memory", "own_memory_gib"];
-        if let Some(option) = taken.into_iter().find(|name| options.contains_key(*name)) {
-            let wrong = DescriptionError::DriverOption {
-                driver: D::NAME,
-                option,
-            };
-            self.said.lock().is_wrong(wrong);
-        }
-        self.said.lock().devices[self.place].1.driver = Some((D::NAME, options));
+        let options = options_of(&driver);
+        let mut of = self.said.lock();
+        let options = options.unwrap_or_else(|wrong| {
+            of.is_wrong(wrong);
+            Map::new()
+        });
+        of.devices[self.place].1.driver = Some((D::NAME.to_owned(), options));
+        drop(of);
         Device {
             said: self.said,
             place: self.place,

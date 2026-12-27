@@ -1951,6 +1951,11 @@ pub trait Ready {
     /// expert was picked, its tables' reads, its guesses.
     fn report(&mut self) -> Result<Value>;
 
+    /// What its provider reports of its exchanges so far, as it does once it has [ended](Self::finish).
+    fn exchanges(&self) -> Value {
+        Value::Null
+    }
+
     /// Ends it after a run that came to `outcome`, as its `finish` does; with what its provider reports of its exchanges once it has
     /// ended.
     fn finish<R>(self, outcome: Result<R>) -> Result<(R, Value)>;
@@ -2050,6 +2055,10 @@ where
 
     fn release_peers(&mut self, cause: &Error) {
         self.routing.release_peers(cause);
+    }
+
+    fn exchanges(&self) -> Value {
+        R::report(&self.counts()).into()
     }
 
     fn finish<O>(self, outcome: Result<O>) -> Result<(O, Value)> {

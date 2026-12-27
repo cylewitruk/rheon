@@ -216,7 +216,7 @@ fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_cluster::des
             port.offers(Wire).leads_to(&Host::remote(to));
         }
     }
-    host.description().unwrap().connecting::<K>()
+    host.description().unwrap().connecting::<K>().unwrap()
 }
 
 /// Every layout, in code.

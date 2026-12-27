@@ -8,13 +8,14 @@ use std::{
 
 use common::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture, DType, Dense, DeviceBuffer as _, Error, Expert, ParamKey, ParamUse,
-    ProductKey, RecordArithmetic, Result, Set,
+    Activations, Architecture, Cut, DType, Dense, DeviceBuffer as _, Error, Expert, ParamKey,
+    ParamUse, ProductKey, RecordArithmetic, Result, Set,
     capability::{Stats, Trains},
     ir::{
-        Back, Block, Effect, Fragment, FragmentError, FragmentInput, FragmentOutput, FragmentStage,
-        GradientUse, Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature, Stage, StateUse,
-        StepPlan, StepShape, Training, ValueId, ValueKind, backward, between_chunks,
+        Back, BackwardError, Block, Effect, Fragment, FragmentError, FragmentInput, FragmentOutput,
+        FragmentStage, GradientUse, Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature,
+        Stage, StateUse, StepPlan, StepShape, Training, ValueId, ValueKind, backward,
+        between_chunks, part_cuts,
     },
     lower::{self, Arch, ArchBack, Captures, LowerCx},
     params::Lent,
@@ -313,6 +314,7 @@ fn declared_grads_must_fit_the_block() {
         differentiable: vec![true, true],
         reads_inputs: vec![true],
         reads_outputs: vec![false],
+        again: false,
     };
     assert_matches!(plan.declare(2, wrong), Err(Error::Contract(_)));
 }
@@ -799,8 +801,8 @@ impl Trains<Backend> for Stateful {
         match grads {}
     }
 
-    fn gradients(gradient: &Infallible) -> Vec<&Buffer> {
-        match *gradient {}
+    fn gradients(gradient: Infallible) -> Vec<Buffer> {
+        match gradient {}
     }
 
     fn params(&self, _: &ParamKey) -> Result<Vec<&Buffer>> {
@@ -1261,4 +1263,206 @@ fn the_states_between_chunks_are_those_any_chunks_plan_reaches() {
     let between = between_chunks(&[&full, &tail]).unwrap();
     let seeds = Seeds::chunk(&tail, Vec::new(), &between, (true, true));
     assert_eq!(seeds.kept, [0]);
+}
+
+/// Marks stage `at` of `plan` to run again for its backward.
+fn mark_again(plan: &mut StepPlan<Backend>, at: usize) {
+    let grads = Grads {
+        again: true,
+        ..plan.stages()[at].grads.clone()
+    };
+    plan.declare(at, grads).unwrap();
+}
+
+#[test]
+fn a_stage_run_again_comes_right_before_the_first_that_reads_it_and_what_it_reads_is_kept() {
+    let Layer {
+        mut plan,
+        stats,
+        mut read,
+    } = layer();
+    mark_again(&mut plan, 1);
+    let entry = plan.stages()[1].clone();
+    let derived = backward(&plan, &seeded(vec![stats])).unwrap();
+
+    // The exit's backward is the first to read what the entry wrote, its mix.
+    let stages = derived.plan.stages();
+    let again: Vec<usize> = (0..stages.len())
+        .filter(|&at| stages[at].block == entry.block)
+        .collect();
+    let [again] = again[..] else {
+        panic!("run again {} times", again.len())
+    };
+    assert_matches!(&stages[again + 1].block, Block::Back(back) if back.of == Block::ResidualExit { sublayer: 0 });
+    assert_eq!(stages[again].origin, entry.origin);
+    // Both of its outputs are read: the mix there, the input by the feed's backward.
+    let [input, mix] = stages[again].outputs[..] else {
+        panic!("an input and a mix")
+    };
+    assert!(stages[again + 1].inputs.contains(&mix));
+    assert!(stages.last().unwrap().inputs.contains(&input));
+
+    // Its outputs aren't kept. Its streams are, once, for it and the exit.
+    for output in &entry.outputs {
+        assert!(read.remove(output));
+    }
+    let saved: BTreeSet<_> = derived.saved.iter().map(|&(forward, _)| forward).collect();
+    assert_eq!((saved.len(), &saved), (derived.saved.len(), &read));
+}
+
+#[test]
+fn a_stage_that_takes_more_than_the_device_a_state_or_a_parameter_isnt_run_again() {
+    let refused = |plan: &StepPlan<Backend>, stats: ValueId, at: usize| {
+        let refused = backward(plan, &seeded(vec![stats]));
+        assert_matches!(
+            refused,
+            Err(Error::Contract(cause)) if matches!(
+                cause.source().and_then(|e| e.downcast_ref()),
+                Some(&BackwardError::Again { at: found, .. }) if found == at
+            )
+        );
+    };
+    // A router, whose route lands on the host.
+    let Layer {
+        mut plan, stats, ..
+    } = layer();
+    let input = plan.stages()[2].inputs[0];
+    let route = plan.value(ValueKind::Route);
+    let router = Block::Router {
+        layer: 0,
+        tokens: false,
+        rows: None,
+    };
+    let at = plan.push(router, Lane::Gpu, [input], [route]);
+    mark_again(&mut plan, at);
+    refused(&plan, stats, at);
+    // An entry that uses a state, and one that trains.
+    let Layer {
+        mut plan, stats, ..
+    } = layer();
+    mark_again(&mut plan, 1);
+    plan.stages_mut()[1].states = vec![StateUse {
+        state: 0,
+        effect: Effect::Writes,
+    }];
+    refused(&plan, stats, 1);
+    plan.stages_mut()[1].states.clear();
+    plan.train(1, [ParamUse::Part(0)]).unwrap();
+    refused(&plan, stats, 1);
+}
+
+/// Parts of a feed each, those of `trained` training: embed, then each part's entry, feed and exit, then merge and statistics; and the
+/// statistics. The entries run again if `again`.
+fn parts(trained: &[bool], again: bool) -> (StepPlan<Backend>, ValueId) {
+    use ValueKind::{Activation, Mix, Tokens};
+    let mut plan = prefill();
+    let (tokens, targets) = (plan.input(Tokens), plan.input(Tokens));
+    let mut streams = plan.value(Activation);
+    plan.push(Block::Embed, Lane::Gpu, [tokens], [streams]);
+    for (part, &trains) in (0..).zip(trained) {
+        let [input, mix, out, next] =
+            [Activation, Mix, Activation, Activation].map(|kind| plan.value(kind));
+        let entry = Block::ResidualEnter {
+            sublayer: part,
+            previous: false,
+        };
+        let at = plan.push(entry, Lane::Gpu, [streams], [input, mix]);
+        if again {
+            mark_again(&mut plan, at);
+        }
+        let at = plan.push(feed(part), Lane::Gpu, [input], [out]);
+        if trains {
+            plan.train(at, [ParamUse::Part(part)]).unwrap();
+        }
+        let exit = Block::ResidualExit { sublayer: part };
+        plan.push(exit, Lane::Gpu, [streams, out, mix], [next]);
+        streams = next;
+    }
+    let [last, stats] = [Activation; 2].map(|kind| plan.value(kind));
+    let merge = Block::ResidualMerge {
+        norm: 0,
+        previous: false,
+    };
+    plan.push(merge, Lane::Gpu, [streams], [last]);
+    let head = Block::HeadStats {
+        targets: Tokens,
+        block: None,
+    };
+    plan.push(head, Lane::Gpu, [last, targets], [stats]);
+    plan.validate().unwrap();
+    (plan, stats)
+}
+
+/// The forward stages whose backwards each segment of `plan` holds, by place, as `cuts` end them.
+fn segments(plan: &StepPlan<Backend>, cuts: &[Cut]) -> Vec<Vec<u32>> {
+    let ends = cuts.iter().map(|cut| cut.stage());
+    let ends = ends.chain([plan.stages().len()]);
+    let mut start = 0;
+    ends.map(|end| {
+        let stages = &plan.stages()[start..end];
+        start = end;
+        let backs = stages.iter().filter(|s| matches!(s.block, Block::Back(_)));
+        backs.map(|s| s.origin).collect()
+    })
+    .collect()
+}
+
+#[test]
+fn a_training_plan_is_cut_where_one_parts_work_ends() {
+    // The forward: a part begins with its entry, the embedding goes with the first, and the merge begins the end.
+    let (plan, _) = parts(&[true; 3], false);
+    let cuts = part_cuts(&plan, &plan);
+    assert_eq!(cuts, [4, 7, 10].map(Cut::Submit));
+
+    // Its backward, the same whether an entry's outputs are kept or made again: a segment of the end, then one a part, last first.
+    // The first part's entry has none, as nothing below it trains; the middle one's feed trains nothing in the second case, and
+    // still passes the gradient on; nothing below the last part trains in the third, so it alone has a backward.
+    let cases: [(&[bool], &[&[u32]]); 3] = [
+        (&[true; 3], &[&[11, 10], &[9, 8, 7], &[6, 5, 4], &[3, 2]]),
+        (
+            &[true, false, true],
+            &[&[11, 10], &[9, 8, 7], &[6, 5, 4], &[3, 2]],
+        ),
+        (&[false, false, true], &[&[11, 10], &[9, 8]]),
+    ];
+    for (trained, want) in cases {
+        for again in [false, true] {
+            let (plan, stats) = parts(trained, again);
+            let derived = backward(&plan, &seeded(vec![stats])).unwrap();
+            let cuts = part_cuts(&plan, &derived.plan);
+            assert_eq!(segments(&derived.plan, &cuts), want, "{trained:?}, {again}");
+
+            // A sum, and a stage run again, are in the segment of what reads them.
+            let ends: Vec<usize> = cuts.iter().map(|cut| cut.stage()).collect();
+            for (at, stage) in derived.plan.stages().iter().enumerate() {
+                if matches!(stage.block, Block::Back(_)) {
+                    continue;
+                }
+                let read = (derived.plan.stages().iter())
+                    .position(|s| s.inputs.iter().any(|v| stage.outputs.contains(v)))
+                    .unwrap();
+                let segment = |at: usize| ends.partition_point(|&end| end <= at);
+                assert_eq!(segment(at), segment(read), "{}", stage.block.name());
+            }
+        }
+    }
+}
+
+#[test]
+fn sums_after_the_last_backward_stay_in_its_segment() {
+    use ValueKind::Activation;
+    let (plan, stats) = parts(&[true; 2], false);
+    let mut derived = backward(&plan, &seeded(vec![stats])).unwrap().plan;
+    let before = part_cuts(&plan, &derived);
+    let [a, b] = [Activation; 2].map(|kind| derived.input(kind));
+    let sum = derived.value(Activation);
+    let block = Block::GradSum {
+        kind: Activation,
+        parts: 2,
+    };
+    derived.push(block, Lane::Gpu, [a, b], [sum]);
+    assert_eq!(part_cuts(&plan, &derived), before);
+
+    // Nothing to cut in a plan without stages.
+    assert_eq!(part_cuts(&plan, &prefill()), []);
 }

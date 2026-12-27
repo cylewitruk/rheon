@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::{Backend, Error, ParamUse, Result};
+use crate::{Backend, Cut, Error, ParamUse, Result};
 
 use super::{Block, Effect, Lane, Signature, Stage, StateUse, StepPlan, ValueId, ValueKind};
 
@@ -258,6 +258,16 @@ pub enum BackwardError {
         /// Producer.
         producer: u32,
     },
+    /// The stage can't run again in a backward plan.
+    #[error(
+        "plan stage {at} ({block}) can't run again: it uses a state or a parameter, or more than the device"
+    )]
+    Again {
+        /// Stage index.
+        at: usize,
+        /// Block name.
+        block: &'static str,
+    },
     /// The value is not declared.
     #[error("value {value} isn't declared")]
     Undeclared {
@@ -290,6 +300,9 @@ pub struct Grads {
     pub reads_inputs: Vec<bool>,
     /// For each output, whether the backward reads it.
     pub reads_outputs: Vec<bool>,
+    /// Whether the backward plan runs the stage again, before the first stage that reads what it writes, rather than have that kept.
+    /// What it reads is kept then. Only for a stage that uses no state and no trainable parameter.
+    pub again: bool,
 }
 
 impl Grads {
@@ -568,7 +581,7 @@ pub fn between_chunks<B: Backend>(plans: &[&StepPlan<B>]) -> Result<Vec<u16>> {
 pub enum FragmentInput {
     /// The gradient of a forward value, all of its contributions summed.
     Gradient(ValueId),
-    /// A forward value, kept for backward.
+    /// A forward value, kept for backward or made again.
     Saved(ValueId),
     /// A value an earlier stage of the fragment wrote.
     Local(u32),
@@ -618,7 +631,8 @@ pub struct Backward<B: Backend> {
     pub plan: StepPlan<B>,
     /// Inputs of the plan that take the seeds: a forward value, and the input that takes its gradient.
     pub seeds: Vec<(ValueId, ValueId)>,
-    /// Inputs of the plan that take kept forward values: a forward value, and the input that takes it.
+    /// Inputs of the plan that take kept forward values: a forward value, and the input that takes it. Not those that a stage
+    /// run [again](Grads::again) makes.
     pub saved: Vec<(ValueId, ValueId)>,
     /// The gradient of each forward value that has one, all its contributions summed: a forward value, and the plan's value.
     pub gradients: Vec<(ValueId, ValueId)>,
@@ -636,10 +650,12 @@ const SEEDED: u32 = u32::MAX;
 /// through an input with a gradient or a state, what such a stage wrote, or the kept part of a state in [`Seeds::kept`]. Its
 /// backward writes the gradients of its differentiable inputs that lie below one too. A value several stages read gets a gradient
 /// from each, summed by a [`Block::GradSum`] in the order backward visits its readers in the plan before passes rewrote it: by their
-/// [origins](Stage::origin), latest first, a seed before all.
+/// [origins](Stage::origin), latest first, a seed before all. A forward value that a backward reads is kept, or made
+/// [again](Grads::again).
 pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Backward<B>> {
     forward.validate()?;
     let stages = forward.stages();
+    let again = run_again(stages)?;
     let Covered { covered, outputs } = cover(forward)?;
     let trained = below_parameters(forward, &seeds.kept);
 
@@ -655,6 +671,8 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
         forward,
         seeds: HashMap::new(),
         saved: HashMap::new(),
+        again,
+        made: HashMap::new(),
         contributions: HashMap::new(),
         gradients: HashMap::new(),
         read_absent: HashSet::new(),
@@ -707,6 +725,59 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
         saved: sorted(saved),
         gradients: sorted(gradients),
     })
+}
+
+/// The stage that makes each value of `stages` that a backward plan makes [again](Grads::again). Fails for one that can't run again.
+fn run_again(stages: &[Stage]) -> Result<HashMap<ValueId, usize>> {
+    let mut again = HashMap::new();
+    for (at, stage) in stages.iter().enumerate().filter(|(_, s)| s.grads.again) {
+        if !(stage.block.runs_again() && stage.states.is_empty() && stage.params.is_empty()) {
+            return Err(Error::contract(BackwardError::Again {
+                at,
+                block: stage.block.name(),
+            }));
+        }
+        again.extend(stage.outputs.iter().map(|&value| (value, at)));
+    }
+    Ok(again)
+}
+
+/// Where `plan`, a training plan `forward` or its backward, passes from the work of one part to another's, as cuts that the host takes
+/// no part in: a part begins with its [`Block::ResidualEnter`] in `forward`, the model's end with its [`Block::ResidualMerge`], and
+/// what comes before the first goes with it. In a backward, sums and stages run [again](Grads::again) go with the
+/// [`Block::Back`] after them, or with the last. Where a plan is cut changes what is in memory at once, and no value.
+pub fn part_cuts<B: Backend>(forward: &StepPlan<B>, plan: &StepPlan<B>) -> Vec<Cut> {
+    let begins = |block: &Block| {
+        matches!(
+            block,
+            Block::ResidualEnter { .. } | Block::ResidualMerge { .. }
+        )
+    };
+    let mut starts: Vec<u32> = (forward.stages().iter())
+        .filter(|stage| begins(&stage.block))
+        .map(|stage| stage.origin)
+        .collect();
+    starts.sort_unstable();
+    let part = |origin: u32| starts.partition_point(|&start| start <= origin).max(1);
+
+    let is_back = |stage: &Stage| matches!(stage.block, Block::Back(_));
+    let backward = plan.stages().iter().any(is_back);
+    // The stages that say which part they are of.
+    let mut telling = (plan.stages().iter().enumerate())
+        .filter(|(_, stage)| !backward || is_back(stage))
+        .map(|(at, stage)| (at, part(stage.origin)));
+
+    let mut cuts = Vec::new();
+    let Some(mut last) = telling.next() else {
+        return cuts;
+    };
+    for (at, own) in telling {
+        if own != last.1 {
+            cuts.push(Cut::Submit(last.0 + 1));
+        }
+        last = (at, own);
+    }
+    cuts
 }
 
 /// What a gradient reaches, from the seeds back.
@@ -1129,7 +1200,12 @@ struct Builder<'f, B: Backend> {
     plan: StepPlan<B>,
     forward: &'f StepPlan<B>,
     seeds: HashMap<ValueId, ValueId>,
+    /// Kept forward values, and the inputs that take them.
     saved: HashMap<ValueId, ValueId>,
+    /// The forward stages that run again, by the values they write.
+    again: HashMap<ValueId, usize>,
+    /// Forward values made again, and the plan's.
+    made: HashMap<ValueId, ValueId>,
     contributions: HashMap<ValueId, Contributions>,
     gradients: HashMap<ValueId, ValueId>,
     /// Values whose gradient was read while it had none.
@@ -1153,6 +1229,30 @@ impl<B: Backend> Builder<'_, B> {
         let input = self.plan.input(kind_of(self.forward, value)?);
         self.saved.insert(value, input);
         Ok(input)
+    }
+
+    /// The plan's value that holds forward value `value`: made again, by its stage put in here, or kept.
+    fn read(&mut self, value: ValueId) -> Result<ValueId> {
+        if let Some(&made) = self.made.get(&value) {
+            return Ok(made);
+        }
+        let Some(&at) = self.again.get(&value) else {
+            return self.saved(value);
+        };
+
+        let stage = &self.forward.stages()[at];
+        let inputs = (stage.inputs.iter())
+            .map(|&input| self.saved(input))
+            .collect::<Result<Vec<_>>>()?;
+        let mut outputs = Vec::with_capacity(stage.outputs.len());
+        for &output in &stage.outputs {
+            let made = self.plan.value(kind_of(self.forward, output)?);
+            self.made.insert(output, made);
+            outputs.push(made);
+        }
+        let own = (self.plan).push(stage.block.clone(), stage.lane, inputs, outputs);
+        self.plan.stages_mut()[own].origin = stage.origin;
+        Ok(self.made[&value])
     }
 
     /// The gradient of forward value `value`, if it has one: its one contribution, or their sum, latest place first.
@@ -1244,12 +1344,12 @@ impl<B: Backend> Builder<'_, B> {
             .extend(states.iter().filter(|u| u.adds_step).map(|u| u.state));
         for (n, &input) in stage.inputs.iter().enumerate() {
             if stage.grads.reads_inputs[n] {
-                inputs.push(self.saved(input)?);
+                inputs.push(self.read(input)?);
             }
         }
         for (n, &output) in stage.outputs.iter().enumerate() {
             if stage.grads.reads_outputs[n] {
-                inputs.push(self.saved(output)?);
+                inputs.push(self.read(output)?);
             }
         }
         let mut outputs = Vec::new();
@@ -1296,7 +1396,7 @@ impl<B: Backend> Builder<'_, B> {
                 inputs.push(match *input {
                     // `check_fragment` saw that it is `output`'s.
                     FragmentInput::Gradient(_) => gradient,
-                    FragmentInput::Saved(value) => self.saved(value)?,
+                    FragmentInput::Saved(value) => self.read(value)?,
                     // `check_fragment` saw it written before.
                     FragmentInput::Local(n) => locals[&n],
                 });

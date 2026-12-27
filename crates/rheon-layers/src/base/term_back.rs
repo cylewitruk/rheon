@@ -239,8 +239,8 @@ pub trait TermBack<B: Backend>: Term<B> {
     /// `record`'s trainable tensors, `f32`: none where its parameters aren't buffers, which leaves it nothing to step.
     fn params(record: &Self::Record) -> Vec<&B::Buffer>;
 
-    /// The tensors of `gradient`, in the order of its record's [`params`](Self::params).
-    fn gradients(gradient: &Self::Gradient) -> Vec<&B::Buffer>;
+    /// The tensors of `gradient`, given away, in the order of its record's [`params`](Self::params).
+    fn gradients(gradient: Self::Gradient) -> Vec<B::Buffer>;
 
     /// `record` rebuilt with new tensors `params`, in the order of [`params`](Self::params). Fails unless they fit it.
     fn rebuilt(record: &Self::Record, params: Vec<B::Buffer>) -> Result<Self::Record>;
@@ -436,8 +436,8 @@ where
         vec![&record.a, &record.b]
     }
 
-    fn gradients(gradient: &LowRankGradient<B>) -> Vec<&B::Buffer> {
-        vec![&gradient.a, &gradient.b]
+    fn gradients(gradient: LowRankGradient<B>) -> Vec<B::Buffer> {
+        vec![gradient.a, gradient.b]
     }
 
     fn rebuilt(record: &LowRankRecord<B>, params: Vec<B::Buffer>) -> Result<LowRankRecord<B>> {
@@ -507,8 +507,8 @@ impl<B: Backend> TermBack<B> for NoTerm {
         match *record {}
     }
 
-    fn gradients(gradient: &Infallible) -> Vec<&B::Buffer> {
-        match *gradient {}
+    fn gradients(gradient: Infallible) -> Vec<B::Buffer> {
+        match gradient {}
     }
 
     fn rebuilt(record: &Infallible, _: Vec<B::Buffer>) -> Result<Infallible> {

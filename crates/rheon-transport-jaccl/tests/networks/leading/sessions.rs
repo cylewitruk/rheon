@@ -123,7 +123,7 @@ impl Cluster {
     /// The host "desk" by hand, once the others that its ports lead to have joined it.
     fn gathers(&self) -> Start {
         let desk = self.host("desk").description().unwrap();
-        let desk = desk.connecting::<Three>();
+        let desk = desk.connecting::<Three>().unwrap();
         let Leading { start, .. } = self.listen().gather(desk, [""; 0], soon()).unwrap();
         start
     }
@@ -134,7 +134,7 @@ impl Cluster {
     fn wired(&self, name: &str) -> Vec<Wiring> {
         let hosts = ["desk", "tower"].map(|name| {
             let host = self.host(name).description().unwrap();
-            host.connecting::<Three>()
+            host.connecting::<Three>().unwrap()
         });
         let hosts = hosts.into();
         wired(&Topology { hosts }, &[(name, "desk", "tower")])
@@ -295,7 +295,7 @@ impl Cluster {
 
         let connecting = Connecting::of(start, self.kinds());
         let desk = self.host("desk").description().unwrap();
-        let desk = desk.connecting::<Three>();
+        let desk = desk.connecting::<Three>().unwrap();
         let backend = Arc::new(Backend::new());
         let connected = connecting.connect(&desk, begins.networks, &backend, soon());
         connected.unwrap()
@@ -514,7 +514,7 @@ fn a_worker_that_waits_is_stopped_at_once() {
             let until = Instant::now() + Duration::from_secs(1);
             let listen = cluster.listen();
             listen
-                .gather(desk.connecting::<Three>(), [""; 0], until)
+                .gather(desk.connecting::<Three>().unwrap(), [""; 0], until)
                 .map(drop)
         });
         thread::sleep(Duration::from_millis(200));

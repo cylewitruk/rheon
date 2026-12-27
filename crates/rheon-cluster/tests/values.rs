@@ -235,6 +235,85 @@ fn a_port_says_what_it_leads_to() {
     );
 }
 
+/// A host that a file describes is that host, whose devices are had by what drives them.
+#[test]
+fn a_described_host_is_as_it_says() {
+    let desk = Host::local("desk").memory_gib(40);
+    desk.device("cores").driven_by(Vulkan(0)).host_memory();
+    desk.device("card").driven_by(MadeUp(3)).own_memory_gib(6);
+    desk.disk("internal").at("/");
+    desk.controller("nhi");
+    let left = desk.port("left").offers(Wire);
+    left.through(&SharedLane::new("dock"))
+        .leads_to(&Host::remote("tower"));
+    let mut read = desk.description().unwrap();
+    read.networks = vec!["apart".into(), "direct".into()];
+
+    let same = Host::described(read.clone());
+    assert_eq!(same.description().unwrap(), read);
+    let card = same.driven("card", MadeUp(3)).unwrap();
+    assert_eq!(card.id().to_string(), "desk.card");
+    assert!(same.has(&card.id()));
+    // Asked for again it is the same one, and nothing else is said of it.
+    assert_eq!(same.driven("card", MadeUp(3)).unwrap().id(), card.id());
+    assert_eq!(same.description().unwrap(), read);
+
+    // What a file leaves to the driver is said once that is known.
+    read.devices.get_mut("card").unwrap().options.clear();
+    let left_out = Host::described(read.clone());
+    left_out.driven("card", MadeUp(4)).unwrap();
+    let card = &left_out.description().unwrap().devices["card"];
+    assert_eq!(card.options["number"], 4);
+
+    for (refused, says) in [
+        (why(same.driven("gpu", MadeUp(3))), "no device \"gpu\""),
+        (
+            why(same.driven("card", Vulkan(3))),
+            "device \"card\" is one of \"made-up\", not of \"vulkan\"",
+        ),
+        (
+            why(same.driven("card", MadeUp(4))),
+            "device \"card\" has number = 3, and what \"made-up\" drives hasn't",
+        ),
+    ] {
+        assert_eq!(refused, says);
+    }
+    read.devices
+        .get_mut("card")
+        .unwrap()
+        .options
+        .insert("odrinal".into(), 0.into());
+    assert_eq!(
+        why(Host::described(read).driven("card", MadeUp(3))),
+        "device \"card\" has odrinal = 0, and what \"made-up\" drives hasn't"
+    );
+}
+
+/// The kinds of network that a host says are those that its program connects, in that order; and all that this has if it says none.
+#[test]
+fn a_host_says_which_kinds_it_connects() {
+    type Both = (Direct, Apart);
+    let kinds = |said: &[&str]| {
+        let mut host = Host::local("desk").description().unwrap();
+        host.networks = said.iter().map(|&kind| kind.to_owned()).collect();
+        let host = host.connecting::<Both>();
+        host.map(|host| host.networks)
+            .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(kinds(&[]).unwrap(), Both::names());
+    assert_eq!(kinds(&["apart", "direct"]).unwrap(), ["apart", "direct"]);
+    assert_eq!(kinds(&["apart"]).unwrap(), ["apart"]);
+    assert_eq!(
+        kinds(&["apart", "ring"]).unwrap_err(),
+        "no kind of network \"ring\""
+    );
+    assert_eq!(
+        kinds(&["apart", "apart"]).unwrap_err(),
+        "\"apart\" is there twice"
+    );
+}
+
 /// What is said of a host after it was described is in no description from before.
 #[test]
 fn a_host_is_described_as_it_is_then() {
@@ -361,7 +440,7 @@ fn hosts_come_together_over_a_kind_of_ones_own() {
     for port in ["one", "two"] {
         own.port(port).offers(Fibre).leads_to(&Host::remote("desk"));
     }
-    let hosts = [desk, own].map(|host| host.description().unwrap().connecting::<Ring>());
+    let hosts = [desk, own].map(|host| host.description().unwrap().connecting::<Ring>().unwrap());
     assert_eq!(
         hosts[0].ports["first"].to,
         Some(To::Port {
@@ -424,7 +503,7 @@ fn a_kind_that_leaves_paths_out_is_refused() {
         let hosts = [("a", "b"), ("b", "a")].map(|(name, other)| {
             let host = Host::local(name);
             host.port("x").offers(Fibre).leads_to(&Host::remote(other));
-            host.description().unwrap().connecting::<K>()
+            host.description().unwrap().connecting::<K>().unwrap()
         });
         let pair = Topology {
             hosts: hosts.into(),

@@ -82,7 +82,12 @@ fn whole() -> Topology {
         .offers_for(&straight, Wire)
         .leads_to(&lan);
 
-    let hosts = [desk, tower].map(|host| host.description().unwrap().connecting::<Connects>());
+    let hosts = [desk, tower].map(|host| {
+        host.description()
+            .unwrap()
+            .connecting::<Connects>()
+            .unwrap()
+    });
     Topology {
         hosts: hosts.into(),
     }
@@ -217,7 +222,11 @@ fn a_mixed_host_leads_on_to_others() {
         let port = studio.port(port).on(&back).offers(Wire);
         port.leads_to(&Host::remote(there));
     }
-    let studio = studio.description().unwrap().connecting::<FewestHops>();
+    let studio = studio
+        .description()
+        .unwrap()
+        .connecting::<FewestHops>()
+        .unwrap();
     assert_eq!(testing::read::<description::Host>(STUDIO), studio);
 
     let leading = |name: &str, ports: &[&str]| {
@@ -226,7 +235,10 @@ fn a_mixed_host_leads_on_to_others() {
             let port = host.port(*port).offers(Wire);
             port.leads_to(&Host::remote("studio"));
         }
-        host.description().unwrap().connecting::<FewestHops>()
+        host.description()
+            .unwrap()
+            .connecting::<FewestHops>()
+            .unwrap()
     };
     let hosts = Topology {
         hosts: vec![

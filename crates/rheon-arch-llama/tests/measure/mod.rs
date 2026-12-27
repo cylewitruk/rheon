@@ -14,7 +14,7 @@ use rheon_decoder::{
 use rheon_layers::base::{AddAt, ExactTerm, LowRank, LowRankRecord, Stacked, TermRecords};
 use rheon_train::{Adam, CrossEntropy, Example, Trainer};
 
-/// The made-up model's sizes.
+/// The made-up model's sizes, its layers unless a measurement says.
 pub const HIDDEN: usize = 256;
 pub const INNER: usize = 768;
 pub const LAYERS: usize = 4;
@@ -43,7 +43,7 @@ pub fn values(n: usize, seed: usize) -> Vec<f32> {
 pub struct Weights(BTreeMap<String, (TensorDesc, Vec<u8>)>);
 
 impl Weights {
-    fn new() -> Self {
+    fn new(layers: usize) -> Self {
         let mut all = BTreeMap::new();
         let mut put = |name: String, shape: Vec<usize>, ones: bool| {
             let n = shape.iter().product();
@@ -60,7 +60,7 @@ impl Weights {
             false,
         );
         put("model.norm.weight".into(), vec![HIDDEN], true);
-        for l in 0..LAYERS {
+        for l in 0..layers {
             let p = |n: &str| format!("model.layers.{l}.{n}");
             put(p("input_layernorm.weight"), vec![HIDDEN], true);
             put(p("post_attention_layernorm.weight"), vec![HIDDEN], true);
@@ -83,11 +83,11 @@ impl TensorSource for Weights {
     }
 }
 
-pub fn config() -> Config {
+pub fn config(layers: usize) -> Config {
     serde_json::from_value(serde_json::json!({
         "hidden_size": HIDDEN,
         "intermediate_size": INNER,
-        "num_hidden_layers": LAYERS,
+        "num_hidden_layers": layers,
         "num_attention_heads": HEADS,
         "num_key_value_heads": KV_HEADS,
         "vocab_size": VOCAB,
@@ -99,10 +99,10 @@ pub fn config() -> Config {
 }
 
 /// Every product's address and its `[outputs, inputs]`.
-pub fn products() -> Vec<(String, [usize; 2])> {
+pub fn products(layers: usize) -> Vec<(String, [usize; 2])> {
     let kv = HIDDEN / HEADS * KV_HEADS;
     let mut all = Vec::new();
-    for layer in 0..LAYERS {
+    for layer in 0..layers {
         let (attention, feed) = (2 * layer, 2 * layer + 1);
         for (name, shape) in [
             ("queries", [HIDDEN, HIDDEN]),
@@ -124,12 +124,18 @@ pub fn products() -> Vec<(String, [usize; 2])> {
     all
 }
 
-/// The made-up model with terms of kind `T` on every product.
-pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Model<T> {
-    let resolved = llama::spec(&config()).unwrap().resolve().unwrap();
-    let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights::new()).unwrap();
+/// The made-up model of `layers` layers with terms of kind `T` on every product.
+pub fn model<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>(layers: usize) -> Model<T> {
+    let resolved = llama::spec(&config(layers)).unwrap().resolve().unwrap();
+    let model = spec::build(
+        resolved,
+        Arc::new(Backend::new()),
+        &Dense,
+        &Weights::new(layers),
+    )
+    .unwrap();
     let mut records: TermRecords<LowRankRecord<Backend>> = BTreeMap::new();
-    for (n, (product, [outputs, inputs])) in products().into_iter().enumerate() {
+    for (n, (product, [outputs, inputs])) in products(layers).into_iter().enumerate() {
         let record = LowRankRecord {
             a: Buffer::from_f32s(&values(RANK * inputs, 2 * n)),
             b: Buffer::from_f32s(&values(outputs * RANK, 2 * n + 1)),
@@ -150,14 +156,16 @@ pub type Model<T> = Decoder<Described<LlamaChoices, Dense>, Backend, NoExperts, 
 pub type Train<A> = Trainer<Backend, A, Queue, CrossEntropy, Adam>;
 pub type Queue = <Backend as Device>::Queue;
 
-pub fn trainer<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>() -> Train<Model<T>> {
+pub fn trainer<T: ExactTerm<Backend, Record = LowRankRecord<Backend>>>(
+    layers: usize,
+) -> Train<Model<T>> {
     let backend = Arc::new(Backend::new());
     let queue = backend.new_queue().unwrap();
-    let keys = products()
+    let keys = products(layers)
         .into_iter()
         .map(|(p, _)| ParamKey::Term(ProductKey::parse(&p).unwrap()))
         .collect();
-    let model = model::<T>();
+    let model = model::<T>(layers);
     let running = model.config().clone();
     Trainer::new(
         (backend, queue),
@@ -191,11 +199,11 @@ pub struct Arms {
 }
 
 impl Arms {
-    pub fn new() -> Self {
+    pub fn new(layers: usize) -> Self {
         Self {
-            separate: trainer::<LowRank>(),
-            unkept: trainer::<Stacked<LowRank>>().keeping(false),
-            kept: trainer::<Stacked<LowRank>>(),
+            separate: trainer::<LowRank>(layers),
+            unkept: trainer::<Stacked<LowRank>>(layers).keeping(false),
+            kept: trainer::<Stacked<LowRank>>(layers),
         }
     }
 

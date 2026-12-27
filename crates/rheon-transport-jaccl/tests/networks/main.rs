@@ -114,7 +114,10 @@ fn cabled(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<description::Hos
     let hosts = joined_up(names, cables);
     let described = hosts.iter().map(|host| host.description().unwrap());
     described
-        .map(description::Host::connecting::<(JacclRouted, JacclPair, CopiedPair)>)
+        .map(|host| {
+            host.connecting::<(JacclRouted, JacclPair, CopiedPair)>()
+                .unwrap()
+        })
         .collect()
 }
 

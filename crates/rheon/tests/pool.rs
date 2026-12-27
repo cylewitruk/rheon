@@ -26,6 +26,7 @@ use rheon::{
         provider::{OwnDevice, ProviderError},
         store::{
             Arena, Disks, EqualSlots, ExpertFiles, LoadingStrategy, Made, MakeReader, MakeStore,
+            OnDemand,
         },
     },
     cluster::{Device, Host, InMemory, Local, gib},
@@ -39,7 +40,7 @@ use rheon::{
 };
 use rheon_devices::DevicesError;
 use rheon_testing::{cause, steps::step_passed};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -154,6 +155,76 @@ fn experts_shared_by_two_devices_give_one_devices_bytes() {
     assert_eq!(got, want);
     assert_eq!(report["exchanges"]["desk.arc"]["answered"], 0);
     assert!(report["exchanges"]["desk.cores"]["answered"].as_u64() > Some(0));
+}
+
+/// A list of providers of one type is one, whatever its length: each has the targets, the store and the report that it has when it is named.
+#[test]
+fn a_list_of_devices_is_as_each_of_them_named() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, cores, arc, far] = of(&desk, ["gpu", "cores", "arc", "far"]);
+    let weighted = || {
+        HelperShare::of(0.7)
+            .with_weight(&cores, 1.0)
+            .with_weight(&arc, 2.0)
+            .with_weight(&far, 1.0)
+    };
+    let answered = |report: &Value| {
+        ["desk.cores", "desk.arc", "desk.far"]
+            .map(|name| report["exchanges"][name]["answered"].as_u64())
+    };
+    let (want, report) = said!(built!(dir, &gpu, slots(EVERY), |experts| {
+        let pool = ExpertPool::over(OwnDevice)
+            .and(beside(&cores))
+            .and(beside(&arc));
+        experts.provided_by(pool.and(beside(&far)).placed_by(weighted()))
+    }));
+    let want_answered = answered(&report);
+    assert!(want_answered.iter().all(|answered| *answered > Some(0)));
+
+    // Whatever comes before a list or after it.
+    let (got, report) = said!(built!(dir, &gpu, slots(EVERY), |experts| {
+        let pool = ExpertPool::over(vec![OwnDevice]).and(vec![beside(&cores), beside(&arc)]);
+        experts.provided_by(pool.and(vec![beside(&far)]).placed_by(weighted()))
+    }));
+    assert_eq!((got, answered(&report)), (want.clone(), want_answered));
+    let (got, report) = said!(built!(dir, &gpu, slots(EVERY), |experts| {
+        let pool = ExpertPool::over(beside(&cores)).and(vec![beside(&arc), beside(&far)]);
+        experts.provided_by(pool.and(vec![OwnDevice]).placed_by(weighted()))
+    }));
+    assert_eq!((got, answered(&report)), (want.clone(), want_answered));
+
+    // Empty lists have no target, in a pool or alone.
+    let nobody = Vec::<LocalExperts<Cpu, EqualSlots>>::new;
+    let (got, _) = said!(built!(dir, &gpu, slots(EVERY), |experts| {
+        experts.provided_by(ExpertPool::over(OwnDevice).and(nobody()))
+    }));
+    assert_eq!(got, want);
+    let (got, _) = said!(built!(dir, &gpu, slots(EVERY), |experts| {
+        experts.provided_by(nobody())
+    }));
+    assert_eq!(got, want);
+
+    // Without a pool each runs what those before it lack: the model's device nothing, nor the first.
+    let made_one = Arc::new(AtomicBool::new(false));
+    let store = |holds| Sized {
+        holds,
+        ..Sized::of(&made_one)
+    };
+    let (got, report) = said!(built!(dir, &gpu, store(false), |experts| {
+        let on = |device, holds| LocalExperts::on(device).cached_in(store(holds));
+        experts.provided_by(vec![on(&cores, false), on(&arc, true)])
+    }));
+    assert_eq!(got, want);
+    assert_eq!(report["exchanges"]["desk.cores"]["answered"], 0);
+    assert!(report["exchanges"]["desk.arc"]["answered"].as_u64() > Some(0));
+
+    let (got, _) = said!(built!(dir, &gpu, slots(0), |experts| {
+        let pool = ExpertPool::over(Vec::<OwnDevice>::new()).and(vec![beside(&cores)]);
+        experts.provided_by(pool.placed_by(HelperShare::of(1.0)))
+    }));
+    assert_eq!(got, want);
 }
 
 /// Of a pool of the model's device alone, or of one beside it that is given nothing, nothing is asked of anyone.
@@ -903,6 +974,56 @@ fn a_device_beside_may_be_slow_or_fail() {
     assert!(ended.is_err());
     assert!(begun.elapsed() < Duration::from_secs(30));
     gate.1.store(false, Ordering::Relaxed);
+}
+
+/// One of a list that fails, as it starts, as it makes its store or in a step, lets the others go.
+#[test]
+fn a_device_of_a_list_may_fail() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [gpu, first, last] = of(&desk, ["gpu", "first", "last"]);
+    let (sound, fails) = (Gate::default(), Gate::default());
+    fails.1.store(true, Ordering::Relaxed);
+    let on = |device, gate: &Gate| {
+        LocalExperts::on(device).cached_in(slots(EVERY).read_by(Gated(gate.clone())))
+    };
+    let begun = Instant::now();
+
+    // The last is the model's own device, which has a store.
+    let chosen = vec![on(&first, &sound), on(&gpu, &sound)];
+    let built = built!(dir, &gpu, slots(EVERY), |experts| {
+        experts.provided_by(ExpertPool::over(chosen).placed_by(HelperShare::of(0.5)))
+    });
+    assert_eq!(
+        cause::<ProviderError>(&built.map(drop).unwrap_err()),
+        &ProviderError::Own("desk.gpu".into())
+    );
+
+    for gates in [[&fails, &sound], [&sound, &fails]] {
+        let chosen = vec![on(&first, gates[0]), on(&last, gates[1])];
+        let mut ready = built!(dir, &gpu, slots(EVERY), |experts| {
+            let pool = ExpertPool::over(OwnDevice).and(chosen);
+            experts.provided_by(pool.placed_by(HelperShare::of(0.8)))
+        })
+        .unwrap();
+        let failed = ready.engine().read(&PROMPT).map(drop);
+        assert!(failed.is_err());
+        assert!(ready.finish(failed).is_err());
+    }
+
+    // While they load what they run, one can't.
+    let preloads = |device, gate: &Gate| {
+        let store = slots(EVERY).read_by(Gated(gate.clone()));
+        LocalExperts::on(device).cached_in(store.loaded_by(OnDemand::new().with_preload()))
+    };
+    let chosen = vec![preloads(&first, &sound), preloads(&last, &fails)];
+    let built = built!(dir, &gpu, slots(EVERY), |experts| {
+        let pool = ExpertPool::over(OwnDevice).and(chosen);
+        experts.provided_by(pool.placed_by(HelperShare::of(0.8)))
+    });
+    assert!(built.is_err());
+    assert!(begun.elapsed() < Duration::from_secs(30));
 }
 
 /// A step that fails on one device leaves another's reads under way: the engine's end waits for them.

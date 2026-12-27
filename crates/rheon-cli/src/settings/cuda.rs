@@ -37,9 +37,9 @@ impl Section for Tuning {
 }
 
 impl Tuning {
-    /// The driver of the first device, tuned so.
-    pub fn driver(self) -> Cuda {
-        let mut cuda = FIRST.with_candidate(self.candidate);
+    /// The driver of the device `ordinal`, tuned so.
+    pub fn driver(self, ordinal: u32) -> Cuda {
+        let mut cuda = Cuda::ordinal(ordinal).with_candidate(self.candidate);
         if let Some(scratch) = self.packed_scratch_bytes {
             cuda = cuda.with_packed_scratch(scratch);
         }
@@ -60,7 +60,7 @@ mod tests {
     fn read(changes: &[&str]) -> Result<(Cuda, Vec<String>)> {
         let layers = (changes.iter()).try_fold(Layers::new(), |layers, c| layers.change(c))?;
         let mut settings = layers.settings()?;
-        let cuda = settings.section::<Tuning>()?.driver();
+        let cuda = settings.section::<Tuning>()?.driver(0);
         Ok((cuda, settings.unread()))
     }
 

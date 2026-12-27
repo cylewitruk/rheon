@@ -41,6 +41,40 @@ impl Rdma {
     }
 }
 
+/// What a description says opens a port for RDMA doesn't.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RdmaError {
+    /// It names no device.
+    #[error("rdma says which `device` it is, by its name")]
+    Device,
+    /// Its GID isn't an address.
+    #[error("rdma has a `gid`, {0}, that isn't an IPv4 address")]
+    Gid(Value),
+    /// It says something that nothing reads.
+    #[error("nothing reads rdma.{0}")]
+    Unread(String),
+}
+
+impl Rdma {
+    /// That which `open` opens, as a description has it. Fails if that says something else too.
+    pub fn read(open: &Map<String, Value>) -> Result<Self, RdmaError> {
+        let unread = open
+            .keys()
+            .find(|key| !["device", "gid"].contains(&key.as_str()));
+        if let Some(key) = unread {
+            return Err(RdmaError::Unread(key.clone()));
+        }
+        let device = open.get("device").and_then(Value::as_str);
+        let device = device.ok_or(RdmaError::Device)?;
+        let Some(gid) = open.get("gid") else {
+            return Ok(Self::device(device));
+        };
+        let address = gid.as_str().and_then(|gid| gid.parse().ok());
+        let address = address.ok_or_else(|| RdmaError::Gid(gid.clone()))?;
+        Ok(Self::linux(device, address))
+    }
+}
+
 /// The device that `port` offers for RDMA, as `jaccl-rs` opens it: on Linux with this end's address after it.
 pub fn device_at(port: &Port) -> Option<String> {
     let open = &port.offers.get(Rdma::NAME)?.open;

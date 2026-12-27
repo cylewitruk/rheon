@@ -157,6 +157,26 @@ pub enum DescriptionError {
         /// Its option.
         option: &'static str,
     },
+    /// A described device is another driver's.
+    #[error("device {device:?} is one of {backend:?}, not of {driver:?}")]
+    OtherDriver {
+        /// The device.
+        device: String,
+        /// The driver that its description names.
+        backend: String,
+        /// The one that was to drive it.
+        driver: &'static str,
+    },
+    /// A described device isn't the one that a driver drives, or has an option that the driver doesn't know.
+    #[error("device {device:?} has {said}, and what {driver:?} drives hasn't")]
+    OtherDevice {
+        /// The device.
+        device: String,
+        /// The driver.
+        driver: &'static str,
+        /// The option that its description has.
+        said: String,
+    },
     /// An interface is opened by what an offer has another use for.
     #[error("{interface:?} is opened by {option:?}, which says what it is for")]
     InterfaceOption {

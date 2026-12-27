@@ -8,7 +8,7 @@ mod measure;
 
 use std::time::{Duration, Instant};
 
-use measure::{Arms, Train, update};
+use measure::{Arms, LAYERS, Train, update};
 use rheon_backend_cpu::{Backend, low_rank_counts};
 use rheon_core::capability::Trains;
 use rheon_train::Example;
@@ -37,7 +37,7 @@ const ROUNDS: usize = 9;
 #[ignore = "a measurement, in release"]
 fn stacked_as_against_terms_one_by_one() {
     let data = update();
-    let mut arms = Arms::new();
+    let mut arms = Arms::new(LAYERS);
     counted(Arms::NAMES[0], &mut arms.separate, &data);
     counted(Arms::NAMES[1], &mut arms.unkept, &data);
     counted(Arms::NAMES[2], &mut arms.kept, &data);

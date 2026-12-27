@@ -728,7 +728,7 @@ fn by_hand(cluster: &Cluster, name: &str) -> (mpsc::Sender<&'static str>, Receiv
     drop(cluster.gpu(name));
     let (fails, why) = mpsc::channel();
     let ended = on_thread(move || {
-        let own = host.description().unwrap().connecting::<Three>();
+        let own = host.description().unwrap().connecting::<Three>().unwrap();
         let service = Serves {
             device: "gpu".into(),
             service: "experts".into(),

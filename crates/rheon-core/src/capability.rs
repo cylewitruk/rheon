@@ -168,8 +168,8 @@ pub trait Trains<B: Backend>: Stats<B, State: FreezeStep<B>> {
     /// Encodes the end of `grads`, and gives its partial.
     fn finish(&self, batch: &mut B::Batch, grads: Self::Grads) -> Result<Self::Gradient>;
 
-    /// The tensors of `gradient`, in the order of its record's [`params`](Self::params).
-    fn gradients(gradient: &Self::Gradient) -> Vec<&B::Buffer>;
+    /// The tensors of `gradient`, given away, in the order of its record's [`params`](Self::params).
+    fn gradients(gradient: Self::Gradient) -> Vec<B::Buffer>;
 
     /// The trainable tensors of `key`'s record, `f32`.
     fn params(&self, key: &ParamKey) -> Result<Vec<&B::Buffer>>;

@@ -8,7 +8,7 @@ use rheon_core::{
     Result, Set,
     ir::{
         Block, Effect, FragmentOutput, Lane, Observed, Seeds, Stage, StateUse, StepPlan, StepShape,
-        ValueId, ValueKind, backward,
+        ValueId, ValueKind, backward, part_cuts,
     },
     pass::Pass as _,
 };
@@ -408,4 +408,115 @@ fn a_block_of_experts_with_a_state_is_refused_for_training_and_the_plan_left_as_
     assert_matches!(try_split(&mut plan, 2), Err(Error::Capability(_)));
     assert_eq!(plan.stages(), before);
     plan.validate().unwrap();
+}
+
+/// A part of a feed, then one of routed experts, both training, each entered and left through the residual; and the statistics.
+fn two_parts() -> (StepPlan<Backend>, ValueId) {
+    use ValueKind::{Activation, Mix, Route, Tokens};
+    let mut plan = StepPlan::new(StepShape::Prefill { tokens: 4 });
+    let (tokens, targets) = (plan.input(Tokens), plan.input(Tokens));
+    let mut streams = plan.value(Activation);
+    plan.push(Block::Embed, Lane::Gpu, [tokens], [streams]);
+    for part in 0..2 {
+        let [x, y, next] = [Activation; 3].map(|kind| plan.value(kind));
+        let mix = plan.value(Mix);
+        let entry = Block::ResidualEnter {
+            sublayer: part,
+            previous: false,
+        };
+        plan.push(entry, Lane::Gpu, [streams], [x, mix]);
+        let arithmetic = RecordArithmetic::default();
+        if part == 0 {
+            let feed = Block::FeedForward {
+                sublayer: part,
+                arithmetic,
+            };
+            let at = plan.push(feed, Lane::Gpu, [x], [y]);
+            plan.train(at, [ParamUse::Part(part)]).unwrap();
+        } else {
+            let route = plan.value(Route);
+            let router = Block::Router {
+                layer: 0,
+                tokens: false,
+                rows: None,
+            };
+            plan.push(router, Lane::Gpu, [x], [route]);
+            let moe = Block::Moe {
+                layer: 0,
+                arithmetic,
+                shared: false,
+            };
+            let at = plan.push(moe, Lane::Gpu, [x, route], [y]);
+            plan.train(at, [ParamUse::Experts(0)]).unwrap();
+        }
+        let exit = Block::ResidualExit { sublayer: part };
+        plan.push(exit, Lane::Gpu, [streams, y, mix], [next]);
+        streams = next;
+    }
+    let [last, stats] = [Activation; 2].map(|kind| plan.value(kind));
+    let merge = Block::ResidualMerge {
+        norm: 0,
+        previous: false,
+    };
+    plan.push(merge, Lane::Gpu, [streams], [last]);
+    let head = Block::HeadStats {
+        targets: Tokens,
+        block: None,
+    };
+    plan.push(head, Lane::Gpu, [last, targets], [stats]);
+    plan.validate().unwrap();
+    (plan, stats)
+}
+
+#[test]
+fn a_split_layers_stages_stay_in_its_parts_segment_forward_and_backward() {
+    // The places where the second part and the end begin.
+    let beginnings = |plan: &StepPlan<Backend>| {
+        let begins = |stage: &&Stage| {
+            matches!(
+                stage.block,
+                Block::ResidualEnter { sublayer: 1, .. } | Block::ResidualMerge { .. }
+            )
+        };
+        let all = plan.stages().iter().filter(begins).map(|s| s.origin);
+        all.collect::<Vec<u32>>()
+    };
+    for ranks in 1..=3 {
+        let (plan, stats) = two_parts();
+        let plan = split(plan, ranks);
+        let seeds = Seeds {
+            values: vec![stats],
+            ..Seeds::default()
+        };
+        let derived = backward(&plan, &seeds).unwrap();
+        let places = beginnings(&plan);
+        let part = |origin: u32| places.iter().filter(|&&place| place <= origin).count();
+        for (which, of, order) in [
+            ("forward", &plan, [0, 1, 2]),
+            ("backward", &derived.plan, [2, 1, 0]),
+        ] {
+            let cuts = part_cuts(&plan, of);
+            let ends = cuts
+                .iter()
+                .map(|cut| cut.stage())
+                .chain([of.stages().len()]);
+            let mut start = 0;
+            let parts: Vec<Vec<usize>> = (ends)
+                .map(|end| {
+                    let stages = &of.stages()[start..end];
+                    start = end;
+                    let sum = |s: &&Stage| !matches!(s.block, Block::GradSum { .. });
+                    let mut parts: Vec<_> =
+                        stages.iter().filter(sum).map(|s| part(s.origin)).collect();
+                    parts.dedup();
+                    parts
+                })
+                .collect();
+            assert_eq!(
+                parts,
+                order.map(|part| vec![part]),
+                "{ranks} ranks, {which}"
+            );
+        }
+    }
 }
