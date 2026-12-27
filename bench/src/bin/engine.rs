@@ -17,9 +17,13 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(target_os = "linux")]
+use bench_experts::projection::Runner;
 use bench_experts::{BenchProducts, Result, RheonExperts, RheonRows};
 use clap::{Parser, ValueEnum};
 use rheon_backend_cuda::{Backend as Cuda, WarpExperts};
+#[cfg(target_os = "linux")]
+use rheon_backend_vulkan::{Backend, Projection};
 use rheon_bench::Engine as Benchmark;
 use rheon_core::Set;
 use rheon_layers::moe::{ByParts, Own, RunsExperts, Swiglu};
@@ -69,10 +73,28 @@ enum Engine {
         /// Reader threads.
         threads: usize,
     },
+    /// Reuse one BF16 projection across samples.
+    #[cfg(any(target_os = "linux", test))]
+    Vulkan {
+        /// Dense product schedule.
+        form: Schedule,
+        /// Index among hardware GPUs.
+        #[arg(default_value_t = 0)]
+        device: usize,
+    },
     /// Metal engines available on macOS.
     #[cfg(target_os = "macos")]
     #[command(flatten)]
     Metal(metal::Engine),
+}
+
+/// Schedules for the same Vulkan projection.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, ValueEnum)]
+enum Schedule {
+    Scalar,
+    PairRows,
+    PairColumns,
 }
 
 /// CUDA expert implementations.
@@ -118,6 +140,22 @@ fn run(engine: Engine) -> Result<()> {
                 Arm::GroupedFused => cuda::<WarpExperts<true, true>>(backend),
             }
         }
+        #[cfg(target_os = "linux")]
+        Engine::Vulkan { form, device } => {
+            let schedule = match form {
+                Schedule::Scalar => Projection::Scalar,
+                Schedule::PairRows => Projection::PairRows,
+                Schedule::PairColumns => Projection::PairColumns,
+            };
+            let backend = Backend::inference(device)?.with_projection(schedule);
+            serve(&mut Runner::new(
+                backend,
+                format!("Vulkan {device} {schedule:?}"),
+            ))
+        }
+        // Configuration tests parse every checked-in command on macOS.
+        #[cfg(all(test, not(target_os = "linux")))]
+        Engine::Vulkan { .. } => unreachable!("Vulkan benchmarks run on Linux"),
         Engine::Reads { bytes, threads } => serve(&mut RheonRows::new(bytes, threads)),
         #[cfg(target_os = "macos")]
         Engine::Metal(command) => command.run(),
@@ -143,6 +181,13 @@ mod tests {
     #[test]
     fn parse_before_device_setup() {
         Engine::command().debug_assert();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(Engine::try_parse_from(["engine", "vulkan", "scalar"]).is_ok());
+            assert!(Engine::try_parse_from(["engine", "vulkan", "pair-rows", "1"]).is_ok());
+            assert!(Engine::try_parse_from(["engine", "vulkan", "pair-columns"]).is_ok());
+            assert!(Engine::try_parse_from(["engine", "vulkan", "unknown"]).is_err());
+        }
         assert!(Engine::try_parse_from(["engine", "cpu", "extra"]).is_err());
         assert!(Engine::try_parse_from(["engine", "cuda", "grouped-fused", "1024"]).is_ok());
         assert!(Engine::try_parse_from(["engine", "cuda", "unknown"]).is_err());
