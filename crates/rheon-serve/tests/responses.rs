@@ -773,8 +773,11 @@ async fn a_send_budget_spent_mid_stream_fails_with_what_was_sent() {
         [("message".to_owned(), "incomplete".to_owned())]
     );
     assert_eq!(response["output"][0]["content"][0]["text"], json!(sent));
-    // The engine took the next request.
-    ok(&server, &asking(json!("hi"))).await;
+
+    // The engine took the next request, which has no reply to make: what ends it always finds room, so it spends none of the budget.
+    let mut replyless = asking(json!("hi"));
+    replyless["max_output_tokens"] = json!(0);
+    ok(&server, &replyless).await;
 }
 
 #[tokio::test]
