@@ -1,6 +1,6 @@
-//! A measurement, not a check: the peak heap above a warmed baseline of an update of `stacked_measure`'s made-up Llama in each arm,
-//! by a counting allocator, which that measurement's timing doesn't run under. Run it alone, in release: `cargo nextest run
-//! --release -p rheon-arch-llama --test stacked_heap --run-ignored only --no-capture`.
+//! A measurement, not a check: the peak heap above a warmed baseline of an update of `stacked_measure`'s made-up Llama, and of one of
+//! three times its layers, in each arm, by a counting allocator, which that measurement's timing doesn't run under. Run it alone, in
+//! release: `cargo nextest run --release -p rheon-arch-llama --test stacked_heap --run-ignored only --no-capture`.
 
 #[path = "measure/mod.rs"]
 mod measure;
@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use measure::{Arms, update};
+use measure::{Arms, LAYERS, update};
 
 /// The heap's bytes in use, and the most since it was last reset.
 struct Counting;
@@ -44,15 +44,17 @@ static ALLOCATOR: Counting = Counting;
 #[ignore = "a measurement, in release"]
 fn stacked_as_peak_heap() {
     let data = update();
-    let mut arms = Arms::new();
-    for (n, name) in Arms::NAMES.into_iter().enumerate() {
-        // Warmed: its states and buffers made once.
-        let _ = arms.update(n, &data);
-        let base = NOW.load(Ordering::Relaxed);
-        PEAK.store(base, Ordering::Relaxed);
-        let _ = arms.update(n, &data);
-        #[expect(clippy::cast_precision_loss, reason = "for display")]
-        let mib = (PEAK.load(Ordering::Relaxed) - base) as f64 / f64::from(1 << 20);
-        eprintln!("{name}: peak heap {mib:.2} MiB above its warmed baseline");
+    for layers in [LAYERS, 3 * LAYERS] {
+        let mut arms = Arms::new(layers);
+        for (n, name) in Arms::NAMES.into_iter().enumerate() {
+            // Warmed: its states and buffers made once.
+            let _ = arms.update(n, &data);
+            let base = NOW.load(Ordering::Relaxed);
+            PEAK.store(base, Ordering::Relaxed);
+            let _ = arms.update(n, &data);
+            #[expect(clippy::cast_precision_loss, reason = "for display")]
+            let mib = (PEAK.load(Ordering::Relaxed) - base) as f64 / f64::from(1 << 20);
+            eprintln!("{layers} layers, {name}: peak heap {mib:.2} MiB above its warmed baseline");
+        }
     }
 }

@@ -16,15 +16,15 @@ use std::{
     time::Duration,
 };
 
-use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
+use rheon_backend_cpu::{Backend, Batch, Buffer, Completion, Queue};
 use rheon_core::{
-    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId,
+    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, FreezeStep, Queue as _, QueueId,
     RestoreError, Result, SequenceState, Signal as _, Step,
     ir::{
         Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueId,
         ValueKind,
     },
-    lower::{Lower, LowerCx, LowerError},
+    lower::{Captures, Lower, LowerCx, LowerError},
     sequence::{self, StepError},
 };
 use rheon_testing::cause;
@@ -45,6 +45,9 @@ enum FixtureError {
     /// The fixture refused to lower the operation.
     #[error("lowering failed")]
     Lower,
+    /// The fixture refused to freeze a step.
+    #[error("freezing failed")]
+    Freeze,
     /// The first operation failed.
     #[error("first")]
     First,
@@ -62,6 +65,8 @@ struct Kv {
     position: usize,
     live_pages: Arc<()>,
     recurrent: bool,
+    /// Its steps can't be frozen.
+    unfrozen: bool,
 }
 
 #[derive(Debug)]
@@ -107,6 +112,18 @@ impl SequenceState for Kv {
         }
         self.position += accepted;
         Commit::Truncated
+    }
+}
+
+impl FreezeStep<Backend> for Kv {
+    fn freeze(&self, step: &Self::Pending, _: &mut Batch) -> Result<Self::Pending> {
+        if self.unfrozen {
+            return Err(Error::backend(FixtureError::Freeze));
+        }
+        let pages = (step.1.iter())
+            .map(|_| Page(Arc::clone(&self.live_pages)))
+            .collect();
+        Ok((step.0, pages))
     }
 }
 
@@ -355,7 +372,8 @@ impl Lower<Backend, Kv> for Noting {
     }
 }
 
-/// A value goes when the stage after its last reader is lowered: the host still sees it at a cut between the two.
+/// A value that its last reader doesn't take goes when the stage after its last reader is lowered: the host still
+/// sees it at a cut between the two.
 #[test]
 fn values_are_dropped_after_their_last_reader() {
     let queue = queue();
@@ -1339,4 +1357,86 @@ fn a_plan_without_sequences_lowers_outside_a_step() {
     )
     .unwrap();
     assert_eq!(seen.get(), Some(StepShape::Decode { sequences: 1 }));
+}
+
+/// Encodes `plan`, of two stages, as a training step's forward for `seq` (one token), cut between them.
+fn kept(
+    queue: &Queue,
+    seq: &mut Sequence,
+    plan: &StepPlan<Backend>,
+    lowerer: &impl Lower<Backend, Kv>,
+) -> (Step<Kv, Backend>, Result<()>) {
+    let mut step = Step::new(queue);
+    step.stage(seq, 1).unwrap();
+    let encoded = step.encode_kept(
+        (queue, &[Cut::Submit(1)]),
+        (plan, lowerer, &mut Bindings::new(plan)),
+        (&[&*seq], &mut Captures::new(plan, &[])),
+    );
+    (step, encoded)
+}
+
+/// A forward cut in segments is one step: it freezes once, and publishes once every segment has ended.
+#[test]
+fn a_training_forward_in_segments_freezes_and_publishes_once() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    let (step, encoded) = kept(&queue, &mut seq, &plan, &Gates::new([gate]));
+    encoded.unwrap();
+    assert_eq!(step.completions().count(), 1);
+    let running = step.submit(&queue).unwrap();
+    signal.complete(Ok(()));
+    let frozen = running.forwarded(&mut [&mut seq]).unwrap().into_sequences();
+    // The frozen step's page is all that is left.
+    assert_eq!((seq.position(), frozen.len(), pages(&seq)), (1, 1, 1));
+    drop(frozen);
+    assert_eq!(pages(&seq), 0);
+}
+
+/// What fails after a segment was committed, a freeze or a stage's encoding, leaves a step that can't be submitted and a sequence as
+/// it was, which the next step advances.
+#[test]
+fn a_training_forward_refused_after_a_committed_segment_cant_be_submitted() {
+    /// Refuses the second stage it lowers.
+    struct Second(Cell<usize>);
+    impl Lower<Backend, Kv> for Second {
+        fn owns(&self, block: &Block) -> bool {
+            *block == Block::Embed
+        }
+
+        fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
+            let fail = self.0.replace(self.0.get() + 1) == 1;
+            Recorder { fail }.lower(stage, cx)
+        }
+    }
+
+    let queue = queue();
+    let plan = plan(1);
+    for unfrozen in [true, false] {
+        let mut seq = Sequence::new(Kv {
+            unfrozen,
+            ..Kv::default()
+        });
+        let (step, encoded) = if unfrozen {
+            kept(&queue, &mut seq, &plan, &Recorder { fail: false })
+        } else {
+            kept(&queue, &mut seq, &plan, &Second(Cell::new(0)))
+        };
+        assert_matches!(encoded, Err(Error::Operation(_)));
+        let segments: Vec<Completion> = step.completions().cloned().collect();
+        assert_eq!(segments.len(), 1);
+        let refused = step.submit(&queue).unwrap_err();
+        assert_matches!(cause::<StepError>(&refused), StepError::Poisoned);
+
+        segments[0].wait_host().unwrap();
+        assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+        (step.submit(&queue).unwrap())
+            .finish(&mut [&mut seq], &[1])
+            .unwrap();
+        assert_eq!(seq.position(), 1);
+    }
 }

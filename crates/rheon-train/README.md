@@ -47,7 +47,8 @@ The rest is in [the crate's documentation](src/lib.rs).
 ## State
 
 Built: cross-entropy over masked rows, Adam as `torch.optim.Adam` steps (its single-tensor path, no weight decay), sequences whole
-or in chunks, partials added in data order, updates that publish all or nothing, and runs that save and go on.
+or in chunks, steps in segments of a part's work, partials added in data order, updates that
+publish all or nothing, and runs that save and go on.
 
 Tested on the CPU only, in CI: this crate's tests cover a run's folder (what a failed or stopped save leaves, what reading refuses),
 the order of sums and what a backward lends; `rheon-arch-llama`'s train LoRA on its made-up Llama. Its gradients are within 10⁻⁵ of
@@ -56,9 +57,10 @@ is bitwise one that never stopped ([measured](../../docs/benchmarks/training/a-l
 [training](../../docs/benchmarks/training/README.md)). No Metal or CUDA backend implements `AddGradient` or `AdamStep`, so
 training runs on the CPU alone.
 
-Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322):
-[replayed and spilled values, and recurrent states between chunks](https://github.com/cylewitruk/rheon/issues/323), then experts, and the checks that what is
-built left, each in its step. No real checkpoint has been trained.
+Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322): [experts](https://github.com/cylewitruk/rheon/issues/324)
+first; [layers run again and spilled values](https://github.com/cylewitruk/rheon/issues/323); recurrent states between chunks, with
+[the first such layer](https://github.com/cylewitruk/rheon/issues/327); and the checks that what is built left, each in its step. No real
+checkpoint has been trained.
 
 ## To know
 

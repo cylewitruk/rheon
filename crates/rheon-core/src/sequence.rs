@@ -383,6 +383,8 @@ pub struct Step<S: SequenceState, B: Backend> {
     /// opens, so a backend with a single batch slot is never asked for a second one.
     batch: Option<B::Batch>,
     id: BatchId,
+    /// The first batch's, which identifies the step.
+    began: BatchId,
     state: StepState,
     staged: Vec<Staged<S, B>>,
     /// Completions of the segments committed so far.
@@ -492,6 +494,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let batch = queue.batch();
         Self {
             id: batch.id(),
+            began: batch.id(),
             batch: Some(batch),
             state: StepState::Staging,
             staged: Vec::new(),
@@ -629,23 +632,25 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
-    /// Lowers a training step's `forward` plan into the step's batch, once, with `captures`, what its lowerers keep for the backward's;
-    /// then, in the same batch, freezes each sequence's step as its readers saw it, and notes its state
+    /// Lowers a training step's `forward` plan, once, in segments as [`encode_segmented`](Self::encode_segmented) does, committed to
+    /// `queue` at `cuts`, at which the host does nothing, with `captures`, what its lowerers keep for the backward's; then, in the last segment, freezes each
+    /// sequence's step as its readers saw it, and notes its state
     /// as the step began, for the step's backward to read once it is [forwarded](Submitted::forwarded). If freezing fails, the step is
     /// poisoned.
-    pub fn encode_kept(
+    pub fn encode_kept<Q: Queue<B>>(
         &mut self,
+        (queue, cuts): (&Q, &[Cut]),
         (forward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
         (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
     ) -> Result<()>
     where
         S: FreezeStep<B>,
     {
-        self.preflight(forward, lowerers, sequences, &[])?;
-        captures.kept_by(self.id, sequences.len())?;
-        self.state = StepState::Poisoned;
-        let all = 0..forward.stages().len();
-        self.lower_stages(forward, all, lowerers, values, (sequences, Some(captures)))?;
+        self.preflight(forward, lowerers, sequences, cuts)?;
+        captures.kept_by(self.began, sequences.len())?;
+        let kept = (sequences, Some(captures));
+        self.encode_cuts(queue, forward, lowerers, values, kept, cuts, |_, _| Ok(()))?;
+
         let batch = own_batch::<B>(&mut self.batch, self.id)?;
         let mut frozen = Vec::with_capacity(sequences.len());
         for (member, (sequence, staged)) in sequences.iter().zip(&self.staged).enumerate() {
@@ -654,7 +659,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                 step: sequence.state.freeze(&staged.step, batch)?,
                 tokens: staged.tokens,
                 from: FrozenFrom {
-                    forward: self.id,
+                    forward: self.began,
                     member,
                 },
             });
@@ -665,12 +670,14 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
-    /// Lowers a training step's `backward` plan into the step's batch, once, with `captures`: over sequences staged with
-    /// [`stage_frozen`](Self::stage_frozen), which its stages read as the forward's did. Checked, and poisoned on failure, as
-    /// [`encode`](Self::encode); refused unless its sequences are the frozen steps of the forward that kept into `captures`, in that
+    /// Lowers a training step's `backward` plan, once, in segments as [`encode_kept`](Self::encode_kept) does, with `captures`: over sequences
+    /// staged with [`stage_frozen`](Self::stage_frozen), which its stages read as the forward's did. Checked, and poisoned on failure,
+    /// as [`encode_segmented`](Self::encode_segmented); refused unless its sequences are the
+    /// frozen steps of the forward that kept into `captures`, in that
     /// step's order.
-    pub fn encode_back(
+    pub fn encode_back<Q: Queue<B>>(
         &mut self,
+        (queue, cuts): (&Q, &[Cut]),
         (backward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
         (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
     ) -> Result<()> {
@@ -686,10 +693,9 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         if !ordered {
             return Err(Error::contract(StepError::NotItsForward));
         }
-        self.preflight(backward, lowerers, sequences, &[])?;
-        self.state = StepState::Poisoned;
-        let all = 0..backward.stages().len();
-        self.lower_stages(backward, all, lowerers, values, (sequences, Some(captures)))?;
+        self.preflight(backward, lowerers, sequences, cuts)?;
+        let kept = (sequences, Some(captures));
+        self.encode_cuts(queue, backward, lowerers, values, kept, cuts, |_, _| Ok(()))?;
         self.state = StepState::Encoded;
         self.writes = written(backward).next().is_some();
         Ok(())
@@ -720,11 +726,17 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         self.preflight(plan, lowerers, sequences, cuts)?;
         // Nothing of an earlier step is taken for this one's, and nothing of this one stays behind.
         values.drop_early();
-        let encoded = self.encode_cuts(queue, plan, lowerers, values, sequences, cuts, at_boundary);
+        let all = (sequences, None);
+        let encoded = self.encode_cuts(queue, plan, lowerers, values, all, cuts, at_boundary);
         values.drop_early();
-        encoded
+        encoded?;
+        self.state = StepState::Encoded;
+        self.writes = written(plan).next().is_some();
+        Ok(())
     }
 
+    /// Lowers all of `plan` in segments, with `captures` where a training step has them. The step stays poisoned: whoever calls it
+    /// says when it is encoded.
     #[expect(clippy::too_many_arguments, reason = "those of one call")]
     fn encode_cuts<Q: Queue<B>>(
         &mut self,
@@ -732,7 +744,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         plan: &StepPlan<B>,
         lowerers: &impl Lower<B, S>,
         values: &mut Bindings<B>,
-        sequences: &[&Sequence<S, B>],
+        (sequences, mut captures): (&[&Sequence<S, B>], Option<&mut Captures<B>>),
         cuts: &[Cut],
         mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
@@ -741,7 +753,8 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         for &cut in cuts {
             let end = cut.stage();
             self.wait_ahead(self.most_ahead - 1)?;
-            self.lower_stages(plan, start..end, lowerers, values, (sequences, None))?;
+            let kept = captures.as_deref_mut();
+            self.lower_stages(plan, start..end, lowerers, values, (sequences, kept))?;
             let done = self.commit_segment(queue)?;
             match cut {
                 Cut::Land(_) => {
@@ -774,11 +787,8 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             start..plan.stages().len(),
             lowerers,
             values,
-            (sequences, None),
-        )?;
-        self.state = StepState::Encoded;
-        self.writes = written(plan).next().is_some();
-        Ok(())
+            (sequences, captures),
+        )
     }
 
     /// Checks everything that can be checked before encoding. Leaves the step retryable but unsubmittable

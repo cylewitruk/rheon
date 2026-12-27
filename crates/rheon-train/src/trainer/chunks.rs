@@ -9,20 +9,25 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, Error, FrozenStep, ParamKey, ParamUse, Queue, ReadBack, Result, Sequence, Step,
+    Backend, Cut, Error, FrozenStep, ParamKey, ParamUse, Queue, ReadBack, Result, Sequence, Step,
     capability::Trains,
     ir::{self, Backward, Bindings, Bound, PlanCtx, Seeds, StepPlan, StepShape, ValueId},
-    lower::{Arch, ArchBack, ArchStats, Captures},
+    lower::{Arch, ArchAgain, ArchBack, ArchStats, Captures},
 };
 use rheon_layers::base::{AddGradient, CopyRows, load};
 
 use super::{Trainer, TrainerError, head_stats, read_f32s};
 use crate::{Example, Folds, Optimizer, Sums, add_partial};
 
+/// Segments of a step in memory at once: one that runs, and one that is recorded.
+const SEGMENTS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
 /// One chunk, between its forward and its backward.
 struct Chunk<B: Backend, A: Trains<B>> {
     rows: Range<usize>,
     backward: Backward<B>,
+    /// Where its backward's segments end.
+    cuts: Vec<Cut>,
     /// Its forward's values, the backward's saved ones among them.
     values: Bindings<B>,
     captures: Captures<B>,
@@ -77,6 +82,9 @@ where
         )?);
     }
 
+    // The backwards read what each forward froze, and nothing of the sequence as it is now.
+    drop(sequence);
+
     // Each state's gradient of what the sequence keeps, by the chunks that wrote it: of those whose gradient passes between them, and of
     // every chunk but the last, whose rows no later one reads.
     let earlier = (ranges.split_last()).map_or(&[][..], |(_, earlier)| earlier);
@@ -129,17 +137,25 @@ where
     }
 
     let mut step = Step::new(&this.queue);
+    step.run_ahead(SEGMENTS);
     step.stage(sequence, rows)?;
     let forward = (plan, &(Arch(model), ArchStats(model)), &mut values);
-    step.encode_kept(forward, (&[&*sequence], &mut captures))?;
+    let cuts = ir::part_cuts(plan, plan);
+    step.encode_kept(
+        (&this.queue, &cuts),
+        forward,
+        (&[&*sequence], &mut captures),
+    )?;
     let forwarded = step.submit(&this.queue)?.forwarded(&mut [&mut *sequence])?;
 
     let frozen = (forwarded.into_sequences().pop())
         .ok_or_else(|| Error::contract(TrainerError::NoForward))?;
     let read = read_f32s(b, values.buffer(statistics)?)?;
+    let cuts = ir::part_cuts(plan, &backward.plan);
     Ok(Chunk {
         rows: range,
         backward,
+        cuts,
         values,
         captures,
         frozen: Some(frozen),
@@ -205,9 +221,11 @@ where
 
     let mut sequence = Sequence::new(model.state()?);
     let mut step = Step::new(&this.queue);
+    step.run_ahead(SEGMENTS);
     step.stage_frozen(&mut sequence, frozen)?;
-    let lowerers = (ArchBack(model, &folds), Sums(b));
+    let lowerers = (ArchBack(model, &folds), Sums(b), ArchAgain(model));
     let encoded = step.encode_back(
+        (&this.queue, &chunk.cuts),
         (plan, &lowerers, &mut values),
         (&[&sequence], &mut chunk.captures),
     );
@@ -228,7 +246,7 @@ where
     for (key, grads) in folds.into_grads()? {
         let partial = model.finish(batch, grads)?;
         let sum = sums.entry(key).or_default();
-        add_partial(b, batch, sum, &A::gradients(&partial))?;
+        add_partial(b, batch, sum, A::gradients(partial))?;
     }
 
     step.submit(&this.queue)?.discard()

@@ -472,7 +472,7 @@ where
         T::finish(&self.backend, batch, grads)
     }
 
-    fn gradients(gradient: &T::Gradient) -> Vec<&B::Buffer> {
+    fn gradients(gradient: T::Gradient) -> Vec<B::Buffer> {
         T::gradients(gradient)
     }
 
@@ -947,11 +947,13 @@ where
                 cx.values.bind(at, Bound::Buffer(dstreams))
             }
             Block::ResidualExit { .. } => {
-                let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
-                let output = v.buffer(needed(wiring.inputs[1], "output")?)?;
+                // Those that this kind's backward reads.
+                let kept = |input: usize| wiring.inputs[input].map(|x| v.buffer(x)).transpose();
+                let saved = [kept(0)?, kept(1)?];
                 let mix = v.mix(needed(wiring.inputs[2], "mix")?)?;
                 let dnext = v.buffer(needed(wiring.gradients[0], "next streams' gradient")?)?;
-                let rows = shortcut.stream_rows(streams)?;
+                let width = shortcut.count().checked_mul(shortcut.hidden()).unwrap_or(0);
+                let rows = TensorDesc::count_rows(DType::F32, width, dnext.byte_len())?;
                 let mut dstreams = match wiring.contributions[0] {
                     Some(_) => Some(gradient_of(b, &shortcut.streams(rows))?),
                     None => None,
@@ -964,7 +966,6 @@ where
                     dstreams.as_mut().map(Contribution::written),
                     doutput.as_mut().map(Contribution::written),
                 ];
-                let saved = [Some(streams), Some(output)];
                 let dmix = b.exit_back(cx.batch, shortcut, saved, mix, dnext, gradients)?;
                 for (at, buffer) in wiring.contributions.iter().zip([dstreams, doutput]) {
                     if let (Some(at), Some(buffer)) = (at, buffer) {
