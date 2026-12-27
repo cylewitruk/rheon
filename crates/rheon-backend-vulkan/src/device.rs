@@ -5,7 +5,7 @@ use std::{
     fmt,
     io::Cursor,
     ptr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use ash::{Entry, Instance, ext, khr, util, vk};
@@ -13,7 +13,7 @@ use rheon_core::{Error, Result};
 use rheon_queue::device::Health;
 use serde::Serialize;
 
-use crate::i915::Node;
+use crate::{dispatch::Kernel, i915::Node};
 
 /// Complete pipeline sets in dispatch order. Each uses its own scratch layout.
 const MODULES: [[&[u8]; 4]; 2] = [
@@ -30,6 +30,10 @@ const MODULES: [[&[u8]; 4]; 2] = [
         include_bytes!(concat!(env!("OUT_DIR"), "/grouped-down.spv")),
     ],
 ];
+
+#[cfg(test)]
+#[path = "manifest.rs"]
+mod manifest;
 
 /// Seven device addresses and six scalar words.
 pub const PUSH_BYTES: u32 = 80;
@@ -72,8 +76,8 @@ pub enum VulkanError {
     /// Tensor exceeds Vulkan buffer limits.
     #[error("tensor exceeds Vulkan buffer limits")]
     BufferSize,
-    /// Vulkan requires fused products on BF16 rows.
-    #[error("Vulkan requires fused products on BF16 rows")]
+    /// unsupported Vulkan weight arithmetic for this layout.
+    #[error("unsupported Vulkan weight arithmetic for this layout")]
     Arithmetic,
     /// Vulkan requires whole 256-value tiles.
     #[error("Vulkan requires whole 256-value tiles")]
@@ -84,9 +88,24 @@ pub enum VulkanError {
     /// No room for one Vulkan expert tile.
     #[error("no room for one Vulkan expert tile")]
     TileSpace,
-    /// Vulkan only serves experts.
-    #[error("Vulkan only serves experts")]
-    Combine,
+    /// The requested shader needs narrow buffer storage.
+    #[error("Vulkan storage width unavailable for {0}")]
+    Storage(&'static str),
+    /// The driver could not compile an optional module.
+    #[error("Vulkan forward pipeline failed: {0}")]
+    Pipeline(String),
+    /// Unsupported activation or weight format.
+    #[error("Vulkan does not support {0:?} for this operand")]
+    Type(rheon_core::DType),
+    /// Operand size or addressing is inconsistent with the operation.
+    #[error("invalid Vulkan {0}")]
+    Operand(&'static str),
+    /// An operand belongs to another logical device.
+    #[error("foreign Vulkan buffer")]
+    Foreign,
+    /// Requested replay arithmetic is unavailable.
+    #[error("Vulkan requires Native arithmetic for this operation")]
+    Replay,
     /// Invalid Vulkan recording state.
     #[error("invalid Vulkan recording state")]
     Discarded,
@@ -225,6 +244,45 @@ pub struct Adapter {
     pub driver_version: u32,
 }
 
+/// A pipeline compiled on first use, including a recorded compiler failure.
+type LazyPipeline = OnceLock<std::result::Result<vk::Pipeline, String>>;
+
+/// The forward kernel slots present on this device.
+#[derive(Default)]
+pub struct ForwardPipelines {
+    kernels: Vec<Option<LazyPipeline>>,
+}
+
+impl ForwardPipelines {
+    /// Set up slots for the storage widths supported by the device.
+    fn new(short: bool, byte: bool) -> Self {
+        Self {
+            kernels: Kernel::ALL
+                .into_iter()
+                .map(|kernel| kernel.available(short, byte).then(OnceLock::new))
+                .collect(),
+        }
+    }
+
+    /// Check whether a kernel's operands are supported, without invoking the driver compiler.
+    pub fn require(&self, kernel: Kernel) -> Result<()> {
+        self.slot(kernel).map(|_| ())
+    }
+
+    /// The 16-bit and 8-bit storage capabilities that determine matrix layout support.
+    pub fn matrix_read_key(&self) -> u32 {
+        u32::from(self.kernels[Kernel::Base as usize].is_some())
+            | (u32::from(self.kernels[Kernel::Copy as usize].is_some()) << 1)
+    }
+
+    /// The kernel's lazy compilation slot, if its operands can be read.
+    fn slot(&self, kernel: Kernel) -> Result<&LazyPipeline> {
+        self.kernels[kernel as usize]
+            .as_ref()
+            .ok_or_else(|| Error::capability(VulkanError::Storage(kernel.storage())))
+    }
+}
+
 /// A compute device with one externally synchronized queue and both projection paths.
 pub struct Device {
     /// The selected device and driver.
@@ -238,6 +296,8 @@ pub struct Device {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub layout: vk::PipelineLayout,
     pub pipelines: [Vec<vk::Pipeline>; 2],
+    /// Kernels whose operand widths the device can read.
+    pub forward_pipelines: ForwardPipelines,
     pub health: Health,
 }
 
@@ -277,7 +337,7 @@ impl Device {
         {
             return Err(Error::capability(VulkanError::Features));
         }
-        let (mut limits, adapter) = Self::check(instance, gpu, index)?;
+        let (mut limits, adapter, short, byte) = Self::check(instance, gpu, index)?;
         // SAFETY: the memory properties belong to this GPU.
         let memory = unsafe { instance.get_physical_device_memory_properties(gpu) };
 
@@ -294,7 +354,11 @@ impl Device {
             .min(usize::try_from(heap).unwrap_or(usize::MAX));
 
         let mut fma = ShaderFma::new(vk::TRUE);
-        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut v11 =
+            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(short);
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .storage_buffer8_bit_access(byte);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(true)
@@ -320,6 +384,7 @@ impl Device {
             .queue_create_infos(&queues)
             .enabled_features(&features)
             .push_next(&mut fma)
+            .push_next(&mut v11)
             .push_next(&mut v12)
             .push_next(&mut v13);
         // SAFETY: each requested feature and queue was checked above, the chain lives until creation returns.
@@ -345,9 +410,10 @@ impl Device {
             memory,
             layout: vk::PipelineLayout::null(),
             pipelines: MODULES.map(|stages| Vec::with_capacity(stages.len())),
+            forward_pipelines: ForwardPipelines::default(),
             health: Health::default(),
         };
-        device.compile()?;
+        device.compile(short, byte)?;
         Ok(Arc::new(device))
     }
 
@@ -361,12 +427,14 @@ impl Device {
         instance: &Instance,
         gpu: vk::PhysicalDevice,
         index: usize,
-    ) -> Result<(Limits, Adapter)> {
+    ) -> Result<(Limits, Adapter, bool, bool)> {
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut fp = ShaderFma::new(vk::FALSE);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut fp)
+            .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
         let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
@@ -440,55 +508,98 @@ impl Device {
                 .into_owned(),
             driver_version: properties.driver_version,
         };
-        Ok((limits, adapter))
+        Ok((
+            limits,
+            adapter,
+            f11.storage_buffer16_bit_access != 0,
+            f12.storage_buffer8_bit_access != 0,
+        ))
     }
 
     /// Compile the stages once. Keep partially created handles under the device's destructor.
-    fn compile(&mut self) -> Result<()> {
+    fn compile(&mut self, short: bool, byte: bool) -> Result<()> {
         let compute = vk::ShaderStageFlags::COMPUTE;
         let ranges = [vk::PushConstantRange::default()
             .stage_flags(compute)
-            .size(PUSH_BYTES)];
+            .size(128)];
         let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges);
-        // SAFETY: the range covers exactly the scalar push block the modules declare.
+        // SAFETY: the range covers the expert and forward push blocks.
         self.layout = unsafe { self.raw.create_pipeline_layout(&info, None) }.map_err(failed)?;
         for (set, modules) in self.pipelines.iter_mut().zip(MODULES) {
             for (index, binary) in modules.into_iter().enumerate() {
-                let code = util::read_spv(&mut Cursor::new(binary))?;
-                let shader = vk::ShaderModuleCreateInfo::default().code(&code);
-                // SAFETY: compile.py validated these modules for the enabled features.
-                let module =
-                    unsafe { self.raw.create_shader_module(&shader, None) }.map_err(failed)?;
-                let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                    .required_subgroup_size(8);
-                let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                    .module(module)
-                    .name(c"main")
-                    .stage(compute);
-                // Only the two projections use subgroup shuffles and depend on lane order.
-                if matches!(index, 1 | 3) {
-                    stage = stage
-                        .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-                        .push_next(&mut size);
-                }
-                let info = vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(self.layout);
-                // SAFETY: the stage uses this layout and no descriptors. The module can be destroyed once creation returns.
-                let created = unsafe {
-                    let result =
-                        self.raw
-                            .create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
-                    self.raw.destroy_shader_module(module, None);
-                    result
-                };
-                match created {
-                    Ok(handles) => set.extend(handles),
-                    Err((partial, error)) => {
-                        set.extend(partial);
-                        return Err(failed(error));
+                Self::pipeline(&self.raw, self.layout, set, binary, matches!(index, 1 | 3))?;
+            }
+        }
+        self.forward_pipelines = ForwardPipelines::new(short, byte);
+        Ok(())
+    }
+
+    /// Compile on first use. An optional kernel cannot prevent opening an expert-only device.
+    pub fn forward(&self, kernel: Kernel) -> Result<vk::Pipeline> {
+        let slot = self.forward_pipelines.slot(kernel)?;
+        let result = slot.get_or_init(|| {
+            let mut handles = Vec::new();
+            match Self::pipeline(&self.raw, self.layout, &mut handles, kernel.module(), false) {
+                Ok(()) => Ok(handles[0]),
+                Err(error) => {
+                    for pipeline in handles {
+                        // SAFETY: only unsubmitted partial results of this call.
+                        unsafe {
+                            self.raw.destroy_pipeline(pipeline, None);
+                        }
                     }
+                    Err(self.health.observe(error).to_string())
                 }
+            }
+        });
+        if result.is_err() {
+            self.health.check()?;
+        }
+        result
+            .as_ref()
+            .copied()
+            .map_err(|message| Error::capability(VulkanError::Pipeline(message.clone())))
+    }
+
+    /// Build a module with the shared push layout. Retain partial results for cleanup.
+    fn pipeline(
+        raw: &ash::Device,
+        layout: vk::PipelineLayout,
+        set: &mut Vec<vk::Pipeline>,
+        binary: &[u8],
+        subgroup: bool,
+    ) -> Result<()> {
+        let compute = vk::ShaderStageFlags::COMPUTE;
+        let code = util::read_spv(&mut Cursor::new(binary))?;
+        let shader = vk::ShaderModuleCreateInfo::default().code(&code);
+        // SAFETY: compile.py validated these modules for the enabled features.
+        let module = unsafe { raw.create_shader_module(&shader, None) }.map_err(failed)?;
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(8);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .module(module)
+            .name(c"main")
+            .stage(compute);
+        // Only the two projections use subgroup shuffles and depend on lane order.
+        if subgroup {
+            stage = stage
+                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                .push_next(&mut size);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        // SAFETY: the stage uses this layout and no descriptors. The module can be destroyed once creation returns.
+        let created = unsafe {
+            let result = raw.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            raw.destroy_shader_module(module, None);
+            result
+        };
+        match created {
+            Ok(handles) => set.extend(handles),
+            Err((partial, error)) => {
+                set.extend(partial);
+                return Err(failed(error));
             }
         }
         Ok(())
@@ -499,7 +610,14 @@ impl Drop for Device {
     fn drop(&mut self) {
         // SAFETY: all child resources and submissions hold this device. Unknown completion keeps it alive.
         unsafe {
-            for &pipeline in self.pipelines.iter().flatten() {
+            let forward = self
+                .forward_pipelines
+                .kernels
+                .iter()
+                .flatten()
+                .filter_map(OnceLock::get)
+                .filter_map(|v| v.as_ref().ok());
+            for &pipeline in self.pipelines.iter().flatten().chain(forward) {
                 self.raw.destroy_pipeline(pipeline, None);
             }
             self.raw.destroy_pipeline_layout(self.layout, None);
@@ -510,8 +628,25 @@ impl Drop for Device {
 
 #[cfg(test)]
 mod tests {
-    use super::select_gpu;
+    use super::{ForwardPipelines, Kernel, select_gpu};
     use ash::vk::{self, Handle as _};
+
+    /// Matrix support has a stable key before or after a pipeline is compiled.
+    #[test]
+    fn matrix_read_keys_describe_storage_support() {
+        for (short, byte, key) in [
+            (false, false, 0),
+            (true, false, 1),
+            (false, true, 2),
+            (true, true, 3),
+        ] {
+            let forward = ForwardPipelines::new(short, byte);
+            assert_eq!(forward.matrix_read_key(), key);
+            assert_eq!(forward.require(Kernel::Base).is_ok(), short);
+            assert_eq!(forward.require(Kernel::Copy).is_ok(), byte);
+            assert_eq!(forward.require(Kernel::Matrix).is_ok(), short && byte);
+        }
+    }
 
     /// Software adapters consume no ordinal, even between identical hardware classes.
     #[test]

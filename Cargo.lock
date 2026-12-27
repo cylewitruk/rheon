@@ -2018,10 +2018,13 @@ dependencies = [
  "rheon-core",
  "rheon-devices",
  "rheon-layers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
+ "rheon-sample",
  "rheon-testing",
  "serde",
+ "sha2",
  "thiserror",
 ]
 

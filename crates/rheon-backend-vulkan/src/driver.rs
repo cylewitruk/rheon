@@ -53,6 +53,8 @@ impl From<TilePicks> for usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vulkan {
     ordinal: usize,
+    /// Check forward pipelines when opening this device.
+    preflight: bool,
     i915_wait: bool,
     min_picks_per_tile: Option<TilePicks>,
     freed_kept: Option<usize>,
@@ -63,10 +65,23 @@ impl Vulkan {
     pub const fn ordinal(ordinal: usize) -> Self {
         Self {
             ordinal,
+            preflight: false,
             i915_wait: false,
             min_picks_per_tile: None,
             freed_kept: None,
         }
+    }
+
+    /// Check the complete forward pipeline set when the builder opens this GPU.
+    #[must_use]
+    pub const fn inference(mut self) -> Self {
+        self.preflight = true;
+        self
+    }
+
+    /// Whether opening the device checks the forward pipelines as well as the expert ones.
+    pub const fn preflight(&self) -> bool {
+        self.preflight
     }
 
     /// Asks the i915 driver for a nonblocking wait for short submissions, where it is available ([`Backend::with_i915_wait`]).
@@ -129,7 +144,11 @@ impl Opens for Vulkan {
     type Hold = ();
 
     fn open(&self, purpose: Purpose) -> Result<(Arc<Backend>, ())> {
-        let mut backend = Backend::on(self.ordinal)?;
+        let mut backend = if self.preflight() {
+            Backend::inference(self.ordinal)?
+        } else {
+            Backend::on(self.ordinal)?
+        };
         if let Some(picks) = self.min_picks_per_tile {
             backend = backend.with_min_picks_per_tile(picks);
         }
@@ -144,6 +163,22 @@ impl Opens for Vulkan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A routed decoder can check the forward pipelines with an expert store's memory defaults.
+    #[test]
+    fn forward_preflight_does_not_change_tuning() {
+        let plain = Vulkan::ordinal(2).with_i915_wait();
+        let inference = plain.inference();
+
+        assert!(!plain.preflight());
+        assert!(inference.preflight());
+        assert_eq!(inference.options(), plain.options());
+        assert_eq!(inference.i915_wait(), plain.i915_wait());
+        assert_eq!(
+            inference.freed_kept(Purpose::Experts),
+            plain.freed_kept(Purpose::Experts)
+        );
+    }
 
     /// The original path is the default, and an occupancy counts live picks within a tile.
     #[test]

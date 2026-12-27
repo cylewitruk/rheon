@@ -16,7 +16,7 @@
 //! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, whose `Cpu` drives a host's cores |
 //! | `backend-metal` | [`metal`] (macOS) | `rheon-backend-metal`, whose `Metal` drives the GPU |
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, whose `Cuda` drives a GPU |
-//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, whose `Vulkan` drives a GPU that serves affine experts |
+//! | `backend-vulkan` | `vulkan` (Linux) | `rheon-backend-vulkan`, whose `Vulkan` drives a GPU for inference and affine expert serving |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |

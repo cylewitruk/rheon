@@ -1,6 +1,6 @@
 # rheon-backend-vulkan
 
-A Linux backend for computing individual expert outputs. The routing rank combines them. Select a GPU
+A Linux backend for forward inference and expert serving. The routing rank combines expert outputs. Select a GPU
 with its driver, `Vulkan::ordinal`, whose `with_min_picks_per_tile` and `with_i915_wait` turn on optional grouped products and the
 i915 scheduling hint. Both are off by default.
 
@@ -10,3 +10,8 @@ requirements, arithmetic and memory lifetime. The full device suite below requir
 ```sh
 cargo nextest run -p rheon-backend-vulkan --run-ignored all -E 'not test(=time_calls)'
 ```
+
+## Open for inference
+
+`Backend::inference(index)` checks every forward pipeline before loading weights.
+In the builder, select `Vulkan::ordinal(index).inference()` for the same check.
