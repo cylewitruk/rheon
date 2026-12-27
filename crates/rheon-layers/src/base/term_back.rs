@@ -10,8 +10,8 @@ use rheon_core::{
 
 use crate::base::{
     AddAt, AddGradient, AddTerm, BiasedLinear, Contribution, ExactTerm, Linear, LinearBack,
-    LinearGrad, LowRank, LowRankProduct, LowRankRecord, NoTerm, Product, Running, Term, TermSlot,
-    TermUse, rounded, slot_use,
+    LinearGrad, LowRank, LowRankProduct, LowRankRecord, NoTerm, Product, ProductError, Running,
+    Term, TermSlot, TermUse, rounded, slot_use,
 };
 
 /// Base outputs, gradients and factors required for a term backward.
@@ -668,6 +668,37 @@ pub fn product_again_with<B: Linear<Q>, Q: QuantFormat, T: TermBack<B>>(
 }
 
 impl<M, B: Backend> Product<M, B> {
+    /// Check the operands of a forward product whose output backward does not need to reconstruct.
+    pub fn check_again<Q: QuantFormat, T: Term<B>>(
+        &self,
+        backend: &B,
+        (dtype, arithmetic): (DType, WeightArithmetic),
+        slot: TermSlot<&T::Record>,
+        [outputs, inputs]: [usize; 2],
+    ) -> Result<()>
+    where
+        B: Linear<Q, Matrix = M>,
+    {
+        let usage = TermUse {
+            dtype,
+            arithmetic,
+            at: slot.map_or(AddAt::Rounded, |(_, at)| at),
+            inputs,
+            outputs,
+        };
+        usage.check::<B, Q>(backend, &self.matrix)?;
+        if let Some((record, at)) = slot {
+            if self.refuses_term::<T>(at) {
+                return Err(Error::capability(ProductError::BiasedTerm));
+            }
+            T::fits(record, [outputs, inputs])?;
+        }
+        if let Some(bias) = &self.bias {
+            TensorDesc::new(DType::F32, [outputs]).check_bytes(bias.byte_len())?;
+        }
+        Ok(())
+    }
+
     /// Encodes the product with the term in `slot`, if any, again, as [`encode_slot`](Self::encode_slot) made it, for its backward,
     /// from what its forward kept, if anything, and gives the base output a term that reads it read. A biased product refuses the
     /// terms its forward refuses, and doesn't read what was kept.
@@ -713,10 +744,10 @@ impl<M, B: Backend> Product<M, B> {
     where
         B: BiasedLinear<Q, Matrix = M> + LinearBack<Q> + LinearGrad + AddGradient,
     {
-        let refused = slot
+        if slot
             .as_ref()
-            .is_some_and(|(_, at)| T::READS_BASE || *at != AddAt::Rounded);
-        if self.bias.is_some() && refused {
+            .is_some_and(|(_, at)| self.refuses_term::<T>(*at))
+        {
             return Err(Error::capability(TermBackError::Biased));
         }
         product_back_with::<B, Q, T>(backend, batch, arithmetic, &self.matrix, slot, rows, asked)

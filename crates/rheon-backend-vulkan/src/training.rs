@@ -33,7 +33,7 @@ impl Dispatch for Backend {
     fn dispatch(&self, batch: &mut Batch, call: Call<'_, Self>) -> Result<()> {
         let (name, count) = call.grid();
         let (sizes, scalars) = call.constants();
-        // Sequence has ten addresses, fourteen dimensions and the scale bits.
+        // Sequence has ten addresses, twenty dimensions and the scale bits.
         // Keep these transient arguments on the stack until the queue owns the bindings.
         let mut slots = [None; 10];
         let mut len = 0;
@@ -42,14 +42,14 @@ impl Dispatch for Backend {
             len += 1;
         }
         if name == "grad_attention" {
-            let mut words = [0; 25];
+            let mut words = [0; 31];
             for (dst, (buffer, _)) in words[..10].iter_mut().zip(call.buffers()) {
                 *dst = buffer.0.address();
             }
-            for (dst, &n) in words[10..24].iter_mut().zip(sizes) {
+            for (dst, &n) in words[10..30].iter_mut().zip(sizes) {
                 *dst = n as u64;
             }
-            words[24] = u64::from(scalars[0].to_bits());
+            words[30] = u64::from(scalars[0].to_bits());
             let params = table(self, &words)?;
             return indirect(
                 self,

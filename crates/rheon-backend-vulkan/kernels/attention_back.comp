@@ -1,12 +1,13 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 #include "gradients.glsl"
 
 // One sequence from rheon_gpu_backward::attention. Positions and offsets stay 64 bit.
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Sequence {
-    uint64_t q, keys, values, dy, norms, ranges, steps, byHead, means, dst;
+    uint64_t q, keys, values, dy, norms, ranges, steps, byHead, work, dst;
     uint64_t kind, at, start, rows, heads, keyHeads, dk, dv, nsteps, mode, add;
-    uint64_t first, keyStart, valueStart, scaleBits;
+    uint64_t first, keyStart, valueStart, row0, span, carry, more, kvBase, groupHeads, scaleBits;
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Offset {
@@ -53,24 +54,118 @@ bool scoreBack(Sequence p, float raw, uint64_t head, float distance, inout float
     return true;
 }
 
-// Mode 0 saves E[dWeight]. Each other invocation owns up to eight channels
+// One ordered mean or dQ term for a score with no transforms.
+float queryTerm(Sequence p, uint64_t cells, uint64_t cell, uint64_t keyAt,
+                float top, float total, float mean, float scale) {
+    precise float centered = loadValue(p.work,cell,0)-top;
+    precise float weight = portableExp(centered)/total;
+    float dw = loadValue(p.work,cells+cell,0);
+    precise float term;
+    if (p.mode == 6)
+        term = weight*dw;
+    else
+        term = weight*(dw-mean)*scale*loadValue(p.keys,keyAt,uint(p.kind));
+    return term;
+}
+
+// Modes 4 and 5 share one scaled Q·K per visible key. Only mode 4 needs V·dY.
+// Mode 0 saves E[dWeight]. Modes 1–3 each own up to eight channels
 // of one dQ, dK or dV head, so no reduction uses unordered atomic adds.
 void attentionBack(Sequence p, uint64_t i) {
     bool query = p.mode < 2;
     uint kind = uint(p.kind);
     float scale = uintBitsToFloat(uint(p.scaleBits));
+    // Scratch is compact, while tensor and score-step indices use all heads.
+    uint64_t share = p.heads/p.keyHeads, activeHeads = p.groupHeads*share;
+    uint64_t firstHead = (p.kvBase%p.keyHeads)*share;
+    uint64_t cells = p.rows*activeHeads*p.span;
+    // Modes 6 and 7 specialize the ordered mean and dQ for long, plain reads.
+    // Adjacent dQ threads read adjacent channels of the same key.
+    if (p.mode == 6 || p.mode == 7) {
+        bool expectation = p.mode == 6;
+        uint64_t owner = expectation ? i : i/p.dk;
+        uint64_t r = owner/activeHeads, h = firstHead+owner%activeHeads;
+        uint64_t pos = (p.at+r)*p.heads+h;
+        float top = loadValue(p.norms,2*pos,0), total = loadValue(p.norms,2*pos+1,0);
+        float mean = expectation ? 0.0 : loadValue(p.work,2*cells+owner,0);
+        uint64_t from = Offset(p.ranges+(p.row0+r)*8).value;
+        uint64_t to = Offset(p.ranges+(p.row0+r+1)*8).value;
+        uint64_t lowest = Offset(p.ranges+from*8).value;
+
+        precise float sum = 0.0;
+        for (uint64_t j=from+1; j<to; j+=2) {
+            uint64_t begin = Offset(p.ranges+j*8).value;
+            uint64_t count = Offset(p.ranges+(j+1)*8).value-begin;
+            uint64_t offset = owner*p.span+(begin-lowest);
+            uint64_t keyAt = ((p.keyStart+begin)*p.keyHeads+h/share)*p.dk+i%p.dk;
+
+            // Expose independent loads without making separate partial sums.
+            uint64_t k = 0;
+            for (; k<count-count%8; k+=8) {
+                [[unroll]] for (uint t=0; t<8; ++t)
+                    sum += queryTerm(p,cells,offset+k+t,keyAt+(k+t)*p.keyHeads*p.dk,top,total,mean,scale);
+            }
+            for (; k<count; ++k)
+                sum += queryTerm(p,cells,offset+k,keyAt+k*p.keyHeads*p.dk,top,total,mean,scale);
+        }
+        if (expectation)
+            storeValue(p.work,2*cells+owner,sum,0);
+        else
+            contribute(p.dst,pos*p.dk+i%p.dk,sum,p.add!=0);
+        return;
+    }
+
+    if (p.mode >= 4) {
+        uint64_t owner = i/p.span, r = owner/activeHeads;
+        uint64_t h = firstHead+owner%activeHeads;
+        uint64_t row = p.row0+r, pos = (p.at+r)*p.heads+h, kv = h/share;
+        uint64_t from = Offset(p.ranges+row*8).value;
+        uint64_t to = Offset(p.ranges+(row+1)*8).value;
+        uint64_t k = Offset(p.ranges+from*8).value+i%p.span;
+        // Skip gaps and padding. Repeated keys share one cell.
+        for (uint64_t j=from+1; j<to; j+=2) {
+            if (k < Offset(p.ranges+j*8).value || k >= Offset(p.ranges+(j+1)*8).value) continue;
+            uint64_t keyAt = ((p.keyStart+k)*p.keyHeads+kv)*p.dk;
+            precise float dotProduct = 0.0;
+            for (uint64_t c=0; c<p.dk; ++c)
+                dotProduct += loadValue(p.q,pos*p.dk+c,kind)*loadValue(p.keys,keyAt+c,kind);
+            precise float raw = dotProduct*scale;
+            storeValue(p.work,i,raw,0);
+            if (p.mode == 4) {
+                uint64_t valueAt = ((p.valueStart+k)*p.keyHeads+kv)*p.dv;
+                precise float dw = 0.0;
+                for (uint64_t c=0; c<p.dv; ++c)
+                    dw += loadValue(p.values,valueAt+c,kind)*loadValue(p.dy,pos*p.dv+c,0);
+                storeValue(p.work,cells+i,dw,0);
+            }
+            break;
+        }
+        return;
+    }
+
     uint64_t width = p.mode == 3 ? p.dv : p.dk;
     uint64_t tiles = p.mode == 0 ? 1 : (width+7)/8;
-    uint64_t tile = i%tiles*8, owner = i/tiles, share = p.heads/p.keyHeads;
-    uint64_t row = query ? owner/p.heads : 0;
-    uint64_t head = query ? owner%p.heads : (owner%p.keyHeads)*share;
-    uint64_t kv = head/share, key = owner/p.keyHeads;
+    uint64_t tile = i%tiles*8, localOwner = i/tiles;
+    // Divide once in the compact grid, then shift into the full tensor.
+    uint64_t pitch = query ? activeHeads : p.groupHeads;
+    uint64_t index = localOwner/pitch, within = localOwner%pitch;
+    uint64_t row = query ? index : 0;
+    uint64_t head = firstHead+(query ? within : within*share);
+    uint64_t kv = head/share, key = p.kvBase/p.keyHeads+index;
+    // Carry is compact across heads, but covers every key in the cache.
+    uint64_t partial = (p.kvBase/p.keyHeads*p.groupHeads+localOwner)*width;
     precise float sums[8];
-    for (uint c=0; c<8; ++c) sums[c] = 0.0;
+    for (uint c=0; c<8; ++c) {
+        sums[c] = 0.0;
+        if (!query && p.row0 != 0 && tile+c<width)
+            sums[c] = loadValue(p.work,p.carry+partial+tile+c,0);
+    }
 
     for (uint64_t r=row; r<(query ? row+1 : p.rows); ++r) {
-        uint64_t from = Offset(p.ranges+r*8).value;
-        uint64_t to = Offset(p.ranges+(r+1)*8).value;
+        uint64_t from = Offset(p.ranges+(p.row0+r)*8).value;
+        uint64_t lowest = Offset(p.ranges+from*8).value;
+        ++from;
+        uint64_t to = Offset(p.ranges+(p.row0+r+1)*8).value;
         // All heads sharing a key see the same ranges. For dK and dV each
         // matching range contributes this same key once, in order, per head.
         uint64_t count = (to-from)/2;
@@ -85,10 +180,12 @@ void attentionBack(Sequence p, uint64_t i) {
         }
         for (uint64_t h=head; h<head+(query ? 1 : share); ++h) {
             uint64_t pos = (p.at+r)*p.heads+h;
+            uint64_t localHead = r*activeHeads+(h-firstHead);
             float top = loadValue(p.norms,2*pos,0);
             float total = loadValue(p.norms,2*pos+1,0);
             float mean = 0.0;
-            if (p.mode == 1 || p.mode == 2) mean = loadValue(p.means,r*p.heads+h,0);
+            if ((p.mode == 1 || p.mode == 2) && count != 0)
+                mean = loadValue(p.work,2*cells+localHead,0);
             for (uint64_t n=0; n<count; ++n) {
                 uint64_t begin = key, end = key+1;
                 if (query) {
@@ -98,11 +195,8 @@ void attentionBack(Sequence p, uint64_t i) {
                 }
                 for (uint64_t k=begin; k<end; ++k) {
                     uint64_t keyAt = ((p.keyStart+k)*p.keyHeads+kv)*p.dk;
-                    precise float dotProduct = 0.0;
-                    for (uint64_t c=0; c<p.dk; ++c)
-                        dotProduct += loadValue(p.q,pos*p.dk+c,kind)*loadValue(p.keys,keyAt+c,kind);
-
-                    precise float raw = dotProduct*scale;
+                    uint64_t cell = localHead*p.span+(k-lowest);
+                    float raw = loadValue(p.work,cell,0);
                     float distance = 0.0, score = raw;
                     if (p.nsteps != 0) {
                         uint64_t a = p.start+r, b = p.first+k;
@@ -117,10 +211,7 @@ void attentionBack(Sequence p, uint64_t i) {
                         continue;
                     }
 
-                    uint64_t valueAt = ((p.valueStart+k)*p.keyHeads+kv)*p.dv;
-                    precise float dw = 0.0;
-                    for (uint64_t c=0; c<p.dv; ++c)
-                        dw += loadValue(p.values,valueAt+c,kind)*loadValue(p.dy,pos*p.dv+c,0);
+                    float dw = loadValue(p.work,cells+cell,0);
                     if (p.mode == 0) {
                         sums[0] += weight*dw;
                         continue;
@@ -139,11 +230,15 @@ void attentionBack(Sequence p, uint64_t i) {
         }
     }
     if (p.mode == 0) {
-        storeValue(p.dst,owner,sums[0],0);
+        storeValue(p.work,2*cells+localOwner,sums[0],0);
     } else {
-        uint64_t base = (query ? p.at*p.heads+owner : owner)*width;
-        for (uint c=0; c<8 && tile+c<width; ++c)
-            contribute(p.dst,base+tile+c,sums[c],p.add!=0);
+        uint64_t base = (query ? (p.at+row)*p.heads+head : key*p.keyHeads+kv)*width;
+        for (uint c=0; c<8 && tile+c<width; ++c) {
+            if (!query && p.more != 0)
+                storeValue(p.work,p.carry+partial+tile+c,sums[c],0);
+            else
+                contribute(p.dst,base+tile+c,sums[c],p.add!=0);
+        }
     }
 }
 

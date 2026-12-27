@@ -79,6 +79,9 @@ pub enum Invalid {
     /// The score-step table cannot address another per-head value.
     #[error("too many per-head score steps")]
     Steps,
+    /// The attention workspace cannot be addressed.
+    #[error("attention workspace size overflow")]
+    Workspace,
     /// Unsupported activation type.
     #[error("gradient of activations of type {0:?}")]
     Type(DType),

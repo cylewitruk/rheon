@@ -426,44 +426,141 @@ G_INLINE float grad_score(float x, grad_size end, const G_DEVICE unsigned int* s
     return x;
 }
 
+// One ordered mean or dQ term for a score with no transforms.
+G_INLINE grad_acc grad_query_term(const G_DEVICE grad_acc* work, grad_size cells, grad_size cell,
+                                  const G_DEVICE grad_byte* keys, grad_size key_at, grad_size kind,
+                                  float top, grad_acc total, grad_acc mean, float scale, bool expectation) {
+    const grad_acc weight = grad_acc(grad_exp(float(work[cell]) - top)) / total;
+    const grad_acc dw = work[cells + cell];
+    return expectation ? weight * dw : weight * (dw - mean) * scale * grad_load(keys, key_at, kind);
+}
+
+// Modes 4 and 5 share one scaled Q·K per visible key. Only mode 4 needs V·dY.
 // Mode 0 computes the expectation of dWeight for each query head. Modes 1, 2 and 3
 // own tiles of dQ, dK and dV respectively. Each visits its contributors in source
 // order, including repeated ranges. No atomics or saved probability matrix.
 G_KERNEL(grad_attention, G_READ(0, grad_byte, q), G_READ(1, grad_byte, keys), G_READ(2, grad_byte, values),
          G_READ(3, float, dy), G_READ(4, grad_acc, norms), G_READ(5, grad_size, ranges), G_READ(6, unsigned int, steps),
-         G_READ(7, float, by_head), G_READ(8, grad_acc, means), G_WRITE(9, grad_byte, out), G_SIZE(10, kind), G_SIZE(11, at),
+         G_READ(7, float, by_head), G_WRITE(8, grad_acc, work), G_WRITE(9, grad_byte, out), G_SIZE(10, kind), G_SIZE(11, at),
          G_SIZE(12, start), G_SIZE(13, rows), G_SIZE(14, heads), G_SIZE(15, kh), G_SIZE(16, dk), G_SIZE(17, dv),
          G_SIZE(18, nsteps), G_SIZE(19, mode), G_SIZE(20, add), G_SIZE(21, first),
-         G_SIZE(22, key_start), G_SIZE(23, value_start), G_FLOAT(24, scale)) {
+         G_SIZE(22, key_start), G_SIZE(23, value_start), G_SIZE(24, row0), G_SIZE(25, span),
+         G_SIZE(26, carry), G_SIZE(27, more), G_SIZE(28, kv_base), G_SIZE(29, group_heads),
+         G_FLOAT(30, scale)) {
     G_START;
+    // Scratch is compact within a head group. Tensors and score steps
+    // retain their original head strides and absolute head indices.
+    const grad_size share = heads / kh, active_heads = group_heads * share;
+    const grad_size first_head = (kv_base % kh) * share;
+    const grad_size cells = rows * active_heads * span;
+    // Modes 6 and 7 specialize the ordered mean and dQ for long, plain reads.
+    // Adjacent dQ threads read adjacent channels of the same key.
+    if (mode == 6 || mode == 7) {
+        const bool expectation = mode == 6;
+        const grad_size owner = expectation ? i : i / dk;
+        const grad_size r = owner / active_heads, h = first_head + owner % active_heads;
+        const grad_size pos = (at + r) * heads + h;
+        const float top = float(norms[2 * pos]);
+        const grad_acc total = norms[2 * pos + 1];
+        const grad_acc mean = expectation ? 0 : work[2 * cells + owner];
+        const grad_size from = ranges[row0 + r], to = ranges[row0 + r + 1];
+
+        grad_acc sum = 0;
+        for (grad_size j = from + 1; j < to; j += 2) {
+            const grad_size begin = ranges[j], length = ranges[j + 1] - begin;
+            const grad_size offset = owner * span + (begin - ranges[from]);
+            const grad_size key_at = ((key_start + begin) * kh + h / share) * dk + i % dk;
+
+            // Expose independent loads without making separate partial sums.
+            grad_size k = 0;
+            for (; k < length - length % 8; k += 8) {
+#pragma unroll
+                for (unsigned int t = 0; t < 8; ++t)
+                    sum += grad_query_term(work, cells, offset + k + t, keys, key_at + (k + t) * kh * dk,
+                                           kind, top, total, mean, scale, expectation);
+            }
+            for (; k < length; ++k)
+                sum += grad_query_term(work, cells, offset + k, keys, key_at + k * kh * dk,
+                                       kind, top, total, mean, scale, expectation);
+        }
+        if (expectation)
+            work[2 * cells + owner] = sum;
+        else
+            grad_put((G_DEVICE float*)out, pos * dk + i % dk, float(sum), add);
+        return;
+    }
+
+    if (mode >= 4) {
+        const grad_size owner = i / span, r = owner / active_heads;
+        const grad_size h = first_head + owner % active_heads;
+        const grad_size row = row0 + r, pos = (at + r) * heads + h, kv = h / share;
+        const grad_size k = ranges[ranges[row]] + i % span;
+        // Skip gaps and padding. Overlapping ranges share a dot, but not a contribution.
+        for (grad_size j = ranges[row] + 1; j < ranges[row + 1]; j += 2) {
+            if (k < ranges[j] || k >= ranges[j + 1]) continue;
+            const grad_size key_at = ((key_start + k) * kh + kv) * dk;
+            float dot = 0.0f;
+            for (grad_size c = 0; c < dk; ++c) {
+                float x = grad_load(q, pos * dk + c, kind), y = grad_load(keys, key_at + c, kind);
+                dot = grad_madd(x, y, dot);
+            }
+            work[i] = dot * scale;
+            if (mode == 4) {
+                const grad_size value_at = ((value_start + k) * kh + kv) * dv;
+                grad_acc dw = 0;
+                for (grad_size c = 0; c < dv; ++c)
+                    dw += grad_acc(grad_load(values, value_at + c, kind)) * dy[pos * dv + c];
+                work[cells + i] = dw;
+            }
+            break;
+        }
+        return;
+    }
+
     const bool query = mode < 2;
     const grad_size width = mode == 3 ? dv : dk;
     const grad_size tiles = mode == 0 ? 1 : (width + 7) / 8;
-    const grad_size tile = i % tiles * 8, owner = i / tiles, share = heads / kh;
-    const grad_size row = query ? owner / heads : 0;
-    const grad_size head = query ? owner % heads : (owner % kh) * share;
+    const grad_size tile = i % tiles * 8;
+    const grad_size local_owner = i / tiles;
+    // Divide once in the compact grid, then shift into the full tensor.
+    const grad_size pitch = query ? active_heads : group_heads;
+    const grad_size index = local_owner / pitch, within = local_owner % pitch;
+    const grad_size row = query ? index : 0;
+    const grad_size head = first_head + (query ? within : within * share);
     const grad_size key_head = head / share;
+    const grad_size key = kv_base / kh + index;
+    // Partial sums have only this group's heads. Final destinations have all heads.
+    const grad_size partial = (kv_base / kh * group_heads + local_owner) * width;
     grad_acc sums[8] = {};
+    if (!query && row0 != 0) {
+        for (unsigned int c = 0; c < 8 && tile + c < width; ++c)
+            sums[c] = work[carry + partial + tile + c];
+    }
     for (grad_size r = row; r < (query ? row + 1 : rows); ++r) {
+        const grad_size from = ranges[row0 + r], to = ranges[row0 + r + 1];
+        // All heads sharing this key see the same range multiplicity.
+        grad_size count = (to - from - 1) / 2;
+        if (!query) {
+            count = 0;
+            for (grad_size j = from + 1; j < to; j += 2)
+                if (ranges[j] <= key && key < ranges[j + 1]) ++count;
+            if (count == 0) continue;
+        }
         for (grad_size h = head; h < head + (query ? 1 : share); ++h) {
             const grad_size pos = (at + r) * heads + h;
-            const grad_size local_head = r * heads + h;
+            const grad_size local_head = r * active_heads + (h - first_head);
             const float top = float(norms[2 * pos]);
             const grad_acc total = norms[2 * pos + 1];
-            for (grad_size j = ranges[r]; j < ranges[r + 1]; j += 2) {
-                const grad_size begin = query ? ranges[j] : owner / kh;
-                if (!query && (begin < ranges[j] || begin >= ranges[j + 1])) continue;
-                const grad_size end = query ? ranges[j + 1] : begin + 1;
+            for (grad_size n = 0; n < count; ++n) {
+                const grad_size j = from + 1 + 2 * n;
+                const grad_size begin = query ? ranges[j] : key;
+                const grad_size end = query ? ranges[j + 1] : key + 1;
                 for (grad_size k = begin; k < end; ++k) {
                     const grad_size key_at = ((key_start + k) * kh + key_head) * dk;
-                    float dot = 0.0f;
-                    for (grad_size c = 0; c < dk; ++c) {
-                        float x = grad_load(q, pos * dk + c, kind), y = grad_load(keys, key_at + c, kind);
-                        dot = grad_madd(x, y, dot);
-                    }
+                    const grad_size cell = local_head * span + (k - ranges[from]);
                     grad_size a = start + r, b = first + k;
                     float distance = a >= b ? float(a - b) : -float(b - a);
-                    float raw = dot * scale;
+                    float raw = float(work[cell]);
                     float score = grad_score(raw, nsteps, steps, by_head, heads, h, distance);
                     grad_acc weight = grad_acc(grad_exp(score - top)) / total;
                     if (mode == 3) {
@@ -471,16 +568,13 @@ G_KERNEL(grad_attention, G_READ(0, grad_byte, q), G_READ(1, grad_byte, keys), G_
                             sums[c] += weight * dy[pos * dv + tile + c];
                         continue;
                     }
-                    const grad_size value_at = ((value_start + k) * kh + key_head) * dv;
-                    grad_acc dw = 0;
-                    for (grad_size c = 0; c < dv; ++c)
-                        dw += grad_acc(grad_load(values, value_at + c, kind)) * dy[pos * dv + c];
+                    const grad_acc dw = work[cells + cell];
                     if (mode == 0) {
                         sums[0] += weight * dw;
                         continue;
                     }
 
-                    grad_acc ds = weight * (dw - means[local_head]);
+                    grad_acc ds = weight * (dw - work[2 * cells + local_head]);
                     bool stopped = false;
                     for (grad_size s = nsteps; s > 0; --s) {
                         const G_DEVICE unsigned int* step = steps + 4 * (s - 1);
@@ -507,10 +601,14 @@ G_KERNEL(grad_attention, G_READ(0, grad_byte, q), G_READ(1, grad_byte, keys), G_
     }
     if (mode == 0) {
         // Keep the mean in the same precision as the dot product it will be subtracted from.
-        ((G_DEVICE grad_acc*)out)[owner] = sums[0];
+        work[2 * cells + local_owner] = sums[0];
     } else {
-        grad_size base = (query ? at * heads + owner : owner) * width;
-        for (unsigned int c = 0; c < 8 && tile + c < width; ++c)
-            grad_put((G_DEVICE float*)out, base + tile + c, float(sums[c]), add);
+        grad_size base = (query ? (at + row) * heads + head : key * kh + key_head) * width;
+        for (unsigned int c = 0; c < 8 && tile + c < width; ++c) {
+            if (!query && more)
+                work[carry + partial + tile + c] = sums[c];
+            else
+                grad_put((G_DEVICE float*)out, base + tile + c, float(sums[c]), add);
+        }
     }
 }

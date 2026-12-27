@@ -12,7 +12,7 @@ constraints that everything else must leave room for.
 | [Backward families](#backward-families) | Dense Llama LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
-How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
+See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
 
 ## What is right
 
@@ -178,8 +178,31 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
   multiply-add, so it gives the bytes of a separate sum.
 - **A part makes again what is inside it** (a gate, queries, the read) through its forward's own code and terms. It is asked for the
   gradient of its rows, and of the terms that train, each apart, and runs only what those need.
+- **Grouped attention reads the saved keys and values.** On a writing step, backward rebuilds each projection only
+  when its head norm needs the input or its term reads the base output. The norm declares which inputs it needs.
+  The read uses the cache, so it needs no second normalization of keys or values. Their gradients still pass through
+  the rotation, head norm and projection in the original order.
 - **Attention's weights are never held.** A training read writes each row's and head's largest score and sum, as its backend keeps them;
   the backward makes each weight again from those. The read's output is the plain read's bytes.
+  GPU backward computes the query–key and value–output-gradient dots once per visible query, head and key.
+  A reusable block of query rows shares these dots across the ordered mean and gradient sums. Value-only
+  gradients omit the second dot. Across blocks, key and value sums continue in the backend's accumulator
+  precision, rounding and adding to the destination only after the last block. Scratch scales at most linearly
+  with the cache length for fixed head dimensions.
+  Before splitting a short sequence, the planner counts the partial key and value sums that a split
+  would require. If the extra dots and means fit in that space, it keeps all rows together within the
+  same scratch bound. When only some heads fit, the planner can instead partition the key heads,
+  keeping every query head sharing a key with it. Each partition then owns its entire reduction and
+  needs no partial sums. For longer sequences, one group finishes its row blocks before the next
+  reuses its scratch. The planner balances the rows and heads within the original workspace.
+  Grouping with partial sums targets at least 10% fewer passes to offset the narrower grids.
+  Eliminating partial sums can pay even with the same pass count.
+  Long reads with narrow heads and no score transforms can assign one query gradient channel
+  per thread. The mean and query passes load groups of keys but add each contribution in source
+  order. For these reads, the planner targets 512 independent (row, query head) pairs per
+  block, within the 64-row limit. It raises the dot budget per plane to at least 512 times the
+  smaller of row count and key span, up to the grid limit. This keeps the allowance linear and avoids sizing short
+  chunks for a full sequence ([Metal measurements](../benchmarks/training/metal-long-attention.md)).
 - **The head's statistics** (`HeadStats`: each row's `[log p, log Σ]` against its target) run over a chunk at once, or in blocks of rows
   that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
   `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.

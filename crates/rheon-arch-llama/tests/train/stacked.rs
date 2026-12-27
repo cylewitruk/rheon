@@ -49,18 +49,20 @@ fn stacked_terms_train_as_the_terms_one_by_one_whether_they_keep_x_a_or_not() {
         // The forward's groups of `A`s: two a layer, three layers, two sequences, two updates.
         assert_eq!(made.down[0] - before.down[0], 24, "keeping {keeping}");
         assert_eq!(made.down[1] - before.down[1], 60, "keeping {keeping}");
-        // Every other product's `x · Aᵀ`, a layer's output and down and the head's, is made whole in the forward, the head's again
-        // in its remake, and each again in its backward: eight and seven a sequence, four sequences. Kept, no grouped one is made
-        // again; else each of the fifteen is, in its remake and in its backward.
-        let again = if keeping { 0 } else { 60 };
-        assert_eq!(made.whole - before.whole, 32 + again, "keeping {keeping}");
+        // Four sequences. Per sequence, seven ungrouped projections plus the head replay.
+        // Only queries, gate and up are replayed in each layer. K/V come from the cache.
+        let replayed = 4 * 3 * 3;
+        let whole = 4 * 8 + if keeping { 0 } else { replayed };
+        assert_eq!(made.whole - before.whole, whole, "keeping {keeping}");
+
+        // All fifteen grouped terms still need their input projections for gradients.
+        let rebuilt = 4 * 7 + if keeping { 0 } else { 4 * 15 };
         assert_eq!(
             made.back_made - before.back_made,
-            28 + again,
+            rebuilt,
             "keeping {keeping}"
         );
-        // A forward's each, and a remake's from each kept `h`.
-        let up = if keeping { 120 } else { 60 };
+        let up = 4 * 15 + if keeping { replayed } else { 0 };
         assert_eq!(made.up - before.up, up, "keeping {keeping}");
     }
 }
