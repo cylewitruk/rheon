@@ -292,7 +292,7 @@ impl<B: Backend, T: StacksTerms<B> + TermBack<B>> TermBack<B> for Stacked<T> {
         T::params(record)
     }
 
-    fn gradients(gradient: &T::Gradient) -> Vec<&B::Buffer> {
+    fn gradients(gradient: T::Gradient) -> Vec<B::Buffer> {
         T::gradients(gradient)
     }
 

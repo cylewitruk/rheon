@@ -9,7 +9,7 @@ mod backward;
 pub use backward::{
     Back, BackError, Backward, BackwardError, Fragment, FragmentError, FragmentInput,
     FragmentOutput, FragmentStage, GradientUse, Grads, Operands, Seeds, Wiring, backward,
-    between_chunks,
+    between_chunks, part_cuts,
 };
 
 use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};
@@ -578,7 +578,13 @@ impl Block {
             differentiable,
             reads_inputs,
             reads_outputs,
+            again: false,
         }
+    }
+
+    /// Whether a backward plan may run it [again](Grads::again): it reads and writes values alone, on the device.
+    const fn runs_again(&self) -> bool {
+        matches!(self, Self::ResidualEnter { .. })
     }
 }
 
@@ -1029,7 +1035,8 @@ pub struct Early<B: Backend> {
 }
 
 /// Values bound while lowering one plan, indexed by [`ValueId`]. Shared by every lowerer. A value is dropped when the stage after the
-/// last one that reads it is lowered. One that no stage reads stays.
+/// last one that reads it is lowered, or [taken](Self::take_read) by that one: what the host looks at has to be
+/// [kept](Self::keep). One that no stage reads stays.
 #[derive(Debug)]
 pub struct Bindings<B: Backend> {
     values: Vec<Option<Bound<B>>>,
@@ -1103,6 +1110,15 @@ impl<B: Backend> Bindings<B> {
             Bound::Buffer(buffer) => Ok(buffer),
             _ => Err(unbound(value, BindingError::Buffer)),
         }
+    }
+
+    /// Removes and returns `value`'s buffer, to go on in, if stage `at` is the last that reads it: none if a later one does, or it is
+    /// [kept](Self::keep), as one that the host looks at after the stage has to be.
+    pub fn take_read(&mut self, at: usize, value: ValueId) -> Result<Option<B::Buffer>> {
+        if self.last.get(value.0 as usize) != Some(&Some(at)) {
+            return Ok(None);
+        }
+        self.take_buffer(value).map(Some)
     }
 
     /// `value`'s mix.

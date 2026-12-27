@@ -141,7 +141,7 @@ where
         Vec::new()
     }
 
-    fn gradients(_: &B::Buffer) -> Vec<&B::Buffer> {
+    fn gradients(_: B::Buffer) -> Vec<B::Buffer> {
         Vec::new()
     }
 
