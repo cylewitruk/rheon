@@ -55,7 +55,8 @@ the order of sums and what a backward lends; `rheon-arch-llama`'s train LoRA on 
 the authors' code differentiated by `torch`, one Adam update within 10⁻⁶ of `torch.optim.Adam`'s, and a run that stops and goes on
 is bitwise one that never stopped ([measured](../../docs/benchmarks/training/a-llama-update.md); all records in
 [training](../../docs/benchmarks/training/README.md)). The [device fixture](../rheon-arch-llama/tests/train/device.rs)
-checks a chunked update and resume on Metal. CUDA has the same test awaiting hardware.
+checks a chunked update and resume on Metal and [software Vulkan](../rheon-backend-vulkan/README.md#check-inference-and-training).
+CUDA and Vulkan await hardware qualification.
 
 Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322): [experts](https://github.com/cylewitruk/rheon/issues/324)
 first; [layers run again and spilled values](https://github.com/cylewitruk/rheon/issues/323); recurrent states between chunks, with

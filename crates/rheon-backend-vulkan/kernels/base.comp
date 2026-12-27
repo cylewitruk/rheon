@@ -4,12 +4,6 @@
 
 // Pair rows to reuse weights or columns to reuse inputs. Clamp the second
 // address on an odd tail. The same writer finishes all three schedules.
-void finishProduct(uint64_t i,uint64_t col,float value) {
-    precise float sum=value;
-    if ((pc.present & 8u)!=0) sum+=optionalFloat(3,col,0.0);
-    storeValue(pc.ptr[0],i,sum,pc.arg[5]);
-}
-
 void project(uint64_t i) {
     uint64_t inputs=pc.arg[1], outputs=pc.arg[2];
     bool rows=pc.op==8, columns=pc.op==9;
@@ -29,8 +23,8 @@ void project(uint64_t i) {
             other+=x*loadValue(pc.ptr[2],adjacent,pc.arg[3]);
         }
     }
-    finishProduct(row*outputs+col,col,sum);
-    if (nextRow!=row || nextCol!=col) finishProduct(nextRow*outputs+nextCol,nextCol,other);
+    finishProduct(row*outputs+col,col,sum,pc.arg[5]);
+    if (nextRow!=row || nextCol!=col) finishProduct(nextRow*outputs+nextCol,nextCol,other,pc.arg[5]);
 }
 
 void gatherRow(uint64_t i) {

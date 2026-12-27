@@ -53,7 +53,8 @@ From a folder: `rheon run --model DIR --prompt prompt.txt --raw`, or `--input-to
   scheduler's, which scores every row of a chunk, and a backward of each trained stage.
 - **Training:** LoRA on a made-up Llama on the CPU, its gradients against the authors' code differentiated by `torch` and against
   numerical ones, and an Adam update against `torch.optim.Adam`'s (`tests/train.rs`). The [device test](tests/train/device.rs)
-  checks a chunked LoRA update and exact resume on Metal and is ready for CUDA hardware.
+  checks a chunked LoRA update and exact resume on Metal and [software Vulkan](../rheon-backend-vulkan/README.md#check-inference-and-training).
+  CUDA and Vulkan await hardware qualification.
 - **No real checkpoint has run.**
 
 ## Capture logits

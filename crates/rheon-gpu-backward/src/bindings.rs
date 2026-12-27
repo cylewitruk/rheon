@@ -372,10 +372,14 @@ macro_rules! backward {
     };
 }
 
-/// Bind a backend's matrix reader to the backward product and composed feed.
+/// Bind the backward product. Use the native arm until row independence is qualified.
 #[macro_export]
 macro_rules! linear_backward {
     ($format:ty, $linear:path) => {
+        $crate::linear_backward!(native $format, $linear);
+        impl rheon_layers::base::ExactLinearBack<$format> for Backend {}
+    };
+    (native $format:ty, $linear:path) => {
         impl rheon_layers::base::LinearBack<$format> for Backend {
             fn linear_back(
                 &self,
@@ -389,6 +393,5 @@ macro_rules! linear_backward {
                 $linear(self, batch, dtype, arithmetic, matrix, dy, dx)
             }
         }
-        impl rheon_layers::base::ExactLinearBack<$format> for Backend {}
     };
 }

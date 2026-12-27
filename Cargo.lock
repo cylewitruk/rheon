@@ -2024,6 +2024,7 @@ dependencies = [
  "rheon-cluster",
  "rheon-core",
  "rheon-devices",
+ "rheon-gpu-backward",
  "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",

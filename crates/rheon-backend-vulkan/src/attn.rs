@@ -4,6 +4,7 @@ use rheon_core::{
     CacheRows, DType, Result, TensorDesc,
     backend::{Backend as _, Batch as _},
 };
+use rheon_gpu_backward::attention;
 use rheon_layers::attn::{
     Attend, AttendParams, Combining, KeyedRows, Pairs, Rotate, RotateParams, ScoreStep, Sources,
     Span, Unrotate, check_attend, check_rotate,
@@ -201,105 +202,129 @@ impl<S: Sources> Attend<S> for Backend {
         sequences: &[KeyedRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        let p = params;
-        let reads = check_attend::<S, Self>(p, sources, combining, queries, sequences, out)?;
-        let width = p.widths()?;
-        let size = p.dtype.size_bytes();
-        let mut held = Vec::new();
-        let mut cache = Vec::new();
-        let mut ranges = Vec::new();
-        let mut rows = Vec::new();
-        let mut scratch = Scratch::new(self.device.limits.buffer, size_of::<f32>());
-        let mut by_row = reads.iter();
-        for sequence in sequences {
-            let keys = spans(&sequence.keys, width.keys * size, &mut held, &mut cache);
-            let values = spans(&sequence.values, width.values * size, &mut held, &mut cache);
-            for (place, parts) in (sequence.start..).zip(by_row.by_ref().take(sequence.rows)) {
-                let first = ranges.len() / 2;
-                let mut count = 0usize;
-                for part in parts {
-                    ranges.extend([part.start as u64, part.end as u64]);
-                    count = count
-                        .checked_add(part.len())
-                        .ok_or_else(|| mismatch("attention reads"))?;
-                }
-                let need = count
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(p.heads))
-                    .ok_or_else(|| mismatch("attention scratch"))?;
-                let offset = scratch.reserve(need)?;
-                // One softmax per query head. Do not pack queries into a padded rectangle.
-                rows.extend(
-                    [
-                        keys,
-                        values,
-                        first,
-                        parts.len(),
-                        place,
-                        sequence.first,
-                        offset,
-                        count,
-                    ]
-                    .map(|n| n as u64),
-                );
-            }
-        }
-        let (tiles, peak) = scratch.finish();
-        // One allocation and upload. Offsets address 64-bit words.
-        let range_start = word(rows.len())?;
-        rows.extend(ranges);
-        let cache_start = word(rows.len())?;
-        rows.extend(cache);
-        let steps_start = word(rows.len())?;
-        rows.extend(score_steps(&combining.steps, &mut held));
-        let rows = table(self, &rows)?;
-        let weights = self.alloc_unset(&TensorDesc::new(DType::F32, [peak]))?;
-        let mut args = [
-            activation(p.dtype)?,
-            word(p.heads)?,
-            word(p.key_heads)?,
-            word(p.key)?,
-            word(p.value)?,
-            p.scale.to_bits(),
-            word(combining.steps.len())?,
-            0,
-            range_start,
-            cache_start,
-            steps_start,
-        ];
-        batch.atomically(|batch| {
-            for tile in tiles {
-                let heads = tile.len() * p.heads;
-                args[7] = word(tile.start)?;
-                indirect(
-                    self,
-                    batch,
-                    Kernel::Attention,
-                    heads,
-                    1,
-                    &[
-                        write(&weights),
-                        read(queries),
-                        read(&rows),
-                        combining.sink.and_then(read),
-                    ],
-                    &args,
-                    &held,
-                )?;
-                indirect(
-                    self,
-                    batch,
-                    Kernel::Attention,
-                    heads * p.value,
-                    2,
-                    &[write(out), read(&weights), read(&rows)],
-                    &args,
-                    &held,
-                )?;
-            }
-            Ok(())
-        })
+        normalized::<S>(
+            self, batch, params, sources, combining, queries, sequences, out, None,
+        )
     }
+}
+
+/// Optionally keep the maximum and denominator from each forward softmax.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attention operands and saved normalizers"
+)]
+pub fn normalized<S: Sources>(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &AttendParams,
+    sources: &S::Params,
+    combining: &Combining<'_, Backend>,
+    queries: &Buffer,
+    sequences: &[KeyedRows<'_, Backend>],
+    out: &mut Buffer,
+    norms: Option<&Buffer>,
+) -> Result<()> {
+    let reads = check_attend::<S, Backend>(p, sources, combining, queries, sequences, out)?;
+    if let Some(saved) = norms {
+        attention::norms::<Backend>(p, reads.len()).check_bytes(saved.0.len)?;
+    }
+    let width = p.widths()?;
+    let size = p.dtype.size_bytes();
+    let mut held = Vec::new();
+    let mut cache = Vec::new();
+    let mut ranges = Vec::new();
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::new(backend.device.limits.buffer, size_of::<f32>());
+    let mut by_row = reads.iter();
+    for sequence in sequences {
+        let keys = spans(&sequence.keys, width.keys * size, &mut held, &mut cache);
+        let values = spans(&sequence.values, width.values * size, &mut held, &mut cache);
+        for (place, parts) in (sequence.start..).zip(by_row.by_ref().take(sequence.rows)) {
+            let first = ranges.len() / 2;
+            let mut count = 0usize;
+            for part in parts {
+                ranges.extend([part.start as u64, part.end as u64]);
+                count = count
+                    .checked_add(part.len())
+                    .ok_or_else(|| mismatch("attention reads"))?;
+            }
+            let need = count
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(p.heads))
+                .ok_or_else(|| mismatch("attention scratch"))?;
+            let offset = scratch.reserve(need)?;
+            // One softmax per query head. Do not pack queries into a padded rectangle.
+            rows.extend(
+                [
+                    keys,
+                    values,
+                    first,
+                    parts.len(),
+                    place,
+                    sequence.first,
+                    offset,
+                    count,
+                ]
+                .map(|n| n as u64),
+            );
+        }
+    }
+    let (tiles, peak) = scratch.finish();
+    // One allocation and upload. Offsets address 64-bit words.
+    let range_start = word(rows.len())?;
+    rows.extend(ranges);
+    let cache_start = word(rows.len())?;
+    rows.extend(cache);
+    let steps_start = word(rows.len())?;
+    rows.extend(score_steps(&combining.steps, &mut held));
+    let rows = table(backend, &rows)?;
+    let weights = backend.alloc_unset(&TensorDesc::new(DType::F32, [peak]))?;
+    let mut args = [
+        activation(p.dtype)?,
+        word(p.heads)?,
+        word(p.key_heads)?,
+        word(p.key)?,
+        word(p.value)?,
+        p.scale.to_bits(),
+        word(combining.steps.len())?,
+        0,
+        range_start,
+        cache_start,
+        steps_start,
+    ];
+    batch.atomically(|batch| {
+        for tile in tiles {
+            let heads = tile.len() * p.heads;
+            args[7] = word(tile.start)?;
+            indirect(
+                backend,
+                batch,
+                Kernel::Attention,
+                heads,
+                1,
+                &[
+                    write(&weights),
+                    read(queries),
+                    read(&rows),
+                    combining.sink.and_then(read),
+                    norms.and_then(write),
+                ],
+                &args,
+                &held,
+            )?;
+            indirect(
+                backend,
+                batch,
+                Kernel::Attention,
+                heads * p.value,
+                2,
+                &[write(out), read(&weights), read(&rows)],
+                &args,
+                &held,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

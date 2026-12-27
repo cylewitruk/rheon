@@ -32,6 +32,15 @@ void storeValue(uint64_t address, uint64_t i, float x, uint kind) {
     else Short(address + i*2).value = uint16_t(bf16(x));
 }
 
+// Only the owning invocation reads and updates this output. Add after
+// the last product so the rounding is identical to a separate gradient sum.
+void finishProduct(uint64_t i, uint64_t col, float value, uint kind) {
+    precise float sum = value;
+    if (pc.arg[7]!=0) sum = loadValue(pc.ptr[0],i,0)+sum;
+    else if ((pc.present&8u)!=0) sum += optionalFloat(3,col,0.0);
+    storeValue(pc.ptr[0],i,sum,kind);
+}
+
 void outputValue(uint64_t i, float x) {
     storeValue(pc.ptr[0], i, x, pc.arg[0]);
 }
@@ -87,6 +96,16 @@ float portableExp(float x) {
     // Split the exponent so only the final multiply may be subnormal.
     int e=int(k)>>5, h=e/2;
     precise float value=y*uintBitsToFloat(uint(h+127)<<23)*uintBitsToFloat(uint(e-h+127)<<23);
+    return value;
+}
+
+// log(1+x) = 2*atanh(x/(2+x)). For 0 <= x <= 1 the series argument
+// is at most 1/3, and no subtraction loses a tiny x.
+float logOnePlus(float x) {
+    precise float z = x/(2.0+x), square = z*z;
+    precise float p = 1.0/15.0;
+    for (int k=13; k>0; k-=2) p = 1.0/float(k)+square*p;
+    precise float value = (2.0*z)*p;
     return value;
 }
 

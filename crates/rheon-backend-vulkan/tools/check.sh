@@ -14,14 +14,14 @@ case "${1:-}" in
         ;;
     software)
         test -d crates/rheon-backend-vulkan/kernels/diagnostic
-        # No claim on strict FMA. The full affine byte check stays in device mode.
+        # The diagnostic relaxes FMA and denormal preservation.
         "${run[@]}" -p rheon-backend-vulkan --all-features \
-            -E 'binary(=forward) or binary(=operations) or binary(=routes) or test(decay_keeps)'
+            -E 'binary(=forward) or (binary(=operations) and not test(=subnormal_adapter_addition)) or binary(=routes) or test(decay_keeps)'
         ;;
     *)
         echo "usage: bash $tools/check.sh {device|software}" >&2
         exit 2
         ;;
 esac
-"${run[@]}" "${families[@]}" --test suite -E 'test(/^devices::vulkan::/)'
+"${run[@]}" "${families[@]}" --test suite -E 'test(/^devices::vulkan::/) | test(=train::device::vulkan_update_and_resume)'
 "${run[@]}" -p rheon-cli --features backend-vulkan --test program -E 'test(/^vulkan_(runs|serves)_/)'

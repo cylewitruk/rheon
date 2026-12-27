@@ -1,6 +1,6 @@
 [package]
 name = "rheon-gpu-backward"
-description = "Shared gradient kernels and operand checks for Metal and CUDA."
+description = "Training operations and operand checks for Metal, CUDA and Vulkan."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
