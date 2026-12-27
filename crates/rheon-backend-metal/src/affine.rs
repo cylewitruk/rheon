@@ -513,7 +513,11 @@ fn reads(scalar: Scalar, palette: bool, usage: Usage, addresses: bool) -> Result
         dtype,
         arithmetic,
     } = usage;
-    if operation == Operation::Embedding {
+    // A backward reads activations only through their f32 gradients. Stored weights
+    // keep the scales' own precision even when the original activations differed.
+    if operation == Operation::Embedding
+        || (operation == Operation::LinearBack && arithmetic != WeightArithmetic::Rounded)
+    {
         Scalar::new(dtype)?;
     } else {
         check(scalar, dtype, arithmetic)?;
@@ -927,6 +931,29 @@ matrix_families!(Affine, |backend, tensors| match tensors {
     }
     AffineTensors::Dense(matrix) => base::dense(backend, matrix),
 });
+
+/// Bind the three arrays consumed by the gradient, decoding a palette once when needed.
+pub fn gradient(
+    b: &Backend,
+    batch: &mut Batch,
+    usage: Usage,
+    matrix: &Quantized,
+) -> Result<Arguments> {
+    with_read(b, batch, usage, matrix, |_, m| {
+        let [s, bias] = m.arrays()?;
+        let buffers = [&m.weight, s, bias].map(|v| (v.clone(), Use::Read));
+        let p = m.shape.params;
+        let kind = u32::from(m.shape.scalar == Scalar::Bf16);
+        Ok(Arguments::in_order(buffers, [])
+            .constant(5, u32::from(p.bits()).to_ne_bytes())
+            .constant(6, (p.group_size() as u64).to_ne_bytes())
+            .constant(7, kind.to_ne_bytes())
+            .constant(
+                11,
+                u64::from(usage.arithmetic == WeightArithmetic::Rounded).to_ne_bytes(),
+            ))
+    })
+}
 
 /// Matrices whose scales and biases are a palette, read in place by other than fused products.
 fn paletted() -> Error {

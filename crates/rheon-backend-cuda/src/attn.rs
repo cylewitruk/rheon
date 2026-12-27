@@ -7,6 +7,7 @@ use rheon_core::{
     CacheRows, DType, Error, Result, TensorDesc,
     backend::{Backend as _, DeviceBuffer as _},
 };
+use rheon_gpu_backward::attention;
 use rheon_layers::{
     attn::{
         Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickOrder,
@@ -280,6 +281,7 @@ fn read_launches(
     tables: Tables,
     rows: usize,
     [queries, out]: [Arg; 2],
+    norms: Option<&Buffer>,
     held: &[Arg],
     steps: &mut Vec<Step>,
 ) -> Result<[Launch; 2]> {
@@ -324,9 +326,11 @@ fn read_launches(
         let family = Family::new("block_weights_f32", "block_weights_bf16");
         launch_warps(backend, t, family, heads, args)?
     } else if backend.candidate == Candidate::Attention {
+        args.push(norms.map_or(Arg::Null, Arg::output));
         let family = Family::new("warp_weights_f32", "warp_weights_bf16");
         launch_warps(backend, t, family, heads, args)?
     } else {
+        args.push(norms.map_or(Arg::Null, Arg::output));
         launch_over(backend, t, ATTEND_WEIGHTS, heads, args)?
     };
 
@@ -361,51 +365,85 @@ impl<S: Sources> Attend<S> for Backend {
         sequences: &[KeyedRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        let reads = check_attend::<S, Self>(params, sources, combining, queries, sequences, out)?;
-        let widths = params.widths()?;
-        let size = params.dtype.size_bytes();
-        // Recorded once the launches are ready, so a failure leaves the batch as it was.
-        let mut steps = Vec::new();
-        let mut held = Vec::new();
-        let keys = sequences.iter().map(|s| parts(&s.keys)).collect::<Vec<_>>();
-        let keys = spans(self, &keys, widths.keys * size, &mut steps, &mut held)?;
-        let values = sequences
-            .iter()
-            .map(|s| parts(&s.values))
-            .collect::<Vec<_>>();
-        let values = spans(self, &values, widths.values * size, &mut steps, &mut held)?;
-        let spans: Vec<[u64; 2]> = keys.into_iter().zip(values).map(|(k, v)| [k, v]).collect();
-        let reads = Reads::new(params, sequences, &spans, &reads)?;
-        let rows = reads.places.len();
-        let tables = Tables {
-            blocks: None,
-            starts: table(self, &reads.starts)?,
-            ranges: table(self, &reads.ranges)?,
-            spans: [table(self, &reads.spans[0])?, table(self, &reads.spans[1])?],
-            firsts: table(self, &reads.firsts)?,
-            places: table(self, &reads.places)?,
-            at: table(self, &reads.at)?,
-            weights: reads.weights,
-        };
-        let launches = read_launches(
-            self,
-            params,
-            combining,
-            tables,
-            rows,
-            [
-                Arg::In(Arc::clone(&queries.0)),
-                Arg::Out(Arc::clone(&out.0)),
-            ],
-            &held,
-            &mut steps,
-        )?;
-        batch.steps.extend(steps);
-        for launch in launches {
-            record(batch, launch);
-        }
-        Ok(())
+        normalized::<S>(
+            self, batch, params, sources, combining, queries, sequences, out, None,
+        )
     }
+}
+
+/// Run the same forward with optional per-head normalizations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attention operands and optional saved norms"
+)]
+pub fn normalized<S: Sources>(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &AttendParams,
+    sources: &S::Params,
+    combining: &Combining<'_, Backend>,
+    queries: &Buffer,
+    sequences: &[KeyedRows<'_, Backend>],
+    out: &mut Buffer,
+    norms: Option<&Buffer>,
+) -> Result<()> {
+    let reads = check_attend::<S, Backend>(params, sources, combining, queries, sequences, out)?;
+    if let Some(saved) = &norms {
+        attention::norms::<Backend>(params, reads.len()).check_bytes(saved.byte_len())?;
+    }
+    let widths = params.widths()?;
+    let size = params.dtype.size_bytes();
+    // Recorded once the launches are ready, so a failure leaves the batch as it was.
+    let mut steps = Vec::new();
+    let mut held = Vec::new();
+    let keys = sequences.iter().map(|s| parts(&s.keys)).collect::<Vec<_>>();
+    let keys = spans(backend, &keys, widths.keys * size, &mut steps, &mut held)?;
+    let values = sequences
+        .iter()
+        .map(|s| parts(&s.values))
+        .collect::<Vec<_>>();
+    let values = spans(
+        backend,
+        &values,
+        widths.values * size,
+        &mut steps,
+        &mut held,
+    )?;
+    let spans: Vec<[u64; 2]> = keys.into_iter().zip(values).map(|(k, v)| [k, v]).collect();
+    let reads = Reads::new(params, sequences, &spans, &reads)?;
+    let rows = reads.places.len();
+    let tables = Tables {
+        blocks: None,
+        starts: table(backend, &reads.starts)?,
+        ranges: table(backend, &reads.ranges)?,
+        spans: [
+            table(backend, &reads.spans[0])?,
+            table(backend, &reads.spans[1])?,
+        ],
+        firsts: table(backend, &reads.firsts)?,
+        places: table(backend, &reads.places)?,
+        at: table(backend, &reads.at)?,
+        weights: reads.weights,
+    };
+    let launches = read_launches(
+        backend,
+        params,
+        combining,
+        tables,
+        rows,
+        [
+            Arg::In(Arc::clone(&queries.0)),
+            Arg::Out(Arc::clone(&out.0)),
+        ],
+        norms,
+        &held,
+        &mut steps,
+    )?;
+    batch.steps.extend(steps);
+    for launch in launches {
+        record(batch, launch);
+    }
+    Ok(())
 }
 
 /// What a read by picks takes of its sources: each one's picks and where its sequences' keys and values are, each sequence's first
@@ -652,7 +690,7 @@ impl AttendPicked for Backend {
             counts: None,
         };
         let launches = read_launches(
-            self, params, combining, tables, rows, rows_of, &held, &mut steps,
+            self, params, combining, tables, rows, rows_of, None, &held, &mut steps,
         )?;
         // The check first: a wrong pick fails the batch before anything is read by it.
         batch.steps.push(Step::Check(Check::Picked(check)));

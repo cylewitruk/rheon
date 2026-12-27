@@ -1,0 +1,15 @@
+[package]
+name = "rheon-gpu-backward"
+description = "Training operations and operand checks for Metal, CUDA and Vulkan."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

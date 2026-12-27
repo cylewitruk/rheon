@@ -1,6 +1,6 @@
 # Pruning and training
 
-rheon trains LoRA terms on a made-up Llama, on the CPU. The backward of routed experts, recurrent layers and other residuals,
+rheon trains LoRA terms on a made-up Llama on the CPU, Metal and software Vulkan. CUDA and Vulkan await hardware qualification. The backward of routed experts, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training aren't built:
 [backward passes](https://github.com/cylewitruk/rheon/issues/322) has the design of training's rest, and the sections below marked so are
 constraints that everything else must leave room for.
@@ -8,11 +8,11 @@ constraints that everything else must leave room for.
 | | Built | Where |
 | ---- | ---- | ---- |
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
-| [Terms](#terms) on products | LoRA on the CPU and Metal, and on CUDA with the CPU in the device's place | `rheon_layers::base` |
-| [Backward families](#backward-families) | What LoRA on a Llama needs, on the CPU only | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
+| [Backward families](#backward-families) | Dense Llama LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
-How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
+See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
 
 ## What is right
 
@@ -119,7 +119,7 @@ base)`. It belongs to the product, not to a weight format, so the base matrix ke
   `NoTerm` is none: its record can't be made.
 - **Where it is added** (`AddAt`) is part of the product's arithmetic, kept with each record: after the base's rounding, `T(base +
   term)`, which every backend can compose, or inside it, which only a kernel that adds to a product's sums can do (the CPU's;
-  Metal and CUDA refuse it).
+  Metal, CUDA and Vulkan refuse it).
 - **At its identity a term changes no byte:** a term's zero is added as `−0.0`, which leaves every value but a NaN as it is. LoRA's is
   zero with `B` zero, while `x · Aᵀ` and the scale are finite. On Metal a nonzero term that meets a subnormal, or makes one, flushes it.
 - **A biased product** adds its bias, then its term. It refuses a term added inside its rounding or one that reads its base output.
@@ -161,8 +161,9 @@ gives the base output's. `product_back_with` makes a product's whole input gradi
 once.
 
 **Terms on one input, together.** `Stacked<T>` is term kind `T` whose terms of products that read the same rows (queries, keys and
-values; gate and up) run as one product of their `A`s, where the backend has it (`LowRankStacked`, the CPU's). It takes terms added
-after the rounding of unbiased products, and gives the bytes they give one by one. A training forward can keep each `x · Aᵀ` for the
+values; gate and up) run as one product of their `A`s through `LowRankStacked`. The shared tests compare stacked
+and single terms on CPU, Metal and software Vulkan. CUDA awaits hardware. Stacking takes terms added
+after the rounding of unbiased products and gives the bytes they give one by one. A training forward can keep each `x · Aᵀ` for the
 backward, which made an update 1.9% faster on the CPU; stacking alone made no difference there
 ([measured](../benchmarks/training/stacked-terms.md)).
 
@@ -177,19 +178,52 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
   multiply-add, so it gives the bytes of a separate sum.
 - **A part makes again what is inside it** (a gate, queries, the read) through its forward's own code and terms. It is asked for the
   gradient of its rows, and of the terms that train, each apart, and runs only what those need.
+- **Grouped attention reads the saved keys and values.** On a writing step, backward rebuilds each projection only
+  when its head norm needs the input or its term reads the base output. The norm declares which inputs it needs.
+  The read uses the cache, so it needs no second normalization of keys or values. Their gradients still pass through
+  the rotation, head norm and projection in the original order.
 - **Attention's weights are never held.** A training read writes each row's and head's largest score and sum, as its backend keeps them;
   the backward makes each weight again from those. The read's output is the plain read's bytes.
+  GPU backward computes the query–key and value–output-gradient dots once per visible query, head and key.
+  A reusable block of query rows shares these dots across the ordered mean and gradient sums. Value-only
+  gradients omit the second dot. Across blocks, key and value sums continue in the backend's accumulator
+  precision, rounding and adding to the destination only after the last block. Scratch scales at most linearly
+  with the cache length for fixed head dimensions.
+  Before splitting a short sequence, the planner counts the partial key and value sums that a split
+  would require. If the extra dots and means fit in that space, it keeps all rows together within the
+  same scratch bound. When only some heads fit, the planner can instead partition the key heads,
+  keeping every query head sharing a key with it. Each partition then owns its entire reduction and
+  needs no partial sums. For longer sequences, one group finishes its row blocks before the next
+  reuses its scratch. The planner balances the rows and heads within the original workspace.
+  Grouping with partial sums targets at least 10% fewer passes to offset the narrower grids.
+  Eliminating partial sums can pay even with the same pass count.
+  Long reads with narrow heads and no score transforms can assign one query gradient channel
+  per thread. The mean and query passes load groups of keys but add each contribution in source
+  order. For these reads, the planner targets 512 independent (row, query head) pairs per
+  block, within the 64-row limit. It raises the dot budget per plane to at least 512 times the
+  smaller of row count and key span, up to the grid limit. This keeps the allowance linear and avoids sizing short
+  chunks for a full sequence ([Metal measurements](../benchmarks/training/metal-long-attention.md)).
 - **The head's statistics** (`HeadStats`: each row's `[log p, log Σ]` against its target) run over a chunk at once, or in blocks of rows
   that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
   `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.
 
-| Has a backward, on the CPU | Doesn't yet |
+| Backward tested on CPU, Metal and software Vulkan | No backward yet |
 | ---- | ---- |
 | Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed, routed experts and routes |
 | Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
 | The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
 
-Metal and CUDA have none of them.
+Metal, CUDA and Vulkan share [operand checks and dispatch logic](../../crates/rheon-gpu-backward/README.md) for gradient kernels.
+Each backend uses its own queue and matrix readers. Gradients and Adam state use `f32`, including for `bf16` activations. Metal and Vulkan save softmax
+maxima and sums in `f32`, CUDA in `f64`. Query, key and value gradients each have one writer per tile.
+
+The [shared tests](../../crates/rheon-testing/src/ops/backward.rs) compare with CPU results. A
+[chunked Llama update](../../crates/rheon-arch-llama/tests/train/device.rs) checks gradients against the CPU, factors
+against the PyTorch fixture and the next update after resume against an uninterrupted run on the same backend.
+These tests have run on the CPU, Metal and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
+The software Vulkan diagnostic relaxes denormal and FMA requirements. CUDA has compilation and host checks only.
+Vulkan reuses the forward BF16 SiLU table and reduces the log of a softmax denominator to a power of two
+and a mantissa in `[1, 2)`. Division and square root in gradients and Adam use native device arithmetic.
 
 ## The trainer
 

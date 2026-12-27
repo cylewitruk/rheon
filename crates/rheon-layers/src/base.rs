@@ -268,6 +268,11 @@ pub struct Product<M, B: Backend> {
 }
 
 impl<M, B: Backend> Product<M, B> {
+    /// A bias is added before rounding. Only terms added afterward without reading the base can follow it.
+    fn refuses_term<T: Term<B>>(&self, at: AddAt) -> bool {
+        self.bias.is_some() && (T::READS_BASE || at != AddAt::Rounded)
+    }
+
     /// Encodes `out = T(x · matrixᵀ + bias)`.
     pub fn encode<Q: QuantFormat>(
         &self,
@@ -311,7 +316,7 @@ impl<M, B: Backend> Product<M, B> {
         usage.check::<B, Q>(backend, &self.matrix)?;
         batch.atomically(|batch| match &self.bias {
             None => T::product::<Q>(backend, batch, usage, &self.matrix, record, x, out),
-            Some(_) if T::READS_BASE || usage.at != AddAt::Rounded => {
+            Some(_) if self.refuses_term::<T>(usage.at) => {
                 Err(Error::capability(ProductError::BiasedTerm))
             }
             Some(_) => {

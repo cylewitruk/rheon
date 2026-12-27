@@ -18,6 +18,7 @@ thiserror.workspace = true
 rheon-cluster.workspace = true
 rheon-core.workspace = true
 rheon-devices.workspace = true
+rheon-gpu-backward.workspace = true
 rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }

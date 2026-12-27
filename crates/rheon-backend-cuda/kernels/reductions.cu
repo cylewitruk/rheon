@@ -8,7 +8,7 @@ __device__ __forceinline__ float sum(float v) {
 }
 
 // RMS and layer normalization differ in centering and where the affine transform rounds.
-template<class T, bool Center>
+template<class T, bool Center, bool InverseOnly = false>
 __device__ __forceinline__ void normalize(const void* x, const float* weight, const float* bias,
                                            void* out, u64 width, float eps, u32 twice, u64 groups) {
     u64 start = (u64)blockIdx.x * width;
@@ -25,6 +25,10 @@ __device__ __forceinline__ void normalize(const void* x, const float* weight, co
         squares += v * v;
     }
     float inverse = 1.0f / __fsqrt_rn(sum(squares) / (float)width + eps);
+    if (InverseOnly) {
+        if (threadIdx.x == 0) ((float*)out)[blockIdx.x] = inverse;
+        return;
+    }
     for (u64 c = threadIdx.x; c < width; c += 32) {
         float v = (T::load(x, start + c) - mean) * inverse;
         float a = weight ? weight[w + c] : 1.0f;
@@ -117,6 +121,9 @@ struct Channel_##T { \
 }; \
 extern "C" __global__ void warp_rms_##T(const void* x, const float* w, void* out, u64 width, float eps, u32 twice, u64 groups) { \
     reductions::normalize<Channel_##T, false>(x, w, nullptr, out, width, eps, twice, groups); \
+} \
+extern "C" __global__ void warp_rms_inverse_##T(const void* x, float* inverse, u64 width, float eps) { \
+    reductions::normalize<Channel_##T, false, true>(x, nullptr, nullptr, inverse, width, eps, 0, 1); \
 } \
 extern "C" __global__ void warp_layer_##T(const void* x, const float* w, const float* bias, void* out, u64 rows, u64 width, float eps) { \
     reductions::normalize<Channel_##T, true>(x, w, bias, out, width, eps, 0, 1); \

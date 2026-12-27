@@ -33,6 +33,12 @@ static T __shfl_xor_sync(u32 mask, T v, int bit) {
 // Only the sequential route fixture uses this intrinsic.
 static void atomicExch(u32* word, u32 v) { *word = v; }
 #include "../kernels/routed.cu"
+using std::isinf;
+// Count activation reads by the host-executed gradient kernels.
+static thread_local u64 gradient_reads;
+#define load_kind(...) (++gradient_reads, load_kind(__VA_ARGS__))
+#include "../../rheon-gpu-backward/src/backward.h"
+#undef load_kind
 
 // No inter-warp dependencies. Reuse the 32 workers across a grid.
 template<class F>
@@ -135,6 +141,7 @@ static void norms() {
     constexpr u32 width = 67;
     float x[2 * width], w[2 * width], bias[width], y[2 * width];
     u16 b[2 * width], rounded[2 * width], grouped[2 * width];
+    float rms_f32[2 * width], inverses_f32[2], inverses_bf16[2];
     for (u32 i = 0; i < 2 * width; ++i) {
         x[i] = sample(i);
         b[i] = bf16_of(x[i]);
@@ -144,6 +151,9 @@ static void norms() {
     launch(2, [&] { warp_layer_f32(x, w, bias, y, 2, width, 1e-5f); });
     launch(2, [&] { warp_rms_bf16(b, w, rounded, width, 1e-5f, 1, 1); });
     launch(2, [&] { warp_rms_bf16(b, w, grouped, width, 1e-5f, 0, 2); });
+    launch(2, [&] { warp_rms_f32(x, nullptr, rms_f32, width, 1e-5f, 0, 1); });
+    launch(2, [&] { warp_rms_inverse_f32(x, inverses_f32, width, 1e-5f); });
+    launch(2, [&] { warp_rms_inverse_bf16(b, inverses_bf16, width, 1e-5f); });
     for (u32 r = 0; r < 2; ++r) {
         double mean = 0, squares = 0;
         for (u32 c = 0; c < width; ++c) {
@@ -158,6 +168,8 @@ static void norms() {
             float rms = float(x[i] / std::sqrt(squares + 1e-5));
             assert(rounded[i] == bf16_of(round_bf16(rms) * w[c]));
             assert(grouped[i] == bf16_of(rms * w[i]));
+            assert(rms_f32[i] == x[i] * inverses_f32[r]);
+            assert(grouped[i] == bf16_of(x[i] * inverses_bf16[r] * w[i]));
         }
     }
 }
@@ -296,15 +308,16 @@ static void ordinary() {
     for (u32 j = 0; j < 40; ++j) keys[j] = sample(j);
     u64 spans[] = {(u64)keys, (u64)keys}, places[] = {42}, firsts[] = {0, 0}, at[] = {0};
     u32 starts[] = {0, 2}, ranges[] = {1, 35, 37, 40}, step = STEP_DISTANCE;
-    double want[37], got[37];
+    double want[37], got[37], saved[2], parallel[2];
     blockIdx.x = threadIdx.x = 0;
     attend_weights_f32(&q, spans, starts, ranges, places, firsts, 1, &step, nullptr, nullptr, nullptr, &slope, &sink,
-                       want, at, 1, 1, 1, 1, 1);
+                       want, at, 1, 1, 1, 1, 1, saved);
     launch(1, [&] {
         warp_weights_f32(&q, spans, starts, ranges, places, firsts, 1, &step, nullptr, nullptr, nullptr, &slope, &sink,
-                         got, at, 1, 1, 1, 1, 1);
+                         got, at, 1, 1, 1, 1, 1, parallel);
     });
     assert(std::equal(got, got + 37, want));
+    assert(saved[1] > 0 && saved[0] == parallel[0] && saved[1] == parallel[1]);
 
     // Two nonempty logical blocks separated by an empty one. The last
     // block raises the maximum. Only numerator weights are rounded.
@@ -419,6 +432,188 @@ static void routes() {
     }
 }
 
+// Execute the scalar CUDA bodies, including the inactive tail of a block.
+static void gradients() {
+    blockIdx.x = 0;
+    float x[] = {2, -1, 3, 4}, dy[] = {2, 1}, sum[] = {1, 2}, dx[4] = {}, product[2] = {};
+    auto bytes = [](const float* data) { return reinterpret_cast<const grad_byte*>(data); };
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_fold(bytes(x), dy, sum, 2, 2, 1, 0, 2);
+        grad_dense(bytes(x), dy, dx, 0, 1, 2, 0, 4);
+        grad_project(bytes(x), x, product, 2, 1, 0, 0.5f, 2);
+    }
+    assert(sum[0] == 8 && sum[1] == 4);
+    assert(dx[0] == 4 && dx[1] == -2 && dx[2] == 2 && dx[3] == -1);
+    assert(product[0] == 2.5f && product[1] == 1.0f);
+
+    // Both stacked projections must preserve individual sums for uneven ranks.
+    float pair[4], other[2], third[2], folded[4];
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_pair(bytes(x), x, x, pair, other, 2, 0, 2, 1, 4);
+        grad_triple(bytes(x), x, x, x, folded, other, third, 2, 0, 2, 1, 1, 4);
+    }
+    assert(std::equal(pair, pair + 4, folded) && pair[0] == 5 && pair[3] == 25);
+    assert(third[0] == 5 && third[1] == 2 && std::equal(other, other + 2, third));
+
+    // Equal logits, first class selected, seeded with minus one for cross-entropy.
+    float scores[] = {0, 0}, seeds[] = {-1, 0}, stats[2], ds[2];
+    u32 target = 0;
+    threadIdx.x = 0;
+    grad_stats(bytes(scores), &target, nullptr, stats, 2, 0, 0, 0, 1);
+    grad_stats(bytes(scores), &target, seeds, ds, 2, 0, 1, 0, 1);
+    assert(stats[0] == -logf(2) && stats[1] == logf(2));
+    assert(ds[0] == -0.5f && ds[1] == 0.5f);
+
+    // A packed row [2, 1] and the same product through an adapter transpose.
+    grad_byte packed = 0x12;
+    float unit = 1, affine[2], rank[2], scaled[2], squared[2], dg[2], du[2], dot;
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_affine(&packed, bytes(&unit), bytes(scores), dy, affine, 4, 2, 0, 1, 2, 0, 0, 2);
+        grad_rank(dy, dy, rank, 2, 1, 0, 1, 2);
+        grad_scale(bytes(x), dy, scaled, 0, 0, 2, 2);
+        grad_dot(bytes(x), dy, &dot, 0, 0, 2, 1);
+        grad_unary(bytes(x), dy, squared, 0, 0, 4, 0, 0, 2);
+        grad_swiglu(bytes(scores), bytes(x), dy, dg, du, 0, 0, 0, 0, 0, 0, 2);
+    }
+    assert(affine[0] == 4 && affine[1] == 2 && std::equal(affine, affine + 2, rank));
+    assert(scaled[0] == 4 && scaled[1] == 2 && dot == 3);
+    assert(squared[0] == 8 && squared[1] == -2);
+    assert(dg[0] == 2 && dg[1] == -0.5f && du[0] == 0 && du[1] == 0);
+
+    // At x = 0 with epsilon one, RMS normalization passes the seed through.
+    threadIdx.x = 0;
+    grad_norm(bytes(scores), nullptr, dy, dx, 2, 0, 0, 0, 1, 1);
+    assert(dx[0] == 2 && dx[1] == 1);
+    float inverse = 0.25f, explicit_dx[2];
+    grad_norm_with_inverse(bytes(scores), nullptr, dy, &inverse, explicit_dx, 2, 0, 0, 0, 1);
+    assert(explicit_dx[0] == 0.5f && explicit_dx[1] == 0.25f);
+    grad_zero(dx, 1);
+    grad_add(dy + 1, dx, 1, 1);
+    assert(dx[0] == 1 && dx[1] == 1);
+
+    float m, v, updated;
+    grad_adam(x, dy, scores, scores, &m, &v, &updated, 0.5f, 0, 1, 1, 1, 0, 1);
+    assert(m == 1 && v == 4 && updated == 1.5f);
+
+    // Two distinct visible keys, each repeated, separated by an unread hole.
+    // A zero query assigns equal mass to both. Exercise all 16 tiles per gradient.
+    blockDim.x = 32;
+    constexpr u64 width = 128;
+    float q[width] = {}, keys[4*width] = {}, values[5*width] = {}, seed[width] = {2};
+    keys[width] = -1;
+    keys[3*width] = 1;
+    values[2*width] = 1;
+    values[4*width] = 3;
+    float dq[width], dk[3*width], dv[3*width];
+    double saved[] = {0, 4}, work[] = {-1, -1, -1, -1, -1, -1, -1};
+    u64 ranges[] = {2, 11, 0, 2, 3, 0, 1, 2, 3, 0, 1};
+    auto pass = [&](u64 mode, float* out, u64 count, u64 reads) {
+        gradient_reads = 0;
+        for (u64 i = 0; i < (count + 31) / 32 * 32; ++i) {
+            blockIdx.x = i / 32;
+            threadIdx.x = i % 32;
+            grad_attention(bytes(q), bytes(keys), bytes(values), seed, saved, ranges, nullptr, nullptr, work,
+                           reinterpret_cast<grad_byte*>(out), 0, 0, 0, 1, 1, 1, width, width, 0, mode, 0, 0,
+                           1, 2, 0, 3, 0, 0, 0, 1, 1.0f, count);
+        }
+        assert(gradient_reads == reads);
+    };
+    pass(4, dq, 3, 2 * 3 * width); // Q, K and V once per distinct key
+    assert(work[1] == -1 && work[4] == -1);
+    pass(0, dq, 1, 0);
+    pass(1, dq, width / 8, 4 * width); // K once per occurrence
+    pass(2, dk, 3 * width / 8, 4 * width); // Q once per occurrence
+    pass(3, dv, 3 * width / 8, 0);
+    assert(work[6] == 4 && dq[0] == 2 && dk[0] == 0 && dk[2*width] == 0);
+    assert(dv[0] == 1 && dv[width] == 0 && dv[2*width] == 1);
+
+    // Scalar query lanes replay every range, including repeats, in order.
+    work[6] = -1;
+    std::fill_n(dq, width, -1.0f);
+    pass(6, dq, 1, 0);
+    pass(7, dq, width, 4 * width);
+    assert(work[6] == 4 && dq[0] == 2 && dq[width - 1] == 0);
+
+    // One unrolled group and a tail. The unit between opposite large
+    // terms must be lost before the tail adds 2, even in double precision.
+    u64 dense_ranges[] = {2, 5, 1, 1, 10};
+    double dense_norms[] = {0, 16}, dense_work[19] = {};
+    dense_work[9] = 0x1p64;
+    dense_work[10] = 16;
+    dense_work[11] = -0x1p64;
+    dense_work[17] = 32;
+    // Start at key 1. After cancellation, key 4 contributes -1 and key 9 adds 15.
+    float dense_keys[] = {0, 1, 1, 1, 8, 0, 0, 0, 0, 8};
+    blockIdx.x = threadIdx.x = 0;
+    for (u64 mode : {6, 7})
+        grad_attention(bytes(q), bytes(dense_keys), nullptr, seed, dense_norms, dense_ranges, nullptr, nullptr,
+                       dense_work, reinterpret_cast<grad_byte*>(dq), 0, 0, 0, 1, 1, 1, 1, 1, 0, mode, 0, 0,
+                       0, 0, 0, 9, 0, 0, 0, 1, 1.0f, 1);
+    assert(dense_work[18] == 2 && dq[0] == 14);
+
+    pass(5, dv, 3, 2 * 2 * width); // value-only skips V
+    pass(3, dv, 3 * width / 8, 0);
+    assert(dv[0] == 1 && dv[width] == 0 && dv[2*width] == 1);
+
+    // The first two rows sum to 2^24 + 1. Rounding before the last row loses the unit.
+    float seeds3[] = {16777216, 1, -16777216}, result = 2;
+    u64 single[] = {4, 7, 10, 13, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+    double norms3[] = {0, 1, 0, 1, 0, 1};
+    blockIdx.x = 0;
+    for (u64 row : {0, 2}) {
+        u64 rows = row == 0 ? 2 : 1;
+        for (u64 mode : {5, 3}) {
+            for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x)
+                grad_attention(bytes(q), bytes(keys), nullptr, seeds3, norms3, single, nullptr, nullptr, work,
+                               reinterpret_cast<grad_byte*>(&result), 0, row, row, rows, 1, 1, 1, 1, 0, mode, 1, 0,
+                               0, 0, row, 1, 2, row == 0, 0, 1, 1.0f, mode == 5 ? rows : 1);
+        }
+        assert(result == (row == 0 ? 2 : 3));
+    }
+
+    // Only the second key head is active. Its two query heads use compact
+    // scratch, but must address the original inputs and destinations.
+    float grouped_seed[] = {2, 4, 6, 8}, grouped_keys[] = {99, -1, 99, 1};
+    float grouped_values[] = {99, 1, 99, 3};
+    float grouped_dq[] = {-1, -1, -1, -1}, grouped_dv[] = {-1, -1, -1, -1};
+    double normal[] = {0, 2, 0, 2, 0, 2, 0, 2}, grouped_work[14];
+    u64 pair_ranges[] = {3, 6, 9, 0, 0, 2, 0, 0, 2};
+    auto grouped = [&](u64 mode, float* dst, u64 row, u64 base, u64 count, u64 carry, bool more) {
+        for (threadIdx.x = 0; threadIdx.x < count; ++threadIdx.x)
+            grad_attention(bytes(q), bytes(grouped_keys), bytes(grouped_values), grouped_seed,
+                           normal, pair_ranges, nullptr, nullptr, grouped_work,
+                           reinterpret_cast<grad_byte*>(dst), 0, 0, 0, 1, 4, 2, 1, 1, 0, mode,
+                           mode == 7, 0, 0, 0, row, 2, carry, more, base, 1, 1.0f, count);
+    };
+    for (u64 mode : {4, 0, 1, 3}) {
+        grouped(mode, mode == 3 ? grouped_dv : grouped_dq, 0, 1, mode == 4 ? 4 : 2, 0, false);
+    }
+    assert(grouped_dq[0] == -1 && grouped_dq[1] == -1 && grouped_dq[2] == 6 && grouped_dq[3] == 8);
+    assert(grouped_dv[0] == -1 && grouped_dv[1] == 7 && grouped_dv[2] == -1 && grouped_dv[3] == 7);
+
+    // Add the same dQ from the second range row with scalar lanes.
+    grouped(6, grouped_dq, 1, 1, 2, 0, false);
+    grouped(7, grouped_dq, 1, 1, 2, 0, false);
+    assert(grouped_dq[0] == -1 && grouped_dq[1] == -1 && grouped_dq[2] == 12 && grouped_dq[3] == 16);
+
+    // Equal keys keep both weights at 1/2 with nonzero queries. Reuse the
+    // same input row and its dots to check the second key's compact carry.
+    q[2] = 1;
+    q[3] = 2;
+    grouped_keys[1] = grouped_keys[3] = 0;
+    float grouped_dk[] = {-1, -1, -1, -1};
+    grouped(4, grouped_dk, 0, 1, 4, 0, false);
+    grouped(0, grouped_dk, 0, 1, 2, 0, false);
+    grouped(2, grouped_dk, 0, 1, 2, 10, true);
+    grouped(3, grouped_dv, 0, 1, 2, 12, true);
+    assert(grouped_work[10] == -11 && grouped_work[11] == 11);
+    assert(grouped_work[12] == 7 && grouped_work[13] == 7);
+    grouped(2, grouped_dk, 1, 3, 1, 10, false);
+    grouped(3, grouped_dv, 1, 3, 1, 12, false);
+    assert(grouped_dk[1] == -1 && grouped_dk[3] == 22);
+    assert(grouped_dv[1] == 7 && grouped_dv[3] == 14);
+}
+
 int main() {
     ordinary();
     rows();
@@ -432,5 +627,6 @@ int main() {
     latent(33);
     latent(513);
     extremes();
-    puts("CUDA host checks passed for projections, reductions, index scores, attention, streams and routing");
+    gradients();
+    puts("CUDA host checks passed for projections, reductions, index scores, attention, streams, routing and gradients");
 }

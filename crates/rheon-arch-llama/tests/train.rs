@@ -3,6 +3,8 @@
 
 #[path = "train/chunks.rs"]
 mod chunks;
+#[path = "train/device.rs"]
+mod device;
 #[path = "train/resume.rs"]
 mod resume;
 #[path = "sequences/mod.rs"]
@@ -81,14 +83,20 @@ impl TensorSource for Weights {
     }
 }
 
-/// The `plain_f32` model and the settings it runs with.
-fn base() -> (Llama<Backend, Dense>, Running) {
+/// The same model description and tensors on every backend.
+fn source() -> (Config, Weights) {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_plain_f32.safetensors");
     let file = Safetensors::read(&path).unwrap();
     let config: Config = serde_json::from_str(&file.metadata()["config"]).unwrap();
+    (config, Weights(file))
+}
+
+/// The dense fixture built on the CPU.
+fn base() -> (Llama<Backend, Dense>, Running) {
+    let (config, weights) = source();
     let resolved = llama::spec(&config).unwrap().resolve().unwrap();
-    let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &Weights(file)).unwrap();
+    let model = spec::build(resolved, Arc::new(Backend::new()), &Dense, &weights).unwrap();
     let running = model.config().clone();
     (model, running)
 }
@@ -128,14 +136,17 @@ where
     T: ExactTerm<Backend, Record = LowRankRecord<Backend>>,
 {
     let (model, config) = base();
-    let model = model.with_term_records(fixture_records(factors)).unwrap();
+    let model = model
+        .with_term_records(fixture_records::<Backend>(Buffer::from_f32s, factors))
+        .unwrap();
     (model, config)
 }
 
 /// The fixture's terms, each made by `factors` of the fixture's `a` and `b`.
-fn fixture_records(
+fn fixture_records<B: Device>(
+    upload: impl Fn(&[f32]) -> B::Buffer,
     factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
-) -> TermRecords<LowRankRecord<Backend>> {
+) -> TermRecords<LowRankRecord<B>> {
     let mut records = BTreeMap::new();
     for product in products() {
         let (a, b) = factors(
@@ -144,8 +155,8 @@ fn fixture_records(
             fixture(FILE, &format!("{product}.b")),
         );
         let record = LowRankRecord {
-            a: Buffer::from_f32s(&a),
-            b: Buffer::from_f32s(&b),
+            a: upload(&a),
+            b: upload(&b),
             rank: RANK,
             scale: SCALE,
         };

@@ -22,6 +22,7 @@ mod base;
 #[cfg(feature = "quant-mlx")]
 mod affine;
 mod awake;
+mod backward;
 mod barrier;
 mod blocks;
 mod choose;

@@ -1,7 +1,12 @@
 //! Affine fixtures shared by palette and projection tests.
-use rheon_core::{DType, TensorDesc, TensorView};
-use rheon_quant_mlx::{AffineParams, AffineTensors, palette::Palette};
-use rheon_testing::values::{bytes, pattern};
+use crate::{Affine, AffineParams, AffineTensors, palette::Palette};
+use rheon_core::{DType, ReadBack, TensorDesc, TensorView, WeightArithmetic};
+use rheon_layers::base::{Contribution, LinearBack};
+use rheon_testing::{
+    device,
+    ops::Pair,
+    values::{TYPES, bytes, pattern},
+};
 
 /// A `[rows, cols]` matrix at `bits` in groups of `group`, with scales of type `scales` of at most `pairs` pairs: its weight, scales and
 /// biases, and its palette and indices.
@@ -21,6 +26,10 @@ pub struct Host {
 
 impl Host {
     /// Build both representations from the same groups.
+    ///
+    /// # Panics
+    ///
+    /// Panics for invalid packing, group or palette dimensions.
     pub fn new(
         [rows, cols]: [usize; 2],
         (bits, group): (u8, usize),
@@ -66,6 +75,10 @@ impl Host {
     }
 
     /// The matrix, quantized, or with its palette.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture buffers no longer match their shapes.
     pub fn tensors(&self, paletted: bool) -> AffineTensors<'_> {
         let [rows, cols] = self.shape;
         if paletted {
@@ -89,4 +102,69 @@ impl Host {
             params: self.params,
         }
     }
+}
+
+/// Check that a palette decodes to the same effective weights and that dY keeps its low bits.
+///
+/// # Panics
+///
+/// Panics on a backend error or a gradient mismatch.
+pub fn gradients<D: ReadBack + LinearBack<Affine>, C: ReadBack + LinearBack<Affine>>(
+    pair: &Pair<D, C>,
+) {
+    for t in TYPES {
+        for bits in [1, 3, 4, 6, 8] {
+            let host = Host::new([13, 96], (bits, 32), t, (7, 13));
+            for arithmetic in [
+                WeightArithmetic::Stored,
+                WeightArithmetic::Fused,
+                WeightArithmetic::Rounded,
+            ] {
+                if arithmetic == WeightArithmetic::Rounded && t != DType::BF16 {
+                    continue;
+                }
+                for dtype in TYPES {
+                    if arithmetic == WeightArithmetic::Rounded && dtype != DType::BF16 {
+                        continue;
+                    }
+                    let expected = gradient(&pair.cpu, &host.tensors(false), dtype, arithmetic);
+                    for palette in [false, true] {
+                        let got = gradient(&pair.device, &host.tensors(palette), dtype, arithmetic);
+                        assert_eq!(
+                            got, expected,
+                            "{dtype:?} with {t:?} scales, {bits} bits, {arithmetic:?} palette {palette}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Three wide output gradients through a frozen matrix.
+fn gradient<B: ReadBack + LinearBack<Affine>>(
+    b: &B,
+    tensors: &AffineTensors<'_>,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+) -> Vec<u8> {
+    let matrix = b.matrix(tensors).unwrap();
+    let [outputs, inputs] = b.shape(&matrix);
+    let dy = device::upload(b, DType::F32, &pattern(3 * outputs, 8));
+    let mut first = device::f32s(b, 3 * inputs);
+    let mut sum = device::upload(b, DType::F32, &pattern(3 * inputs, 9));
+    device::run(b, |batch| {
+        for dst in [
+            Contribution::written(&mut first),
+            Contribution::added(&mut sum),
+        ] {
+            b.linear_back(batch, dtype, arithmetic, &matrix, &dy, dst)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let mut result = device::read_bytes(b, &first);
+    result.extend(device::read_bytes(b, &sum));
+    result
 }

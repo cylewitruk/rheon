@@ -1800,6 +1800,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-cli",
  "rheon-core",
  "rheon-decoder",
@@ -1827,6 +1828,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-chat",
  "rheon-cli",
  "rheon-core",
@@ -1860,6 +1862,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-core",
  "rheon-decoder",
  "rheon-layers",
@@ -1886,6 +1889,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-chat",
  "rheon-core",
  "rheon-decoder",
@@ -1914,6 +1918,7 @@ dependencies = [
  "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-backend-metal",
+ "rheon-backend-vulkan",
  "rheon-chat",
  "rheon-cli",
  "rheon-core",
@@ -1969,6 +1974,7 @@ dependencies = [
  "rheon-core",
  "rheon-devices",
  "rheon-experts",
+ "rheon-gpu-backward",
  "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -1994,6 +2000,7 @@ dependencies = [
  "rheon-core",
  "rheon-devices",
  "rheon-experts",
+ "rheon-gpu-backward",
  "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
@@ -2017,11 +2024,15 @@ dependencies = [
  "rheon-cluster",
  "rheon-core",
  "rheon-devices",
+ "rheon-gpu-backward",
  "rheon-layers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
+ "rheon-sample",
  "rheon-testing",
  "serde",
+ "sha2",
  "thiserror",
 ]
 
@@ -2180,6 +2191,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "rheon-gpu-backward"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers",
  "thiserror",
 ]
 

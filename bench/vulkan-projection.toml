@@ -1,0 +1,35 @@
+# One resident BF16 matrix. Includes command recording, submission and host wait.
+compare = [["scalar", "scalar"], ["scalar", "pair-rows"], ["scalar", "pair-columns"]]
+
+[engine.scalar]
+command = ["bench/target/release/engine", "vulkan", "scalar"]
+
+[engine.pair-rows]
+command = ["bench/target/release/engine", "vulkan", "pair-rows"]
+
+[engine.pair-columns]
+command = ["bench/target/release/engine", "vulkan", "pair-columns"]
+
+[kind.dense-projection]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+keep = [0, 19]
+
+[run]
+blocks = 6
+settle_ms = 1000
+inputs = "bench/target/vulkan-projection-inputs"
+
+[[case]]
+name = "resident"
+kind = "dense-projection"
+samples = { warm_up = 10, timed = 20, gap_us = 0 }
+
+[case.with]
+rows = 1
+inputs = 2048
+outputs = 2048
+seed = 1
+
+[case.sweep]
+"with.rows" = [1, 16]

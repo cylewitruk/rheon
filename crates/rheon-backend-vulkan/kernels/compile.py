@@ -52,7 +52,7 @@ for grouped, stage in product((False, True), ("prep", "input", "act", "down")):
                    [f"-D{stage.upper()}=1", f"-DGROUPED={int(grouped)}"],
                    stage in ("input", "down"))
 
-for name in ("copy", "base", "streams", "index", "ssm", "attn", "route"):
+for name in ("copy", "base", "streams", "index", "ssm", "attn", "route", "training", "attention_back"):
     compile_module(name + ".comp", name, [], False)
 
 compile_module("matrix.comp", "matrix", [], True)
