@@ -1,0 +1,112 @@
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -2,8 +2,6 @@
+
+ use std::{
+-    ffi::{CStr, c_void},
+     fmt,
+     io::Cursor,
+-    ptr,
+     sync::{Arc, Mutex, OnceLock},
+ };
+@@ -49,5 +47,5 @@
+     Queue,
+     /// Missing Vulkan 1.3 or `VK_KHR_shader_fma`.
+-    #[error("Vulkan 1.3 and VK_KHR_shader_fma required")]
++    #[error("Vulkan 1.3 required")]
+     Features,
+     /// No coherent Vulkan heap.
+@@ -124,34 +122,4 @@
+ }
+
+-/// `VkPhysicalDeviceShaderFmaFeaturesKHR`, newer than ash 0.38's headers.
+-#[repr(C)]
+-struct ShaderFma {
+-    kind: vk::StructureType,
+-    next: *mut c_void,
+-    half: vk::Bool32,
+-    single: vk::Bool32,
+-    double: vk::Bool32,
+-}
+-
+-impl ShaderFma {
+-    const NAME: &CStr = c"VK_KHR_shader_fma";
+-
+-    /// Query or enable only single precision.
+-    fn new(single: vk::Bool32) -> Self {
+-        Self {
+-            kind: vk::StructureType::from_raw(1_000_579_000),
+-            next: ptr::null_mut(),
+-            half: vk::FALSE,
+-            single,
+-            double: vk::FALSE,
+-        }
+-    }
+-}
+-
+-// SAFETY: the C layout and structure type above are the extension's feature query.
+-unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for ShaderFma {}
+-// SAFETY: the same feature structure is accepted in the device creation chain.
+-unsafe impl vk::ExtendsDeviceCreateInfo for ShaderFma {}
+-
+ /// Keep the loader alive until the instance and all children have been destroyed.
+ struct Context {
+@@ -169,5 +137,5 @@
+             matches!(
+                 props.device_type,
+-                vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::DISCRETE_GPU
++                vk::PhysicalDeviceType::CPU
+             )
+         })
+@@ -293,10 +261,8 @@
+             .ok_or_else(|| Error::capability(VulkanError::Queue))?;
+         if props.api_version < vk::API_VERSION_1_3
+-            || !extensions
+-                .iter()
+-                .any(|e| e.extension_name_as_c_str() == Ok(ShaderFma::NAME))
+         {
+             return Err(Error::capability(VulkanError::Features));
+         }
++        eprintln!("DIAGNOSTIC SOFTWARE ONLY {:?}", props.device_name_as_c_str());
+         let (mut limits, adapter, short, byte) = Self::check(instance, gpu, index)?;
+         // SAFETY: the memory properties belong to this GPU.
+@@ -315,5 +281,4 @@
+             .min(usize::try_from(heap).unwrap_or(usize::MAX));
+
+-        let mut fma = ShaderFma::new(vk::TRUE);
+         let mut v11 =
+             vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(short);
+@@ -332,9 +297,8 @@
+         let mut render = Node::probe(instance, gpu, &extensions);
+         let extensions = [
+-            ShaderFma::NAME.as_ptr(),
+             khr::external_memory_fd::NAME.as_ptr(),
+             ext::external_memory_dma_buf::NAME.as_ptr(),
+         ];
+-        let required = &extensions[..1];
++        let required = &extensions[..0];
+         let info = vk::DeviceCreateInfo::default()
+             .enabled_extension_names(if render.is_some() {
+@@ -345,5 +309,4 @@
+             .queue_create_infos(&queues)
+             .enabled_features(&features)
+-            .push_next(&mut fma)
+             .push_next(&mut v11)
+             .push_next(&mut v12)
+@@ -391,9 +354,7 @@
+     ) -> Result<(Limits, Adapter, bool, bool)> {
+         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+-        let mut fp = ShaderFma::new(vk::FALSE);
+         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+-            .push_next(&mut fp)
+             .push_next(&mut f11)
+             .push_next(&mut f12)
+@@ -420,6 +381,4 @@
+             f13.subgroup_size_control,
+             f13.compute_full_subgroups,
+-            fp.single,
+-            v12.shader_denorm_preserve_float32,
+             v12.shader_signed_zero_inf_nan_preserve_float32,
+             v12.shader_rounding_mode_rte_float32,

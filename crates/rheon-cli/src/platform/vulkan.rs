@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use super::{Copied, Platform, copied, ordinal, this_host};
 use crate::{
     Command, Failure,
+    args::Role,
     settings::{Section as _, Settings, link, vulkan::Tuning},
 };
 
@@ -39,7 +40,13 @@ impl Opens for Selected {
 
     fn open(&self, purpose: Purpose) -> rheon::Result<(Arc<Backend>, Self::Hold)> {
         let (backend, hold) = self.gpu.open(purpose)?;
-        self.adapter.get_or_init(|| json!(backend.adapter()));
+        self.adapter.get_or_init(|| {
+            let mut adapter = json!(backend.adapter());
+            if self.gpu.preflight() {
+                adapter["sampled_tokens"] = json!("host");
+            }
+            adapter
+        });
         Ok((backend, hold))
     }
 }
@@ -72,13 +79,12 @@ impl Platform for Backend {
         settings: &mut Settings,
         adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Selected, InMemory>, Failure> {
-        let index = match command {
-            Command::Run(run) => run.vulkan_device,
-            _ => None,
-        };
-        let index = Value::from(index.unwrap_or_default());
+        let index = Value::from(command.vulkan_device().unwrap_or_default());
         let options = Map::from_iter([("ordinal".to_owned(), index)]);
-        let driver = Self::driver(&options, settings, adapter)?;
+        let mut driver = Self::driver(&options, settings, adapter)?;
+        if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
+            driver.gpu = driver.gpu.inference();
+        }
         Ok(this_host().device("gpu").driven_by(driver).host_memory())
     }
 

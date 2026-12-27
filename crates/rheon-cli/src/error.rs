@@ -151,6 +151,9 @@ pub enum CommandError {
     /// A device index belongs to the selected Vulkan backend.
     #[error("--vulkan-device requires --backend vulkan")]
     VulkanDevice,
+    /// Vulkan can run alone or serve experts for a routing rank.
+    #[error("Vulkan supports standalone inference and `run --role helper` over a routed set")]
+    VulkanRole,
     /// A serving-only backend cannot run a decoder.
     #[error("expert serving requires `run --role helper`")]
     ExpertRole,
@@ -190,8 +193,10 @@ pub enum ConfigError {
         /// Its backend.
         backend: String,
     },
-    /// A device's backend only runs experts.
-    #[error("device {device:?} is one of {backend:?}, which runs experts, not a whole model")]
+    /// The host file assigns the model to a backend that serves only experts through host files.
+    #[error(
+        "device {device:?} uses {backend:?}, which serves experts in host files. Use --backend {backend} for a standalone model"
+    )]
     ExpertsOnly {
         /// The device.
         device: String,

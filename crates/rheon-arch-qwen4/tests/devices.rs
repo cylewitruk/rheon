@@ -734,6 +734,14 @@ macro_rules! on_device {
     };
 }
 
+#[cfg(target_os = "linux")]
+mod vulkan {
+    on_device!(
+        rheon_backend_vulkan::Backend::inference(0).unwrap(),
+        [ignore = "needs a Vulkan device"]
+    );
+}
+
 mod cuda {
     on_device!(
         rheon::cuda::Backend::new().unwrap(),

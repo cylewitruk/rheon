@@ -707,6 +707,20 @@ fn a_worker_whose_output_is_closed_ends() {
     assert_matches!(ended, Failure::Io(error) if error.kind() == io::ErrorKind::BrokenPipe);
 }
 
+/// Host files only assign Vulkan devices to experts, even with standalone inference enabled.
+#[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+#[test]
+fn a_vulkan_host_file_device_serves_experts() {
+    let cluster = Cluster::new();
+    let config = cluster.alone("devices.card = { backend = \"vulkan\", memory = \"host\" }");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("on = \"cores\"", "on = \"card\"")).unwrap();
+
+    let error = cluster.refused(&["run", "--config", at(&config)]);
+    assert!(error.contains("serves experts in host files"), "{error}");
+    assert!(error.contains("--backend vulkan"), "{error}");
+}
+
 /// What a GPU of Linux can't do, or isn't, is refused before it is opened.
 #[cfg(all(
     target_os = "linux",
