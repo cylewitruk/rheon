@@ -1,7 +1,7 @@
 # rheon-backend-cpu
 
 rheon's reference backend: every op family on the host's cores, in `bf16` or `f32`. Use it to run a model anywhere, to check a GPU
-backend's results, and to train, as the only backend with backward passes.
+backend's forward and backward results, and to train adapters.
 
 ## Where it fits
 

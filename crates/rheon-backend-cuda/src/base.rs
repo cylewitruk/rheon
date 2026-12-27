@@ -1360,6 +1360,27 @@ pub fn record_norm(
     Ok(())
 }
 
+/// Record the warp norm's forward inverse for each row.
+pub fn warp_norm_inverses(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &NormParams,
+    x: &Buffer,
+) -> Result<Buffer> {
+    let t = Element::new(params.dtype)?;
+    let rows = t.rows(x, params.width)?;
+    let inverses = backend.alloc_unset(&TensorDesc::new(DType::F32, [rows]))?;
+    let args = vec![
+        Arg::input(x),
+        Arg::output(&inverses),
+        Arg::U64(u64_of(params.width)),
+        Arg::F32(params.eps),
+    ];
+    let launch = launch_warps(backend, t, family!("warp_rms_inverse"), rows, args)?;
+    record(batch, launch);
+    Ok(inverses)
+}
+
 /// An escaped matrix where one is read as stored: products decode it first.
 pub fn stored_escaped() -> Error {
     Error::mismatch(OperandError::Escaped)

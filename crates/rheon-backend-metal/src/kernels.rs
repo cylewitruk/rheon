@@ -633,6 +633,8 @@ pub enum Family {
     Rows,
     /// rheon's embeddings and sums.
     Elementwise,
+    /// Training gradients and statistics.
+    Backward,
     /// rheon's norms, after MLX's.
     Norm,
     /// rheon's layer norms.
@@ -674,7 +676,8 @@ impl Family {
     const fn roots(self) -> &'static [&'static str] {
         match self {
             Self::Vector | Self::Exchanged | Self::Rows => &["gemv.h"],
-            Self::Elementwise
+            Self::Backward
+            | Self::Elementwise
             | Self::Norm
             | Self::LayerNorm
             | Self::Ffn
@@ -730,6 +733,7 @@ impl Family {
     /// rheon's own source.
     const fn own(self) -> &'static str {
         match self {
+            Self::Backward => rheon_gpu_backward::SOURCE,
             Self::Elementwise => own!("elementwise"),
             Self::Norm => include_str!("../kernels/rms_norm.metal"),
             Self::LayerNorm => own!("layer_norm"),
@@ -790,7 +794,7 @@ impl Family {
             | Self::Blocks
             | Self::Fp
             | Self::Ssm => true,
-            Self::Ffn | Self::Awake | Self::Palette => false,
+            Self::Backward | Self::Ffn | Self::Awake | Self::Palette => false,
         }
     }
 }

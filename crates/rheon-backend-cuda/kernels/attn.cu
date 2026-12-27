@@ -86,7 +86,7 @@ __device__ __forceinline__ float stepped(const Steps* steps, float score, u64 he
                                                   const u32* ranges, const u64* places, const u64* firsts, u32 count_steps,       \
                                                   const u32* kinds, const u32* codes, const u32* limits, const float* settings,   \
                                                   const float* per_head, const float* sinks, double* weights, const u64* at,      \
-                                                  u64 rows, u64 heads, u64 key_heads, u64 width, float scale) {                   \
+                                                  u64 rows, u64 heads, u64 key_heads, u64 width, float scale, double* norms) {    \
         Reads reads = {starts, ranges, places, firsts};                                                                           \
         Steps steps = {count_steps, kinds, codes, limits, settings, per_head};                                                    \
         u64 i = index();                                                                                                          \
@@ -117,6 +117,7 @@ __device__ __forceinline__ float stepped(const Steps* steps, float score, u64 he
         double total = -0.0;                                                                                                      \
         for (u64 n = 0; n < count; ++n) total += own[n];                                                                          \
         if (sinks) total += (double)expf(sinks[head] - top);                                                                      \
+        if (norms) { norms[2*i] = top; norms[2*i+1] = total; }                                                                    \
         for (u64 n = 0; n < count; ++n) own[n] = own[n] / total;                                                                  \
     }
 

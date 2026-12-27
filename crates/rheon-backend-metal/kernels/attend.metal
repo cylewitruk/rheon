@@ -7,6 +7,8 @@
 // tree is that of the reads' leaves alone. A SIMD group merges 4 leaves, a threadgroup its 8 SIMD groups' (a run of 32 leaves), and
 // `attend_merge` the runs of a row that has more than one.
 
+constant bool save_norms [[function_constant(359)]];
+constant bool normalized = is_function_constant_defined(save_norms) && save_norms;
 constant bool attend_picks [[function_constant(350)]];
 constant bool picked = is_function_constant_defined(attend_picks) && attend_picks;
 constant bool attend_sinks [[function_constant(351)]];
@@ -119,10 +121,11 @@ inline Part<V> merged(thread const Part<V>& a, thread const Part<V>& b) {
 // sink that is NaN or `+∞` gives NaN, as the CPU's; one of `−∞` changes nothing; a root of no mass, NaN.
 template <typename T, int DV, int V>
 inline void finish(
-    Part<V> root, const device float* sink, uint head, uint k, device T* out, uint lane) {
+    Part<V> root, const device float* sink, uint head, uint k, device T* out, uint lane, device float* norms, size_t at) {
   if (sunk) {
     const float score = sink[head];
     if (isnan(score) || score == INFINITY) {
+      if (normalized && lane == 0) { norms[at] = score; norms[at+1] = NAN; }
       for (int j = 0; j < V; j++) {
         const uint channel = uint(j) * 32 + lane;
         if (channel < uint(DV)) {
@@ -137,6 +140,10 @@ inline void finish(
       joined.l = 1;
       root = merged(root, joined);
     }
+  }
+  if (normalized && lane == 0) {
+    norms[at] = root.m;
+    norms[at+1] = root.l;
   }
   for (int j = 0; j < V; j++) {
     const uint channel = uint(j) * 32 + lane;
@@ -353,6 +360,7 @@ template <typename T, int DK, int DV>
     const device uint* picks_3 [[buffer(22), function_constant(picked)]],
     const device T* keys_3 [[buffer(23), function_constant(picked)]],
     const device T* values_3 [[buffer(24), function_constant(picked)]],
+    device float* norms [[buffer(25), function_constant(normalized)]],
     uint3 at [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -388,6 +396,11 @@ template <typename T, int DK, int DV>
   }
   const uint runs = runs_of(count).y;
   if (count == 0) {
+    if (normalized && run == 0 && tid == 0) {
+      const size_t at = 2 * (size_t(row) * sizes.heads + head);
+      norms[at] = sunk ? sink[head] : -INFINITY;
+      norms[at+1] = sunk ? 1 : 0;
+    }
     // A row that reads nothing gives zeros.
     for (uint d = tid; run == 0 && d < uint(DV); d += GROUPS * 32) {
       answer[d] = 0;
@@ -494,7 +507,7 @@ template <typename T, int DK, int DV>
     }
   }
   if (runs == 1) {
-    finish<T, DV, V>(level[0], sink, head, k, answer, lane);
+    finish<T, DV, V>(level[0], sink, head, k, answer, lane, norms, 2 * (size_t(row) * sizes.heads + head));
     return;
   }
   device float* part = parts + ((size_t(row) * sizes.heads + head) * sizes.runs + run) * (2 + V * 32);
@@ -521,6 +534,7 @@ template <typename T, int DV>
     const device uint* picks_1 [[buffer(16), function_constant(picked)]],
     const device uint* picks_2 [[buffer(19), function_constant(picked)]],
     const device uint* picks_3 [[buffer(22), function_constant(picked)]],
+    device float* norms [[buffer(25), function_constant(normalized)]],
     uint2 at [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr int V = (DV + 31) / 32;
@@ -573,7 +587,7 @@ template <typename T, int DV>
       simdgroup_barrier(mem_flags::mem_device);
     }
   }
-  finish<T, DV, V>(load(0), sink, head, k, out + (size_t(row) * sizes.heads + head) * DV, lane);
+  finish<T, DV, V>(load(0), sink, head, k, out + (size_t(row) * sizes.heads + head) * DV, lane, norms, 2 * (size_t(row) * sizes.heads + head));
 }
 
 // Reading by blocks of a row's positions, in order, as `Weighting::Blocks` defines it: a block's scores, its largest `m'` with the

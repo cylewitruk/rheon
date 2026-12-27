@@ -1,12 +1,8 @@
 //! The same calls on CPU, CUDA controls, and opt-in kernels. A separate ignored
 //! pilot alternates warm calls and times recording through queue completion.
 
-#[path = "../tests/common/affine.rs"]
-mod affine;
-
 use std::{assert_matches, collections::HashMap, sync::Arc, time::Instant};
 
-use affine::Host;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     CacheRows, Completion as _, DType, Dense, Error, Profile, Queue as _, ReadBack, Result,
@@ -22,6 +18,7 @@ use rheon_layers::{
         NormParams, RmsNorm, RmsNormOnce,
     },
 };
+use rheon_quant_mlx::testing::affine::Host;
 use rheon_quant_mlx::{Affine, fused};
 use rheon_testing::{
     cause,

@@ -2,6 +2,7 @@
 //! [`Pair`] to each module's macro, which declares the module's tests there.
 
 pub mod attn;
+pub mod backward;
 pub mod blocks;
 pub mod choose;
 pub mod index;

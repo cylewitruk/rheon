@@ -50,12 +50,12 @@ Built: cross-entropy over masked rows, Adam as `torch.optim.Adam` steps (its sin
 or in chunks, steps in segments of a part's work, partials added in data order, updates that
 publish all or nothing, and runs that save and go on.
 
-Tested on the CPU only, in CI: this crate's tests cover a run's folder (what a failed or stopped save leaves, what reading refuses),
+On the CPU, tests cover a run's folder (what a failed or stopped save leaves, what reading refuses),
 the order of sums and what a backward lends; `rheon-arch-llama`'s train LoRA on its made-up Llama. Its gradients are within 10⁻⁵ of
 the authors' code differentiated by `torch`, one Adam update within 10⁻⁶ of `torch.optim.Adam`'s, and a run that stops and goes on
 is bitwise one that never stopped ([measured](../../docs/benchmarks/training/a-llama-update.md); all records in
-[training](../../docs/benchmarks/training/README.md)). No Metal or CUDA backend implements `AddGradient` or `AdamStep`, so
-training runs on the CPU alone.
+[training](../../docs/benchmarks/training/README.md)). The [device fixture](../rheon-arch-llama/tests/train/device.rs)
+checks a chunked update and resume on Metal. CUDA has the same test awaiting hardware.
 
 Open, in [backward passes](https://github.com/cylewitruk/rheon/issues/322): [experts](https://github.com/cylewitruk/rheon/issues/324)
 first; [layers run again and spilled values](https://github.com/cylewitruk/rheon/issues/323); recurrent states between chunks, with

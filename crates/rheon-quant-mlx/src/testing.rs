@@ -2,6 +2,7 @@
 
 use rheon_testing::fixtures::Fixtures;
 
+pub mod affine;
 pub mod experts;
 pub mod products;
 

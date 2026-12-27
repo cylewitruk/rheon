@@ -43,7 +43,9 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Resident routing** supports softmax with score weighting and listed dense or affine
   SwiGLU experts, including palettes. One four-byte invalid-pick flag is checked at batch
   completion. Failed batches have unspecified outputs. Partial lists use the existing host
-  path in the builder. Early routing, pinned in-place combines and backward ops are absent.
+  path in the builder. Early routing and pinned in-place combines are absent.
+- **Training** includes [backward families](../rheon-gpu-backward/README.md) for dense and MLX affine weights, LoRA
+  and Adam. Host checks exercise the gradient kernels on small inputs. Gradient and Llama update tests await hardware.
 - **Qualification** uses host simulations and CPU stand-ins. The five families declare
   device tests. None has run on NVIDIA hardware.
 - **Measured:** nothing.

@@ -37,6 +37,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../kernels/parallel.cu"),
     include_str!("../kernels/stream.cu"),
     include_str!("../kernels/embed.cu"),
+    rheon_gpu_backward::SOURCE,
 ];
 
 /// Identical numerical options for the runtime and off-device NVRTC check.
