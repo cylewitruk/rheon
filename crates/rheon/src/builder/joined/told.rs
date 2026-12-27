@@ -37,6 +37,13 @@ pub struct Begins {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ends;
 
+/// What the service of a host that was asked did, which that host tells the leader last, once its networks have closed and its device has ended.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Did {
+    /// As the service [reports](crate::builder::Service::report) it.
+    pub report: Value,
+}
+
 /// `told`, as it is written.
 pub fn written(told: &impl Serialize) -> Value {
     serde_json::to_value(told).unwrap_or_else(|error| unreachable!("plain data: {error}"))
@@ -54,8 +61,21 @@ pub fn tell(start: &Start, told: &impl Serialize) -> Result<(), JoinError> {
     others.try_for_each(|host| start.tell(&host, told.clone()))
 }
 
+/// Tells the leader of `start` what is `told`. Every other host does.
+pub fn tell_leader(start: &Start, told: &impl Serialize) -> Result<(), JoinError> {
+    start.tell(&start.leader(), written(told))
+}
+
 /// What the leader of `start` tells next, by `until` if given.
 pub fn heard<T: DeserializeOwned>(start: &Start, until: Option<Instant>) -> Result<T, JoinError> {
-    let leader = start.leader();
-    read(start.hear(&leader, until)?, &leader)
+    heard_from(start, &start.leader(), until)
+}
+
+/// What the host `host` of `start` tells next, by `until` if given.
+pub fn heard_from<T: DeserializeOwned>(
+    start: &Start,
+    host: &str,
+    until: Option<Instant>,
+) -> Result<T, JoinError> {
+    read(start.hear(host, until)?, host)
 }

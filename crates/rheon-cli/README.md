@@ -154,7 +154,8 @@ device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which o
 - **What nothing reads is refused** by its path, as is a device or a host that isn't there. `--role`, `--backend` and `--vulkan-device` are
   refused beside a file, which says them.
 - **Once the engine is built,** `run` and `serve` say on standard error how many experts are assigned to each device, and over which networks. The report
-  has it as `experts`, and each device's work under `link.exchanges`.
+  has it as `experts`, and each device's work under `link.exchanges`. Once `run` or `serve` has ended in order, a device of another host has
+  there, as `served`, what its worker says that it did: `jq '.link.exchanges["shelf.gpu"].served' report.json`.
 - **A worker writes a line of JSON for each session** with a leader: `served` with what it did, `unasked`, or `lost` or `refused` and why. It exits with
   0 once it is stopped, and with 1 if something of its own is wrong or it can't go on. A second Ctrl-C ends it at once.
 - **Joining is for networks that you trust:** it isn't encrypted, and asks nobody who they are.

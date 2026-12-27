@@ -589,6 +589,30 @@ impl<S: Service<Backend>> Service<Backend> for Beside<S> {
     }
 }
 
+/// A service that has nothing to report is left out of its leader's report, and one beside it isn't.
+#[test]
+fn a_service_may_have_nothing_to_report() {
+    let cables = [("left", "desk", "tower"), ("copied", "desk", "shelf")];
+    let cluster = Cluster::of(&["desk", "tower", "shelf"], &cables);
+    let tower = cluster.starts("tower", cluster.experts());
+    let silent = Beside(cluster.experts(), Hooks::begins(|_| ()));
+    let shelf = cluster.starts("shelf", silent);
+
+    let there = [of("tower"), of("shelf")];
+    let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
+    let built = leads!(cluster, pool.placed_by(HelperShare::of(1.0)));
+    let report = says_the_same!(cluster, built);
+    let exchanges = &report["exchanges"];
+    assert_eq!(exchanges["tower.gpu"]["served"], tower.served().report());
+    assert!(shelf.served().answered > 0);
+    assert_eq!(exchanges["shelf.gpu"]["network"], "copied");
+    assert!(exchanges["shelf.gpu"].get("served").is_none());
+    for worker in [tower, shelf] {
+        worker.stop().0.unwrap();
+    }
+    all_let_go(&cluster.fabric);
+}
+
 /// The other hosts hear at once that a worker was stopped, though it is still at something of its own, which it waits for.
 #[test]
 fn a_worker_that_is_stopped_ends_what_it_does_first() {
@@ -671,7 +695,9 @@ fn ends_with_its_device_used(how: &str) {
                 stopper.stop();
             });
             let error = ready.finish(Ok(())).unwrap_err().to_string();
-            assert!(error.contains("it was stopped"), "{error}");
+            // It had yet to say what it did.
+            let why = "host tower failed: it was stopped";
+            assert!(error.contains(why), "{error}");
             stops.recv_timeout(SOON).unwrap();
             assert!(tower.lost().contains("it was stopped"));
         }

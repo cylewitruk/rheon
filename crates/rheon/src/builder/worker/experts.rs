@@ -11,7 +11,7 @@ use rheon_parallel_expert::{
     self as parallel, Acknowledged, Answers, ExpertTensors, FromCatalog, Has, Marks, Quantized,
     Told,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Service, ServiceDevice};
 use crate::{
@@ -236,6 +236,17 @@ pub struct Served {
     pub link: Value,
 }
 
+impl Served {
+    /// It, for a report.
+    pub fn report(&self) -> Value {
+        json!({
+            "served": self.answered, "marks_count_us": self.marks, "layers_asked_ready_late": self.layers,
+            "guessed_new": self.guessed, "read_bytes": self.read, "reads": self.reads, "requests_in_place": self.in_place,
+            "room": self.room, "stays": self.stays, "link": self.link,
+        })
+    }
+}
+
 /// A step taken before the one that it needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 enum OrderError {
@@ -406,6 +417,10 @@ where
             room: S::room(&store),
             link,
         })
+    }
+
+    fn report(did: &Served) -> Value {
+        did.report()
     }
 }
 

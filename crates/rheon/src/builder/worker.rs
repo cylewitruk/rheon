@@ -68,6 +68,7 @@ use std::{
 use rheon_cluster::{Device, DeviceId, DeviceRef, Host, InMemory, Local, join::Join};
 use rheon_core::{Backend, Error};
 use rheon_devices::{Hold as _, Opens, Purpose};
+use serde_json::Value;
 
 use self::{
     joining::Part,
@@ -126,6 +127,12 @@ pub trait Service<B: Backend>: Sized {
     /// Lets go of what it began, once the link has closed, and says what it did. It is asked also if serving failed, which is then told rather
     /// than its own failure.
     fn finish(serving: Self::Serving) -> BuildResult<Self::Did>;
+
+    /// What it `did`, for the report of the engine that asked for it, which hears it as a session ends in order. By default nothing.
+    fn report(did: &Self::Did) -> Value {
+        let _ = did;
+        Value::Null
+    }
 }
 
 /// The device that a service works on.

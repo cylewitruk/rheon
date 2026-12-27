@@ -67,6 +67,7 @@ fn parse(args: &[&str]) -> Result<args::Command, Failure> {
 struct Ran {
     outcome: Result<(), Failure>,
     stdout: String,
+    stderr: String,
 }
 
 /// The program, on the CPU, with `args` and `stdin`, its ranks linked as [`Here`] finds.
@@ -88,10 +89,10 @@ fn program(args: &[&str], stdin: &str) -> Ran {
         }
         _ => main_on::<cpu::Backend, Here>(&command, &mut io),
     });
-    drop(stderr);
     Ran {
         outcome,
         stdout: String::from_utf8(stdout).unwrap(),
+        stderr: String::from_utf8(stderr).unwrap(),
     }
 }
 

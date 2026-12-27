@@ -2,10 +2,10 @@
 //! host and of several give one device's ids, a worker goes from one session to the next, and what a file says wrong is refused by name.
 
 use std::{
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Write},
     net::SocketAddr,
     process::{Child, Stdio},
-    sync::mpsc::RecvTimeoutError,
+    sync::{Mutex, PoisonError, mpsc::RecvTimeoutError},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -28,16 +28,47 @@ struct Cluster {
     out: Made,
 }
 
-/// A worker on a thread of its own, and what stops it.
+/// What the program writes, which others may read meanwhile.
+#[derive(Clone, Default)]
+struct Shown(Arc<Mutex<Vec<u8>>>);
+
+impl Shown {
+    /// All of it so far.
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Shown {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut shown = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        shown.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A worker on a thread of its own, what it writes, and what stops it.
 struct Working {
     stop: oneshot::Sender<()>,
+    shown: Shown,
     thread: JoinHandle<Ran>,
 }
 
 impl Working {
-    /// Stops it, and gives what each of its sessions came to.
-    fn sessions(self) -> Vec<Value> {
-        self.stop.send(()).unwrap();
+    /// Stops it once it has said what `count` sessions came to, and gives that, and whatever else it said. A leader may be done with a session a
+    /// moment before its worker is.
+    #[track_caller]
+    fn sessions(self, count: usize) -> Vec<Value> {
+        let until = Instant::now() + SOON;
+        while self.shown.text().lines().count() < count && !self.thread.is_finished() {
+            assert!(Instant::now() < until, "{}", self.shown.text());
+            thread::sleep(Duration::from_millis(1));
+        }
+        // It hears nothing any more if it has ended, which its outcome tells.
+        let _ = self.stop.send(());
         let ran = self.thread.join().unwrap();
         ran.outcome.unwrap();
         let lines = ran.stdout.lines();
@@ -100,7 +131,13 @@ impl Cluster {
 
     /// The program with `args` on this thread, as a host of the fabric.
     fn program(&self, args: &[&str], stop: Option<oneshot::Receiver<()>>) -> Ran {
-        ran(&self.on, &self.listener, args, (stop, None))
+        ran(
+            &self.on,
+            &self.listener,
+            args,
+            (stop, None),
+            Shown::default(),
+        )
     }
 
     /// `rheon worker` of the file `config`.
@@ -108,11 +145,17 @@ impl Cluster {
         let (stop, stopped) = oneshot::channel();
         let (on, listener) = (self.on.clone(), Arc::clone(&self.listener));
         let config = config.to_owned();
+        let shown = Shown::default();
+        let writes = shown.clone();
         let thread = thread::spawn(move || {
             let args = ["worker", "--config", at(&config)];
-            ran(&on, &listener, &args, (Some(stopped), None))
+            ran(&on, &listener, &args, (Some(stopped), None), writes)
         });
-        Working { stop, thread }
+        Working {
+            stop,
+            shown,
+            thread,
+        }
     }
 
     /// `rheon run` of the file `config` and `more`: its ids and its report.
@@ -164,7 +207,7 @@ impl Cluster {
     }
 }
 
-/// The program with `args` on this thread, a host of `on` that others join at `listener`, stopped by `stop`.
+/// The program with `args` on this thread, a host of `on` that others join at `listener`, stopped by `stop`, whose output is `shown`.
 fn ran(
     on: &OnFabric,
     listener: &Arc<TcpListener>,
@@ -173,12 +216,13 @@ fn ran(
         Option<oneshot::Receiver<()>>,
         Option<mpsc::Sender<SocketAddr>>,
     ),
+    mut shown: Shown,
 ) -> Ran {
     HOST.with(|host| *host.borrow_mut() = Some((on.clone(), Arc::clone(listener))));
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut stderr = Vec::new();
     let mut io = Io {
         stdin: &mut &b""[..],
-        stdout: &mut stdout,
+        stdout: &mut shown,
         stderr: &mut stderr,
         stop,
         listening,
@@ -186,7 +230,8 @@ fn ran(
     let outcome = parse(args).and_then(|command| configured::<Here>(&command, &mut io));
     Ran {
         outcome,
-        stdout: String::from_utf8(stdout).unwrap(),
+        stdout: shown.text(),
+        stderr: String::from_utf8(stderr).unwrap(),
     }
 }
 
@@ -223,6 +268,7 @@ fn hosts_from_files_give_one_hosts_ids() {
         );
         cluster.file("desk", &["relay"], &text)
     };
+    let of_shelf = |report: &Value| report["link"]["exchanges"]["shelf.cores"]["served"].clone();
     let serve = |config: &Path| {
         let (stop, stopped) = oneshot::channel();
         let (listening, address) = mpsc::channel();
@@ -231,17 +277,20 @@ fn hosts_from_files_give_one_hosts_ids() {
                 let args = ["serve", "--config", at(config), "--id", "made"];
                 let args = [&args[..], &["--address", "127.0.0.1:0"]].concat();
                 let io = (Some(stopped), Some(listening));
-                ran(&cluster.on, &cluster.listener, &args, io)
+                ran(&cluster.on, &cluster.listener, &args, io, Shown::default())
             });
             let answer = completed(address.recv_timeout(SOON).unwrap());
             stop.send(()).unwrap();
-            server.join().unwrap().outcome.unwrap();
-            answer
+            let ran = server.join().unwrap();
+            ran.outcome.unwrap();
+            // Its report is the last that it writes.
+            let report = ran.stderr.lines().last().unwrap();
+            (answer, of_shelf(&serde_json::from_str(report).unwrap()))
         })
     };
     let alone = desk("");
     let (want, _) = cluster.run(&alone, &[]);
-    let want_answer = serve(&alone);
+    let (want_answer, _) = serve(&alone);
     assert_ne!(want, [0; 0]);
 
     let leader = cluster.leader();
@@ -250,6 +299,7 @@ fn hosts_from_files_give_one_hosts_ids() {
     let shelf = cluster.worker(&cluster.serving("shelf", &["relay"]));
 
     let shared = desk("listen = \"in the test\"\nexperts.over = [\"cores\", \"shelf.cores\"]");
+    let mut reported = Vec::new();
     for _ in 0..2 {
         let (got, report) = cluster.run(&shared, &[]);
         assert_eq!(got, want);
@@ -264,15 +314,21 @@ fn hosts_from_files_give_one_hosts_ids() {
         let network = &report["link"]["exchanges"]["shelf.cores"]["network"];
         let network = network.as_str().unwrap();
         assert!(network.starts_with("jaccl-routed:"), "{network}");
+        reported.push(of_shelf(&report));
     }
-    assert_eq!(serve(&shared), want_answer);
+    let (answer, served_there) = serve(&shared);
+    assert_eq!(answer, want_answer);
+    reported.push(served_there);
 
-    let sessions = shelf.sessions();
+    let sessions = shelf.sessions(3);
     assert_eq!(served(&sessions), 3, "{sessions:?}");
     for session in &sessions {
         assert!(session["rank"]["served"].as_u64() > Some(0), "{session}");
     }
-    assert_eq!(relay.sessions().len(), 3);
+    // The leader has what the worker printed.
+    let printed = sessions.iter().map(|session| session["rank"].clone());
+    assert_eq!(reported, printed.collect::<Vec<_>>());
+    assert_eq!(relay.sessions(3).len(), 3);
 }
 
 /// Of the kinds that a leader names, the first that both hosts have connects them.
@@ -297,7 +353,7 @@ fn a_leader_says_which_kind_of_network_it_prefers() {
     assert_eq!(report["experts"].as_object().unwrap().len(), 1);
     assert_eq!(report["rank"]["room"][0], 0);
 
-    assert_eq!(served(&shelf.sessions()), 1);
+    assert_eq!(served(&shelf.sessions(1)), 1);
 }
 
 /// Two devices of one host share a model's experts without another host, each with what its settings say.
@@ -638,7 +694,7 @@ fn a_worker_is_refused_for_what_is_its_own() {
     let ran = cluster.program(&args, Some(stopped));
     ran.outcome.unwrap();
     assert_eq!(ran.stdout, "");
-    assert_eq!(cluster.worker(&config).sessions(), [""; 0]);
+    assert_eq!(cluster.worker(&config).sessions(0), [""; 0]);
 }
 
 /// A file names devices of unlike backends: Apple's GPU runs the model, and the cores half of its experts.

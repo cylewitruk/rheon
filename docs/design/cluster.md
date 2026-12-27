@@ -470,6 +470,9 @@ let mut ready = Engine::for_model::<M>()
 - **It ends on every host.** `finish` closes the links, then tells each host that the start ends. Each closes its networks. A worker saves
   what its store recorded and ends its device before it says that it is done, so the leader's `finish` fails if that did. A failure anywhere
   ends the start on every host, and each says the first that it saw.
+- **The leader's report has its workers'.** Once its device has ended, a worker that was asked says what its service did (`Service::report`), then
+  that it is done. The engine's report has it as `served`, beside what the leader counted of that device. The leader waits for it as for the
+  end: a host that goes, or is done, without saying it fails `finish`, which names that host.
 - **How long it waits:** 5 minutes for hosts to join (`with_join_limit`), and as long for networks (`with_connect_limit`, on a worker too). A worker waits for a leader for as
   long as it takes.
 - **A host gives one service on one device,** and takes part in one start at a time.
@@ -524,7 +527,7 @@ let served = Worker::on(&shelf)
   engine fails, naming this host. What goes on between hosts ends soon; what goes on in this one, such as a store that loads, is waited for, without
   a deadline.
 - **The device is one of the worker's own host,** not of another by the same name.
-- **A service of one's own** implements `Service<B>` for the backends that it runs on.
+- **A service of one's own** implements `Service<B>` for the backends that it runs on, and `report` if its leader's report is to have what it did.
 
 ## Not built
 
