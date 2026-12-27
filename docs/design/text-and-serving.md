@@ -11,7 +11,7 @@ and over HTTP.
 | `rheon-chat` | A conversation's types, the contract of a family's format (`Format`), shared pieces to make one of, and the runner |
 | `rheon-arch-*` (`chat`) | One family's format |
 | `rheon-serve` | OpenAI's HTTP APIs over one engine thread, for any format and any `TokenEngine` |
-| `rheon-cli` | The program, `rheon`: `run`, `serve`, `migrate`, `verify` |
+| `rheon-cli` | The program, `rheon`: `run`, `serve`, `worker`, `migrate`, `verify` |
 
 None of `rheon-tokens`, `-sample`, `-chat` and `-serve` knows a family or the builder. The [builder](composition.md#builder) joins
 a model with its format or its tokenizer. Without either it reads no text files, and the engine takes ids.
@@ -291,7 +291,17 @@ none is lost. The options override the conversation's file, which overrides the 
 - **The model's ends and the format's must agree,** as sets, or a chat engine isn't built.
 - **Roles.** `alone`, `lead` (the rank that routes) and `helper` (a rank that serves experts, `run` only); a dense model runs
   alone. `relay` is a rank of a routed set that only forwards, and reads no model.
-- **Platforms.** macOS runs every command on Metal. Other Unix `run`, alone, of a dense model on the CPU, and a lead or helper over a
+- **From a host's file** (`--config`): `run` and `serve` run the model on the device that it names, its experts shared by devices of this host
+  and of others that join, and `worker` works for such a host, serving experts or passing messages on. The keys are in
+  [the crate's readme](../../crates/rheon-cli/README.md#several-devices-and-hosts).
+  - **A file picks one typed engine or worker,** once, at the start. What is chosen by type is a list in one place each: models, formats, backends,
+    kinds of network. Devices of one backend are a list of providers, so an engine's type doesn't depend on how many there are.
+  - **Settings are laid out for each device** by the program (`settings::said`): the model's preset, with what that says for the device's
+    backend, then the file, `--settings` and each `--set`; of each layer what it says for all, then for the device. The model's options and the
+    sections of the engine, of placement and of links are the host's.
+  - **What a user said and nothing read is refused.** What a preset says is not.
+  - **Every device's files are checked before any is opened:** what each reads, and what each writes.
+- **Platforms, without a file.** macOS runs every command on Metal. Other Unix `run`, alone, of a dense model on the CPU, and a lead or helper over a
   routed set (`JACCL_RS_ROUTED`) on the CPU. Linux builds with `backend-cuda` also accept `--backend cuda` for
   `run` or `serve`. CUDA uses the same routed sets as the CPU. For a direct pair, `CopiedRdma`
   copies both ways through host memory. The program is Unix-only.

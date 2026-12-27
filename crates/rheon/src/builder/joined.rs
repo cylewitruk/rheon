@@ -511,7 +511,7 @@ where
     fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
         let asks = self.provider.asks();
         let own = on.device.described().map_err(Error::request)?;
-        let own = own.connecting::<K>();
+        let own = own.connecting::<K>().map_err(Error::request)?;
         check_asked(&asks, &own)?;
 
         let work = Arc::<NetworkWork>::default();

@@ -1,7 +1,7 @@
 # rheon-cli
 
 `rheon`, the program: give it a model's folder and it runs it from text to text (`run`), serves it over OpenAI's HTTP APIs
-(`serve`), or migrates its experts to contiguous copies and reads them back (`migrate`, `verify`). Not published.
+(`serve`), has a host work for another that runs one (`worker`), or migrates its experts to contiguous copies and reads them back (`migrate`, `verify`). Not published.
 
 ## Where it fits
 
@@ -27,15 +27,16 @@ go to standard error and exit with 2. A failed command exits with 1. With no inp
 reads standard input. Repeated `--set` and `--alias` values keep their order.
 
 ```text
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
+rheon worker  --config HOST.toml [--settings FILE] [--set path=value]...
 rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
               [--set path=value]...
 rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
@@ -61,7 +62,107 @@ string or a list of them, `seed`, `top_k`, `logprobs` and `max_tokens` whole num
 field of another kind is refused by its path before anything runs.
 
 `serve` listens on `127.0.0.1:8000` unless told, and answers `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
-`/v1/models` and `/health`. On two hosts, the serving host runs `rheon run --role helper` and the routing host `run` or `serve`
+`/v1/models` and `/health`.
+
+### Several devices and hosts
+
+With `--config` a file says what the host is, and which devices run the model and its experts. Each host has its own. On one that has room
+for some experts, `shelf.toml`:
+
+```toml
+name = "shelf"
+memory_gib = 40
+devices.gpu = { backend = "metal", memory = "host" }
+ports.left = { to = "desk", rdma = { device = "rdma_en5" } }
+
+leader = "192.168.1.10:7000"
+
+[[serves]]
+experts = "/models/glm"
+on = "gpu"
+
+[settings]
+store.gib = 36
+```
+
+On the one that runs the model, `desk.toml`:
+
+```toml
+name = "desk"
+memory_gib = 40
+devices.gpu = { backend = "metal", memory = "host" }
+ports.left = { to = "shelf", rdma = { device = "rdma_en5" } }
+
+listen = "0.0.0.0:7000"
+
+[model]
+folder = "/models/glm"
+on = "gpu"
+
+[experts]
+over = ["gpu", "shelf.gpu"]
+
+[settings]
+store.gib = 30
+```
+
+```text
+rheon worker --config shelf.toml
+rheon serve  --config desk.toml
+rheon run    --config desk.toml --prompt prompt.txt
+```
+
+A worker stays, whatever becomes of its leader, until Ctrl-C. One host with several devices needs no other, nor `listen`:
+
+```toml
+name = "tower"
+memory_gib = 48
+devices.ada = { backend = "cuda", own_memory_gib = 7 }
+devices.cores = { backend = "cpu", memory = "host" }
+
+[model]
+folder = "/models/glm"
+on = "ada"
+
+[experts]
+over = ["ada", "cores"]
+
+[settings]
+devices.ada.store.gib = 5
+devices.cores.store.gib = 32
+```
+
+The first part of a file is the host's [description](../rheon-cluster/README.md#how-it-is-used): its devices, and what its ports lead to. A
+device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which of several GPUs it is. The rest:
+
+| Key | Of | Says |
+| ---- | ---- | ---- |
+| `leader` | A worker | Where it joins |
+| `[[serves]]` `experts`, `on` | A worker | The folder of the model whose experts it serves, and the device. There is one at most. Also `family`, `stored_as`, `experts_from`, as the options say them for a leader (`--experts` is `experts_from`). A host that only passes on what others say has none |
+| `listen` | A leader | Where others join. Needed if `over` names a device of another host, and refused if not |
+| `also_wait_for` | A leader | Hosts that no cable says, such as one that passes messages on behind a switch |
+| `[model]` `folder`, `on` | A leader | The model's folder, unless `--model` names one, and the device that it runs on. Also `family`, `stored_as`, `experts_from`, `text` |
+| `[experts]` `over` | A leader | The devices that share the experts: `"gpu"`, one of the host's own, or `"shelf.gpu"`, another's. The model's alone, if left out |
+| `[settings]` | Both | [Settings](#to-know), over the preset and under `--settings` and `--set` |
+| `[settings]` `devices.NAME` | Both | Settings of one of the host's devices: its backend's section, `store`, `load` and `guesses`. In each layer they win over what that says for all |
+| `[settings]` `cluster.join_s`, `cluster.connect_s` | Both | How long hosts are waited for, and networks: 300 s each. A worker waits for its leader for as long as it takes, and has the second alone |
+
+- **The devices that `over` names share about evenly,** whatever the preset has for `placement.helper_share`. Say it in `[settings]` for
+  another split, or `placement.weights = { "shelf.gpu" = 2.0, cores = 1.0 }`, or `placement.uses` and `placement.rooms`.
+- **`networks`** in the description says which kinds a host connects, the preferred first: `jaccl-routed`, for any number of hosts, and
+  `jaccl-pair`, for the two at a cable's ends. All of them, if left out, in that order. The leader's order counts.
+- **What nothing reads is refused** by its path, as is a device or a host that isn't there. `--role`, `--backend` and `--vulkan-device` are
+  refused beside a file, which says them.
+- **Once the engine is built,** `run` and `serve` say on standard error how many experts are assigned to each device, and over which networks. The report
+  has it as `experts`, and each device's work under `link.exchanges`.
+- **A worker writes a line of JSON for each session** with a leader: `served` with what it did, `unasked`, or `lost` or `refused` and why. It exits with
+  0 once it is stopped, and with 1 if something of its own is wrong or it can't go on. A second Ctrl-C ends it at once.
+- **Joining is for networks that you trust:** it isn't encrypted, and asks nobody who they are.
+- Paths in a file are from where the program is run, as those on its command line.
+
+### Two hosts without a file
+
+The serving host runs `rheon run --role helper` and the routing host `run` or `serve`
 with `--role lead`; on macOS they link over Thunderbolt RDMA as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`,
 `JACCL_COORDINATOR`).
 
@@ -139,8 +240,9 @@ let cache = store::Tuning::read(&mut settings)?.cache();
 | `[tables]` | Where a model's tables are kept |
 | `[store]`, `[load]` | The cache that keeps experts, in the layout named by `store.layout` |
 | `[guesses]` | Which experts are loaded ahead |
-| `[placement]` | Which rank runs which experts |
+| `[placement]` | Which rank or device runs which experts |
 | `[link]` | The links between hosts |
+| `[cluster]` | How long hosts wait for each other, with `--config` |
 | `[migrate]` | `migrate` and `verify` |
 | `[metal]`, `[cuda]`, `[vulkan]` | The backend's driver |
 
@@ -149,11 +251,13 @@ its `[model]` section.
 
 ## State
 
-- **Built:** the five commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
+- **Built:** the six commands; chat, raw and ids paths; `.tok` files both ways (ids one a line, or a JSON array); a versioned
   report with the build's revision; detection; every role, over a two-host link or a routed set.
 - **Tested** on the CPU over made-up folders (`tests/program.rs`): every input and output, detection, the roles a model refuses,
   `serve` answering a request, `migrate` then `verify` for GLM-5 and Qwen4 with experts, and a lead, two helpers and a relay over a
-  routed set in one process giving one rank's ids (on Linux too, a router's CPU kept apart).
+  routed set in one process giving one rank's ids (on Linux too, a router's CPU kept apart). From files (`tests/program/hosts.rs`), in one process
+  too: a leader that comes three times to a worker behind one that only passes on, two devices of one host, and what is refused. Not tried
+  on real hosts, nor on GPUs.
 - **Real checkpoints, on Metal (Apple silicon):** Qwen4-35B-A3B `bf16` on one 48 GB host and on two, and GLM-5.3-Flash in 4 bits
   on two, give the ids and guesses of the programs it replaced. In elapsed time (decode's per token, the prompt's whole) every mean
   difference from them is below zero; only Qwen4's prompt on one host is shown to be within ±1%, the other five comparisons are
@@ -169,6 +273,7 @@ its `[model]` section.
 
 - **Platforms.** On macOS every command runs on Metal. By default on other Unix `run`, alone, of a dense model, on the CPU, and any rank over a
   routed set (`JACCL_RS_ROUTED`), on the CPU. Linux also offers explicit CUDA selection. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
+- **From a file** any command runs on the device that it names, if the program was built with its backend.
 - **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`; a rank that only
   forwards runs `rheon relay`.
 - **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it

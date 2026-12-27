@@ -12,7 +12,8 @@ request gets from one host to another. It doesn't say what the hosts are for, an
   (`Driver`), what a port offers (`NetworkInterface`) and what a network is (`NetworkKind`) are types of the crates that have to do with
   it: rheon's own drivers are in its backends' crates. The facade re-exports all of this as `rheon::cluster`.
 - **`description::Host`** is the same in plain data ([`description`](src/description.rs)), read from a file by
-  [`rheon-settings`](../rheon-settings)' `Layers`, with the kinds of network that the host's program can connect. A **`Topology`** is
+  [`rheon-settings`](../rheon-settings)' `Layers`, with the kinds of network that the host's program can connect. `Host::described` makes a
+  value of it, and `driven` its devices, each by its driver. A **`Topology`** is
   such hosts, the leader's first. Nobody writes down how they are cabled as a whole.
 - **`gathered(names)`** says whom a leader still waits for, and who came that nobody needs.
 - **`Profile`** says what the hardware costs: rates and delays. Any of it may be missing, or all. Measuring is to write it
@@ -56,7 +57,7 @@ shelf.device("gpu").driven_by(MadeUp(0)).host_memory();
 shelf.port("left").offers(Wire).leads_to(&Host::remote("tower"));
 
 // Put together, the leader's first.
-let hosts = [desk, tower, shelf].map(|host| Ok(host.description()?.connecting::<FewestHops>()));
+let hosts = [desk, tower, shelf].map(|host| Ok(host.description()?.connecting::<FewestHops>()?));
 let topology = Topology { hosts: hosts.into_iter().collect::<rheon_cluster::Result<_>>()? };
 # let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
 # let file = readme.split("```").find_map(|block| block.strip_prefix("toml")).unwrap();
@@ -109,7 +110,8 @@ Built: hosts as values and in plain data, matching their cables, finding their n
 paths, pairs, ways and routes. Tested on the CPU: hosts made up from 400 seeds, in several orders, with every cost, with costs of zero,
 with costs missing and with none; what is refused, by name, and what doesn't compile; a ring of 32 hosts; eleven named layouts, in files
 and in code, with their legs and first routes written out; and, in `rheon-transport-jaccl`, `JacclRouted`'s paths against those that
-`jaccl-rs` takes on its in-process fabric. No cost in it has been measured, and nothing runs from it yet.
+`jaccl-rs` takes on its in-process fabric. No cost in it has been measured. The program [runs from such
+files](../rheon-cli/README.md#several-devices-and-hosts).
 
 Joining is built, and tested on threads over loopback: orders of joining, hosts that never come, come twice, go or fall silent, one that
 stops reading, one that is stopped, and an end at any point. Not tried between real hosts.

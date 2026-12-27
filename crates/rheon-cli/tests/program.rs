@@ -4,6 +4,9 @@
 
 #![cfg(unix)]
 
+#[path = "program/hosts.rs"]
+mod hosts;
+
 use std::{
     assert_matches,
     cell::RefCell,
@@ -11,7 +14,7 @@ use std::{
     fs,
     io::{self, Read as _, Write as _},
     iter,
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, mpsc},
@@ -23,6 +26,7 @@ use jaccl_rs::fake::Fabric;
 use rheon::{
     DType, TensorDesc, TensorView,
     chat::Unsupported,
+    cluster::join::Listen,
     cpu,
     quant_mlx::AffineParams,
     records::COPY_BLOCK,
@@ -42,7 +46,7 @@ use rheon_arch_qwen4::{
     testing::folder_of as qwen4_folder_of,
 };
 use rheon_cli::{
-    CommandError, Failure, FromEnv, Io, Linking, Listed as _, args, family_of, main_on, relay,
+    CommandError, Failure, Io, Linking, Listed as _, args, family_of, main_on, relay,
     serve_experts_on, tok,
 };
 use rheon_testing::{cause, folder::Folder as Made};
@@ -63,13 +67,8 @@ struct Ran {
     stdout: String,
 }
 
-/// The program, on the CPU, with `args` and `stdin`.
+/// The program, on the CPU, with `args` and `stdin`, its ranks linked as [`Here`] finds.
 fn program(args: &[&str], stdin: &str) -> Ran {
-    program_linked::<FromEnv>(args, stdin)
-}
-
-/// The program, on the CPU, with `args` and `stdin`, its ranks linked as `K` finds.
-fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut io = Io {
         stdin: &mut stdin.as_bytes(),
@@ -79,12 +78,12 @@ fn program_linked<K: Linking>(args: &[&str], stdin: &str) -> Ran {
         listening: None,
     };
     let outcome = parse(args).and_then(|command| match &command {
-        args::Command::Relay(given) => relay::<K>(given, &mut io),
+        args::Command::Relay(given) => relay::<Here>(given, &mut io),
         // Exercise the serving-only entry point without a GPU.
         _ if command.backend() == Some(args::Chosen::Vulkan) => {
-            serve_experts_on::<cpu::Backend, K>(&command, &mut io)
+            serve_experts_on::<cpu::Backend, Here>(&command, &mut io)
         }
-        _ => main_on::<cpu::Backend, K>(&command, &mut io),
+        _ => main_on::<cpu::Backend, Here>(&command, &mut io),
     });
     drop(stderr);
     Ran {
@@ -567,7 +566,7 @@ fn serve_answers_a_chat_completion() {
         ];
         args.extend(GLM5);
         let command = parse(&args).unwrap();
-        main_on::<cpu::Backend, FromEnv>(&command, &mut io)
+        main_on::<cpu::Backend, Here>(&command, &mut io)
     });
     let address = address.recv().unwrap();
     let body = json!({"model": "made", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, "temperature": 0}).to_string();
@@ -933,7 +932,7 @@ fn expert_role() {
     for role in [&[][..], &["--role", "alone"], &["--role", "lead"]] {
         let args = [&base[..], role].concat();
         assert_matches!(
-            program_linked::<Here>(&args, "").outcome,
+            program(&args, "").outcome,
             Err(Failure::Command(CommandError::ExpertRole))
         );
     }
@@ -957,7 +956,7 @@ fn an_expert_backend_needs_routed_affine_experts() {
             "store.gib=1",
         ];
         let args = [&args[..], extra].concat();
-        program_linked::<Here>(&args, "").outcome.unwrap_err()
+        program(&args, "").outcome.unwrap_err()
     };
 
     assert_matches!(
@@ -1349,7 +1348,7 @@ fn serve_refused_for_its_files_leaves_nothing_behind() {
         args.extend(GLM5);
         args.extend(["--traces", at(&traces), "--set", &record]);
         let command = parse(&args).unwrap();
-        main_on::<cpu::Backend, FromEnv>(&command, &mut io)
+        main_on::<cpu::Backend, Here>(&command, &mut io)
     };
     // The recording and the traces in one file not made yet: refused, and the file isn't left there.
     let refused = serve(&traces, None, None).unwrap_err().to_string();
@@ -1375,11 +1374,13 @@ fn serve_refused_for_its_files_leaves_nothing_behind() {
 }
 
 thread_local! {
-    /// The routed set of the rank on this thread, until the program takes it.
+    /// The routed set of the rank on this thread, if it is of one.
     static HERE: RefCell<Option<(Routed, OnFabric)>> = const { RefCell::new(None) };
+    /// The fabric of the host on this thread, and where others join it if it leads, if a file describes it.
+    static HOST: RefCell<Option<(OnFabric, Arc<TcpListener>)>> = const { RefCell::new(None) };
 }
 
-/// The routed set each rank's thread was given, on the in-process fabric.
+/// What each rank's or host's thread was given, on the in-process fabric. One for all tests, as each has the whole program built for it.
 struct Here;
 
 impl Linking for Here {
@@ -1387,6 +1388,21 @@ impl Linking for Here {
 
     fn routed() -> Result<Option<(Routed, OnFabric)>, Failure> {
         Ok(HERE.with(|here| here.borrow().clone()))
+    }
+
+    fn opens() -> OnFabric {
+        let on = HOST.with(|host| host.borrow().as_ref().map(|(fabric, _)| fabric.clone()));
+        on.unwrap_or_else(|| OnFabric(Arc::default()))
+    }
+
+    /// Bound for as long as a test goes on, so that whoever comes early waits.
+    fn listen(address: &str) -> Listen {
+        let on = HOST.with(|host| {
+            host.borrow()
+                .as_ref()
+                .map(|(_, at)| at.try_clone().unwrap())
+        });
+        on.map_or_else(|| Listen::tcp(address), Listen::on)
     }
 }
 
@@ -1465,7 +1481,7 @@ fn check_rejected_index(args: &[&str], path: &Path) {
             fs::write(path, b"previous").unwrap();
         }
         assert_matches!(
-            program_linked::<Here>(&indexed, "").outcome,
+            program(&indexed, "").outcome,
             Err(Failure::Command(CommandError::VulkanDevice))
         );
         if existing {
@@ -1566,7 +1582,7 @@ fn routed_ids(affine_helper: bool) {
         if affine_helper && rank == 3 {
             check_rejected_index(&args, &report_files[1]);
         }
-        let ran = program_linked::<Here>(&args, "");
+        let ran = program(&args, "");
         Ok::<_, rheon::Error>((ran.outcome.map_err(|error| error.to_string()), ran.stdout))
     });
     for (rank, ran) in ranks.unwrap().into_iter().enumerate() {

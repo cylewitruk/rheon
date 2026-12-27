@@ -7,10 +7,10 @@ use rheon::{
     cluster::{Device, InMemory},
     cuda::{Backend, Cuda},
 };
-use rheon_transport_jaccl::builder::CopiedRdma;
-use serde_json::Value;
+use rheon_transport_jaccl::builder::{CopiedRdma, OpensRdma};
+use serde_json::{Map, Value};
 
-use super::{Platform, this_host};
+use super::{Copied, Platform, copied, ordinal, this_host};
 use crate::{
     Command, Failure,
     settings::{Section as _, Settings, cuda::Tuning, link},
@@ -19,13 +19,27 @@ use crate::{
 impl Platform for Backend {
     type Link = CopiedRdma;
     type Driver = Cuda;
+    type Kinds<O: OpensRdma> = Copied<O>;
+
+    fn driver(
+        options: &Map<String, Value>,
+        settings: &mut Settings,
+        _: &Arc<OnceLock<Value>>,
+    ) -> Result<Cuda, Failure> {
+        let tuning = settings.section::<Tuning>()?;
+        Ok(tuning.driver(ordinal(options)))
+    }
+
+    fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {
+        copied(link, opens)
+    }
 
     fn device(
         _: &Command,
         settings: &mut Settings,
-        _: &Arc<OnceLock<Value>>,
+        adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Cuda, InMemory>, Failure> {
-        let cuda = settings.section::<Tuning>()?.driver();
+        let cuda = Self::driver(&Map::new(), settings, adapter)?;
         Ok(this_host().device("gpu").driven_by(cuda).own_memory())
     }
 

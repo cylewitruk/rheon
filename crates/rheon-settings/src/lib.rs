@@ -114,6 +114,12 @@ impl Layers {
         self.with(Layer::Toml(text))
     }
 
+    /// Adds settings that are read already, as a file of them would be.
+    pub fn table(self, table: serde_json::Map<String, Value>) -> Result<Self> {
+        let table = plain(Value::Object(table))?;
+        Ok(self.with(Layer::Table(table)))
+    }
+
     /// Adds one setting, by its path: `run.blocks`, `case[0].name`.
     pub fn set(self, path: &str, value: Value) -> Result<Self> {
         let value = plain(value)?;
@@ -174,6 +180,7 @@ impl Layers {
                             .map_err(|error| Error::BuiltIn(Box::new(error)))?,
                     );
                 }
+                Layer::Table(table) => merge(&mut all, table),
                 Layer::One(one) => one.collect_to(&mut all)?,
             }
         }
@@ -201,7 +208,7 @@ pub struct Settings {
 }
 
 /// The way to a setting, a name or an index a step.
-type Steps = Vec<String>;
+pub type Steps = Vec<String>;
 
 /// What was read of a section.
 #[derive(Clone, Debug)]
@@ -244,14 +251,28 @@ impl Settings {
 
     /// Paths of the settings given that nobody has read so far, sorted: a section that nobody asked for by its name alone.
     pub fn unread(&self) -> Vec<String> {
+        let unread = self.steps_unread();
+        let mut unread: Vec<_> = unread.iter().map(|steps| steps.join(".")).collect();
+        unread.sort();
+        unread
+    }
+
+    fn steps_unread(&self) -> Vec<Steps> {
         let unread = (self.given.keys()).flat_map(|name| match self.read.get(name.as_str()) {
             Some(found) => found.unread.clone(),
             None => vec![vec![name.clone()]],
         });
-        let mut unread: Vec<_> = unread.map(|steps| steps.join(".")).collect();
-        unread.sort();
-        unread
+        unread.collect()
     }
+}
+
+/// The ways to what is in each of `settings` and that none of them has read so far, sorted: of a section that one didn't ask for and something in
+/// it that another left, the latter.
+pub fn unread_by_all<'a>(settings: impl IntoIterator<Item = &'a Settings>) -> Vec<Steps> {
+    let unread = settings.into_iter().map(Settings::steps_unread);
+    let unread = unread.reduce(|one, two| shared(&one, &two).cloned().collect());
+    let unread: BTreeSet<_> = unread.into_iter().flatten().collect();
+    unread.into_iter().collect()
 }
 
 impl Found {
@@ -346,6 +367,8 @@ enum Layer {
     File(PathBuf),
     /// The same, as text.
     Toml(&'static str),
+    /// The same, read already.
+    Table(config::Value),
     One(One),
 }
 
@@ -663,6 +686,37 @@ mod tests {
         let wrong = Layers::new().change("store.gib=2.5").unwrap();
         let error = wrong.settings().unwrap().section::<Room>().unwrap_err();
         assert_matches!(error, Error::Setting { path, .. } if path == "store.gib");
+    }
+
+    /// Of settings that several read, each its own sections of them, a mistake is what none of them read.
+    #[test]
+    fn what_none_of_several_read_is_told() {
+        #[derive(Deserialize, Serialize)]
+        struct Room {
+            gib: u32,
+        }
+        impl Section for Room {
+            const NAME: &'static str = "store";
+        }
+        #[derive(Deserialize, Serialize)]
+        struct Link {
+            d: u32,
+        }
+        impl Section for Link {
+            const NAME: &'static str = "link";
+        }
+
+        let layers =
+            Layers::new().toml("[store]\ngib = 1\ntypo = 1\n[\"a.b\"]\nc = 1\n[link]\nd = 1");
+        let given = layers.settings().unwrap();
+        let (mut one, mut two) = (given.clone(), given);
+        one.section::<Room>().unwrap();
+        two.section::<Link>().unwrap();
+
+        let unread = unread_by_all([&one, &two]);
+        assert_eq!(unread, [vec!["a.b"], vec!["store", "typo"]]);
+        assert_eq!(unread_by_all([&two]), [vec!["a.b"], vec!["store"]]);
+        assert_eq!(unread_by_all([]), [[""; 0]; 0]);
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl<K: Connects> Part<K> {
         Ok(Self {
             kinds,
             connect,
-            own: own.connecting::<K>(),
+            own: own.connecting::<K>().map_err(Error::request)?,
         })
     }
 

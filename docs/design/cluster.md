@@ -75,6 +75,7 @@ For the builder, a provider is what makes one (`ExpertProvider`):
 | `LinkedExperts::over(links)` | Other ranks |
 | `LocalExperts::on(&device)`, with a store and, if wanted, a guesser of its own | Another device of the host. The model's own is refused |
 | `ExpertPool::over(a).and(b).placed_by(rule)` | Those of several, in that order: devices, ranks, or one's own |
+| A `Vec` of providers of one type | Theirs, in its order, for a program that learns how many there are only as it runs. It may be empty |
 
 | Stage | The pass | The provider |
 | ---- | ---- | ---- |
@@ -312,7 +313,7 @@ In `rheon-cluster` each host says what is in it and what its own ports lead to, 
 ([an example of both](../../crates/rheon-cluster/README.md#how-it-is-used)). One function puts hosts together: nobody writes down how
 they are cabled as a whole. It says nothing of models or of who does what. An engine is built on one of its
 host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#joining-a-leader) and
-[connect their networks](#connecting-networks); nothing builds an engine over several yet.
+[connect their networks](#connecting-networks), and an [engine](#an-engine-over-several-hosts) runs over them.
 
 | Term | Meaning |
 | ---- | ---- |
@@ -333,7 +334,8 @@ host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#j
 
 - **Each host says what it is and what its ports lead to.** Its description is the same in a file, in what it is to tell another host and
   in a plan for hosts nobody has. Another host is only named. In code things are values: devices and ports are made from their host and
-  belong to it, and a port leads to one thing.
+  belong to it, and a port leads to one thing. A host read from a file is a value too (`Host::described`), whose devices are had by what drives
+  them (`driven`), which has to be what the file means.
 - **A cable is two ends that agree.** Ends that name a port (`to = { host = "tower", port = "left" }`) are matched first, and one is
   enough. Then those that name only a host, where one such port is left on each side. All else is refused, naming both: several cables of
   which nothing says which is which, no way back, ends that disagree.
@@ -470,6 +472,7 @@ let mut ready = Engine::for_model::<M>()
 - **How long it waits:** 5 minutes for hosts to join (`with_join_limit`), and as long for networks (`with_connect_limit`, on a worker too). A worker waits for a leader for as
   long as it takes.
 - **A host gives one service on one device,** and takes part in one start at a time.
+- **In the program** each host has a [file](../../crates/rheon-cli/README.md#several-devices-and-hosts) that says what it is and does.
 
 ## Workers
 

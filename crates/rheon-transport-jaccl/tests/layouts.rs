@@ -13,7 +13,7 @@ use std::{
 use jaccl_rs::fake::{Fabric, FakeLink};
 use rheon_cluster::{
     Host, NetworkInterface as _, NetworkKind as _, Pair, Path, Profile, Resolved, Topology,
-    description::{self, To},
+    description::To,
     testing::{self, Direct},
 };
 use rheon_testing::cause;
@@ -258,7 +258,10 @@ fn a_reply_may_take_another_way_back() {
             let port = host.port(format!("{at}")).offers(Rdma::device(device));
             port.leads_to(&Host::remote(*other));
         }
-        host.description().unwrap().connecting::<JacclRouted>()
+        host.description()
+            .unwrap()
+            .connecting::<JacclRouted>()
+            .unwrap()
     });
     let ring = Topology {
         hosts: hosts.into(),
@@ -344,13 +347,13 @@ fn two_cables_are_two_networks() {
     let pairs = Topology {
         hosts: hosts
             .clone()
-            .map(description::Host::connecting::<JacclPair>)
+            .map(|host| host.connecting::<JacclPair>().unwrap())
             .into(),
     };
     assert_eq!(ports(pairs.resolve::<JacclPair>(&none).unwrap()), twice);
     let sets = Topology {
         hosts: hosts
-            .map(description::Host::connecting::<JacclRouted>)
+            .map(|host| host.connecting::<JacclRouted>().unwrap())
             .into(),
     };
     assert_eq!(ports(sets.resolve::<JacclRouted>(&none).unwrap()), twice);

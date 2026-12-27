@@ -8,6 +8,7 @@ pub use rheon_settings::{Error, Layers, Result, Section, Settings};
 use serde::{Deserialize, Serialize};
 
 pub mod agreement;
+pub mod cluster;
 #[cfg(feature = "backend-cuda")]
 pub mod cuda;
 pub mod engine;
@@ -19,6 +20,7 @@ pub mod metal;
 pub mod migrate;
 pub mod placement;
 pub mod qwen4;
+pub mod said;
 pub mod store;
 pub mod tables;
 #[cfg(all(feature = "backend-vulkan", target_os = "linux"))]

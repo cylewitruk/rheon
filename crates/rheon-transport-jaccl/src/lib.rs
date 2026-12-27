@@ -37,7 +37,7 @@ use std::{
 pub use connecting::{Over, PairControl, Returned, SetControl, SetUpError};
 use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId, ZeroCopy};
 pub use jaccl_rs::{Config, RdmaBackend, RdmaLink, RoutedLink};
-pub use network::{JacclPair, JacclPairCopied, PairError, Rdma};
+pub use network::{JacclPair, JacclPairCopied, PairError, Rdma, RdmaError};
 use rheon_core::{Error, Pins, Result, TransportError, error::Cause};
 use rheon_transport::{Requests, Serves, once_free};
 pub use routed::{

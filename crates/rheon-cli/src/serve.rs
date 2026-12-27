@@ -20,6 +20,10 @@ use rheon::{
 };
 use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::{Value, json};
+use tokio::{
+    signal::unix::{Signal, SignalKind, signal},
+    sync::oneshot,
+};
 
 use crate::{
     Failure, Head, Io, OutputError, ServeError,
@@ -147,7 +151,7 @@ where
     let opened = open_outputs(&[], &read, &head.files.kept())?;
     let traces = (args.traces.as_deref()).map(|path| {
         trace_file(path)
-            .map_err(|error| OutputError::Open("--traces", path.to_owned(), error).into())
+            .map_err(|error| OutputError::Open("--traces".into(), path.to_owned(), error).into())
     });
     let writer = match traces
         .transpose()
@@ -193,20 +197,9 @@ where
         if let Some(listening) = io.listening.take() {
             let _ = listening.send(local);
         }
-        let stop = io.stop.take();
+        let stop = Stop::by(io.stop.take())?;
         axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                if let Some(stop) = stop {
-                    let _ = stop.await;
-                    return;
-                }
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("{}", json!({"stopping": "Ctrl-C again to stop at once"}));
-                tokio::spawn(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                    process::exit(130);
-                });
-            })
+            .with_graceful_shutdown(stop.told())
             .await?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
@@ -223,6 +216,41 @@ where
         writeln!(io.stderr, "{}", head.report(json!({"link": link})))?;
     }
     Ok(())
+}
+
+/// What tells a command that goes on to stop.
+pub enum Stop {
+    /// Whoever runs the program as a library.
+    Told(oneshot::Receiver<()>),
+    /// Ctrl-C.
+    Interrupt(Signal),
+}
+
+impl Stop {
+    /// `stop`, or, without it, Ctrl-C, which is heard from now on. Within a runtime.
+    pub fn by(stop: Option<oneshot::Receiver<()>>) -> io::Result<Self> {
+        Ok(match stop {
+            Some(stop) => Self::Told(stop),
+            None => Self::Interrupt(signal(SignalKind::interrupt())?),
+        })
+    }
+
+    /// Waits until it does. After Ctrl-C a second one ends the program at once.
+    pub async fn told(self) {
+        match self {
+            Self::Told(stop) => drop(stop.await),
+            Self::Interrupt(mut interrupts) => {
+                interrupts.recv().await;
+                // It stops all the same if nobody reads this.
+                let told = json!({"stopping": "Ctrl-C again to stop at once"});
+                let _ = writeln!(io::stderr(), "{told}");
+                tokio::spawn(async move {
+                    interrupts.recv().await;
+                    process::exit(130);
+                });
+            }
+        }
+    }
 }
 
 /// The engine as the server runs it; finished when the server lets go of it, which `finished` is told.

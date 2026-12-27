@@ -8,11 +8,15 @@ use std::{
 
 use rheon::{
     Backend,
-    builder::{MakeRequesting, MakeServing, Opens, Purpose, Unlinked},
+    builder::{
+        MakeRequesting, MakeServing, Opens, Purpose, Requesting, ServingLink, Unlinked,
+        network::ConnectsOn,
+    },
     cluster::{Device, Host, InMemory, Local},
     cpu::{self, Cpu},
 };
-use serde_json::Value;
+use rheon_transport_jaccl::{JacclPairCopied, JacclRouted, Over, builder::OpensRdma};
+use serde_json::{Map, Value};
 
 use crate::{
     Command, Failure, Offered,
@@ -31,13 +35,41 @@ fn this_host() -> Host<Local> {
     Host::local("host")
 }
 
+/// The kinds of network whose replies a host copies, on any backend, opened as `O` opens them: a routed set first, which any number of hosts can
+/// be in.
+pub type Copied<O> = (Over<JacclRouted, O>, Over<JacclPairCopied, O>);
+
+/// Those kinds, tuned as `link` says.
+pub fn copied<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {
+    let pair = JacclPairCopied::new().with_slots(link.slots());
+    (
+        Over::new(link.routed(), opens.clone()),
+        Over::new(pair, opens),
+    )
+}
+
+/// The number that `options` of a device say it has among its driver's: the first unless they say one. A device whose options say something else is
+/// refused once it is [driven](Host::driven).
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "backend-cuda", feature = "backend-vulkan")
+))]
+fn ordinal<N: TryFrom<u64> + Default>(options: &Map<String, Value>) -> N {
+    let said = options.get("ordinal").and_then(Value::as_u64);
+    said.and_then(|said| said.try_into().ok())
+        .unwrap_or_default()
+}
+
 /// A backend the program runs on.
 pub trait Platform: Backend {
     /// What makes the link its ranks connect by, at either end.
     type Link: MakeRequesting<Self> + MakeServing<Self> + Send;
 
     /// What drives the device that it runs on.
-    type Driver: Opens<Backend = Self>;
+    type Driver: Opens<Backend = Self> + Sync;
+
+    /// The kinds of network that hosts described in files connect, the preferred first, opened as `O` opens them.
+    type Kinds<O: OpensRdma>: ConnectsOn<Self, Link: Requesting<Self> + ServingLink<Self>>;
 
     /// Whether `--vulkan-device` says which of its devices it runs on.
     const ACCEPTS_VULKAN_DEVICE: bool = false;
@@ -48,8 +80,18 @@ pub trait Platform: Backend {
         None
     }
 
-    /// The device, its driver tuned as its section of `settings` says. The physical adapter that is opened is told in `adapter`, where the
-    /// backend says one.
+    /// What drives the device that `options` tell from its others, tuned as its section of `settings` says. The physical adapter that is opened is told
+    /// in `adapter`, where the backend says one.
+    fn driver(
+        options: &Map<String, Value>,
+        settings: &mut Settings,
+        adapter: &Arc<OnceLock<Value>>,
+    ) -> Result<Self::Driver, Failure>;
+
+    /// Its kinds of network, tuned as `link` says.
+    fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Self::Kinds<O>;
+
+    /// The device of a host that no file describes, as `command` chooses it, driven by its [`driver`](Self::driver).
     fn device(
         command: &Command,
         settings: &mut Settings,
@@ -76,13 +118,27 @@ pub trait Platform: Backend {
 impl Platform for cpu::Backend {
     type Link = Unlinked;
     type Driver = Cpu;
+    type Kinds<O: OpensRdma> = Copied<O>;
+
+    fn driver(
+        _: &Map<String, Value>,
+        _: &mut Settings,
+        _: &Arc<OnceLock<Value>>,
+    ) -> Result<Cpu, Failure> {
+        Ok(Cpu)
+    }
+
+    fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {
+        copied(link, opens)
+    }
 
     fn device(
         _: &Command,
-        _: &mut Settings,
-        _: &Arc<OnceLock<Value>>,
+        settings: &mut Settings,
+        adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Cpu, InMemory>, Failure> {
-        Ok(this_host().device("cores").driven_by(Cpu).host_memory())
+        let cpu = Self::driver(&Map::new(), settings, adapter)?;
+        Ok(this_host().device("cores").driven_by(cpu).host_memory())
     }
 
     fn link(_: &link::Tuning) -> Option<Unlinked> {
