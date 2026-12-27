@@ -542,6 +542,90 @@ fn a_second_channel_that_fails_ends_the_first() {
     all_let_go(&fabric);
 }
 
+/// A routed set whose end here hears where the first host listens, tries to listen there too, says what `came` of it, and gives up.
+#[derive(Clone)]
+struct ListensThereToo {
+    on: Arc<Fabric>,
+    came: mpsc::Sender<io::Result<TcpListener>>,
+}
+
+/// The kind whose place it takes.
+type OnFabricRouted = Over<JacclRouted, OnFabric>;
+
+impl NetworkKind for ListensThereToo {
+    const NAME: &'static str = JacclRouted::NAME;
+    const FORMS: Forms = JacclRouted::FORMS;
+    type Interface = Rdma;
+
+    fn paths(wires: &Wires<'_>) -> rheon_cluster::Result<Paths> {
+        JacclRouted::paths(wires)
+    }
+}
+
+impl Connects for ListensThereToo {
+    type Control = <OnFabricRouted as Connects>::Control;
+
+    fn control(&self, member: &Member) -> Self::Control {
+        OnFabricRouted::new(JacclRouted::new(), OnFabric(Arc::clone(&self.on))).control(member)
+    }
+
+    fn forward(&self, _: &Member, _: &Self::Control) -> Result<()> {
+        unreachable!("both hosts of the set talk")
+    }
+}
+
+impl ConnectsOn<Backend> for ListensThereToo {
+    type Link = ();
+
+    fn connect(&self, member: &Member, _: &Self::Control, _: &Arc<Backend>) -> Result<Vec<()>> {
+        // The set's generation, the port, and whether it is measured.
+        let mut stream = member.stream(0, "coordinator")?;
+        let mut says = [[0; 8]; 3];
+        for number in &mut says {
+            stream.read_exact(number).map_err(Error::link_lost)?;
+        }
+        let port = u16::try_from(u64::from_le_bytes(says[1])).map_err(Error::link_lost)?;
+
+        let at = (stream.peer_addr().map_err(Error::link_lost)?.ip(), port);
+        drop(self.came.send(TcpListener::bind(at)));
+        Err(Error::link_lost(io::Error::other("it only looks")))
+    }
+}
+
+/// Else a program that binds the port by its number would take what the set's hosts say to the first one, and reset it.
+#[test]
+fn nobody_else_can_listen_where_a_set_meets() {
+    let fabric = Arc::new(Fabric::default());
+    let on = Arc::clone(&fabric);
+    let cables = [("set", "desk", "tower")];
+    let came = on_each(
+        cabled(&["desk", "tower"], &cables),
+        &cables,
+        move |start, own, wirings| {
+            let backend = Arc::new(Backend::new());
+            if own.name == "desk" {
+                let connecting = Connecting::of(start, kinds(&on));
+                let connected = connecting.connect(own, wirings, &backend, soon());
+                assert!(connected.is_err());
+                return None;
+            }
+
+            let (sends, came) = mpsc::channel();
+            let kind = ListensThereToo {
+                on: Arc::clone(&on),
+                came: sends,
+            };
+            let connected = Connecting::of(start, kind).connect(own, wirings, &backend, soon());
+            assert!(connected.is_err());
+            came.recv().ok()
+        },
+    );
+
+    let came = came["tower"].as_ref().expect("it heard where");
+    assert_matches!(came, Err(error) if error.kind() == io::ErrorKind::AddrInUse);
+    all_let_go(&fabric);
+}
+
 /// One host gives up after longer and longer, so at every point of connecting two sets and two pairs, and once they are connected.
 #[test]
 fn whenever_a_host_gives_up_every_host_ends() {
