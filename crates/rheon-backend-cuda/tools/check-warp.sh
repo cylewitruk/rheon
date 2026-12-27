@@ -28,7 +28,8 @@ if [[ $# -gt 0 ]]; then
             grep -Fq ".entry ${name}_${dtype}(" target/warp-1.ptx
         done
     done
-    for name in finish_route route_order; do
+    for name in finish_route route_order grad_add grad_zero grad_fold grad_adam grad_dense grad_affine grad_norm grad_norm_with_inverse warp_rms_inverse_f32 warp_rms_inverse_bf16 grad_unary \
+        grad_scale grad_dot grad_swiglu grad_project grad_pair grad_triple grad_rank grad_stats grad_attention; do
         grep -Fq ".entry ${name}(" target/warp-1.ptx
     done
     shasum -a 256 target/warp-1.ptx

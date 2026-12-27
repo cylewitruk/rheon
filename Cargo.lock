@@ -1974,6 +1974,7 @@ dependencies = [
  "rheon-core",
  "rheon-devices",
  "rheon-experts",
+ "rheon-gpu-backward",
  "rheon-layers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -1999,6 +2000,7 @@ dependencies = [
  "rheon-core",
  "rheon-devices",
  "rheon-experts",
+ "rheon-gpu-backward",
  "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
@@ -2188,6 +2190,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "rheon-gpu-backward"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers",
  "thiserror",
 ]
 

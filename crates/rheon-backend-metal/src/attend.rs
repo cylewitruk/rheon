@@ -4,7 +4,8 @@ pub mod latent;
 
 use std::{ptr, sync::Arc};
 
-use rheon_core::{CacheRows, DType, Error, Result};
+use rheon_core::{CacheRows, DType, DeviceBuffer as _, Error, Result};
+use rheon_gpu_backward::attention;
 use rheon_layers::{
     attn::{
         Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickOrder, PickedReads,
@@ -116,6 +117,7 @@ const STEPS: usize = 352;
 
 /// The function constant that says a call's picks may be in blocks.
 const ORDERED: usize = 358;
+const NORMALIZED: usize = 359;
 
 /// The function constant that says a read by blocks is read `Wide`.
 const WIDE: usize = 354;
@@ -412,6 +414,8 @@ struct Reading<'a> {
     combining: &'a Combining<'a, Backend>,
     scalar: Scalar,
     form: ReadForm,
+    /// Per-head maxima and sums requested by a training forward.
+    norms: Option<&'a Buffer>,
     /// Whether picks of a source may be in blocks.
     ordered: bool,
 }
@@ -713,7 +717,14 @@ impl Reading<'_> {
             // SAFETY: as for this function.
             return unsafe { self.blocks(batch, arguments, &template, rows, splits, room) };
         }
+        let saved = self
+            .norms
+            .map(|n| view(n).part(DType::F32, at * p.heads * 2, rows * p.heads * 2));
+        if let Some(norms) = &saved {
+            arguments = arguments.buffer(25, norms.clone(), Use::Write);
+        }
         let constants = [
+            (NORMALIZED, saved.is_some()),
             (PICKS, picks.is_some()),
             (SINKS, sunk),
             (STEPS, !self.combining.steps.is_empty()),
@@ -731,12 +742,18 @@ impl Reading<'_> {
         }
         let merge = [template[0].clone(), template[2].clone()];
         let launch = Launch {
-            kernel: Kernel::new(Family::Attend, "attend_merge", &merge)
-                .with_constants(&[(PICKS, own.is_some()), (SINKS, sunk)]),
+            kernel: Kernel::new(Family::Attend, "attend_merge", &merge).with_constants(&[
+                (PICKS, own.is_some()),
+                (SINKS, sunk),
+                (NORMALIZED, saved.is_some()),
+            ]),
             grid: Grid::Groups([p.heads, rows, 1]),
             group: [32, 1, 1],
         };
         let mut arguments = self.shared(&prepared)?;
+        if let Some(norms) = saved {
+            arguments = arguments.buffer(25, norms, Use::Write);
+        }
         if let Some(own) = &own {
             arguments = picked(arguments, &prepared, own, false);
         }
@@ -800,45 +817,70 @@ impl<S: Sources> Attend<S> for Backend {
         sequences: &[KeyedRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        let scalar = Scalar::new(params.dtype)?;
-        let all = check_attend::<S, Self>(params, sources, combining, queries, sequences, out)?;
-        let mut reads = Vec::with_capacity(all.len());
-        for ranges in all {
-            reads.push(match &ranges[..] {
-                [] => read(0, 0)?,
-                [range] => read(range.start, range.len())?,
-                _ => {
-                    return Err(Error::capability(AttentionError::Ranges {
-                        actual: ranges.len(),
-                    }));
-                }
-            });
-        }
-        let reading = Reading {
-            backend: self,
-            params,
-            combining,
-            scalar,
-            form: ReadForm::Tree,
-            ordered: false,
-        };
-        let mut at = 0;
-        for s in sequences {
-            // SAFETY: the call is checked, and the reads are the rows'.
-            unsafe {
-                reading.sequence(
-                    batch,
-                    &[s],
-                    [queries, out],
-                    at,
-                    &reads[at..at + s.rows],
-                    None,
-                )
-            }?;
-            at += s.rows;
-        }
-        Ok(())
+        normalized::<S>(
+            self, batch, params, sources, combining, queries, sequences, out, None,
+        )
     }
+}
+
+/// Run the same forward with optional per-head normalizations.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attention operands and optional saved norms"
+)]
+pub fn normalized<S: Sources>(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &AttendParams,
+    sources: &S::Params,
+    combining: &Combining<'_, Backend>,
+    queries: &Buffer,
+    sequences: &[KeyedRows<'_, Backend>],
+    out: &mut Buffer,
+    norms: Option<&Buffer>,
+) -> Result<()> {
+    let scalar = Scalar::new(params.dtype)?;
+    let all = check_attend::<S, Backend>(params, sources, combining, queries, sequences, out)?;
+    if let Some(saved) = &norms {
+        attention::norms::<Backend>(params, all.len()).check_bytes(saved.byte_len())?;
+    }
+    let mut reads = Vec::with_capacity(all.len());
+    for ranges in all {
+        reads.push(match &ranges[..] {
+            [] => read(0, 0)?,
+            [range] => read(range.start, range.len())?,
+            _ => {
+                return Err(Error::capability(AttentionError::Ranges {
+                    actual: ranges.len(),
+                }));
+            }
+        });
+    }
+    let reading = Reading {
+        backend,
+        params,
+        combining,
+        scalar,
+        form: ReadForm::Tree,
+        ordered: false,
+        norms,
+    };
+    let mut at = 0;
+    for s in sequences {
+        // SAFETY: the call is checked, and the reads are the rows'.
+        unsafe {
+            reading.sequence(
+                batch,
+                &[s],
+                [queries, out],
+                at,
+                &reads[at..at + s.rows],
+                None,
+            )
+        }?;
+        at += s.rows;
+    }
+    Ok(())
 }
 
 impl AttendPicked for Backend {
@@ -935,6 +977,7 @@ pub fn attend_picked_in(
             scalar,
             form,
             ordered,
+            norms: None,
         };
         let own: Vec<&KeyedRows<'_, Backend>> = sources
             .iter()

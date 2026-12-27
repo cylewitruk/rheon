@@ -1,6 +1,6 @@
 # Pruning and training
 
-rheon trains LoRA terms on a made-up Llama, on the CPU. The backward of routed experts, recurrent layers and other residuals,
+rheon trains LoRA terms on a made-up Llama on the CPU and Metal. CUDA device tests await hardware. The backward of routed experts, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training aren't built:
 [backward passes](https://github.com/cylewitruk/rheon/issues/322) has the design of training's rest, and the sections below marked so are
 constraints that everything else must leave room for.
@@ -9,7 +9,7 @@ constraints that everything else must leave room for.
 | ---- | ---- | ---- |
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on the CPU and Metal, and on CUDA with the CPU in the device's place | `rheon_layers::base` |
-| [Backward families](#backward-families) | What LoRA on a Llama needs, on the CPU only | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [Backward families](#backward-families) | Dense Llama LoRA on CPU and Metal, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
 How close they are to the references, and an update's time, is [measured](../benchmarks/training/README.md).
@@ -161,7 +161,7 @@ gives the base output's. `product_back_with` makes a product's whole input gradi
 once.
 
 **Terms on one input, together.** `Stacked<T>` is term kind `T` whose terms of products that read the same rows (queries, keys and
-values; gate and up) run as one product of their `A`s, where the backend has it (`LowRankStacked`, the CPU's). It takes terms added
+values; gate and up) run as one product of their `A`s, through `LowRankStacked` on CPU, Metal and CUDA. It takes terms added
 after the rounding of unbiased products, and gives the bytes they give one by one. A training forward can keep each `x · Aᵀ` for the
 backward, which made an update 1.9% faster on the CPU; stacking alone made no difference there
 ([measured](../benchmarks/training/stacked-terms.md)).
@@ -183,13 +183,20 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
   that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
   `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.
 
-| Has a backward, on the CPU | Doesn't yet |
+| Has a backward on CPU, Metal and CUDA | Doesn't yet |
 | ---- | ---- |
 | Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed, routed experts and routes |
 | Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
 | The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
 
-Metal and CUDA have none of them.
+Metal and CUDA share [a backend support crate](../../crates/rheon-gpu-backward/README.md) for gradient kernels.
+Each backend uses its own queue and matrix readers. Gradients and Adam state use `f32`, including for `bf16` activations. Metal saves softmax
+maxima and sums in `f32`, CUDA in `f64`. Query, key and value gradients each have one writer per tile.
+
+The [shared tests](../../crates/rheon-testing/src/ops/backward.rs) compare with CPU results. A
+[chunked Llama update](../../crates/rheon-arch-llama/tests/train/device.rs) checks gradients against the CPU, factors
+against the PyTorch fixture and the next update after resume against an uninterrupted run on the same backend.
+These tests have run on the CPU and Metal. CUDA has compilation and host checks only.
 
 ## The trainer
 

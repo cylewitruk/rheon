@@ -12,6 +12,7 @@ repository = "https://github.com/cylewitruk/rheon"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 rheon = { path = "crates/rheon" }
 rheon-core = { path = "crates/rheon-core" }
+rheon-gpu-backward = { path = "crates/rheon-gpu-backward" }
 rheon-decoder = { path = "crates/rheon-decoder" }
 rheon-devices = { path = "crates/rheon-devices" }
 rheon-elsewhere = { path = "crates/rheon-elsewhere" }

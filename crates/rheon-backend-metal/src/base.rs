@@ -10,8 +10,8 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 use rheon_layers::base::{
-    Add, BestTokens, CopyRows, ExactGroupedLinear, ExactLinear, LayerNorm, NormParams, Operation,
-    Read, Reads, RmsNorm, RmsNormOnce, Usage, check_layer_norm,
+    Add, BestTokens, Contribution, CopyRows, ExactGroupedLinear, ExactLinear, LayerNorm,
+    NormParams, Operation, Read, Reads, RmsNorm, RmsNormOnce, Usage, check_layer_norm,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -2186,6 +2186,57 @@ impl Stored for DenseLayout {
         }
         check_dense(Scalar::new(self.dtype())?, usage.dtype)
     }
+}
+
+/// Compute dY · W in f32, including for lower precision forward activations.
+pub fn linear_back<F: Format>(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    dy: &Buffer,
+    Contribution { out, add }: Contribution<'_, Backend>,
+) -> Result<()> {
+    F::check(matrix)?;
+    let [outputs, inputs] = matrix.shape();
+    let rows = TensorDesc::count_rows(DType::F32, outputs, dy.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, inputs]).check_bytes(out.byte_len())?;
+    let usage = Usage::new(Operation::LinearBack, dtype, arithmetic);
+    let ends = [(view(dy), Use::Read), (view(out), Use::Write)];
+    let dims = [outputs, inputs, usize::from(add)];
+    batch.atomically(|batch| {
+        // The weight representation fixes the slots for dY, dX and the shape.
+        let (name, args, dy_slot, shape_slot) = match &matrix.0 {
+            Kind::Dense(dense) => {
+                Scalar::new(usage.dtype)?;
+                let weight = dense.plain(backend, batch)?;
+                let kind = u32::from(dense.shape.scalar == Scalar::Bf16);
+                let args =
+                    Arguments::in_order([(weight, Use::Read)], []).constant(3, kind.to_ne_bytes());
+                ("grad_dense", args, 1, 4)
+            }
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(q) => (
+                "grad_affine",
+                affine::gradient(backend, batch, usage, q)?,
+                3,
+                8,
+            ),
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => return Err(Error::capability(fp::BlockProductError::Product)),
+        };
+        let mut args = args;
+        for (at, (v, access)) in ends.into_iter().enumerate() {
+            args = args.buffer(dy_slot + at, v, access);
+        }
+        for (at, n) in dims.into_iter().enumerate() {
+            args = args.constant(shape_slot + at, (n as u64).to_ne_bytes());
+        }
+        let kernel = Kernel::new(Family::Backward, name, &["0".into()]);
+        // SAFETY: the checked matrix and gradients cover one dot product per input and row.
+        unsafe { values(backend, batch, kernel, [rows * inputs, 1], args) }
+    })
 }
 
 /// A format whose matrices are [`Matrix`].

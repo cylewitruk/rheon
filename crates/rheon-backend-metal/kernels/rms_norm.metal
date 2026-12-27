@@ -128,6 +128,9 @@ template <typename T>
 // Whether `rms_flat` writes a row as it is, and its inverse RMS apart.
 constant bool flat_raw_c [[function_constant(374)]];
 constant bool flat_raw = is_function_constant_defined(flat_raw_c) && flat_raw_c;
+// The backward needs the same inverse without writing activation rows.
+constant bool flat_inverse_c [[function_constant(378)]];
+constant bool flat_inverse = is_function_constant_defined(flat_inverse_c) && flat_inverse_c;
 
 // A row's norm in `f32`, without weights: the sums of both kernels above, at their widths. If `flat_raw`, the row in `f32` as it is,
 // and its inverse RMS in `inverses`.
@@ -147,7 +150,6 @@ template <typename T>
   threadgroup float sums[32];
 
   x += gid * size_t(width);
-  out += gid * size_t(width);
 
   float acc = 0;
   for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
@@ -157,6 +159,13 @@ template <typename T>
     }
   }
   finish_rms(acc, sums, inverse, eps, width, simd_lane_id, simd_group_id);
+  if (flat_inverse) {
+    if (lid == 0) {
+      out[gid] = inverse[0];
+    }
+    return;
+  }
+  out += gid * size_t(width);
   if (flat_raw && lid == 0) {
     inverses[gid] = inverse[0];
   }

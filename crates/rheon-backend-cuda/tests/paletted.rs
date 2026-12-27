@@ -1,10 +1,7 @@
 //! Matrices whose scales and biases are a palette, decoded first, against the same matrices quantized: from host tensors and from
 //! experts' records, byte for byte; and beside escaped experts, decoded in the same call.
 
-#[path = "common/affine.rs"]
-mod affine;
-
-use affine::Host;
+use rheon_quant_mlx::testing::affine::Host;
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_core::{

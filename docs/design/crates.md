@@ -63,6 +63,7 @@ What it is, how it is used and its state, a readme a crate; a crate's other docs
 | [`rheon-devices`](../../crates/rheon-devices/README.md) | The devices that an engine runs on, each opened once, whatever runs there. |
 | [`rheon-elsewhere`](../../crates/rheon-elsewhere/README.md) | Parts of a model on another device of its host, and what crosses to it and back. |
 | [`rheon-experts`](../../crates/rheon-experts/README.md) | Stores of a model's experts and what they are made of: where records come from (a `Reader`), which experts stay (a `Keep` rule), and the stores that put them in slots. |
+| [`rheon-gpu-backward`](../../crates/rheon-gpu-backward/README.md) | Gradient kernels, operand checks and training operations shared by Metal and CUDA. |
 | [`rheon-layers`](../../crates/rheon-layers/README.md) | The op families' contracts: the traits a backend implements for each kind of operation, their default compositions, and the weight, state and shape descriptions they take, a module a family. |
 | [`rheon-mixers`](../../crates/rheon-mixers/README.md) | What reads the past: ready-made layers that attend to, or keep a memory of, a sequence's earlier rows, and the contract one's own has to meet. |
 | [`rheon-parallel-expert`](../../crates/rheon-parallel-expert/README.md) | Expert parallelism: a model's experts split over ranks, each run by the rank that a `Placement` names, the routing rank asking the others for theirs over links and combining the replies in the route's order. |

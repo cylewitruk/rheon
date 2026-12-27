@@ -27,6 +27,8 @@ pub enum Operation {
     Forward,
     /// `x · W`.
     Transposed,
+    /// Input gradients in f32 with the forward weights.
+    LinearBack,
     /// `x · Wᵀ + bias`, rounded once.
     Biased,
     /// `x · Wᵀ` for an expert's picks, which follow each other.
@@ -296,6 +298,7 @@ fn key(usage: Usage) -> u32 {
         Operation::Routed => 5,
         Operation::Turns => 6,
         Operation::Embedding => 7,
+        Operation::LinearBack => 8,
     };
     let dtype = match usage.dtype {
         DType::F32 => 0,
@@ -495,9 +498,10 @@ mod tests {
         }
     }
 
-    const OPERATIONS: [Operation; 8] = [
+    const OPERATIONS: [Operation; 9] = [
         Operation::Forward,
         Operation::Transposed,
+        Operation::LinearBack,
         Operation::Biased,
         Operation::Gathered,
         Operation::Picked,

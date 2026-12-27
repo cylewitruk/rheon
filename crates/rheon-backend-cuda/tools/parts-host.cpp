@@ -33,6 +33,8 @@ static T __shfl_xor_sync(u32 mask, T v, int bit) {
 // Only the sequential route fixture uses this intrinsic.
 static void atomicExch(u32* word, u32 v) { *word = v; }
 #include "../kernels/routed.cu"
+using std::isinf;
+#include "../../rheon-gpu-backward/src/backward.h"
 
 // No inter-warp dependencies. Reuse the 32 workers across a grid.
 template<class F>
@@ -135,6 +137,7 @@ static void norms() {
     constexpr u32 width = 67;
     float x[2 * width], w[2 * width], bias[width], y[2 * width];
     u16 b[2 * width], rounded[2 * width], grouped[2 * width];
+    float rms_f32[2 * width], inverses_f32[2], inverses_bf16[2];
     for (u32 i = 0; i < 2 * width; ++i) {
         x[i] = sample(i);
         b[i] = bf16_of(x[i]);
@@ -144,6 +147,9 @@ static void norms() {
     launch(2, [&] { warp_layer_f32(x, w, bias, y, 2, width, 1e-5f); });
     launch(2, [&] { warp_rms_bf16(b, w, rounded, width, 1e-5f, 1, 1); });
     launch(2, [&] { warp_rms_bf16(b, w, grouped, width, 1e-5f, 0, 2); });
+    launch(2, [&] { warp_rms_f32(x, nullptr, rms_f32, width, 1e-5f, 0, 1); });
+    launch(2, [&] { warp_rms_inverse_f32(x, inverses_f32, width, 1e-5f); });
+    launch(2, [&] { warp_rms_inverse_bf16(b, inverses_bf16, width, 1e-5f); });
     for (u32 r = 0; r < 2; ++r) {
         double mean = 0, squares = 0;
         for (u32 c = 0; c < width; ++c) {
@@ -158,6 +164,8 @@ static void norms() {
             float rms = float(x[i] / std::sqrt(squares + 1e-5));
             assert(rounded[i] == bf16_of(round_bf16(rms) * w[c]));
             assert(grouped[i] == bf16_of(rms * w[i]));
+            assert(rms_f32[i] == x[i] * inverses_f32[r]);
+            assert(grouped[i] == bf16_of(x[i] * inverses_bf16[r] * w[i]));
         }
     }
 }
@@ -296,15 +304,16 @@ static void ordinary() {
     for (u32 j = 0; j < 40; ++j) keys[j] = sample(j);
     u64 spans[] = {(u64)keys, (u64)keys}, places[] = {42}, firsts[] = {0, 0}, at[] = {0};
     u32 starts[] = {0, 2}, ranges[] = {1, 35, 37, 40}, step = STEP_DISTANCE;
-    double want[37], got[37];
+    double want[37], got[37], saved[2], parallel[2];
     blockIdx.x = threadIdx.x = 0;
     attend_weights_f32(&q, spans, starts, ranges, places, firsts, 1, &step, nullptr, nullptr, nullptr, &slope, &sink,
-                       want, at, 1, 1, 1, 1, 1);
+                       want, at, 1, 1, 1, 1, 1, saved);
     launch(1, [&] {
         warp_weights_f32(&q, spans, starts, ranges, places, firsts, 1, &step, nullptr, nullptr, nullptr, &slope, &sink,
-                         got, at, 1, 1, 1, 1, 1);
+                         got, at, 1, 1, 1, 1, 1, parallel);
     });
     assert(std::equal(got, got + 37, want));
+    assert(saved[1] > 0 && saved[0] == parallel[0] && saved[1] == parallel[1]);
 
     // Two nonempty logical blocks separated by an empty one. The last
     // block raises the maximum. Only numerator weights are rounded.
@@ -419,6 +428,84 @@ static void routes() {
     }
 }
 
+// Execute the scalar CUDA bodies, including the inactive tail of a block.
+static void gradients() {
+    blockIdx.x = 0;
+    float x[] = {2, -1, 3, 4}, dy[] = {2, 1}, sum[] = {1, 2}, dx[4] = {}, product[2] = {};
+    auto bytes = [](const float* data) { return reinterpret_cast<const grad_byte*>(data); };
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_fold(bytes(x), dy, sum, 2, 2, 1, 0, 2);
+        grad_dense(bytes(x), dy, dx, 0, 1, 2, 0, 4);
+        grad_project(bytes(x), x, product, 2, 1, 0, 0.5f, 2);
+    }
+    assert(sum[0] == 8 && sum[1] == 4);
+    assert(dx[0] == 4 && dx[1] == -2 && dx[2] == 2 && dx[3] == -1);
+    assert(product[0] == 2.5f && product[1] == 1.0f);
+
+    // Both stacked projections must preserve individual sums for uneven ranks.
+    float pair[4], other[2], third[2], folded[4];
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_pair(bytes(x), x, x, pair, other, 2, 0, 2, 1, 4);
+        grad_triple(bytes(x), x, x, x, folded, other, third, 2, 0, 2, 1, 1, 4);
+    }
+    assert(std::equal(pair, pair + 4, folded) && pair[0] == 5 && pair[3] == 25);
+    assert(third[0] == 5 && third[1] == 2 && std::equal(other, other + 2, third));
+
+    // Equal logits, first class selected, seeded with minus one for cross-entropy.
+    float scores[] = {0, 0}, seeds[] = {-1, 0}, stats[2], ds[2];
+    u32 target = 0;
+    threadIdx.x = 0;
+    grad_stats(bytes(scores), &target, nullptr, stats, 2, 0, 0, 0, 1);
+    grad_stats(bytes(scores), &target, seeds, ds, 2, 0, 1, 0, 1);
+    assert(stats[0] == -logf(2) && stats[1] == logf(2));
+    assert(ds[0] == -0.5f && ds[1] == 0.5f);
+
+    // A packed row [2, 1] and the same product through an adapter transpose.
+    grad_byte packed = 0x12;
+    float unit = 1, affine[2], rank[2], scaled[2], squared[2], dg[2], du[2], dot;
+    for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+        grad_affine(&packed, bytes(&unit), bytes(scores), dy, affine, 4, 2, 0, 1, 2, 0, 0, 2);
+        grad_rank(dy, dy, rank, 2, 1, 0, 1, 2);
+        grad_scale(bytes(x), dy, scaled, 0, 0, 2, 2);
+        grad_dot(bytes(x), dy, &dot, 0, 0, 2, 1);
+        grad_unary(bytes(x), dy, squared, 0, 0, 4, 0, 0, 2);
+        grad_swiglu(bytes(scores), bytes(x), dy, dg, du, 0, 0, 0, 0, 0, 0, 2);
+    }
+    assert(affine[0] == 4 && affine[1] == 2 && std::equal(affine, affine + 2, rank));
+    assert(scaled[0] == 4 && scaled[1] == 2 && dot == 3);
+    assert(squared[0] == 8 && squared[1] == -2);
+    assert(dg[0] == 2 && dg[1] == -0.5f && du[0] == 0 && du[1] == 0);
+
+    // At x = 0 with epsilon one, RMS normalization passes the seed through.
+    threadIdx.x = 0;
+    grad_norm(bytes(scores), nullptr, dy, dx, 2, 0, 0, 0, 1, 1);
+    assert(dx[0] == 2 && dx[1] == 1);
+    float inverse = 0.25f, explicit_dx[2];
+    grad_norm_with_inverse(bytes(scores), nullptr, dy, &inverse, explicit_dx, 2, 0, 0, 0, 1);
+    assert(explicit_dx[0] == 0.5f && explicit_dx[1] == 0.25f);
+    grad_zero(dx, 1);
+    grad_add(dy + 1, dx, 1, 1);
+    assert(dx[0] == 1 && dx[1] == 1);
+
+    float m, v, updated;
+    grad_adam(x, dy, scores, scores, &m, &v, &updated, 0.5f, 0, 1, 1, 1, 0, 1);
+    assert(m == 1 && v == 4 && updated == 1.5f);
+
+    // A zero query assigns half the mass to each key. Its derivative still sees their difference.
+    float q = 0, keys[] = {8, -1, 1}, values[] = {7, 8, 1, 3}, dq, dk[2], dv[2];
+    double saved[] = {0, 2}, mean;
+    u64 ranges[] = {2, 4, 0, 2};
+    void* outputs[] = {&mean, &dq, dk, dv};
+    for (u64 mode = 0; mode < 4; ++mode) {
+        for (threadIdx.x = 0; threadIdx.x < 32; ++threadIdx.x) {
+            grad_attention(bytes(&q), bytes(keys), bytes(values), dy, saved, ranges, nullptr, nullptr, &mean,
+                           static_cast<grad_byte*>(outputs[mode]), 0, 0, 0, 1, 1, 1, 1, 1, 0, mode, 0, 0,
+                           1, 2, 1.0f, mode < 2 ? 1 : 2);
+        }
+    }
+    assert(mean == 4 && dq == 2 && dk[0] == 0 && dk[1] == 0 && dv[0] == 1 && dv[1] == 1);
+}
+
 int main() {
     ordinary();
     rows();
@@ -432,5 +519,6 @@ int main() {
     latent(33);
     latent(513);
     extremes();
-    puts("CUDA host checks passed for projections, reductions, index scores, attention, streams and routing");
+    gradients();
+    puts("CUDA host checks passed for projections, reductions, index scores, attention, streams, routing and gradients");
 }

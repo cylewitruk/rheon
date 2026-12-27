@@ -40,7 +40,9 @@ let mut ready = Engine::for_model::<Glm5>()
 - **Built:** every forward family of `rheon-layers` but experts written as steps (`ExpertSteps`), for `Dense` and, by feature,
   MLX's affine format and blocks of small floats; both arithmetic profiles, *Replay* (MLX's or the reference prototype's bytes, on
   the GPU class they were recorded on) and *Native*; routes that stay on the device; paletted matrices read in place, escaped ones
-  read in place or decoded first. No backward families: LoRA terms on products, forward only.
+  read in place or decoded first.
+- **Training** includes [backward families](../rheon-gpu-backward/README.md) for dense and MLX affine weights, LoRA
+  and Adam. A chunked Llama update and resume run on Metal.
 - **Exact:** `ExactLinear<Dense>`, `ExactGroupedLinear<Dense>`, `ExactFeedForward<Dense>`, `ExactMoe` and `ExactMoeRouted` for
   `Dense` and `Affine`, the residuals, and the attention and recurrent families for `Dense`. `ExactLinear<Affine>` isn't claimed: a rounded product's parts
   depend on the number of rows.

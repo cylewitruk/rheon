@@ -86,7 +86,7 @@ extern "C" __global__ void dense_rows_##T(const void* x, const void* w, u32 kind
                                           u64 rows, u64 inputs, u64 outputs, u64 xs, u64 ys) { \
     dense_rows<Channel_##T>(x, w, kind, bias, out, rows, inputs, outputs, xs, ys); \
 } \
-extern "C" __global__ void warp_weights_##T(SCORE_INPUTS, double* weights, SCORE_SHAPE) { \
+extern "C" __global__ void warp_weights_##T(SCORE_INPUTS, double* weights, SCORE_SHAPE, double* norms) { \
     SCORES(T); \
     __shared__ float top; \
     __shared__ double total; \
@@ -102,6 +102,7 @@ extern "C" __global__ void warp_weights_##T(SCORE_INPUTS, double* weights, SCORE
         total = -0.0; \
         for (u64 j = 0; j < n; ++j) total += own[j]; \
         if (sinks) total += (double)expf(sinks[h] - top); \
+        if (norms) { norms[2*(r*heads+h)] = top; norms[2*(r*heads+h)+1] = total; } \
     } \
     __syncwarp(); \
     for (u64 j = threadIdx.x; j < n; j += 32) own[j] /= total; \

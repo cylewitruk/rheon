@@ -26,6 +26,7 @@ rheon-testing = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+rheon-quant-mlx = { workspace = true, features = ["testing"] }
 half.workspace = true
 rheon-quant-fp = { workspace = true, features = ["testing"] }
 rheon-experts.workspace = true

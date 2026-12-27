@@ -16,6 +16,7 @@
 #[cfg(feature = "quant-mlx")]
 mod affine;
 mod attn;
+mod backward;
 mod base;
 mod blocks;
 #[cfg(all(test, feature = "quant-mlx"))]
