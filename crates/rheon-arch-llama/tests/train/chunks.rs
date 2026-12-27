@@ -9,12 +9,12 @@ use std::{
 
 use rheon_backend_cpu::{Batch, Completion, Signal};
 use rheon_core::{
-    FrozenStep, QueueId, Signal as _,
-    ir::{Backward, ValueId, between_chunks},
-    lower::Captures,
+    Cut, FrozenStep, QueueId, Signal as _,
+    ir::{Backward, ValueId, ValueKind, between_chunks, part_cuts},
+    lower::{ArchAgain, Captures},
     sequence::StepError,
 };
-use rheon_train::{Objective as _, Sums, add_partial};
+use rheon_train::{Objective as _, Sums};
 
 use super::*;
 
@@ -64,7 +64,7 @@ fn chunks_train_as_one_chunk_their_loss_bitwise_and_their_gradients_near() {
         for example in &update() {
             let n = example.tokens.len();
             let stats = |ranges: &[Range<usize>]| -> Vec<u32> {
-                let all = forwards((&model, &config), &queue, example, ranges);
+                let all = forwards((&model, &config), &queue, example, (ranges, WHOLE));
                 bits(&all.into_iter().flat_map(|f| f.stats).collect::<Vec<_>>())
             };
             let ranges: Vec<_> = (0..n).step_by(rows).map(|s| s..(s + rows).min(n)).collect();
@@ -91,10 +91,61 @@ struct Forward {
     /// Where its statistics are, and what they are.
     statistics: ValueId,
     stats: Vec<f32>,
+    plan: StepPlan<Backend>,
     derived: Backward<Backend>,
     values: Bindings<Backend>,
     captures: Captures<Backend>,
     frozen: FrozenStep<<Adapted as Architecture<Backend>>::State>,
+}
+
+/// How a chunk's steps run.
+#[derive(Clone, Copy, Debug)]
+struct How {
+    /// The most segments in memory at once, of steps cut where one part's work ends; none for a step in one.
+    segments: Option<usize>,
+    /// Whether every value a backward reads is kept, and what a plain residual's exit has no use for too; else a part's input is made
+    /// again.
+    kept: bool,
+}
+
+/// In one segment, a part's input made again.
+const WHOLE: How = How {
+    segments: None,
+    kept: false,
+};
+
+impl How {
+    /// `step` as it says, and where it is cut, of `plan`, `forward` or its backward.
+    fn cut(
+        self,
+        step: &mut Step<<Adapted as Architecture<Backend>>::State, Backend>,
+        (forward, plan): (&StepPlan<Backend>, &StepPlan<Backend>),
+    ) -> Vec<Cut> {
+        let Some(segments) = self.segments else {
+            return Vec::new();
+        };
+        step.run_ahead(NonZeroUsize::new(segments).unwrap());
+        let cuts = part_cuts(forward, plan);
+        assert_ne!(cuts, []);
+        cuts
+    }
+
+    /// `plan` as it says, of what its backward keeps.
+    fn declare(self, plan: &mut StepPlan<Backend>) {
+        if !self.kept {
+            return;
+        }
+        for at in 0..plan.stages().len() {
+            let stage = &plan.stages()[at];
+            if matches!(
+                stage.block,
+                Block::ResidualEnter { .. } | Block::ResidualExit { .. }
+            ) {
+                let every = stage.block.grads();
+                plan.declare(at, every).unwrap();
+            }
+        }
+    }
 }
 
 /// The plans of chunks `ranges` of a model training every term, and the states between them.
@@ -117,25 +168,29 @@ fn plans(
     (plans, between)
 }
 
-/// The forwards of `example` in chunks `ranges`, each a step on `queue`, in order, of a model training every term.
+/// The forwards of `example` in chunks `ranges`, each a step on `queue`, in order, run as `how` says, of a model training every term.
 fn forwards(
     (model, config): (&Adapted, &Running),
     queue: &Queue,
     example: &Example,
-    ranges: &[Range<usize>],
+    (ranges, how): (&[Range<usize>], How),
 ) -> Vec<Forward> {
     let keys: Vec<ParamKey> = products().iter().map(|p| key(p)).collect();
     let ids = |ids: &[u32]| Buffer::from_bytes(ids.iter().flat_map(|t| t.to_le_bytes()).collect());
-    let (plans, between) = plans((model, config), ranges);
+    let (mut plans, between) = plans((model, config), ranges);
+    for plan in &mut plans {
+        how.declare(plan);
+    }
     let mut sequence = Sequence::new(model.state().unwrap());
     let mut forwards = Vec::new();
-    for (n, (range, plan)) in ranges.iter().zip(&plans).enumerate() {
-        let (statistics, targets) = head(plan);
-        let order = (n > 0, n + 1 == ranges.len());
-        let seeding = Seeds::chunk(plan, vec![statistics], &between, order);
-        let derived = backward(plan, &seeding).unwrap();
+    let count = ranges.len();
+    for (n, (range, plan)) in ranges.iter().zip(plans).enumerate() {
+        let (statistics, targets) = head(&plan);
+        let order = (n > 0, n + 1 == count);
+        let seeding = Seeds::chunk(&plan, vec![statistics], &between, order);
+        let derived = backward(&plan, &seeding).unwrap();
         let mut captures = Captures::new(&derived.plan, &keys);
-        let mut values = Bindings::new(plan);
+        let mut values = Bindings::new(&plan);
         values
             .bind(
                 plan.inputs()[0],
@@ -152,8 +207,10 @@ fn forwards(
         let mut step = Step::new(queue);
         step.stage(&mut sequence, range.len()).unwrap();
         let lowerers = (Arch(model), ArchStats(model));
+        let cuts = how.cut(&mut step, (&plan, &plan));
         step.encode_kept(
-            (plan, &lowerers, &mut values),
+            (queue, &cuts),
+            (&plan, &lowerers, &mut values),
             (&[&sequence], &mut captures),
         )
         .unwrap();
@@ -165,6 +222,7 @@ fn forwards(
         forwards.push(Forward {
             statistics,
             stats,
+            plan,
             derived,
             values,
             captures,
@@ -175,22 +233,24 @@ fn forwards(
 }
 
 /// Each chunk's partials of every term, of `example` in chunks `ranges`, from `seeds`: each chunk's forward a step, in order, then
-/// each one's backward a step, last first, each finishing its own partials, which are read and not folded; in the chunks' order.
+/// each one's backward a step, last first, run as `how` says, each finishing its own partials, which are
+/// read and not folded; in the chunks' order.
 fn partials(
     (model, config): (&Adapted, &Running),
     (example, seeds): (&Example, &[f32]),
-    ranges: &[Range<usize>],
+    (ranges, how): (&[Range<usize>], How),
 ) -> Vec<BTreeMap<ParamKey, Vec<f32>>> {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
     let keys: Vec<ParamKey> = products().iter().map(|p| key(p)).collect();
-    let forwards = forwards((model, config), &queue, example, ranges);
+    let forwards = forwards((model, config), &queue, example, (ranges, how));
     let between = plans((model, config), ranges).1;
     let mut kept = model.kept_grads(&between, ranges).unwrap();
     let mut each = Vec::new();
     for (range, forward) in ranges.iter().zip(forwards).rev() {
         let Forward {
             statistics,
+            plan,
             derived,
             mut values,
             mut captures,
@@ -226,8 +286,10 @@ fn partials(
         let mut sequence = Sequence::new(model.state().unwrap());
         let mut step = Step::new(&queue);
         step.stage_frozen(&mut sequence, frozen).unwrap();
-        let lowerers = (ArchBack(model, &folds), Sums(&backend));
+        let lowerers = (ArchBack(model, &folds), Sums(&backend), ArchAgain(model));
+        let cuts = how.cut(&mut step, (&plan, &derived.plan));
         step.encode_back(
+            (&queue, &cuts),
             (&derived.plan, &lowerers, &mut back),
             (&[&sequence], &mut captures),
         )
@@ -239,14 +301,11 @@ fn partials(
         let mut finished = Vec::new();
         for (key, grads) in folds.into_grads().unwrap() {
             let partial = model.finish(batch, grads).unwrap();
-            // A copy of its own, so the partial is read as it was finished.
-            let mut copy = None;
-            add_partial(&backend, batch, &mut copy, &Adapted::gradients(&partial)).unwrap();
-            finished.push((key, copy.unwrap()));
+            finished.push((key, Adapted::gradients(partial)));
         }
         step.submit(&queue).unwrap().discard().unwrap();
         let read = (finished.into_iter())
-            .map(|(key, copy)| (key, copy.iter().flat_map(Buffer::to_f32s).collect()))
+            .map(|(key, partial)| (key, partial.iter().flat_map(Buffer::to_f32s).collect()))
             .collect();
         each.push(read);
     }
@@ -260,7 +319,12 @@ fn a_chunks_backward_over_another_chunks_forward_is_refused_before_encoding() {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
     // Two chunks of three rows each, so only which forward froze them tells them apart.
-    let mut both = forwards((&model, &config), &queue, &update()[0], &[0..3, 3..6]);
+    let mut both = forwards(
+        (&model, &config),
+        &queue,
+        &update()[0],
+        (&[0..3, 3..6], WHOLE),
+    );
     let first = both.remove(0);
     let mut second = both.remove(0);
     let folds: Folds<
@@ -268,7 +332,7 @@ fn a_chunks_backward_over_another_chunks_forward_is_refused_before_encoding() {
         <Adapted as Trains<Backend>>::Written,
         <Adapted as Trains<Backend>>::KeptGrad,
     > = Folds::new(BTreeMap::new());
-    let lowerers = (ArchBack(&model, &folds), Sums(&backend));
+    let lowerers = (ArchBack(&model, &folds), Sums(&backend), ArchAgain(&model));
     let mut sequence = Sequence::new(model.state().unwrap());
     let mut step = Step::new(&queue);
     step.stage_frozen(&mut sequence, first.frozen).unwrap();
@@ -276,6 +340,7 @@ fn a_chunks_backward_over_another_chunks_forward_is_refused_before_encoding() {
     let plan = &second.derived.plan;
     let refused = step
         .encode_back(
+            (&queue, &[]),
             (plan, &lowerers, &mut back),
             (&[&sequence], &mut second.captures),
         )
@@ -301,7 +366,7 @@ fn each_chunks_partial_folds_on_its_own_last_first_and_the_sequences_in_order() 
     for (example, seeds) in examples.iter().zip(&seeds) {
         let n = example.tokens.len();
         let ranges: Vec<_> = (0..n).step_by(rows).map(|s| s..(s + rows).min(n)).collect();
-        for chunk in partials((&model, &config), (example, seeds), &ranges)
+        for chunk in partials((&model, &config), (example, seeds), (&ranges, WHOLE))
             .into_iter()
             .rev()
         {
@@ -333,7 +398,12 @@ fn a_first_chunk_with_nothing_to_learn_gives_only_what_later_chunks_read_of_it()
     let (model, config) = fixture_model();
     let n = examples[0].tokens.len();
     let ranges: Vec<_> = (0..n).step_by(rows).map(|s| s..(s + rows).min(n)).collect();
-    let first = partials((&model, &config), (&examples[0], &seeds[0]), &ranges).swap_remove(0);
+    let first = partials(
+        (&model, &config),
+        (&examples[0], &seeds[0]),
+        (&ranges, WHOLE),
+    )
+    .swap_remove(0);
     // The last layer's queries reach no row a later chunk reads; a lower layer's keys do.
     let queries = &first[&key("parts.4.keys.queries")];
     assert!(queries.iter().all(|&v| v == 0.0), "{queries:?}");
@@ -350,11 +420,75 @@ fn a_first_chunk_with_nothing_to_learn_gives_only_what_later_chunks_read_of_it()
     );
 }
 
+#[test]
+fn an_updates_bytes_are_the_same_however_its_steps_are_cut_and_whatever_is_kept() {
+    let (model, config) = fixture_model();
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let examples = update();
+    let seeds = CrossEntropy.seeds(&examples).unwrap().unwrap();
+    let ways = [false, true].into_iter().flat_map(|kept| {
+        let segments = [None, Some(1), Some(2), Some(3)];
+        segments.map(|segments| How { segments, kept })
+    });
+    for rows in [usize::MAX, 3] {
+        // Each sequence's chunks' statistics, and their partials.
+        let run = |how: How| {
+            let of = (&model, &config);
+            let mut all = Vec::new();
+            for (example, seeds) in examples.iter().zip(&seeds) {
+                let n = example.tokens.len();
+                let rows = rows.min(n);
+                let ranges: Vec<_> = (0..n).step_by(rows).map(|s| s..(s + rows).min(n)).collect();
+                for forward in forwards(of, &queue, example, (&ranges, how)) {
+                    all.push(bits(&forward.stats));
+                }
+                for chunk in partials(of, (example, seeds), (&ranges, how)) {
+                    all.extend(chunk.values().map(|partial| bits(partial)));
+                }
+            }
+            all
+        };
+        let want = run(WHOLE);
+        for how in ways.clone() {
+            assert!(run(how) == want, "{how:?}, at most {rows} rows a chunk");
+        }
+    }
+}
+
+#[test]
+fn a_backward_keeps_the_streams_of_each_part_and_the_heads_rows() {
+    let (model, config) = fixture_model();
+    let whole = 0..update()[0].tokens.len();
+    let (mut plans, between) = plans((&model, &config), &[whole]);
+    let kept = |plan: &StepPlan<Backend>| {
+        let seeds = Seeds::chunk(plan, vec![head(plan).0], &between, (false, true));
+        let derived = backward(plan, &seeds).unwrap();
+        (derived.saved.iter())
+            .filter(|&&(value, _)| plan.kind(value) == Some(ValueKind::Activation))
+            .count()
+    };
+    let parts = (plans[0].stages().iter())
+        .filter(|s| matches!(s.block, Block::ResidualEnter { .. }))
+        .count();
+    assert_eq!(parts, 6);
+    // The streams of each part, those the last norm reads, and the rows it gives the head.
+    assert_eq!(kept(&plans[0]), parts + 2);
+
+    // Each part's input and output beside them, where all is kept.
+    let every = How {
+        kept: true,
+        ..WHOLE
+    };
+    every.declare(&mut plans[0]);
+    assert_eq!(kept(&plans[0]), 3 * parts + 2);
+}
+
 /// A queue whose `failing`th commit, from zero, runs and then fails.
 struct FailsCommit {
     inner: Queue,
     failing: usize,
-    commits: AtomicUsize,
+    commits: Arc<AtomicUsize>,
 }
 
 impl rheon_core::Queue<Backend> for FailsCommit {
@@ -387,14 +521,31 @@ fn a_failure_in_a_later_chunks_forward_or_in_the_reverse_pass_changes_nothing() 
     let mut clean = chunked(fixture_model(), &all, 3);
     clean.update(&update()).unwrap();
     let want = (1, snapshot(clean.model()), moments(&clean, &run));
-    // The first sequence's commits: its three chunks' forwards, then their backwards, last first. The second chunk's forward fails;
-    // then the second chunk's backward, after the last chunk's partial has folded.
-    for failing in [1, 4] {
+    // The first sequence's commits: the segments of its three chunks' forwards, then of their backwards, last first.
+    let rows = [0..3, 3..6, 6..update()[0].tokens.len()];
+    let (model, config) = fixture_model();
+    let (plans, between) = plans((&model, &config), &rows);
+    let forwards = plans.iter().map(|plan| part_cuts(plan, plan).len() + 1);
+    let backwards = (plans.iter().enumerate()).rev().map(|(n, plan)| {
+        let order = (n > 0, n + 1 == plans.len());
+        let seeds = Seeds::chunk(plan, vec![head(plan).0], &between, order);
+        part_cuts(plan, &backward(plan, &seeds).unwrap().plan).len() + 1
+    });
+    let steps: Vec<usize> = forwards.chain(backwards).collect();
+    let first_of = |step: usize| steps[..step].iter().sum::<usize>();
+    // The second chunk's forward, then its backward, after the last chunk's partial has folded: a segment that others follow already,
+    // and the step's last.
+    let failing = [1, 4].into_iter().flat_map(|step| {
+        assert!(steps[step] > 3);
+        [(first_of(step) + 1, true), (first_of(step + 1) - 1, false)]
+    });
+    for (failing, followed) in failing {
         let backend = Arc::new(Backend::new());
+        let commits = Arc::new(AtomicUsize::new(0));
         let queue = FailsCommit {
             inner: backend.new_queue().unwrap(),
             failing,
-            commits: AtomicUsize::new(0),
+            commits: Arc::clone(&commits),
         };
         let keys = all.iter().map(|k| key(k)).collect();
         let pair = (CrossEntropy, adam());
@@ -407,6 +558,9 @@ fn a_failure_in_a_later_chunks_forward_or_in_the_reverse_pass_changes_nothing() 
             Err(Error::Upstream(_)),
             "{failing}"
         );
+        // Those before it, it, and the segment recorded meanwhile, if its step has one.
+        let committed = commits.load(Ordering::Relaxed);
+        assert_eq!(committed, failing + 1 + usize::from(followed));
         assert_eq!(state(&trainer), before, "commit {failing} failing");
         trainer.update(&update()).unwrap();
         assert_eq!(state(&trainer), want, "after commit {failing} failed");
@@ -487,8 +641,12 @@ fn a_backward_over_a_forwards_sequences_in_another_order_is_refused_before_encod
     step.stage(&mut a, 1).unwrap();
     step.stage(&mut b, 1).unwrap();
     let lowerers = (Arch(&model), ArchStats(&model));
-    step.encode_kept((&plan, &lowerers, &mut values), (&[&a, &b], &mut captures))
-        .unwrap();
+    step.encode_kept(
+        (&queue, &[]),
+        (&plan, &lowerers, &mut values),
+        (&[&a, &b], &mut captures),
+    )
+    .unwrap();
     let forwarded = (step.submit(&queue).unwrap())
         .forwarded(&mut [&mut a, &mut b])
         .unwrap();
@@ -500,7 +658,7 @@ fn a_backward_over_a_forwards_sequences_in_another_order_is_refused_before_encod
         <Adapted as Trains<Backend>>::Written,
         <Adapted as Trains<Backend>>::KeptGrad,
     > = Folds::new(BTreeMap::new());
-    let lowerers = (ArchBack(&model, &folds), Sums(&backend));
+    let lowerers = (ArchBack(&model, &folds), Sums(&backend), ArchAgain(&model));
     let (mut x, mut y) = (
         Sequence::new(model.state().unwrap()),
         Sequence::new(model.state().unwrap()),
@@ -511,6 +669,7 @@ fn a_backward_over_a_forwards_sequences_in_another_order_is_refused_before_encod
     let mut back = Bindings::new(&derived.plan);
     let refused = step
         .encode_back(
+            (&queue, &[]),
             (&derived.plan, &lowerers, &mut back),
             (&[&x, &y], &mut captures),
         )

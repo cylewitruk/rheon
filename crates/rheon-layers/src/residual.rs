@@ -60,6 +60,26 @@ pub trait ResidualKind: 'static {
     type Weights<B: Backend>: Send + Sync;
     /// Weights of what joins the streams into the rows that the head reads.
     type Last<B: Backend>: Send + Sync;
+    /// What a backward does with its sublayers' forwards. By default, it reads and keeps all of them.
+    const GRADS: KindGrads = KindGrads::KEPT;
+}
+
+/// What a backward does with a kind's sublayers' forwards, as a training plan's stages declare it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KindGrads {
+    /// Whether the backward of a sublayer's [`exit`](Residual::exit) reads its streams, and its output.
+    pub exit_reads: [bool; 2],
+    /// Whether a sublayer's [`enter`](Residual::enter), where it reads no other's mix, runs again for the backward rather than keep
+    /// its input and its mix.
+    pub entry_again: bool,
+}
+
+impl KindGrads {
+    /// All is read, and kept.
+    pub const KEPT: Self = Self {
+        exit_reads: [true, true],
+        entry_again: false,
+    };
 }
 
 /// Shape of the streams.
@@ -159,6 +179,11 @@ impl ResidualKind for Plain {
     type Weights<B: Backend> = PlainWeights<B>;
     /// The weight of the last norm, `f32`.
     type Last<B: Backend> = B::Buffer;
+    /// The next streams are a sum, whose gradient is each part's; and a sublayer's input is one norm of its streams.
+    const GRADS: KindGrads = KindGrads {
+        exit_reads: [false, false],
+        entry_again: true,
+    };
 }
 
 /// Several streams, mixed into each sublayer's input and back by weights computed from them.

@@ -85,7 +85,7 @@ nothing.
   next chunk gives. So a chunk whose targets are all masked still has a backward when a later chunk reads what it wrote.
 - **It goes only as far as a parameter.** A stage has a backward if a gradient reaches it and it lies below a trainable parameter
   (`ParamUse`), also through what an earlier chunk's parameters gave a kept state. The forward values that those backwards read are
-  listed for the caller to keep, also values from below the lowest parameter. A stage names what it adds to as a set (`ParamUse`): a
+  listed for the caller to keep, also values from below the lowest parameter, but for those [made again](#a-step-in-segments). A stage names what it adds to as a set (`ParamUse`): a
   part's own (`Part`), a declaration's (`Declared`), a layer's routed experts', known only once a route lands (`Experts`), the rows of a
   table that the step's tokens name (`Rows`), and the head's (`Ends`).
 - **Sums have one order.** A value that several stages read gets a gradient from each, summed by a `Block::GradSum` in the order
@@ -199,12 +199,31 @@ Metal and CUDA have none of them.
   rows that count in the whole update; with none, the update is skipped and changes nothing.
 - **Each sequence runs in data order,** by a training plan (`PlanCtx::training`), whose forward scores every row into statistics and
   leaves one layer and enters the next in two stages (not the fused `ResidualStep`, which has no backward), and its backward plan,
-  each a step of its own. It is one chunk, or [several](#a-sequence-in-chunks).
-- **What the backward reads is kept:** every forward value it names, and, of terms that run together, their `x · Aᵀ` (`Captures`).
-- **A record's partials are added in data order,** the first written, each next added. `Adam` then steps each record into new memory, as
+  each a step of its own, [in segments](#a-step-in-segments). It is one chunk, or [several](#a-sequence-in-chunks).
+- **What the backward reads is kept, or made again.** The forward values that `Backward::saved` lists are kept, and, of terms that run
+  together, their `x · Aᵀ` (`Captures`). A part's input is a norm of its streams, so a plain residual keeps the streams alone and makes
+  the input again.
+- **A record's partials are added in data order,** each to the first, in its own memory. `Adam` then steps each record into new memory, as
   `torch.optim.Adam` does on the CPU, without weight decay.
 - **An update is all or nothing.** Records, moments and the count are published together once the step has succeeded, and the model gets
   a new identity; a failure before leaves all of them as they were, and the next update is the one a clean trainer makes.
+
+### A step in segments
+
+A batch holds all the memory it uses from when it is recorded until it has run. So a forward and a backward are each cut where one part's
+work ends and the next one's begins (`ir::part_cuts`), and two segments are in memory at once: one that runs, and one that is recorded.
+On the CPU, an update of a made-up Llama of 12 layers then peaks at 35 MiB in place of 204
+([measured](../benchmarks/training/stacked-terms.md#a-step-in-segments)).
+
+- **Where a plan is cut changes no byte.** The forward says where parts begin: at their entry (`Block::ResidualEnter`), the model's end at
+  its merge. In a backward, a sum or a stage run again goes with the next stage's backward, or with the last if none follows.
+- **The segments are one step.** The host takes no part between them (`Cut::Submit`), so each writes only what nobody sees unless the
+  step succeeds. The forward's states are frozen in its last segment.
+- **A stage that runs again** is a forward stage in the backward plan, right before the first backward that reads what it writes
+  (`Grads::again`); what it reads is kept. `ArchAgain` lowers it as the forward did, to the same bytes. Only a part's entry may, and
+  only one that uses no state and no trained parameter.
+- **A residual's kind says what its backward needs** (`ResidualKind::GRADS`): whether an exit's reads its streams and output, and whether
+  an entry runs again. `Plain`'s exit reads neither, and its entry runs again; the other kinds keep everything.
 
 ### A sequence in chunks
 
@@ -212,10 +231,10 @@ Metal and CUDA have none of them.
 `FreezeStep<B>` of the model's states.
 
 - **Forwards run in order,** each a step of its own that publishes its states (`Step::encode_kept`, `Submitted::forwarded`). What its
-  backward reads of them is frozen in the same batch, before publication can move or trim it: the rows the chunk wrote are copied, and
+  backward reads of them is frozen in the same step, before publication can move or trim it: the rows the chunk wrote are copied, and
   those it started from are pinned.
 - **Backwards run last chunk first,** each a step over its own forward's frozen states (`Step::encode_back`). One over another
-  forward's, or over its sequences in another order, is refused before anything is encoded.
+  forward's, or over its sequences in another order, is refused before anything is encoded. The running sequence is dropped before them.
 - **The gradient of kept rows** goes from the chunks that read them to the chunk that wrote them. A reader adds only the rows it read. A
   chunk's `Written` begins with what later chunks gave, then its own readers add, then its writer its own read.
 - **Each chunk's partial folds on its own:** a sequence's chunks last first, the sequences in data order. So the statistics and the loss

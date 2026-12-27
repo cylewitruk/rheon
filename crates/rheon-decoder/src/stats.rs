@@ -848,7 +848,7 @@ pub struct AtOnce;
 /// #       -> Result<()> { Ok(()) }
 /// #   fn finish(_: &Backend, _: &mut Batch, (): ()) -> Result<()> { Ok(()) }
 /// #   fn params((): &()) -> Vec<&Buffer> { Vec::new() }
-/// #   fn gradients((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn gradients((): ()) -> Vec<Buffer> { Vec::new() }
 /// #   fn rebuilt((): &(), _: Vec<Buffer>) -> Result<()> { Ok(()) }
 /// #   fn fits_as((): &(), (): &()) -> Result<()> { Ok(()) }
 /// }
@@ -886,7 +886,7 @@ pub struct AtOnce;
 /// #       -> Result<()> { Ok(()) }
 /// #   fn finish(_: &Backend, _: &mut Batch, (): ()) -> Result<()> { Ok(()) }
 /// #   fn params((): &()) -> Vec<&Buffer> { Vec::new() }
-/// #   fn gradients((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn gradients((): ()) -> Vec<Buffer> { Vec::new() }
 /// #   fn rebuilt((): &(), _: Vec<Buffer>) -> Result<()> { Ok(()) }
 /// #   fn fits_as((): &(), (): &()) -> Result<()> { Ok(()) }
 /// }

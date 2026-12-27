@@ -43,3 +43,31 @@ gradients of kept rows that a single chunk never uses; its heap is from after.
 
 The time is the same within what two runs of one trainer differ by. The peak falls by a quarter: the forward's step has ended before the
 backward's scratch is allocated.
+
+## A step in segments
+
+**What was measured.** The same update's peak heap, of the arm with `h` kept, by the trainer of `2fe14ec`, which records a chunk's forward
+and its backward as one batch each, and by the one that replaced it, on top of `2fe14ec`. That one cuts both into segments of a part (a
+mixer or a feed), two in memory at once; keeps only what a backward reads; makes each part's input again from its streams; and adds
+partials in the first one's memory. With the workload's 4 layers, and with 12. By the counting allocator (`stacked_heap.rs`), on an
+Apple M4 Max (64 GB), in release, on 2026-12-26. *Kept* counts the row buffers (256 KiB each) that a chunk's forward gives its backward.
+The arms between are the new trainer with one choice changed, for the measurement alone.
+
+| Trainer | Kept, 4 and 12 layers | Peak heap, 4 layers | Peak heap, 12 layers |
+| ---- | ---- | ---- | ---- |
+| Before: one batch each way, all kept | 26, 74 | 71.79 MiB | 203.54 MiB |
+| New, but one batch each way | 10, 26 | 69.27 MiB | 194.97 MiB |
+| New, but all kept | 26, 74 | 27.57 MiB | 46.30 MiB |
+| New, but inputs kept | 17, 49 | 25.81 MiB | 40.52 MiB |
+| **New** | 10, 26 | 24.56 MiB | 35.24 MiB |
+| New, but one segment at once | 10, 26 | 19.56 MiB | 30.24 MiB |
+| New, but three at once | 10, 26 | 33.90 MiB | 44.57 MiB |
+| New, but segments of two parts (the head with the last feed, in a backward) | 10, 26 | 38.85 MiB | 49.53 MiB |
+
+A batch holds its scratch from when it is recorded until it has run, so with one batch every layer's was in memory together: most of the
+peak, and it grew with the layers.
+
+**The bytes are the same.** The loss, every gradient and the records after two Adam updates are those of `2fe14ec`, for the crate's
+`plain_f32` Llama with every term trained and for its model with a shared declaration, each whole and in chunks of three rows.
+
+**Not measured:** time, and any GPU.

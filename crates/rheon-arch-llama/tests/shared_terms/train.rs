@@ -261,7 +261,7 @@ impl TermBack<Backend> for Recording {
         LowRank::params(record)
     }
 
-    fn gradients(gradient: &Self::Gradient) -> Vec<&Buffer> {
+    fn gradients(gradient: Self::Gradient) -> Vec<Buffer> {
         <LowRank as TermBack<Backend>>::gradients(gradient)
     }
 

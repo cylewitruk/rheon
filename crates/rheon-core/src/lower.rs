@@ -317,6 +317,27 @@ impl<B: Backend, A: Architecture<B>> Lower<B, A::State> for Arch<'_, A> {
     }
 }
 
+/// An architecture as a lowerer of its forward stages that a backward plan runs [again](crate::ir::Grads::again). It doesn't check
+/// the plan as a forward's, and what a stage keeps for a backward it keeps no second time.
+pub struct ArchAgain<'a, A>(pub &'a A);
+
+impl<B: Backend, A: Architecture<B>> Lower<B, A::State> for ArchAgain<'_, A> {
+    fn owns(&self, block: &Block) -> bool {
+        self.0.owns(block)
+    }
+
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.0.states(block)
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
+        let captures = cx.captures.take();
+        let lowered = self.0.lower(stage, cx);
+        cx.captures = captures;
+        lowered
+    }
+}
+
 /// An architecture as a lowerer of its statistics stages.
 pub struct ArchStats<'a, A>(pub &'a A);
 
