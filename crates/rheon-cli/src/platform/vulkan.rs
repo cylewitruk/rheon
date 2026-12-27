@@ -7,9 +7,10 @@ use rheon::{
     cluster::{Device, Driver, InMemory},
     vulkan::{Backend, Vulkan},
 };
+use rheon_transport_jaccl::builder::OpensRdma;
 use serde_json::{Map, Value, json};
 
-use super::{Platform, this_host};
+use super::{Copied, Platform, copied, ordinal, this_host};
 use crate::{
     Command, Failure,
     settings::{Section as _, Settings, link, vulkan::Tuning},
@@ -46,8 +47,25 @@ impl Opens for Selected {
 impl Platform for Backend {
     type Link = Unlinked;
     type Driver = Selected;
+    type Kinds<O: OpensRdma> = Copied<O>;
 
     const ACCEPTS_VULKAN_DEVICE: bool = true;
+
+    fn driver(
+        options: &Map<String, Value>,
+        settings: &mut Settings,
+        adapter: &Arc<OnceLock<Value>>,
+    ) -> Result<Selected, Failure> {
+        let tuning = settings.section::<Tuning>()?;
+        Ok(Selected {
+            gpu: tuning.driver(ordinal(options)),
+            adapter: Arc::clone(adapter),
+        })
+    }
+
+    fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {
+        copied(link, opens)
+    }
 
     fn device(
         command: &Command,
@@ -58,11 +76,9 @@ impl Platform for Backend {
             Command::Run(run) => run.vulkan_device,
             _ => None,
         };
-        let tuning = settings.section::<Tuning>()?;
-        let driver = Selected {
-            gpu: tuning.driver(index.unwrap_or_default()),
-            adapter: Arc::clone(adapter),
-        };
+        let index = Value::from(index.unwrap_or_default());
+        let options = Map::from_iter([("ordinal".to_owned(), index)]);
+        let driver = Self::driver(&options, settings, adapter)?;
         Ok(this_host().device("gpu").driven_by(driver).host_memory())
     }
 

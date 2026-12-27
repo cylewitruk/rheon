@@ -1,5 +1,6 @@
 //! `rheon`: see the library's commands. macOS runs every command on Metal; other Unix, `run` of a dense family alone on the CPU, and
-//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers CUDA inference and Vulkan expert serving.
+//! any rank over a routed set (`JACCL_RS_ROUTED`) on the CPU. Linux also offers CUDA inference and Vulkan expert serving. With `--config`,
+//! a host's file names the devices, on any platform.
 //! `relay` reads no model, anywhere.
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -16,7 +17,7 @@ use rheon_cli::Loads;
 #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
 use rheon_cli::serve_experts_on;
 #[cfg(unix)]
-use rheon_cli::{CommandError, FromEnv, Io, args, main_on, relay};
+use rheon_cli::{CommandError, FromEnv, Io, args, configured, main_on, relay};
 
 #[cfg(unix)]
 fn main() {
@@ -31,6 +32,7 @@ fn main() {
     };
     let command = args::Command::parse();
     let ran = match &command {
+        _ if command.config().is_some() => configured::<FromEnv>(&command, &mut io),
         args::Command::Run(run)
             if run.vulkan_device.is_some() && run.backend != Some(args::Chosen::Vulkan) =>
         {
@@ -75,7 +77,10 @@ fn on_platform(command: &args::Command, io: &mut Io<'_>) -> Result<(), rheon_cli
     let linked = match command {
         args::Command::Run(run) => run.role != args::Role::Alone,
         args::Command::Serve(serve) => serve.role == args::Role::Lead,
-        args::Command::Migrate(_) | args::Command::Verify(_) | args::Command::Relay(_) => false,
+        args::Command::Worker(_)
+        | args::Command::Migrate(_)
+        | args::Command::Verify(_)
+        | args::Command::Relay(_) => false,
     };
     let routed = linked && env::var_os("JACCL_RS_ROUTED").is_some();
     if !(dense && alone || routed) {

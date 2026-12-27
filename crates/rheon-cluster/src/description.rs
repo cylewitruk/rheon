@@ -16,7 +16,7 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use crate::{DescriptionError, network::Kinds, units::Gib};
+use crate::{DescriptionError, NameError, names, network::Kinds, units::Gib};
 
 /// Hosts, the leader's first. How they are connected follows from what each says ([`resolve`](Topology::resolve)), whatever order the
 /// others come in.
@@ -53,11 +53,15 @@ pub struct Host {
 }
 
 impl Host {
-    /// The same host, whose program can connect the kinds `K`, in their order.
-    #[must_use]
-    pub fn connecting<K: Kinds>(mut self) -> Self {
-        self.networks = K::names().into_iter().map(str::to_owned).collect();
-        self
+    /// The same host, whose program can connect the kinds `K`: those that it says, in its order, or all of them in theirs if it says none.
+    /// Fails if it says one that isn't among them, or one twice.
+    pub fn connecting<K: Kinds>(mut self) -> Result<Self, NameError> {
+        if self.networks.is_empty() {
+            self.networks = K::names().into_iter().map(str::to_owned).collect();
+        } else {
+            names::found("kind of network", &self.networks, |kind| K::known(kind))?;
+        }
+        Ok(self)
     }
 
     /// The disk that `path` is on: the one mounted at the longest place that `path` is under. None if it is under none.

@@ -19,7 +19,10 @@ fn a_ring_of_32_hosts() {
             let beside = Host::remote(name(to % 32));
             host.port(port).offers(Wire).leads_to(&beside);
         }
-        host.description().unwrap().connecting::<FewestHops>()
+        host.description()
+            .unwrap()
+            .connecting::<FewestHops>()
+            .unwrap()
     });
     let ring = Topology {
         hosts: hosts.collect(),

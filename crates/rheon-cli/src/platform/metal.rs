@@ -10,8 +10,11 @@ use rheon::{
     cluster::{Device, InMemory},
     metal::{Backend, Metal},
 };
-use rheon_transport_jaccl::builder::ThunderboltRdma;
-use serde_json::Value;
+use rheon_transport_jaccl::{
+    JacclPair, JacclRouted, Over,
+    builder::{OpensRdma, ThunderboltRdma},
+};
+use serde_json::{Map, Value};
 
 use super::{Platform, this_host};
 use crate::{
@@ -22,17 +25,35 @@ use crate::{
 impl Platform for Backend {
     type Link = ThunderboltRdma;
     type Driver = Metal;
+    /// Replies over a pair land in the GPU's memory.
+    type Kinds<O: OpensRdma> = (Over<JacclRouted, O>, Over<JacclPair, O>);
 
     fn preset(offered: &Offered) -> Option<&'static str> {
         offered.on_metal
     }
 
+    fn driver(
+        _: &Map<String, Value>,
+        settings: &mut Settings,
+        _: &Arc<OnceLock<Value>>,
+    ) -> Result<Metal, Failure> {
+        Ok(settings.section::<Tuning>()?.driver())
+    }
+
+    fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Self::Kinds<O> {
+        let pair = JacclPair::new().with_slots(link.slots());
+        (
+            Over::new(link.routed(), opens.clone()),
+            Over::new(pair, opens),
+        )
+    }
+
     fn device(
         _: &Command,
         settings: &mut Settings,
-        _: &Arc<OnceLock<Value>>,
+        adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Metal, InMemory>, Failure> {
-        let metal = settings.section::<Tuning>()?.driver();
+        let metal = Self::driver(&Map::new(), settings, adapter)?;
         Ok(this_host().device("gpu").driven_by(metal).host_memory())
     }
 

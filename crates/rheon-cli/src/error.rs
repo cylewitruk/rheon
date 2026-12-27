@@ -4,6 +4,7 @@ use rheon::{
     builder::{BuildError, ModelError},
     chat, safetensors, tokens,
 };
+use rheon_transport_jaccl::RdmaError;
 use serde_json::Value;
 use std::{
     io,
@@ -21,6 +22,9 @@ pub enum Failure {
     /// The command does not apply to the selected model or platform.
     #[error("{0}")]
     Command(#[from] CommandError),
+    /// A host's file was refused.
+    #[error("{0}")]
+    Config(#[from] ConfigError),
     /// An input was refused.
     #[error("{0}")]
     Input(#[from] InputError),
@@ -106,6 +110,12 @@ pub enum CommandError {
     /// CPU affinity is unavailable.
     #[error("link.router_cpu {0}: a router's CPU is chosen on Linux only")]
     Cpu(usize),
+    /// The command takes no host's file.
+    #[error("only `run`, `serve` and `worker` have --config")]
+    Config,
+    /// What a worker does isn't in a file.
+    #[error("a worker does what its host's file says (--config)")]
+    Worker,
     /// The relay command needs no model.
     #[error("`relay` reads no model")]
     Relay,
@@ -157,6 +167,67 @@ pub enum CommandError {
     Platform,
 }
 
+/// A host's file says something wrong, or too little.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// Keys that nobody reads, by their paths.
+    #[error("nothing reads {}", .0.join(", "))]
+    Unread(Vec<String>),
+    /// The settings aren't a table.
+    #[error("settings isn't a table")]
+    Settings,
+    /// Nothing names the model's folder.
+    #[error("nothing names the model's folder: `folder` in [model], or --model")]
+    Folder,
+    /// The host has no such device.
+    #[error("the host has no device {0:?}")]
+    Device(String),
+    /// The program was built without the backend that a device names, or there is none.
+    #[error("device {device:?} is one of {backend:?}, which this program was built without")]
+    Backend {
+        /// The device.
+        device: String,
+        /// Its backend.
+        backend: String,
+    },
+    /// A device's backend only runs experts.
+    #[error("device {device:?} is one of {backend:?}, which runs experts, not a whole model")]
+    ExpertsOnly {
+        /// The device.
+        device: String,
+        /// Its backend.
+        backend: &'static str,
+    },
+    /// A device's backend can't run experts as they are stored.
+    #[error("device {device:?} is one of {backend:?}, which runs affine experts only")]
+    ExpertFormat {
+        /// The device.
+        device: String,
+        /// Its backend.
+        backend: &'static str,
+    },
+    /// A port offers what nothing opens so.
+    #[error("port {port:?}: {source}")]
+    Port {
+        /// The port.
+        port: String,
+        /// What is wrong there.
+        source: RdmaError,
+    },
+    /// Nothing is to run the experts.
+    #[error("experts.over names no device")]
+    Nobody,
+    /// Nobody could join.
+    #[error("experts.over names {0}, a device of another host: `listen` says where that joins")]
+    Listen(String),
+    /// Nobody would join.
+    #[error("{0} is said, and experts.over names no device of another host")]
+    Listens(&'static str),
+    /// A host has several services.
+    #[error("a host serves one model's experts from one device, and [[serves]] is there {0} times")]
+    Services(usize),
+}
+
 /// An invalid input field or token.
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
@@ -187,16 +258,16 @@ pub enum InputError {
 pub enum OutputError {
     /// An output would overwrite a model file.
     #[error("{0} {path} is a file the model is read from", path=.1.display())]
-    Read(&'static str, PathBuf),
+    Read(String, PathBuf),
     /// Two outputs name the same file.
     #[error("{0} and {1} are one file, {path}",path=.2.display())]
-    Alias(&'static str, &'static str, PathBuf),
+    Alias(String, String, PathBuf),
     /// An output failed to open.
     #[error("{0} {path}: {2}",path=.1.display())]
-    Open(&'static str, PathBuf, #[source] io::Error),
+    Open(String, PathBuf, #[source] io::Error),
     /// An output could not be emptied.
     #[error("{0}: {1}")]
-    Truncate(&'static str, #[source] io::Error),
+    Truncate(String, #[source] io::Error),
 }
 
 /// A server resource or worker failed.

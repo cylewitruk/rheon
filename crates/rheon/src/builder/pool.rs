@@ -48,6 +48,9 @@
 //!
 //! A device of another host is one too, in an engine that this host has [joined](super::joined).
 
+mod list;
+pub use list::{ListRunning, ListStarted, OfList};
+
 use std::{
     collections::BTreeMap,
     iter,
@@ -78,7 +81,9 @@ use super::{
 use crate::ranks::SHUTDOWN;
 
 /// Experts shared over providers, `M`, as `P` says ([`AssignExperts`]). The model's device is one, as [`OwnDevice`](super::provider::OwnDevice),
-/// and others of the host are, as [`LocalExperts`](super::LocalExperts); so is anything else that provides experts, but another pool.
+/// and others of the host are, as [`LocalExperts`](super::LocalExperts); so is anything else that provides experts, but another pool. A [`Vec`]
+/// of providers of one type is one, whose targets are theirs in its order: for a program that learns only as it runs how many there are. It may
+/// be empty.
 ///
 /// Target 0 is the device that the model runs on, wherever it is listed. A pool that doesn't list it gives it nothing to run. The others'
 /// targets follow, in the pool's order.
@@ -164,6 +169,8 @@ where
     fn start(self, on: &mut Start<'_, B>) -> BuildResult<Self::Started> {
         on.pool().map_err(Error::request)?;
         let who = self.members.targets(on.device, 1).numbered(on.device);
+        // Each has a number, whichever of them it is had from.
+        u16::try_from(who.len() - 1).map_err(Error::request)?;
         let members = self.members.start(on)?;
 
         // A report has each by its name.
@@ -288,6 +295,26 @@ pub struct AndStarted<A, C> {
     split: u16,
 }
 
+/// `first` and what `second` describes that it doesn't. Fails if `own` is to agree with others and these two differ.
+fn described<E: OwnExperts>(
+    own: &E,
+    first: ExpertCatalog<E::Experts>,
+    second: ExpertCatalog<E::Experts>,
+) -> BuildResult<ExpertCatalog<E::Experts>> {
+    if own.agree() {
+        let [one, other] = [&first, &second].map(parallel::quantized);
+        if let Some((key, [here, there])) = parallel::differing(&one?, &other?) {
+            return Err(Error::request(AgreementError::Expert {
+                key,
+                here: here.to_vec(),
+                there: there.to_vec(),
+            })
+            .into());
+        }
+    }
+    Ok(first.filled_by(second))
+}
+
 /// The part of `placement` that is for a provider whose targets are `count` from the one after `before` on, numbered as the provider numbers
 /// them. What isn't for it is given to 0.
 fn part_of(
@@ -368,22 +395,9 @@ where
         }
     }
 
-    /// Each may describe experts that the other doesn't.
     fn describe(started: &mut Self::Started, own: &E) -> BuildResult<ExpertCatalog<E::Experts>> {
         let first = A::describe(&mut started.first, own)?;
-        let second = C::describe(&mut started.second, own)?;
-        if own.agree() {
-            let [one, other] = [&first, &second].map(parallel::quantized);
-            if let Some((key, [here, there])) = parallel::differing(&one?, &other?) {
-                return Err(Error::request(AgreementError::Expert {
-                    key,
-                    here: here.to_vec(),
-                    there: there.to_vec(),
-                })
-                .into());
-            }
-        }
-        Ok(first.filled_by(second))
+        described(own, first, C::describe(&mut started.second, own)?)
     }
 
     fn offers(
@@ -653,18 +667,22 @@ impl<B: Backend, A: Reports<B>, C: Reports<B>> Reports<B> for AndRunning<A, C> {
     }
 
     fn report((first, second): &Self::Counts) -> Map<String, Value> {
-        let mut report = A::report_among(first);
-        for (name, said) in C::report_among(second) {
-            // Ranks over links of two kinds are reported alike.
-            let mut at = name.clone();
-            for n in 2.. {
-                if !report.contains_key(&at) {
-                    break;
-                }
-                at = format!("{name} {n}");
-            }
-            report.insert(at, said);
-        }
-        report
+        reported(A::report_among(first), C::report_among(second))
     }
+}
+
+/// `report` and `more`, each under its own names.
+fn reported(mut report: Map<String, Value>, more: Map<String, Value>) -> Map<String, Value> {
+    for (name, said) in more {
+        // Ranks over links of two kinds are reported alike.
+        let mut at = name.clone();
+        for n in 2.. {
+            if !report.contains_key(&at) {
+                break;
+            }
+            at = format!("{name} {n}");
+        }
+        report.insert(at, said);
+    }
+    report
 }

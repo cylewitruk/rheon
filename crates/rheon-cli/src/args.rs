@@ -6,11 +6,14 @@ use std::{
     time::Duration,
 };
 
-use clap::{ArgAction, Args, Parser, ValueEnum};
+use clap::{
+    ArgAction, ArgGroup, Args, Parser, ValueEnum,
+    builder::{OsStringValueParser, TypedValueParser as _},
+};
 
 use crate::{
     Failure,
-    settings::{Layers, Settings},
+    settings::{Layers, Settings, said::Said},
 };
 
 /// Run and serve language models, or prepare their experts.
@@ -21,6 +24,8 @@ pub enum Command {
     Run(Run),
     /// Serve a model over the `OpenAI` HTTP APIs.
     Serve(Serve),
+    /// Work for a leader on another host, as this host's file says, from one session to the next.
+    Worker(Worker),
     /// Write contiguous copies of a model's experts.
     Migrate(Migrate),
     /// Read back and check a migration.
@@ -33,7 +38,7 @@ pub enum Command {
 }
 
 /// Settings applied after the model's preset, or alone on a relay.
-#[derive(Args, Debug, Default)]
+#[derive(Args, Clone, Debug, Default)]
 pub struct Overrides {
     /// Read settings from this file.
     #[arg(long, value_name = "FILE")]
@@ -54,13 +59,39 @@ impl Overrides {
         }
         Ok(layers.settings()?)
     }
+
+    /// The settings file.
+    pub fn file(&self) -> Option<&Path> {
+        self.settings.as_deref()
+    }
+
+    /// The same over `said`, for the devices `named` of a host and for each of them.
+    pub fn over<'a>(
+        &self,
+        said: Said,
+        named: &(impl Iterator<Item = &'a String> + Clone),
+    ) -> Result<Said, Failure> {
+        let said = match self.file() {
+            Some(file) => said.table(Layers::new().file(file).read()?.settings),
+            None => said,
+        };
+        let changes = self.changes.iter();
+        Ok(changes.fold(said, |said, change| said.change(change, named.clone())))
+    }
 }
 
 /// A checkpoint and any overrides to its detected configuration.
-#[derive(Args, Debug, Default)]
+#[derive(Args, Clone, Debug, Default)]
 pub struct Model {
-    /// The model's folder.
-    #[arg(long = "model", value_name = "DIR")]
+    /// The model's folder. A host's file may name it instead (`--config`).
+    #[arg(
+        long = "model",
+        value_name = "DIR",
+        required_unless_present = "config",
+        default_value = "",
+        hide_default_value = true,
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
     pub dir: PathBuf,
     /// Name the family instead of detecting it.
     #[arg(long, value_name = "NAME")]
@@ -113,13 +144,16 @@ pub enum Input<'a> {
 }
 
 /// `run`'s arguments.
-#[derive(Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
 pub struct Run {
     /// The model.
     #[command(flatten)]
     pub model: Model,
+    /// Read what this host is, and which devices run the model and its experts, from this file.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
     /// Choose the rank's role.
-    #[arg(long, value_enum, default_value = "alone")]
+    #[arg(long, value_enum, default_value = "alone", conflicts_with = "config")]
     pub role: Role,
     /// Load tokenizer and text files from a separate folder.
     #[arg(long, value_name = "DIR")]
@@ -170,10 +204,10 @@ pub struct Run {
     #[arg(long)]
     pub thinking: Option<String>,
     /// Override the platform backend.
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "config")]
     pub backend: Option<Chosen>,
     /// Vulkan helper GPU index, counting integrated and discrete GPUs from zero.
-    #[arg(long, value_name = "INDEX")]
+    #[arg(long, value_name = "INDEX", conflicts_with = "config")]
     pub vulkan_device: Option<usize>,
 }
 
@@ -209,6 +243,16 @@ impl Command {
         match self {
             Self::Run(run) => run.backend,
             Self::Serve(serve) => serve.backend,
+            Self::Worker(_) | Self::Migrate(_) | Self::Verify(_) | Self::Relay(_) => None,
+        }
+    }
+
+    /// The host's file, if it was given one.
+    pub fn config(&self) -> Option<&Path> {
+        match self {
+            Self::Run(run) => run.config.as_deref(),
+            Self::Serve(serve) => serve.config.as_deref(),
+            Self::Worker(worker) => Some(&worker.config),
             Self::Migrate(_) | Self::Verify(_) | Self::Relay(_) => None,
         }
     }
@@ -236,16 +280,19 @@ fn milliseconds(value: &str) -> Result<Duration, ParseIntError> {
 }
 
 /// `serve`'s arguments: those of `rheon-serve`.
-#[derive(Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
 pub struct Serve {
+    /// Read what this host is, and which devices run the model and its experts, from this file.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
     /// Override the platform backend.
-    #[arg(long, value_parser = serving_backend, value_name = "cuda")]
+    #[arg(long, value_parser = serving_backend, value_name = "cuda", conflicts_with = "config")]
     pub backend: Option<Chosen>,
     /// The model.
     #[command(flatten)]
     pub model: Model,
     /// Serve alone or as lead. Start a helper with `rheon run --role helper`.
-    #[arg(long, value_parser = serving_role, value_name = "alone|lead", default_value = "alone")]
+    #[arg(long, value_parser = serving_role, value_name = "alone|lead", default_value = "alone", conflicts_with = "config")]
     pub role: Role,
     /// Load tokenizer and text files from a separate folder.
     #[arg(long, value_name = "DIR")]
@@ -288,8 +335,24 @@ pub struct Serve {
     pub traces: Option<PathBuf>,
 }
 
+/// `worker`'s arguments.
+#[derive(Clone, Debug, Default, Args)]
+pub struct Worker {
+    /// Read what this host is, where its leader is and what it serves from this file.
+    #[arg(long, value_name = "FILE")]
+    pub config: PathBuf,
+    /// Settings over the file's.
+    #[command(flatten)]
+    pub overrides: Overrides,
+    /// The model whose experts it serves, which the file names.
+    #[arg(skip)]
+    pub model: Model,
+}
+
 /// `migrate`'s and `verify`'s arguments.
 #[derive(Debug, Default, Args)]
+// No file names the model, so `--model` has to.
+#[command(group = ArgGroup::new("config"))]
 pub struct Migrate {
     /// The model.
     #[command(flatten)]
@@ -301,7 +364,7 @@ pub struct Migrate {
 
 #[cfg(test)]
 mod tests {
-    use std::iter;
+    use std::{iter, path::Path};
 
     use clap::{CommandFactory as _, Parser as _, error::ErrorKind};
 
@@ -340,11 +403,49 @@ mod tests {
     #[test]
     fn grammar_and_help() {
         Command::command().debug_assert();
-        for verb in ["run", "serve", "migrate", "verify", "relay"] {
+        for verb in ["run", "serve", "worker", "migrate", "verify", "relay"] {
             assert_eq!(
                 parse(&[verb, "--help"]).unwrap_err().kind(),
                 ErrorKind::DisplayHelp
             );
+        }
+    }
+
+    /// A host's file says what it does and with what, so nothing else says that beside it; and it may name the model.
+    #[test]
+    fn a_hosts_file_stands_for_what_it_says() {
+        let missing = |args: &[&str]| {
+            let kind = parse(args).unwrap_err().kind();
+            assert_eq!(kind, ErrorKind::MissingRequiredArgument, "{args:?}");
+        };
+        for verb in ["run", "serve"] {
+            missing(&[verb]);
+            let command = parse(&[verb, "--config", "desk.toml"]).unwrap();
+            assert_eq!(command.config(), Some(Path::new("desk.toml")));
+            assert_eq!(command.model().unwrap().dir, Path::new(""));
+            let command = parse(&[verb, "--config", "desk.toml", "--model", "m"]).unwrap();
+            assert_eq!(command.model().unwrap().dir, Path::new("m"));
+
+            for beside in [["--role", "lead"], ["--backend", "cuda"]] {
+                let args = [&[verb, "--config", "desk.toml"][..], &beside].concat();
+                assert_eq!(
+                    parse(&args).unwrap_err().kind(),
+                    ErrorKind::ArgumentConflict,
+                    "{args:?}"
+                );
+            }
+        }
+        let args = ["run", "--config", "desk.toml", "--vulkan-device", "0"];
+        assert_eq!(
+            parse(&args).unwrap_err().kind(),
+            ErrorKind::ArgumentConflict
+        );
+
+        missing(&["worker"]);
+        assert!(parse(&["worker", "--config", "shelf.toml", "--set", "store.gib=3"]).is_ok());
+        for verb in ["migrate", "verify"] {
+            missing(&[verb, "--to", "new"]);
+            assert!(parse(&[verb, "--to", "new", "--config", "desk.toml"]).is_err());
         }
     }
 
