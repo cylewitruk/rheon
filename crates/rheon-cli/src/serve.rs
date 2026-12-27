@@ -165,16 +165,24 @@ where
     };
 
     let (finished, ended) = mpsc::channel();
+    // Listening can precede engine startup. Report the adapter only after a successful build.
+    let (started, ready_device) = oneshot::channel();
+    let adapter = Arc::clone(&head.adapter);
     let router = rheon_serve::router_with_inspection(
         config,
         format,
         move || match make() {
-            Ok(mut ready) => Ok(Served {
-                ends: ready.engine().ends().to_vec(),
-                health: ready.engine().health().clone(),
-                ready: Some(ready),
-                finished,
-            }),
+            Ok(mut ready) => {
+                if let Some(device) = adapter.get() {
+                    let _ = started.send(device.clone());
+                }
+                Ok(Served {
+                    ends: ready.engine().ends().to_vec(),
+                    health: ready.engine().health().clone(),
+                    ready: Some(ready),
+                    finished,
+                })
+            }
             Err(error) => {
                 let error = Arc::new(error);
                 let _ = finished.send(Err(ServeError::Startup(Arc::clone(&error)).into()));
@@ -198,9 +206,16 @@ where
             let _ = listening.send(local);
         }
         let stop = Stop::by(io.stop.take())?;
-        axum::serve(listener, router)
-            .with_graceful_shutdown(stop.told())
-            .await?;
+        let http = axum::serve(listener, router).with_graceful_shutdown(stop.told());
+        let report = async {
+            if let Ok(device) = ready_device.await {
+                writeln!(io.stderr, "{}", head.report(json!({"device": device})))?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let (served, reported) = tokio::join!(async { http.await }, report);
+        served?;
+        reported?;
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
         let link = outcome.map_err(ServeError::Stopped)??;

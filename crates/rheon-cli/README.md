@@ -32,7 +32,7 @@ rheon run     (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead] [--backend cuda] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
@@ -180,6 +180,25 @@ that serves only its experts.
 ### Linux Vulkan
 
 Build with `cargo build --locked --release -p rheon-cli --features backend-vulkan`.
+
+For standalone inference, set `MODEL` to a checkpoint folder and `SETTINGS` to the
+model's settings file, including the expert budget where applicable. Use Native
+arithmetic. The HTTP server needs a model with chat support.
+
+```sh
+target/release/rheon run --backend vulkan --model "$MODEL" --settings "$SETTINGS" --input-tokens prompt.tok --greedy --report run.json
+target/release/rheon serve --backend vulkan --model "$MODEL" --settings "$SETTINGS" --vulkan-device 0
+```
+
+The [forward checks](../rheon-backend-vulkan/README.md) run before loading weights.
+The run report and the server's startup event on stderr identify the adapter in
+`device`. The listening address can appear before the engine is ready. The GPU can
+select greedy tokens. Sampled or penalized choices stay on the host even with
+`engine.choose_on_device`. The report records this in `device.sampled_tokens`. Hardware qualification is pending.
+
+A Vulkan rank can run alone or serve experts. Use another backend for a lead.
+In a `--config` host file, assign Vulkan devices to expert serving. Use the standalone
+`--backend vulkan` commands above to run or serve a whole model.
 On a helper of a routed set (`JACCL_RS_ROUTED`), set `MODEL` to the checkpoint folder and
 `SETTINGS` to a settings file with the helper's `store.gib` budget. Then run
 
@@ -272,8 +291,8 @@ its `[model]` section.
 ## To know
 
 - **Platforms.** On macOS every command runs on Metal. By default on other Unix `run`, alone, of a dense model, on the CPU, and any rank over a
-  routed set (`JACCL_RS_ROUTED`), on the CPU. Linux also offers explicit CUDA selection. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
-- **From a file** any command runs on the device that it names, if the program was built with its backend.
+  routed set (`JACCL_RS_ROUTED`), on the CPU. Linux also offers explicit CUDA and Vulkan selection. `relay` runs anywhere. Off Unix the program exits at once, as the builder isn't there.
+- **From a file.** Select devices with backends enabled in the build. For Vulkan, host files assign expert-serving work.
 - **Roles.** A dense model runs alone. `serve` is `alone` or `lead`; a helper runs `rheon run --role helper`; a rank that only
   forwards runs `rheon relay`.
 - **Reports.** `serve` writes a line to standard error when it listens, and one with what its links counted (for a lead) when it

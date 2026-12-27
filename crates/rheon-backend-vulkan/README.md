@@ -1,17 +1,65 @@
 # rheon-backend-vulkan
 
-A Linux backend for forward inference and expert serving. The routing rank combines expert outputs. Select a GPU
-with its driver, `Vulkan::ordinal`, whose `with_min_picks_per_tile` and `with_i915_wait` turn on optional grouped products and the
-i915 scheduling hint. Both are off by default.
+Linux Vulkan forward inference and expert serving. Use the [CLI](../rheon-cli/README.md#linux-vulkan)
+to run or serve a standalone model, or to serve experts for a routing rank. In the
+builder, select `rheon::vulkan::Vulkan::ordinal(0).inference()` for full preflight.
+The backend also opens directly for Native inference.
 
-See [Vulkan expert serving](../../docs/design/backends.md#vulkan-expert-serving) for build tools, device
-requirements, arithmetic and memory lifetime. The full device suite below requires an i915 Linux GPU with DMA-BUF export.
+```rust
+use rheon_backend_vulkan::{Backend, Projection};
 
-```sh
-cargo nextest run -p rheon-backend-vulkan --run-ignored all -E 'not test(=time_calls)'
+let device = Backend::inference(0)?.with_projection(Projection::Scalar);
 ```
 
-## Open for inference
+`Backend::inference(index)` checks every forward pipeline before loading weights. The
+index counts hardware GPUs in Vulkan enumeration order. `Backend::on(index)` opens an
+expert device and creates forward pipelines on demand. Grouped expert products and
+the i915 hint are opt-in through the `Vulkan` driver. Enable `quant-fp` for small-float weights.
 
-`Backend::inference(index)` checks every forward pipeline before loading weights.
-In the builder, select `Vulkan::ordinal(index).inference()` for the same check.
+The [device requirements](../../docs/design/backends.md#vulkan-expert-serving) include
+Vulkan 1.3, coherent mapped buffers, full eight-lane subgroups and `VK_KHR_shader_fma`.
+Full inference also needs 8-bit and 16-bit buffer storage. Hardware qualification is open.
+
+## Reproduce the shaders
+
+Run from the repository root. The build uses Python 3, glslang and SPIRV-Tools.
+The CI installer uses CMake, a C++ compiler, curl, tar and shasum.
+
+```sh
+bash .github/actions/vulkan-tools/shader-tools.sh "$PWD/target/shader-tools"
+export PATH="$PWD/target/shader-tools/bin:$PATH"
+python3 crates/rheon-backend-vulkan/tools/reproduce.py
+```
+
+The check builds and validates every module twice in separate directories, then checks
+`kernels/modules.sha256`. Use `--update` after reviewing an intentional change to sources
+or tools. The device check also hashes the embedded modules to detect
+stale Cargo outputs. A hash does not cover driver JIT compilation.
+
+## Check inference
+
+On Linux with a Vulkan loader and cargo-nextest, point `VK_DRIVER_FILES` at the target
+ICD. Confirm its first hardware GPU with `vulkaninfo --summary`. Keep the summary and
+the revision alongside the results. Run one check at a time.
+
+```sh
+bash crates/rheon-backend-vulkan/tools/check.sh device
+```
+
+This checks the production modules, layer contracts, affine bytes, all five families and standalone CLI generation and chat.
+The two i915 DMA-BUF checks and expert timings are separate. See
+[forward inference](../../docs/design/backends.md#vulkan-forward-inference) for coverage.
+
+For a diagnostic with Mesa lavapipe, select its ICD and run the following instead.
+
+```sh
+python3 crates/rheon-backend-vulkan/tools/software.py
+```
+
+The script copies the sources and uses a separate target directory. Only the copy
+admits a CPU adapter, drops f32 denormal preservation and replaces `OpFmaKHR` with
+`GLSL.std.450 Fma`. It validates each module and verifies that reversing the changes
+restores the production bytes. The driver can flush small values and split multiply-adds.
+The strict affine embedding comparison can differ by one ULP on this path and remains
+in the hardware suite. Software results establish neither GPU accuracy nor speed.
+Use `--prepare NEW_DIRECTORY` to cross-compile the diagnostic separately.

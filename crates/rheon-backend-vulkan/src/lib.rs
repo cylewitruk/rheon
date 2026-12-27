@@ -18,12 +18,16 @@ mod device;
 mod dispatch;
 mod driver;
 mod i915;
+mod index;
 mod matrix;
 mod memory;
 mod moe;
+mod picked;
 mod queue;
 mod resident;
 mod route;
+mod ssm;
+mod streams;
 
 use std::{ops::Range, sync::Arc};
 

@@ -403,6 +403,25 @@ mod metal {
     on_each_device!(metal());
 }
 
+#[cfg(target_os = "linux")]
+mod vulkan {
+    use rheon_backend_vulkan::Backend;
+    use rheon_core::Profile::Native;
+
+    use super::Device;
+
+    /// Vulkan in its Native profile.
+    fn vulkan() -> Device<Backend> {
+        Device {
+            open: || Backend::inference(0).unwrap(),
+            profiles: &[Native],
+            kept_exactly: false,
+        }
+    }
+
+    on_each_device!(vulkan(), #[ignore = "needs a Vulkan device"]);
+}
+
 mod cuda {
     use rheon_backend_cuda::Backend;
     use rheon_core::Profile::{Native, Replay};

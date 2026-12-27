@@ -491,9 +491,7 @@ pub fn main_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Result<(), 
 where
     Models: detect::Models<On<B, K>, Output = Runs>,
 {
-    if matches!(command, Command::Run(run) if run.vulkan_device.is_some()) {
-        return Err(CommandError::VulkanDevice.into());
-    }
+    command.check_backend()?;
 
     let model = command.model()?;
     let family = model.family.as_deref();
@@ -651,6 +649,7 @@ pub fn serve_experts_on<B, K: Linking>(command: &Command, io: &mut Io<'_>) -> Re
 where
     Models: detect::Models<Helper<B, K>, Output = Runs>,
 {
+    command.check_backend()?;
     if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
         return Err(CommandError::ExpertRole.into());
     }
@@ -759,9 +758,7 @@ fn with_preset<B: Platform>(layers: Layers, offered: &Offered) -> Layers {
 fn as_told<B: Platform>(command: &Command, offered: &Offered) -> Result<Setup<B>, Failure> {
     let mut settings = settings_on::<B>(offered, &command.model()?.overrides)?;
     // A stand-in can exercise the helper, but must never silently ignore an explicit GPU.
-    if matches!(command, Command::Run(run) if run.vulkan_device.is_some())
-        && !B::ACCEPTS_VULKAN_DEVICE
-    {
+    if command.vulkan_device().is_some() && !B::ACCEPTS_VULKAN_DEVICE {
         return Err(CommandError::VulkanDevice.into());
     }
     let adapter = Adapter::default();
@@ -1120,6 +1117,8 @@ macro_rules! routed {
         shared!($model, rheon::metal::Backend: Dense, Affine; [$($tables)?]);
         #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
         shared!($model, rheon::cuda::Backend: Dense, Affine; [$($tables)?]);
+        #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+        shared!($model, rheon::vulkan::Backend: Dense, Affine; [$($tables)?]);
 
         impl Configured for $model {
             type Tuning = RoutedTuning;

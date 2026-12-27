@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rheon_core::{DType, Error, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{DType, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers::{attn::RotateParams, base::check_tokens};
 use rheon_queue::{access::Use, worker::HostCheck};
 
@@ -99,6 +99,8 @@ impl Command {
 
 /// A validation boundary between completed work and its consumers.
 pub enum Check {
+    /// Snapshot and validate one tile of indexed attention.
+    Picks(crate::picked::Tile),
     /// A guarded shader detected an invalid indirect index.
     Index(Arc<Allocation>, &'static str),
     /// Coefficients depend on a queued buffer. Compute only after its producer.
@@ -119,6 +121,7 @@ pub enum Check {
 impl HostCheck for Check {
     fn run(&self) -> Result<()> {
         match self {
+            Self::Picks(tile) => tile.prepare(),
             Self::Index(flag, what) => {
                 if flag.read_with(|bytes| bytes.iter().any(|b| *b != 0))? {
                     return Err(mismatch(what));
@@ -314,4 +317,13 @@ pub fn table(backend: &Backend, words: &[u64]) -> Result<Buffer> {
         Ok(())
     })?;
     Ok(buffer)
+}
+
+/// Native is the supported arithmetic profile for these kernels.
+pub fn native(profile: Profile) -> Result<()> {
+    if profile == Profile::Native {
+        Ok(())
+    } else {
+        Err(Error::capability(VulkanError::Replay))
+    }
 }

@@ -276,6 +276,15 @@ mod metal {
     }
 }
 
+mod reference {
+    on_each_device!(rheon_backend_cpu::Backend::new(), #[ignore = "CPU stand-in for the device fixtures"]);
+}
+
+#[cfg(target_os = "linux")]
+mod vulkan {
+    on_each_device!(rheon_backend_vulkan::Backend::inference(0).unwrap(), #[ignore = "needs a Vulkan device"]);
+}
+
 mod cuda {
     on_each_device!(rheon_backend_cuda::Backend::new().unwrap(), #[ignore = "needs a CUDA device"]);
 }
