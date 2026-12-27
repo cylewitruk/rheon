@@ -833,7 +833,7 @@ fn a_worker_that_is_refused_hears_so_once() {
 #[derive(Clone)]
 struct Watched {
     pair: CopiedPair,
-    /// What ends the network, as it is made.
+    /// What ends the network, sent once this host has connected it: ended earlier, it may fail to connect, which this host says at once.
     controls: Sender<<CopiedPair as Connects>::Control>,
     closes: Sender<()>,
     behind: bool,
@@ -885,10 +885,7 @@ impl Connects for Watched {
     type Control = WatchedControl;
 
     fn control(&self, member: &Member) -> WatchedControl {
-        let control = self.pair.control(member);
-        // Nobody may listen.
-        let _ = self.controls.send(control.clone());
-        WatchedControl(control, self.closes.clone(), self.behind)
+        WatchedControl(self.pair.control(member), self.closes.clone(), self.behind)
     }
 
     fn forward(&self, _: &Member, _: &WatchedControl) -> Result<()> {
@@ -905,7 +902,10 @@ impl ConnectsOn<Backend> for Watched {
         control: &WatchedControl,
         backend: &Arc<Backend>,
     ) -> Result<Vec<Self::Link>> {
-        self.pair.connect(member, &control.0, backend)
+        let links = self.pair.connect(member, &control.0, backend)?;
+        // Nobody may listen.
+        let _ = self.controls.send(control.0.clone());
+        Ok(links)
     }
 }
 
