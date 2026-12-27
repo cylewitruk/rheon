@@ -21,6 +21,7 @@ mod inputs;
 pub mod latent;
 pub mod mix;
 mod parts;
+pub mod projection;
 pub mod read;
 pub mod reads;
 pub mod scan;

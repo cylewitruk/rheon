@@ -63,3 +63,19 @@ restores the production bytes. The driver can flush small values and split multi
 The strict affine embedding comparison can differ by one ULP on this path and remains
 in the hardware suite. Software results establish neither GPU accuracy nor speed.
 Use `--prepare NEW_DIRECTORY` to cross-compile the diagnostic separately.
+
+## Measure the dense projection
+
+After device checks, reserve an idle GPU. Build once and use a fresh output directory.
+
+```sh
+cargo build --locked --release --manifest-path bench/Cargo.toml --bin parts --bin engine
+cargo run --locked --release -p rheon-bench -- run bench/vulkan-projection.toml --to "$RESULTS"
+```
+
+Compare the scalar control with itself, then with each opt-in pair schedule. One
+resident BF16 matrix is reused for one-row decode and 16-row prefill. Wall time
+includes recording, submission and host completion. Generation, upload and checking
+kept samples against CPU bytes are outside the sample. This measures a warm projection
+on GPU zero, independent of whole-model throughput. Keep the scalar default until
+device comparisons establish a benefit.
