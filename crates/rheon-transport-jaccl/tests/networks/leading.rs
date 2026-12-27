@@ -250,10 +250,9 @@ fn an_engine_uses_devices_of_the_hosts_that_joined_it() {
 
         let served = ended(&worker).unwrap().expect("it was asked");
         assert!(served.answered > 0, "{network}: {served:?}");
-        assert_eq!(
-            report["exchanges"][format!("{other}.gpu")]["network"],
-            network
-        );
+        let exchanged = &report["exchanges"][format!("{other}.gpu")];
+        assert_eq!(exchanged["network"], network);
+        assert_eq!(exchanged["served"], served.report());
         all_let_go(&cluster.fabric);
     }
 
@@ -272,10 +271,9 @@ fn an_engine_uses_devices_of_the_hosts_that_joined_it() {
     for (worker, (network, _, other)) in workers.iter().zip(each) {
         let served = ended(worker).unwrap().expect("it was asked");
         assert!(served.answered > 0, "{network}: {served:?}");
-        assert_eq!(
-            report["exchanges"][format!("{other}.gpu")]["network"],
-            network
-        );
+        let exchanged = &report["exchanges"][format!("{other}.gpu")];
+        assert_eq!(exchanged["network"], network);
+        assert_eq!(exchanged["served"], served.report());
     }
     all_let_go(&cluster.fabric);
 }

@@ -683,15 +683,6 @@ pub fn helper_report(run: &Run, files: &Files) -> Result<Option<File>, Failure> 
     Ok(take(&mut opened, "--report"))
 }
 
-/// What a rank that served experts did, for a report.
-pub fn did(served: &Served) -> Value {
-    json!({
-        "served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-        "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place,
-        "room": served.room, "stays": served.stays, "link": served.link,
-    })
-}
-
 /// What a helper did, written to `file`, its report, else standard error.
 pub fn helped(
     served: &Served,
@@ -700,7 +691,7 @@ pub fn helped(
     device: Option<Value>,
     io: &mut Io<'_>,
 ) -> Result<(), Failure> {
-    let mut rank = did(served);
+    let mut rank = served.report();
     if let Some(device) = device {
         rank["device"] = device;
     }

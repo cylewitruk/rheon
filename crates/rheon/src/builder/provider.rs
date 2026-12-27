@@ -682,7 +682,8 @@ pub trait Reports<B: Backend>: Provides<B> {
     /// Its counts, which go on as it does.
     fn counts(&self) -> Self::Counts;
 
-    /// `counts`, for a report, once it has ended.
+    /// `counts`, for a report, once it has ended. What it says of a device of another host is an object under that device's name, to which what
+    /// that host reports itself is added as `served`.
     fn report(counts: &Self::Counts) -> Map<String, Value> {
         let _ = counts;
         Map::new()

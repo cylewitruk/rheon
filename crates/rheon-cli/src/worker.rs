@@ -27,7 +27,7 @@ use crate::{
     hosts::{Part, check_ports, unread},
     kept_for_router,
     platform::Platform,
-    run::{did, open_outputs},
+    run::open_outputs,
     serve::Stop,
     settings::{Layers, cluster, link, said::Said},
 };
@@ -74,7 +74,7 @@ where
     let stops = Stops::by(io.stop.take())?;
     let (ended, sessions) = mpsc::channel();
     let handle = worker
-        .on_session_ended(move |session| drop(ended.send(line(session, |served| did(&served)))))
+        .on_session_ended(move |session| drop(ended.send(line(session, |served| served.report()))))
         .start(Join::to(&joins.leader))?;
     let mut started = json!({"works_for": joins.leader});
     if let Some(adapter) = head.adapter.get() {

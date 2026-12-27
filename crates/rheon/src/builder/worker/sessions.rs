@@ -13,6 +13,7 @@ use rheon_cluster::{
 };
 use rheon_core::Error;
 use rheon_devices::{Hold as _, Opens};
+use serde_json::Value;
 
 use super::{
     Service, ServiceDevice, WorkerError,
@@ -23,7 +24,7 @@ use crate::{
     builder::{
         BuildError, BuildResult,
         ending::{failed, lose},
-        joined::told::{self, Says},
+        joined::told::{self, Did, Says},
         link::ServingLink,
         network::{Connected, Connects, ConnectsOn, KindError, Linked, NetworkWork, StartError},
         opened,
@@ -285,6 +286,12 @@ fn finish(start: Start) -> BuildResult<()> {
     Ok(ended.map_err(StartError::of)?)
 }
 
+/// Says what this host's service did, by its `report`, then that this host is done with `start`, all of which it let go of.
+fn reported(start: Start, report: Value) -> BuildResult<()> {
+    told::tell_leader(&start, &Did { report }).map_err(StartError::of)?;
+    finish(start)
+}
+
 /// A service on the device that `D` drives, with what it keeps.
 pub struct Works<D: Opens, S: Service<D::Backend>> {
     pub ready: S::Ready,
@@ -329,7 +336,7 @@ where
         // However serving went: nothing of this session is to be there in the next.
         let device = devices.finish();
         match (served, device) {
-            (Ok((start, did)), Ok(())) => match finish(start) {
+            (Ok((start, did)), Ok(())) => match reported(start, S::report(&did)) {
                 Ok(()) => Ended {
                     did: Ok(Some(did)),
                     held: None,

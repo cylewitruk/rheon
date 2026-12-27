@@ -71,20 +71,20 @@ pub mod told;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error as _,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use rheon_cluster::{
     DeviceId, Profile, Resolved, Topology,
     description::Host,
-    join::{Leading, Listen},
+    join::{JoinError, Leading, Listen, Start as Begun},
 };
 use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, Result};
 use rheon_parallel_expert::{Acknowledged, Offer, PIECE, Placement, Provides, Share};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use self::told::{Begins, Ends, Says};
+use self::told::{Begins, Did, Ends, Says};
 use super::{
     BuildError, BuildResult,
     ending::{behind, within_memory},
@@ -592,7 +592,12 @@ where
         let networks = networks.ok_or_else(|| Error::contract(RankError::Repeated))?;
         let provider = started.provider;
         match P::run(provider, own, backend, catalog, placement) {
-            Ok(provider) => Ok(Led { provider, networks }),
+            Ok(provider) => Ok(Led {
+                provider,
+                networks,
+                asks: started.asks,
+                served: Arc::default(),
+            }),
             Err(error) => {
                 networks.fail(&error.to_string());
                 Err(error)
@@ -616,7 +621,12 @@ where
 pub struct Led<R, C: Control> {
     provider: R,
     networks: Networks<C>,
+    asks: Vec<Asks>,
+    served: Arc<OnceLock<Reported>>,
 }
+
+/// What each device that was asked reports that it did, by its name.
+type Reported = Vec<(String, Value)>;
 
 impl<R, C: Control> Led<R, C> {
     /// Fails if the start is lost.
@@ -668,7 +678,12 @@ impl<B: Backend, R: Provides<B>, C: Control> Provides<B> for Led<R, C> {
     /// Closes its links, then ends the start on every host. If it was lost, it says for what first.
     fn finish(self, until: Option<Instant>) -> Result<()> {
         let until = until.unwrap_or_else(|| Instant::now() + SHUTDOWN);
-        let Self { provider, networks } = self;
+        let Self {
+            provider,
+            networks,
+            asks,
+            served,
+        } = self;
         if let Err(error) = provider.finish(Some(until)) {
             let own = networks.lose(&error.to_string(), error.is_lost());
             let ended = networks.fail(&error.to_string());
@@ -676,27 +691,151 @@ impl<B: Backend, R: Provides<B>, C: Control> Provides<B> for Led<R, C> {
             return Err(if own && let_go { error } else { lost(ended) });
         }
         match told::tell(networks.start(), &Ends) {
-            Ok(()) => networks.finish(until).map_err(lost),
+            Ok(()) => {
+                let start = networks.close(until).map_err(lost)?;
+                let reported = finished(start, &asks, until).map_err(lost)?;
+                served.get_or_init(|| reported);
+                Ok(())
+            }
             Err(error) => Err(lost(networks.fail(&error.to_string()))),
         }
     }
 }
 
-impl<B: Backend, R: Reports<B>, C: Control> Reports<B> for Led<R, C> {
-    type Counts = R::Counts;
+/// Ends `start` by `until`, once each host that `asks` names has said what its service did: that.
+fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, StartError> {
+    let reported = asks.iter().map(|Asks { device, .. }| {
+        let Did { report } = told::heard_from(&start, &device.host(), Some(until))?;
+        Ok((device.to_string(), report))
+    });
+    let reported = reported.collect::<Result<_, JoinError>>();
+    let reported = reported.map_err(|error| {
+        // Every other host hears why too.
+        start.abort(&error.to_string());
+        StartError::of(error)
+    })?;
 
-    fn counts(&self) -> R::Counts {
-        self.provider.counts()
+    start.finish(until).map_err(StartError::of)?;
+    Ok(reported)
+}
+
+/// What a provider counted that other hosts were asked for, `C`, and what these report once the start has ended in order.
+pub struct LedCounts<C> {
+    provider: C,
+    served: Arc<OnceLock<Reported>>,
+}
+
+/// As its provider does; what a device's own host reports of it is `served` there, under the device's name.
+impl<B: Backend, R: Reports<B>, C: Control> Reports<B> for Led<R, C> {
+    type Counts = LedCounts<R::Counts>;
+
+    fn counts(&self) -> Self::Counts {
+        LedCounts {
+            provider: self.provider.counts(),
+            served: Arc::clone(&self.served),
+        }
     }
 
-    fn report(counts: &R::Counts) -> Map<String, Value> {
-        R::report(counts)
+    fn report(counts: &Self::Counts) -> Map<String, Value> {
+        let mut report = R::report(&counts.provider);
+        let served = counts.served.get().into_iter().flatten();
+        for (device, served) in served.filter(|(_, served)| !served.is_null()) {
+            let of_device = report.entry(device).or_insert_with(|| json!({}));
+            if let Some(of_device) = of_device.as_object_mut() {
+                of_device.insert("served".into(), served.clone());
+            }
+        }
+        report
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{assert_matches, net::TcpListener, thread};
+
+    use rheon_cluster::{Host, join::Join};
+
     use super::*;
+    use crate::builder::network::FirstFailure;
+
+    /// What a host does in a start.
+    type Part<'a> = &'a (dyn Fn(Begun) -> Result<(), JoinError> + Sync);
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    /// How a start ends for the desk that leads it, which asked a device of each of `others`, and for these, each of which does its part once it
+    /// hears that the start ends.
+    fn ends<const N: usize>(
+        others: [(&str, Part<'_>); N],
+    ) -> (Result<Reported, FirstFailure>, [Result<(), JoinError>; N]) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let join = Join::to(listener.local_addr().unwrap().to_string());
+        let described = |name: &str| Host::local(name).description().unwrap();
+        let asks = others.map(|(name, _)| Asks {
+            device: Host::remote(name).device("gpu"),
+            service: "experts",
+        });
+
+        thread::scope(|scope| {
+            let (join, described) = (&join, &described);
+            let others = others.map(|(name, part)| {
+                scope.spawn(move || {
+                    let start = join.start(&described(name), &Value::Null, Some(soon()));
+                    let start = start.unwrap();
+                    let Ends = told::heard(&start, Some(soon()))?;
+                    part(start)
+                })
+            });
+            let hosts = asks.iter().map(|asked| asked.device.host());
+            let gathered = Listen::on(listener).gather(described("desk"), hosts, soon());
+            let start = gathered.unwrap().start;
+            // One that hears it first may be gone before another does.
+            drop(told::tell(&start, &Ends));
+            let ended = finished(start, &asks, soon());
+            let ended = ended.map_err(|error| error.why);
+            (ended, others.map(|other| other.join().unwrap()))
+        })
+    }
+
+    #[test]
+    fn a_host_that_was_asked_says_what_it_did_before_it_is_done() {
+        let did = json!({"served": 3});
+        let says = |start: Begun| {
+            let report = did.clone();
+            told::tell_leader(&start, &Did { report })?;
+            start.finish(soon())
+        };
+        let (ended, others) = ends([("tower", &says), ("shelf", &says)]);
+        let want = ["tower.gpu", "shelf.gpu"].map(|device| (device.to_owned(), did.clone()));
+        assert_eq!(ended.unwrap(), want);
+        assert!(others.iter().all(Result::is_ok), "{others:?}");
+
+        // It is done without a word of that, which it hears was wrong.
+        let (ended, [tower]) = ends([("tower", &|start| start.finish(soon()))]);
+        assert_matches!(ended, Err(FirstFailure::Start(JoinError::Done(host))) if host == "tower");
+        assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "desk");
+
+        // It says something else.
+        let (ended, [tower]) = ends([("tower", &|start| {
+            told::tell_leader(&start, &Ends)?;
+            start.finish(soon())
+        })]);
+        assert_matches!(ended, Err(FirstFailure::Start(JoinError::Foreign(host))) if host == "tower");
+        assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "desk");
+
+        // One goes while another is waited for, which hears of it too.
+        let (ended, [tower, _]) = ends([
+            ("tower", &|start| start.lost_by(soon()).map_or(Ok(()), Err)),
+            ("shelf", &|start| {
+                drop(start);
+                Ok(())
+            }),
+        ]);
+        assert_matches!(ended, Err(FirstFailure::Start(JoinError::Failed { host, .. })) if host == "shelf");
+        assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "shelf");
+    }
 
     #[test]
     fn a_limit_of_any_length_ends_at_some_time() {
