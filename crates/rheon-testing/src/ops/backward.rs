@@ -7,8 +7,7 @@ use rheon_core::{
 use rheon_layers::{
     attn::{
         AttendBack, AttendGradients, AttendParams, Channels, Combining, KeyedGradients, KeyedRows,
-        Pairs, RotateBack, RotateParams, ScoreStep, Span, Weighting,
-        sources::{Sources, Window},
+        Pairs, RotateBack, RotateParams, ScoreStep, Sources, Span, Weighting, sources::Window,
     },
     base::{
         AdamParams, AdamStep, AddGradient, Binary, Contribution, ElementwiseBack, LinearBack,
@@ -327,31 +326,51 @@ fn rank<B: ReadBack + LowRankBack + LowRankStacked>(b: &B, t: DType) -> Vec<f32>
 /// Test split cache spans, separate sequences, grouped heads, score steps and sinks.
 pub fn attention_and_rotations<D, C>(pair: &Pair<D, C>)
 where
-    D: ReadBack + AttendBack<Window> + RotateBack,
-    C: ReadBack + AttendBack<Window> + RotateBack,
+    D: ReadBack + AttendBack<ReadCase> + RotateBack,
+    C: ReadBack + AttendBack<ReadCase> + RotateBack,
 {
     for t in TYPES {
         for case in [
             ReadCase::Split,
+            ReadCase::Blocks,
+            ReadCase::Budget,
+            ReadCase::Dense,
+            ReadCase::Gaps,
             ReadCase::Offset,
             ReadCase::Plain,
             ReadCase::Empty,
         ] {
-            near(
-                &attention(&pair.device, t, case),
-                &attention(&pair.cpu, t, case),
-                2e-5,
-                "attention",
-            );
+            let actual = attention(&pair.device, t, case, None);
+            let expected = attention(&pair.cpu, t, case, None);
+            near(&actual, &expected, 2e-5, "attention");
+
+            if case == ReadCase::Dense {
+                // An identity score step forces the tiled reduction with the same arithmetic.
+                let tiled = attention(&pair.device, t, case, Some(Unary::Copy));
+                assert_eq!(actual.len(), tiled.len());
+                for (i, (a, b)) in actual.iter().zip(tiled).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "dense attention {t:?} at {i}");
+                }
+            }
         }
     }
 }
 
 /// Cache layouts and score paths exercised by the shared attention fixture.
-#[derive(Clone, Copy)]
-enum ReadCase {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadCase {
     /// Nonadjacent spans, steps and sink.
     Split,
+    /// Two complete dot blocks and a short tail, with shared keys across both boundaries.
+    Blocks,
+    /// One extra key crosses the dot budget. The second sequence also needs grouped carries.
+    Budget,
+    /// Plain causal reads split across row blocks, then across uneven head groups.
+    Dense,
+    /// A zero-row sequence followed by empty rows and repeated, disjoint reads.
+    Gaps,
+    /// The same number of equal scores as Gaps, in one range for normalization.
+    Packed,
     /// A long contiguous cache beginning at a nonzero offset.
     Offset,
     /// One key head shared by all query heads, without score steps or a sink.
@@ -360,7 +379,55 @@ enum ReadCase {
     Empty,
 }
 
+impl Sources for ReadCase {
+    type Params = Self;
+
+    fn reads(case: &Self, place: usize, out: &mut Vec<Range<usize>>) {
+        match case {
+            Self::Gaps | Self::Packed if place < 5 || place.is_multiple_of(2) => {}
+            // Visit the newest keys first and count the last one twice.
+            Self::Gaps => {
+                out.extend([place - 1..place + 1, place - 5..place - 3, place..place + 1]);
+            }
+            _ => Window::reads(&case.shape().1, place, out),
+        }
+    }
+
+    fn window(case: &Self) -> Option<NonZeroUsize> {
+        Window::window(&case.shape().1)
+    }
+
+    fn read_the_step(case: &Self) -> bool {
+        Window::read_the_step(&case.shape().1)
+    }
+}
+
 impl ReadCase {
+    /// Start from nonzero gradients, either replacing or adding to each sequence.
+    fn additions(self) -> [bool; 2] {
+        match self {
+            Self::Plain | Self::Gaps => [false, false],
+            Self::Blocks | Self::Budget => [false, true],
+            _ => [true, true],
+        }
+    }
+
+    /// Retained length, window, key heads and query rows per sequence.
+    fn shape(self) -> (usize, usize, usize, [usize; 2]) {
+        match self {
+            Self::Split => (7, 5, 2, [2, 3]),
+            Self::Blocks => (139, 7, 2, [65, 131]),
+            // Three blocks per group put the middle carry at a nonzero key offset.
+            Self::Budget => (12000, 4370, 5, [24, 139]),
+            Self::Dense => (4371, 4371, 5, [65, 32]),
+            Self::Gaps => (9, 6, 2, [0, 4]),
+            Self::Packed => (9, 5, 2, [0, 4]),
+            Self::Offset => (1031, 1029, 4, [2, 3]),
+            Self::Plain => (9, 7, 1, [2, 3]),
+            Self::Empty => (7, 0, 1, [2, 3]),
+        }
+    }
+
     /// Cache spans for either keys or values.
     fn parts<B: Backend>(
         self,
@@ -381,7 +448,7 @@ impl ReadCase {
                     rows: held - 4,
                 },
             ],
-            ReadCase::Offset => vec![CacheRows {
+            ReadCase::Offset | ReadCase::Dense => vec![CacheRows {
                 buffer,
                 start,
                 rows: held,
@@ -401,7 +468,7 @@ impl ReadCase {
         slopes: &'a B::Buffer,
     ) -> Combining<'a, B> {
         let steps = match self {
-            ReadCase::Split => vec![
+            ReadCase::Split | ReadCase::Blocks => vec![
                 ScoreStep::Each(Unary::Tanh),
                 ScoreStep::Distance(slopes),
                 ScoreStep::Offset(sink),
@@ -410,6 +477,7 @@ impl ReadCase {
                     high: Some(0.9),
                 }),
             ],
+            ReadCase::Budget => vec![ScoreStep::Offset(sink), ScoreStep::Distance(slopes)],
             ReadCase::Offset => vec![
                 ScoreStep::Each(Unary::Scale(0.7)),
                 ScoreStep::Each(Unary::Relu),
@@ -426,25 +494,34 @@ impl ReadCase {
     }
 }
 
+/// Rotation applied to the query gradient from every read case.
+fn rotation_params(dtype: DType, heads: usize) -> RotateParams {
+    RotateParams {
+        dtype,
+        dim: 10,
+        rotated: 8,
+        channels: Channels::Last,
+        pairs: Pairs::Adjacent,
+        heads,
+        stride: 2,
+    }
+}
+
 /// A read with uneven channels that crosses both the leaf and run boundaries.
 #[expect(
     clippy::many_single_char_names,
     reason = "tensor names in the equations"
 )]
-fn attention<B: ReadBack + AttendBack<Window> + RotateBack>(
+fn attention<B: ReadBack + AttendBack<ReadCase> + RotateBack>(
     b: &B,
     t: DType,
     case: ReadCase,
+    extra: Option<Unary>,
 ) -> Vec<f32> {
-    let (held, window, key_heads) = match case {
-        ReadCase::Split => (7, 5, 2),
-        ReadCase::Offset => (1031, 1029, 4),
-        ReadCase::Plain => (9, 7, 1),
-        ReadCase::Empty => (7, 0, 1),
-    };
+    let (held, _, key_heads, lengths) = case.shape();
     let p = AttendParams {
         dtype: t,
-        heads: 4,
+        heads: if key_heads == 5 { 10 } else { 4 },
         key_heads,
         key: 10,
         value: 9,
@@ -452,69 +529,76 @@ fn attention<B: ReadBack + AttendBack<Window> + RotateBack>(
     };
     let k = input(b, t, (held + 2) * key_heads * p.key, 7);
     let v = input(b, t, (held + 2) * key_heads * p.value, 8);
-    let seq = [2, 3].map(|rows| KeyedRows {
-        start: held + 13 - rows,
-        first: 13,
+    let rows = lengths.iter().sum();
+    let queries = rows * p.heads * p.key;
+    let outputs = rows * p.heads * p.value;
+    let first = if case == ReadCase::Dense { 0 } else { 13 };
+    let seq = lengths.map(|rows| KeyedRows {
+        start: held + first - rows,
+        first,
         rows,
         keys: case.parts::<B>(&k, 1, held),
         values: case.parts::<B>(&v, 2, held),
     });
-    let q = input(b, t, 200, 11);
-    let dy = input(b, DType::F32, 180, 3);
-    let sink = input(b, DType::F32, 4, 2);
-    let slopes = device::upload(b, DType::F32, &[0.0005, -0.0004, 0.0001, 0.0]);
-    let c = case.combining::<B>(&sink, &slopes);
+    // Metal forward accepts one range. With zero queries, five keys in one
+    // range give exactly the same maximum and sum as five visits across three ranges.
+    let (q, forward) = if case == ReadCase::Gaps {
+        (device::upload(b, t, &vec![0.0; queries]), ReadCase::Packed)
+    } else {
+        (input(b, t, queries, 11), case)
+    };
+    let dy = input(b, DType::F32, outputs, 3);
+    let sink = input(b, DType::F32, p.heads, 2);
+    let slopes = [
+        0.0005, -0.0004, 0.0001, 0.0, -0.0002, 0.0003, -0.0001, 0.0002, 0.0004, -0.0003,
+    ];
+    let slopes = device::upload(b, DType::F32, &slopes[..p.heads]);
+    let mut c = case.combining::<B>(&sink, &slopes);
+    c.steps.extend(extra.map(ScoreStep::Each));
 
-    let mut norm = b.alloc(&b.norms(&p, 5)).unwrap();
-    let mut y = b.alloc(&TensorDesc::new(t, [180])).unwrap();
-    let mut plain = b.alloc(&TensorDesc::new(t, [180])).unwrap();
-    let mut dq = input(b, DType::F32, 200, 2);
+    let mut norm = b.alloc(&b.norms(&p, rows)).unwrap();
+    let mut y = b.alloc(&TensorDesc::new(t, [outputs])).unwrap();
+    let mut plain = b.alloc(&TensorDesc::new(t, [outputs])).unwrap();
+    let mut dq = input(b, DType::F32, queries, 2);
     let mut kv =
         [(); 2].map(|()| [p.key, p.value].map(|d| input(b, DType::F32, held * key_heads * d, 7)));
     let mut only_values = [(); 2].map(|()| input(b, DType::F32, held * key_heads * p.value, 7));
-    let mut rotated = input(b, DType::F32, 200, 1);
+    let mut rotated = input(b, DType::F32, queries, 1);
     let freq = input(b, DType::F32, 4, 8);
-    let rotation = RotateParams {
-        dtype: t,
-        dim: 10,
-        rotated: 8,
-        channels: Channels::Last,
-        pairs: Pairs::Adjacent,
-        heads: 4,
-        stride: 2,
-    };
-    let spans = [Span { start: 3, rows: 2 }, Span { start: 9, rows: 3 }];
+    let rotation = rotation_params(t, p.heads);
+    let spans = [(3, lengths[0]), (9, lengths[1])].map(|(start, rows)| Span { start, rows });
     device::run(b, |batch| {
-        b.attend(batch, &p, &window, &c, &q, &seq, &mut plain)?;
-        b.attend_normalized(batch, &p, &window, &c, &q, &seq, &mut y, &mut norm)?;
-        let add = !matches!(case, ReadCase::Plain);
+        b.attend(batch, &p, &forward, &c, &q, &seq, &mut plain)?;
+        b.attend_normalized(batch, &p, &forward, &c, &q, &seq, &mut y, &mut norm)?;
+        let adds = case.additions();
         let sequences = kv
             .iter_mut()
-            .map(|[k, v]| KeyedGradients {
+            .zip(adds)
+            .map(|([k, v], add)| KeyedGradients {
                 keys: Some(Contribution { out: k, add }),
                 values: Some(Contribution { out: v, add }),
             })
             .collect();
         let g = AttendGradients {
-            queries: Some(if matches!(case, ReadCase::Split) {
-                Contribution::added(&mut dq)
-            } else {
-                Contribution::written(&mut dq)
+            queries: Some(Contribution {
+                out: &mut dq,
+                add: matches!(case, ReadCase::Split | ReadCase::Blocks | ReadCase::Dense),
             }),
             sequences,
         };
-        b.attend_back(batch, &p, &window, &c, [&q, &norm], &seq, &dy, g)?;
+        b.attend_back(batch, &p, &case, &c, [&q, &norm], &seq, &dy, g)?;
         let values = AttendGradients {
             queries: None,
             sequences: only_values
                 .iter_mut()
-                .map(|out| KeyedGradients {
+                .zip(adds)
+                .map(|(out, add)| KeyedGradients {
                     keys: None,
                     values: Some(Contribution { out, add }),
                 })
                 .collect(),
         };
-        b.attend_back(batch, &p, &window, &c, [&q, &norm], &seq, &dy, values)?;
+        b.attend_back(batch, &p, &case, &c, [&q, &norm], &seq, &dy, values)?;
 
         b.rotate_back(
             batch,

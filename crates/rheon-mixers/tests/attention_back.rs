@@ -12,25 +12,27 @@ use std::{
 use rheon_backend_cpu::{Backend, Batch, Buffer, low_rank_counts};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, Queue as _,
-    Result,
+    Result, WeightArithmetic,
     ir::{Effect, StepShape},
+    tensor::TensorError,
 };
 use rheon_layers::{
     attn::{AttendParams, Sink, Softmax, sources::All, sources::Window},
     base::{
-        AddAt, Contribution, GroupTerm, Keep, Linear, LowRank, LowRankRecord, Product, Stacked,
-        Term, TermBack, TermSlot, TermUse,
+        AddAt, Contribution, GroupTerm, Keep, Linear, LowRank, LowRankRecord, Product,
+        ProductError, Stacked, Term, TermBack, TermError, TermSlot, TermUse,
     },
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,
-    GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, NoNorms,
-    PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same, StatesBack, TokenMixer,
-    TokenMixerBack,
+    GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, KeysBack,
+    KeysCx, NoNorms, NormAgain, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, Same,
+    StatesBack, TokenMixer, TokenMixerBack,
 };
 use rheon_states::{Access, Freeze as _, Held, Or, Place, Rows, RowsParams, State, StateBack};
 use rheon_testing::{
-    device, fixtures,
+    cause, device, fixtures,
+    grown::Grown,
     values::{self, bits, near, numerical, rounded},
 };
 
@@ -605,6 +607,7 @@ where
     let dy = fixture(FILE, &format!("{case}.dy"));
     let (_, steps) = forward(layer, None, &sequences, &x).unwrap();
     let mut grads = grads_of(layer, &ALL);
+    let before = low_rank_counts().whole;
     let dx = back(
         layer,
         &steps,
@@ -614,6 +617,11 @@ where
         Ask::Written,
     )
     .unwrap();
+    // Queries are always replayed. Gated attention also needs its gates and
+    // the unnormalized keys. Neither variant needs another value projection.
+    let projections = if case == "grouped" { 1 } else { 3 };
+    assert_eq!(low_rank_counts().whole - before, projections, "{case}");
+
     near(
         &dx,
         &fixture(FILE, &format!("{case}.dx")),
@@ -882,6 +890,126 @@ fn a_reader_of_a_steps_rows_gives_their_writer_its_gradient() {
     for (_, got) in finished(&mut writer_grads) {
         assert!(got.iter().all(|&v| v == 0.0));
     }
+}
+
+/// A term reading the base still receives the original projection, without its addition.
+#[test]
+fn a_term_reading_the_base_keeps_each_keyed_product() {
+    let b = Backend::new();
+    let p = attend(DType::F32);
+    let (weights, _) = grouped("grouped", true);
+    let x = Buffer::from_f32s(&[1.; HIDDEN]);
+    let cx = KeysCx {
+        backend: &b,
+        params: &p,
+        hidden: HIDDEN,
+        rows: 1,
+        spans: &[],
+        shift: 0,
+        keep: None,
+        kept: None,
+    };
+    // Keys need both the raw base and the adapted input to RMS. Values need only the base.
+    let norm = NormAgain::<Backend, RmsHeads> {
+        params: &1e-6,
+        weights: &gated().weights.norms,
+    };
+    let terms = GroupedTerms {
+        keys: Some((&0.5, AddAt::Rounded)),
+        values: Some((&0.25, AddAt::Rounded)),
+        ..GroupedTerms::default()
+    };
+    let (_, (), made) = device::run(&b, |batch| {
+        let identity = |_: &mut Batch, _: usize, heads| Ok(heads);
+        <Grouped as KeysBack<Backend, Dense>>::again::<Grown>(
+            &cx,
+            batch,
+            (&weights, &terms),
+            &x,
+            true,
+            (&norm, &identity),
+        )
+    })
+    .unwrap();
+
+    let [keys, values] = weights.keyed.unwrap();
+    let key = made.keys.unwrap();
+    let value = made.values.unwrap();
+    let pre = key.pre.as_ref().unwrap().to_f32s();
+    let base = key.base.as_ref().unwrap().to_f32s();
+    let adapted: Vec<_> = base.iter().map(|v| v + 0.5 * v).collect();
+    assert_eq!(bits(&pre), bits(&adapted));
+    assert!(value.pre.is_none());
+
+    for (product, saved, width) in [
+        (keys, key, p.key_heads * p.key),
+        (values, value, p.key_heads * p.value),
+    ] {
+        let mut expected = device::f32s(&b, width);
+        device::run(&b, |batch| {
+            product.encode::<Dense>(
+                &b,
+                batch,
+                p.dtype,
+                WeightArithmetic::Stored,
+                &x,
+                &mut expected,
+            )
+        })
+        .unwrap();
+        assert_eq!(saved.base.unwrap().to_bytes(), expected.to_bytes());
+    }
+}
+
+/// A frozen value sibling receives no gradient, but its operands still have to be valid.
+#[test]
+fn skipped_values_still_check_the_matrix_bias_and_term() {
+    let (prefix, x) = sequences("grouped");
+    let dy = fixture(FILE, "grouped.dy");
+    let mut layer = plain();
+    let (_, steps) = forward(&layer, None, &prefix, &x).unwrap();
+    let run = |layer: &Layer<Plain>| {
+        let mut grads = grads_of(layer, &["keys"]);
+        let result = back(
+            layer,
+            &steps,
+            (Effect::Writes, None),
+            (&x, Some(&dy)),
+            &mut grads,
+            Ask::No,
+        );
+        for (_, values) in finished(&mut grads) {
+            assert!(values.iter().all(|&v| v == 0.0));
+        }
+        result
+    };
+
+    let width = shape("values")[0];
+    layer.weights.keys.keyed.as_mut().unwrap()[1].bias = Some(Buffer::from_f32s(&[1.]));
+    assert_matches!(
+        cause::<TensorError>(&run(&layer).unwrap_err()),
+        TensorError::StorageLength { .. }
+    );
+    layer.weights.keys.keyed.as_mut().unwrap()[1].bias = Some(Buffer::from_f32s(&vec![0.; width]));
+    layer.terms.keys.values.as_mut().unwrap().1 = AddAt::Inside;
+    assert_matches!(
+        cause::<ProductError>(&run(&layer).unwrap_err()),
+        ProductError::BiasedTerm
+    );
+
+    layer.terms.keys.values.as_mut().unwrap().1 = AddAt::Rounded;
+    layer.terms.keys.values.as_mut().unwrap().0.rank = 0;
+    assert_matches!(
+        cause::<TermError>(&run(&layer).unwrap_err()),
+        TermError::ZeroRank
+    );
+    layer.terms.keys.values = None;
+    layer.weights.keys.keyed.as_mut().unwrap()[1].matrix =
+        device::seeded_matrix(&Backend::new(), DType::F32, [width, HIDDEN + 1], 1);
+    assert_matches!(
+        cause::<TermError>(&run(&layer).unwrap_err()),
+        TermError::Product { .. }
+    );
 }
 
 #[test]

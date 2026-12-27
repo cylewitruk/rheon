@@ -124,6 +124,8 @@ where
     /// has one (`operands`): the gradient of the input rows, if `dx` is given; the gradients in progress of the terms that train,
     /// each beside its term (`layer`); and, as `states` say, what it adds to the gradient of what a step wrote that it read, or
     /// takes of it. Either all of it is encoded, or, if it fails, none.
+    /// The weights, terms, placements and saved rows must match a successful forward. Backward need not
+    /// repeat capability checks for forward operations it does not run.
     #[expect(
         clippy::too_many_arguments,
         reason = "the operands of a layer's backward"
@@ -391,6 +393,15 @@ fn not_run() -> Error {
 
 /// The backward of [`HeadNorms`].
 pub trait HeadNormsBack<B: Backend>: HeadNorms<B> {
+    /// Whether the norm's backward reads the heads before normalization.
+    /// If true, [`normed`](Self::normed) must return the normalized heads in separate storage.
+    fn needs_input(
+        attend: &AttendParams,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        which: Which,
+    ) -> bool;
+
     /// The heads `heads` normed into new memory, as [`norm`](HeadNorms::norm) norms them, or none where it leaves them as they are.
     fn normed(
         backend: &B,
@@ -403,7 +414,7 @@ pub trait HeadNormsBack<B: Backend>: HeadNorms<B> {
     ) -> Result<Option<B::Buffer>>;
 
     /// The gradient of `which` heads before the norm from `dy`, `f32`, theirs after it: through the norm of `heads`, the heads it
-    /// normed, given where [`normed`](Self::normed) gave any; `dy` as it is where it leaves them as they are.
+    /// normed, given where [`needs_input`](Self::needs_input) says so; `dy` as it is where it leaves them as they are.
     #[expect(
         clippy::too_many_arguments,
         reason = "the operands of a norm's backward"
@@ -421,6 +432,10 @@ pub trait HeadNormsBack<B: Backend>: HeadNorms<B> {
 }
 
 impl<B: Backend> HeadNormsBack<B> for NoNorms {
+    fn needs_input(_: &AttendParams, (): &(), (): &(), _: Which) -> bool {
+        false
+    }
+
     fn normed(
         _: &B,
         _: &mut B::Batch,
@@ -449,6 +464,15 @@ impl<B: Backend> HeadNormsBack<B> for NoNorms {
 
 /// Through [`RmsNormOnceBack`]; values as they are.
 impl<B: RmsNormOnceBack> HeadNormsBack<B> for RmsHeads {
+    fn needs_input(
+        attend: &AttendParams,
+        &eps: &f32,
+        weights: &Self::Weights,
+        which: Which,
+    ) -> bool {
+        rms_heads_norm((attend, eps), weights, which).is_some()
+    }
+
     fn normed(
         backend: &B,
         batch: &mut B::Batch,
@@ -569,7 +593,7 @@ type GroupedMade<B> = GroupedTerms<Option<Remade<B>>>;
 /// What a product made again keeps for its backward.
 #[derive(Debug)]
 pub struct Remade<B: Backend> {
-    /// Its output before the norm, where its heads were normed.
+    /// Its output before normalization, where the norm's backward needs it.
     pub pre: Option<B::Buffer>,
     /// The base output its term read, if it reads one.
     pub base: Option<B::Buffer>,
@@ -603,15 +627,38 @@ pub type KeysLayer<'a, 'r, 'g, B, Q, K, T> = (
     &'g mut <K as Keys<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
 );
 
-/// A norm of heads in new memory, or none where they stay as they are.
-pub trait NormAgain<B: Backend>:
-    Fn(&mut B::Batch, Which, &B::Buffer) -> Result<Option<B::Buffer>>
-{
+/// The layer's head norm and the inputs its backward needs.
+pub struct NormAgain<'a, B: Backend, N: HeadNormsBack<B>> {
+    /// The layer's norm settings.
+    pub params: &'a N::Params,
+    /// The layer's norm weights.
+    pub weights: &'a N::Weights,
 }
 
-impl<B: Backend, F: Fn(&mut B::Batch, Which, &B::Buffer) -> Result<Option<B::Buffer>>> NormAgain<B>
-    for F
-{
+impl<B: Backend, N: HeadNormsBack<B>> NormAgain<'_, B, N> {
+    /// Whether to retain the projection before normalization.
+    pub fn needs_input(&self, cx: &KeysCx<'_, B>, which: Which) -> bool {
+        N::needs_input(cx.params, self.params, self.weights, which)
+    }
+
+    /// Normalize heads that the read needs again.
+    pub fn normed(
+        &self,
+        cx: &KeysCx<'_, B>,
+        batch: &mut B::Batch,
+        which: Which,
+        heads: &B::Buffer,
+    ) -> Result<Option<B::Buffer>> {
+        N::normed(
+            cx.backend,
+            batch,
+            cx.params,
+            self.params,
+            self.weights,
+            which,
+            heads,
+        )
+    }
 }
 
 /// A norm's backward, given the heads it normed where it normed them.
@@ -638,7 +685,7 @@ pub trait KeysBack<B: LinearGrad, Q: QuantFormat>: Keys<B, Q> {
     type CarriedBack;
 
     /// The queries of the rows of `x` and what the output needs of them, made again as [`make`](Keys::make) makes them, and what
-    /// `make_back` reads of them. A layer that `writes` makes its keys' and values' products again too, without writing its
+    /// `make_back` reads of them. A layer that `writes` rebuilds only what its key and value gradients need, without writing its
     /// states. `norm` and `rotate` are the attention's own.
     fn again<T: TermBack<B>>(
         cx: &KeysCx<'_, B>,
@@ -646,7 +693,7 @@ pub trait KeysBack<B: LinearGrad, Q: QuantFormat>: Keys<B, Q> {
         layer: (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         writes: bool,
-        turns: (&impl NormAgain<B>, &impl Turn<B>),
+        turns: (&NormAgain<'_, B, impl HeadNormsBack<B>>, &impl Turn<B>),
     ) -> Result<(B::Buffer, Self::Carried, Self::Made)>;
 
     /// Fails, before anything is encoded, for a gradient of `layer` whose term's slot is empty or says another place; else
@@ -697,7 +744,7 @@ where
         (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         writes: bool,
-        (norm, rotate): (&impl NormAgain<B>, &impl Turn<B>),
+        (norm, rotate): (&NormAgain<'_, B, impl HeadNormsBack<B>>, &impl Turn<B>),
     ) -> Result<(B::Buffer, (), Self::Made)> {
         let p = cx.params;
         let (queries, made) =
@@ -770,7 +817,7 @@ where
         (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         writes: bool,
-        (norm, rotate): (&impl NormAgain<B>, &impl Turn<B>),
+        (norm, rotate): (&NormAgain<'_, B, impl HeadNormsBack<B>>, &impl Turn<B>),
     ) -> Result<(B::Buffer, B::Buffer, Self::Made)> {
         let p = cx.params;
         let mut gates = cx.alloc(p.heads * p.value)?;
@@ -882,15 +929,14 @@ where
     }
 }
 
-/// [`Grouped`]'s queries, normed, not yet rotated, and what its backward keeps, made again; a layer that `writes` makes its keys'
-/// and values' products again too.
+/// Grouped queries after normalization and before rotation, and the inputs needed by backward.
 fn grouped_again<B, Q, T>(
     cx: &KeysCx<'_, B>,
     batch: &mut B::Batch,
     weights: &GroupedWeights<B::Matrix, B>,
     terms: &GroupedTerms<TermSlot<&T::Record>>,
     x: &B::Buffer,
-    (writes, norm): (bool, &impl NormAgain<B>),
+    (writes, norm): (bool, &NormAgain<'_, B, impl HeadNormsBack<B>>),
 ) -> Result<(B::Buffer, GroupedMade<B>)>
 where
     B: BiasedLinear<Q> + LinearGrad,
@@ -899,44 +945,53 @@ where
 {
     let p = cx.params;
     let stored = (p.dtype, WeightArithmetic::Stored);
-    let made = |batch: &mut B::Batch,
-                (product, slot): (&Product<B::Matrix, B>, TermSlot<&T::Record>),
-                width: usize,
-                which: Which| {
-        let mut out = cx.alloc(width)?;
+    let project = |batch: &mut B::Batch,
+                   product: &Product<B::Matrix, B>,
+                   slot: TermSlot<&T::Record>,
+                   which: Which| {
+        let mut out = cx.alloc(cx.width(which))?;
         let kept = cx.kept(which.slot());
         let base =
             product.again_slot::<Q, T>(cx.backend, batch, stored, slot, (x, kept), &mut out)?;
-        Ok::<_, Error>(match norm(batch, which, &out)? {
-            Some(normed) => (
-                normed,
-                Remade {
-                    pre: Some(out),
-                    base,
-                },
-            ),
-            None => (out, Remade { pre: None, base }),
-        })
+        Ok::<_, Error>((out, base))
     };
-    let queries = (&weights.queries, terms.queries);
-    let (queries, remade) = made(batch, queries, p.heads * p.key, Which::Queries)?;
+
+    let (raw, base) = project(batch, &weights.queries, terms.queries, Which::Queries)?;
+    let (queries, pre) = match norm.normed(cx, batch, Which::Queries, &raw)? {
+        Some(normed) => (normed, norm.needs_input(cx, Which::Queries).then_some(raw)),
+        None => (raw, None),
+    };
     let mut all = GroupedTerms {
-        queries: Some(remade),
+        queries: Some(Remade { pre, base }),
         keys: None,
         values: None,
         output: None,
     };
+
     if writes {
         let [keys, values] = weights.keyed.as_ref().ok_or_else(no_keys)?;
-        let keys = made(batch, (keys, terms.keys), p.key_heads * p.key, Which::Keys)?;
-        let values = made(
-            batch,
-            (values, terms.values),
-            p.key_heads * p.value,
-            Which::Values,
-        )?;
-        all.keys = Some(keys.1);
-        all.values = Some(values.1);
+        // The read uses the cache. Only a norm's input or a term's base can
+        // require another projection, and neither needs a second normalization.
+        let mut saved = |product: &Product<B::Matrix, B>, slot: TermSlot<&T::Record>, which| {
+            let pre = norm.needs_input(cx, which);
+            if pre || (slot.is_some() && T::READS_BASE) {
+                let (out, base) = project(batch, product, slot, which)?;
+                return Ok::<_, Error>(Remade {
+                    pre: pre.then_some(out),
+                    base,
+                });
+            }
+
+            // Even a frozen sibling can be skipped by share(). Validate its
+            // operands here without allocating an output or recording a product.
+            product.check_again::<Q, T>(cx.backend, stored, slot, [cx.width(which), cx.hidden])?;
+            Ok(Remade {
+                pre: None,
+                base: None,
+            })
+        };
+        all.keys = Some(saved(keys, terms.keys, Which::Keys)?);
+        all.values = Some(saved(values, terms.values, Which::Values)?);
     }
     Ok((queries, all))
 }
@@ -1138,8 +1193,9 @@ where
         let (rotation, turns) = (&params.rotation, &weights.rotation);
         let sizes = |heads| rotate_params::<B, R>(p, rotation, heads);
         let (norms, norm_weights) = (&params.norms, &weights.norms);
-        let norm = |batch: &mut B::Batch, which, heads: &B::Buffer| {
-            N::normed(backend, batch, p, norms, norm_weights, which, heads)
+        let norm = NormAgain::<B, N> {
+            params: norms,
+            weights: norm_weights,
         };
         let rotate = |batch: &mut B::Batch, heads, buffer| {
             R::rotate(

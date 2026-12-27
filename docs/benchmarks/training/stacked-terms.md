@@ -27,6 +27,8 @@ an Apple silicon host (its chip wasn't noted), in release; no revision was noted
 - **Keeping `h` makes an update 1.9% faster** (the median, the arms' ranges apart) at the same peak, as each kept `h` stands for two `x ·
   Aᵀ`: the forward made again, and the backward's.
 
+The [Metal update comparison](metal-lora-step.md) uses the stacked, kept form throughout and varies the attention backward implementation.
+
 ## Forward and backward as steps of their own
 
 **What was measured.** The same three arms and workload, by the trainer of `4b20dbb`, which encoded a sequence's forward and backward into
