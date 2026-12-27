@@ -70,4 +70,16 @@ peak, and it grew with the layers.
 **The bytes are the same.** The loss, every gradient and the records after two Adam updates are those of `2fe14ec`, for the crate's
 `plain_f32` Llama with every term trained and for its model with a shared declaration, each whole and in chunks of three rows.
 
-**Not measured:** time, and any GPU.
+**Time.** The same update, by the trainer of `83ec9f6` (as `2fe14ec`'s, but for a test) and by the new one, in runs that alternate, each of
+nine rounds (`stacked_measure.rs`), on the same host and day. Other work held one or two cores throughout, so read differences of a
+percent or two as such. Each number is a run's median.
+
+| Layers, arm | Before | New |
+| ---- | ---- | ---- |
+| 4, `h` kept | 496.9, 505.9, 511.0, 510.2 ms | 507.7, 510.4, 528.8, 516.4 ms |
+| 4, terms one by one | 523.0, 533.6, 544.7, 533.5 ms | 531.2, 537.4, 548.4, 544.0 ms |
+| 12, `h` kept | 1526.2, 1523.0 ms | 1515.8, 1508.6 ms |
+| 12, terms one by one | 1588.6, 1602.0 ms | 1588.5, 1593.8 ms |
+
+With 4 layers the new trainer is 1 to 2% slower, by the medians and by the fastest rounds alike; with 12 it is as fast or a little faster.
+**Not measured:** any GPU.
