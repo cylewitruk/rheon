@@ -264,8 +264,12 @@ fn routed<O: OpensRdma>(
     let (says, at, listener) = if member.place() == 0 {
         let streams = (1..hosts.len()).map(|other| member.stream(other, "coordinator"));
         let streams = streams.collect::<Result<Vec<_>>>()?;
-        let own = own_address(&streams)?;
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(Error::backend)?;
+        let met: io::Result<Vec<_>> = (streams.iter())
+            .map(|stream| Ok(stream.local_addr()?.ip()))
+            .collect();
+        let met = met.map_err(Error::link_lost)?;
+        let (own, listens) = own_address(&met)?;
+        let listener = TcpListener::bind((listens, 0)).map_err(Error::backend)?;
         let port = listener.local_addr().map_err(Error::backend)?.port();
 
         // A generation, which no other set has.
@@ -329,11 +333,19 @@ fn device(member: &Member, place: usize) -> Result<String> {
     })
 }
 
-/// Where the hosts at the other ends of `streams` reach this one: at the address that the first of them does.
-fn own_address(streams: &[TcpStream]) -> Result<Ipv4Addr> {
-    let first = streams.first().map(TcpStream::local_addr).transpose();
-    let first = first.map_err(Error::link_lost)?;
-    first.map_or(Ok(Ipv4Addr::LOCALHOST), |at| ipv4(at.ip()))
+/// Where this host reaches itself, of the addresses at which the others `met` it: where the first of them did. And where it listens for them
+/// all: there alone, if each met it there, else at every address.
+///
+/// On macOS another program may bind one address at a port that is held at every address, and then takes what connects there.
+fn own_address(met: &[IpAddr]) -> Result<(Ipv4Addr, Ipv4Addr)> {
+    let own = met.first().copied().map_or(Ok(Ipv4Addr::LOCALHOST), ipv4)?;
+    let all_there = met.iter().all(|at| at.to_canonical() == IpAddr::V4(own));
+    let listens = if all_there {
+        own
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    Ok((own, listens))
 }
 
 /// `address`, if it is one of IPv4, however it is written.
@@ -692,5 +704,24 @@ impl<B: Backend, O: OpensRdma> ConnectsOn<B> for Over<JacclPairCopied, O> {
             .keeps
             .store(kept(slots, asks, None), Ordering::Release);
         Ok(vec![link])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_set_listens_where_every_host_meets_it() {
+        let one = Ipv4Addr::new(192, 0, 2, 1);
+        let other = Ipv4Addr::new(198, 51, 100, 1);
+        let mapped = |at: Ipv4Addr| IpAddr::V6(at.to_ipv6_mapped());
+
+        for met in [vec![one.into()], vec![one.into(), mapped(one)]] {
+            assert_eq!(own_address(&met).unwrap(), (one, one));
+        }
+
+        let met = [mapped(one), other.into()];
+        assert_eq!(own_address(&met).unwrap(), (one, Ipv4Addr::UNSPECIFIED));
     }
 }

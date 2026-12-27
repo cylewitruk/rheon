@@ -419,7 +419,8 @@ knows nothing of what is told.
   waited for 5 s after it should have ended. Then it is left behind, and the network is named as one that can't be let go of, as is one
   whose links are still held: such a host can't go on to another start.
 - **Hosts reach each other over IP at one address each,** the one at which they met, as for joining. The first host of a routed set is reached
-  where the network's second host met it, over IPv4, as `jaccl-rs` reads its address.
+  so too, over IPv4, as `jaccl-rs` reads its address, and reaches itself where the network's second host met it. It listens there alone if
+  all of them met it there, else at every address: on macOS another program can then take the set's port at one of them.
 
 ## An engine over several hosts
 
