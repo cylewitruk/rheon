@@ -35,6 +35,12 @@ use rheon::{
     transport::{Request, Requests, Serves, TransportError, testing},
 };
 
+use rheon_core::{DType, ExpertCatalog, Set, TensorDesc, TensorFile};
+use rheon_layers::{
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{Own, Swiglu},
+};
+
 /// A test TCP frame or connection could not be used.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
@@ -742,36 +748,10 @@ fn a_stopped_link_takes_no_further_request() {
     assert_eq!(kinds, [Kind::Request as u8, Kind::Stop as u8]);
 }
 
-/// The same framed link carries inference and optional cotangents, including the weight of a zero pick.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native owner and both kinds of exchange"
-)]
-fn resident_experts_differentiate_picks_over_tcp() {
-    use std::collections::BTreeMap;
+type IdentityExperts = Set<Swiglu, Dense, Own>;
 
-    use rheon::parallel_expert::{
-        BackwardId, BackwardShare, Linked, Marks, PickGradients, Provides as _,
-        ProvidesBackward as _, Share, Underway as _, serve_training,
-    };
-    use rheon_core::{
-        Activations, CombineOrder, Completion as _, DType, ExpertCatalog, ExpertKey, Picks,
-        Queue as _, RecordArithmetic, RouteRow, Routing, Set, TensorDesc, TensorFile,
-    };
-    use rheon_experts::{Resident, SourceReader};
-    use rheon_layers::{
-        ffn::{SwigluArithmetic, SwigluParams},
-        moe::{Own, Swiglu},
-    };
-    use rheon_testing::values::near;
-
-    let (asks, answers) = both_ends();
-    let backend = cpu::Backend::new();
-    let keys = ExpertKey {
-        layer: 0,
-        expert: 0,
-    };
+/// Three identity projections stored as one expert record.
+fn identity_expert() -> (Arc<ExpertCatalog<IdentityExperts>>, TensorFile) {
     let params = SwigluParams {
         hidden: 2,
         intermediate: 2,
@@ -780,12 +760,6 @@ fn resident_experts_differentiate_picks_over_tcp() {
         stacked: false,
         arithmetic: SwigluArithmetic::DEFAULT,
     };
-    let values = |floats: &[f32]| {
-        floats
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>()
-    };
     let mut tensors = TensorFile::default();
     let names = ["gate", "up", "down"];
     for name in names {
@@ -793,7 +767,10 @@ fn resident_experts_differentiate_picks_over_tcp() {
             .insert(
                 format!("{name}.weight"),
                 TensorDesc::new(DType::F32, [2, 2]),
-                values(&[1.0, 0.0, 0.0, 1.0]),
+                [1.0_f32, 0.0, 0.0, 1.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
             )
             .unwrap();
     }
@@ -807,7 +784,53 @@ fn resident_experts_differentiate_picks_over_tcp() {
             &[names.map(str::to_owned).into()],
         )
         .unwrap();
-    let records = Arc::new(records);
+    (Arc::new(records), tensors)
+}
+
+/// The same framed link carries inference and optional cotangents, including the weight of a zero pick.
+#[test]
+fn resident_experts_differentiate_picks_over_tcp() {
+    unversioned_exchanges(false);
+}
+
+/// With an empty layout the versioned service also handles ordinary frozen frames.
+#[test]
+fn an_empty_adapter_owner_serves_frozen_work_over_tcp() {
+    unversioned_exchanges(true);
+}
+
+/// Exercises the same frozen exchanges with both owner services.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one resident record and its forward and backward exchanges"
+)]
+fn unversioned_exchanges(adapters: bool) {
+    use std::collections::BTreeMap;
+
+    use rheon::parallel_expert::{
+        BackwardId, BackwardShare, Linked, Marks, PickGradients, Provides as _,
+        ProvidesBackward as _, Share, Underway as _, serve_training,
+    };
+    use rheon_core::{
+        Activations, CombineOrder, Completion as _, ExpertKey, Picks, Queue as _, RecordArithmetic,
+        RouteRow, Routing,
+    };
+    use rheon_experts::{Resident, SourceReader};
+    use rheon_testing::values::near;
+
+    let (asks, answers) = both_ends();
+    let backend = cpu::Backend::new();
+    let keys = ExpertKey {
+        layer: 0,
+        expert: 0,
+    };
+    let (records, tensors) = identity_expert();
+    let values = |floats: &[f32]| {
+        floats
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
 
     thread::scope(|scope| {
         let peer = cpu::Backend::new();
@@ -819,7 +842,22 @@ fn resident_experts_differentiate_picks_over_tcp() {
         .unwrap();
         let server = scope.spawn(move || {
             let queue = peer.new_queue().unwrap();
-            serve_training(&answers, (&peer, &queue), &records, &owners)
+            if adapters {
+                use rheon::{train::Adam, train_experts::Owner};
+                use rheon_layers::base::LowRank;
+                let peer = Arc::new(peer);
+                let owner = Owner::<_, _, LowRank, _, _>::new(
+                    1,
+                    (Arc::clone(&peer), queue),
+                    records,
+                    owners,
+                    (BTreeMap::new(), Adam::default()),
+                )
+                .unwrap();
+                rheon::parallel_expert::serve_updates(&answers, &*peer, &owner)
+            } else {
+                serve_training(&answers, (&peer, &queue), &records, &owners)
+            }
         });
         let link = Linked::new(BTreeMap::from([(1, asks)]));
         let picks = Picks::all(&Routing {
@@ -1026,5 +1064,237 @@ fn an_owner_only_backward_has_a_receipt_over_tcp() {
         link.stop(Some(Instant::now() + Duration::from_secs(2)))
             .unwrap();
         assert_eq!(server.join().unwrap().unwrap(), (1, vec![id]));
+    });
+}
+
+/// Uses the same peer transport for checked version selection, private Adam and replay refusal.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the frame session stays live through stale, duplicate and version checks"
+)]
+fn expert_adapter_updates_over_tcp() {
+    use std::collections::BTreeMap;
+
+    use rheon::parallel_expert::{
+        BackwardId, BackwardShare, Linked, Marks, OwnerVersion, PickGradients, Provides as _,
+        ProvidesBackward as _, Share, Underway as _, Update, serve_updates,
+    };
+    use rheon::{
+        train::Adam,
+        train_experts::{Owner, Product},
+    };
+    use rheon_core::{
+        Activations, Completion as _, ExpertKey, PickId, Picks, Queue as _, RecordArithmetic,
+        pass::TrainAttempt,
+    };
+    use rheon_experts::{Resident, SourceReader};
+    use rheon_layers::{
+        base::{LowRank, LowRankRecord},
+        ffn::Projection,
+    };
+    use rheon_testing::values::near;
+
+    let (asks, answers) = both_ends();
+    let backend = Arc::new(cpu::Backend::new());
+    let key = ExpertKey {
+        layer: 0,
+        expert: 0,
+    };
+    let (catalog, weights) = identity_expert();
+    let resident = Resident::load(
+        &*backend,
+        &SourceReader::new(Arc::clone(&catalog), &weights),
+        [key],
+    )
+    .unwrap();
+    let product = Product {
+        key,
+        projection: Projection::Down,
+    };
+    let term = LowRankRecord {
+        a: cpu::Buffer::from_f32s(&[1.0, 0.0]),
+        b: cpu::Buffer::from_f32s(&[2.0, 0.0]),
+        rank: 1,
+        scale: 0.5,
+    };
+    let adam = Adam::default();
+    let owner = Owner::<_, _, LowRank, _, _>::new(
+        1,
+        (Arc::clone(&backend), backend.new_queue().unwrap()),
+        catalog,
+        resident,
+        (BTreeMap::from([(product, term)]), adam),
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| serve_updates(&answers, &*backend, &owner));
+        let linked = Linked::new(BTreeMap::from([(1, asks)]));
+        let layout = BTreeMap::from([(1, owner.layout().bytes().to_vec())]);
+        let base = OwnerVersion::default();
+        let update = Update {
+            base,
+            attempt: TrainAttempt { id: 1, base: 0 },
+        };
+        let id = BackwardId {
+            step: 11,
+            occurrence: 7,
+            layer: 0,
+        };
+        let activations = Activations {
+            dtype: DType::F32,
+            width: 2,
+        };
+        let picks = Picks {
+            rows: 1,
+            picks: vec![
+                (
+                    PickId {
+                        row: 0,
+                        position: 0,
+                    },
+                    0,
+                ),
+                (
+                    PickId {
+                        row: 0,
+                        position: 1,
+                    },
+                    0,
+                ),
+            ],
+            weights: vec![0.0, 0.5],
+        };
+        let arithmetic = RecordArithmetic::default();
+        let x = cpu::Buffer::from_f32s(&[1.0, 2.0]);
+        let dy = cpu::Buffer::from_f32s(&[1.0, 0.0]);
+        let marks = Arc::new(Marks::default());
+        let queue = backend.new_queue().unwrap();
+        let forward = |id| {
+            let share = Share {
+                backend: &*backend,
+                step: 11,
+                id,
+                layer: 0,
+                target: 1,
+                placed: 1,
+                arithmetic: &arithmetic,
+                picks: &picks,
+                x: &x,
+                activations,
+                marks: &marks,
+                begun: Instant::now(),
+            };
+            let mut out = backend.alloc_unset(&activations.rows(2)).unwrap();
+            let mut batch = queue.batch();
+            linked
+                .send(&share, &mut out)?
+                .receive(&backend, &mut batch, &mut out)?;
+            queue.commit(batch).wait_host()?;
+            Ok::<_, Error>(out.to_f32s())
+        };
+        let x_bytes: Vec<_> = x.to_f32s().into_iter().flat_map(f32::to_le_bytes).collect();
+        let dy_bytes: Vec<_> = dy
+            .to_f32s()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let backward = |id, picks: &Picks| {
+            let work = BackwardShare {
+                target: 1,
+                placed: 1,
+                id,
+                activations,
+                arithmetic: &arithmetic,
+                picks,
+                x: &x,
+                dy: &dy,
+            };
+            let no_outputs = PickGradients {
+                inputs: None,
+                weights: None,
+            };
+            linked
+                .send_backward(&*backend, &work, || Ok((&x_bytes, &dy_bytes)), no_outputs)?
+                .wait_host()
+        };
+
+        std::assert_matches!(
+            linked.begin_update(update, &BTreeMap::from([(1, vec![0])])),
+            Err(_)
+        );
+        linked.begin_update(update, &layout).unwrap();
+        let value = forward(Some(id)).unwrap();
+        near(
+            &value[..1],
+            &[2.0 / (1.0 + (-1.0_f32).exp())],
+            1e-6,
+            "adapted resident forward",
+        );
+        std::assert_matches!(forward(Some(id)), Err(_));
+        std::assert_matches!(backward(BackwardId { step: 12, ..id }, &picks), Err(_));
+        backward(id, &picks).unwrap();
+        std::assert_matches!(forward(Some(id)), Err(_));
+        std::assert_matches!(backward(id, &picks), Err(_));
+
+        linked.prepare_update(update).unwrap();
+
+        // Preparing changes only the candidate. Subsequent forwards select their exact version.
+        assert_eq!(forward(None).unwrap(), value);
+        let version = update.candidate().unwrap();
+        linked.select(version);
+        assert_ne!(forward(None).unwrap(), value);
+        let next = Update {
+            base: version,
+            attempt: TrainAttempt { id: 2, base: 1 },
+        };
+        std::assert_matches!(
+            linked.begin_update(
+                Update {
+                    base: OwnerVersion { id: 40, count: 1 },
+                    ..next
+                },
+                &layout
+            ),
+            Err(_)
+        );
+        linked.begin_update(next, &layout).unwrap();
+        // A backward that mismatches its forward burns the identity too.
+        let other = BackwardId { step: 13, ..id };
+        let mut wrong = picks.clone();
+        wrong.weights[1] = 0.25;
+        forward(Some(other)).unwrap();
+        std::assert_matches!(backward(other, &wrong), Err(_));
+        std::assert_matches!(forward(Some(other)), Err(_));
+        std::assert_matches!(backward(other, &picks), Err(_));
+        std::assert_matches!(linked.prepare_update(next), Err(_));
+
+        let retry = Update {
+            attempt: TrainAttempt { id: 3, base: 1 },
+            ..next
+        };
+        linked.begin_update(retry, &layout).unwrap();
+        linked.prepare_update(retry).unwrap();
+        let moments = |version| {
+            owner
+                .read(version, |slots| slots[&product].1[0][0].to_f32s())
+                .unwrap()
+        };
+        let before = moments(version);
+        assert!(before.iter().any(|&m| m != 0.0));
+        let after = moments(retry.candidate().unwrap());
+        assert_eq!(after.len(), before.len());
+        for (before, after) in before.into_iter().zip(after) {
+            let want = f64::from(before) * adam.betas[0];
+            assert!(
+                (f64::from(after) - want).abs() < 1e-7,
+                "unpicked owner decays Adam moments"
+            );
+        }
+
+        linked
+            .stop(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        assert!(worker.join().unwrap().unwrap() >= 10);
     });
 }

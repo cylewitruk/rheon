@@ -327,7 +327,7 @@ where
 }
 
 /// Fills a framed reply directly from the finished output buffers.
-fn reply_backward<B: Backend + ReadBack>(
+pub fn reply_backward<B: Backend + ReadBack>(
     backend: &B,
     asked: AskedBackward<'_>,
     handle: impl FnOnce(AskedBackward<'_>) -> Result<PickGradients<B::Buffer>>,

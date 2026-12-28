@@ -2412,6 +2412,7 @@ dependencies = [
  "rheon-layers",
  "rheon-parallel-expert",
  "rheon-train",
+ "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",

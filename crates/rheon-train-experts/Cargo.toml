@@ -11,6 +11,7 @@ rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-train.workspace = true
+rheon-transport.workspace = true
 rheon-weights-safetensors.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true

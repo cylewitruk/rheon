@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -13,7 +13,7 @@ use std::{
 
 use rheon_core::{
     Activations, Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer, Error, PickId,
-    ReadBack, Result, Routing, Signal as _, TensorDesc,
+    ReadBack, Result, Routing, Signal as _, TensorDesc, pass::TrainAttempt,
 };
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_transport::{Lengths, Requests};
@@ -27,6 +27,7 @@ use crate::{
     provider::{Placed, Provides, ProvidesBackward, Share, Underway, when_free},
     request::{pack, pack_into, packed_len},
     tell,
+    update::{self, Control, ControlReply, OwnerVersion, Update, UpdateError},
 };
 
 /// How long a rank waits for another's reply.
@@ -44,12 +45,14 @@ enum Job<B: Backend, L: Requests, M: Exchange<B, L>> {
     Copied {
         ticket: L::Ticket,
         writer: Writer<B>,
+        version: Option<[u8; update::HEAD]>,
         signal: B::Signal,
     },
     /// A copied backward reply with independent output buffers.
     Backward {
         ticket: L::Ticket,
         id: BackwardId,
+        version: Option<[u8; update::HEAD]>,
         writers: PickGradients<Writer<B>>,
         lengths: PickGradients<usize>,
         signal: B::Signal,
@@ -83,6 +86,7 @@ pub struct Linked<B: Backend, L: Requests, M: Exchange<B, L> = Copied> {
     /// Exchanges that could have landed, but were copied as another peer's reply of the layer landed.
     policy: Arc<AtomicU64>,
     close: Close<L>,
+    version: OnceLock<Mutex<Update>>,
 }
 
 impl<B: Backend, L: Requests + 'static> Linked<B, L> {
@@ -111,6 +115,7 @@ impl<B: Backend, L: Requests + 'static, M: Exchange<B, L>> Linked<B, L, M> {
             peers: peers.collect(),
             policy: Arc::default(),
             close: |_, _| Ok(()),
+            version: OnceLock::new(),
         }
     }
 
@@ -143,12 +148,13 @@ fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waitin
         until,
         marked,
     } = waiting;
-    let (ticket, writer, signal) = match job {
+    let (ticket, writer, signal, version) = match job {
         Job::Copied {
             ticket,
             writer,
             signal,
-        } => (ticket, writer, signal),
+            version,
+        } => (ticket, writer, signal, version),
         Job::Landed(landing) => {
             // The combine waits for the reply to land, which is marked first; a failure fails it.
             let landed = || {
@@ -163,33 +169,46 @@ fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waitin
         Job::Backward {
             ticket,
             id,
+            version,
             writers,
             lengths,
             signal,
         } => {
-            let outcome =
-                receive_backward::<B, L>(link, ticket, id, writers, lengths, (reply, until));
+            let outcome = receive_backward::<B, L>(
+                link,
+                ticket,
+                (id, version),
+                writers,
+                lengths,
+                (reply, until),
+            );
             signal.complete(outcome.map_err(|error| of_rank(usize::from(peer), RECEIVING, error)));
             return;
         }
     };
 
-    // Straight into the rows the step reads.
-    let mut ticket = Some(ticket);
-    let outcome = writer.write_with(0, reply, |into| {
-        let ticket = ticket.take().ok_or(Error::contract(ExchangeError::Claim))?;
-        let got = link.wait(ticket, into, Some(until))?;
-        if got == into.len() {
-            Ok(())
-        } else {
-            let len = into.len();
-            Err(Error::mismatch(ExchangeError::Reply { got, len }))
+    let outcome = if let Some(version) = version {
+        read_reply(link, ticket, (reply, until), Some(version))
+            .and_then(|bytes| writer.write(0, &bytes[update::HEAD..]))
+    } else {
+        // Straight into the rows the step reads.
+        let mut ticket = Some(ticket);
+        let outcome = writer.write_with(0, reply, |into| {
+            let ticket = ticket.take().ok_or(Error::contract(ExchangeError::Claim))?;
+            let got = link.wait(ticket, into, Some(until))?;
+            if got == into.len() {
+                Ok(())
+            } else {
+                let len = into.len();
+                Err(Error::mismatch(ExchangeError::Reply { got, len }))
+            }
+        });
+        // Every ticket is claimed, even one whose rows couldn't be written.
+        if let Some(ticket) = ticket {
+            drop(link.wait(ticket, &mut vec![0; reply], Some(until)));
         }
-    });
-    // Every ticket is claimed, even one whose rows couldn't be written.
-    if let Some(ticket) = ticket {
-        drop(link.wait(ticket, &mut vec![0; reply], Some(until)));
-    }
+        outcome
+    };
 
     // Marked before the step goes on, so that a step that ended has all its answers.
     let whole = outcome.is_ok();
@@ -207,17 +226,14 @@ fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waitin
 fn receive_backward<B: Backend, L: Requests>(
     link: &L,
     ticket: L::Ticket,
-    id: BackwardId,
+    (id, version): (BackwardId, Option<[u8; update::HEAD]>),
     writers: PickGradients<Writer<B>>,
     lengths: PickGradients<usize>,
     (reply, until): (usize, Instant),
 ) -> Result<()> {
-    let mut bytes = vec![0; reply];
-    let got = link.wait(ticket, &mut bytes, Some(until))?;
-    if got != reply {
-        return Err(Error::mismatch(ExchangeError::Reply { got, len: reply }));
-    }
-    let ranges = reply_ranges(&bytes, id, lengths)?;
+    let bytes = read_reply(link, ticket, (reply, until), version)?;
+    let bytes = &bytes[version.map_or(0, |_| update::HEAD)..];
+    let ranges = reply_ranges(bytes, id, lengths)?;
     if let (Some(writer), Some(range)) = (writers.inputs, ranges.inputs) {
         writer.write(0, &bytes[range])?;
     }
@@ -227,7 +243,126 @@ fn receive_backward<B: Backend, L: Requests>(
     Ok(())
 }
 
+/// Reads a complete framed reply before exposing any of its payload.
+fn read_reply<L: Requests>(
+    link: &L,
+    ticket: L::Ticket,
+    (reply, until): (usize, Instant),
+    version: Option<[u8; update::HEAD]>,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; reply];
+    let got = link.wait(ticket, &mut bytes, Some(until))?;
+    if got != reply {
+        return Err(Error::mismatch(ExchangeError::Reply { got, len: reply }));
+    }
+    if let Some(head) = version
+        && bytes.get(..head.len()) != Some(head.as_slice())
+    {
+        return Err(Error::mismatch(UpdateError::Frame));
+    }
+    Ok(bytes)
+}
+
+/// Attaches a work version and accounts for its echoed header.
+fn frame(
+    body: Vec<u8>,
+    reply: usize,
+    version: Option<[u8; update::HEAD]>,
+) -> Result<(Vec<u8>, usize)> {
+    let Some(head) = version else {
+        return Ok((body, reply));
+    };
+    let reply = reply
+        .checked_add(head.len())
+        .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
+    let mut bytes = head.to_vec();
+    bytes.extend(body);
+    Ok((bytes, reply))
+}
+
 impl<B: Backend, L: Requests, M: Exchange<B, L>> Linked<B, L, M> {
+    /// Selects the base for adapted expert forwards outside an update.
+    pub fn select(&self, base: OwnerVersion) {
+        self.use_version(Update {
+            attempt: TrainAttempt {
+                id: 0,
+                base: base.count,
+            },
+            base,
+        });
+    }
+
+    /// Begins all owning peers, including peers that receive no picks.
+    pub fn begin_update(&self, update: Update, layouts: &BTreeMap<u16, Vec<u8>>) -> Result<()> {
+        if self.peers.keys().ne(layouts.keys()) {
+            return Err(Error::mismatch(UpdateError::Layout));
+        }
+        update.candidate()?;
+        self.update_control(update, Control::Begin, |rank| &layouts[&rank])?;
+        self.use_version(update);
+        Ok(())
+    }
+
+    /// Prepares all peers' next version.
+    pub fn prepare_update(&self, update: Update) -> Result<()> {
+        if self.update() != Some(update) {
+            return Err(Error::contract(UpdateError::Attempt));
+        }
+        self.update_control(update, Control::Prepare, |_| &[])
+    }
+
+    /// Attempts to discard every peer, including one whose begin or prepare reply was lost.
+    pub fn discard_update(&self, update: Update) {
+        drop(self.update_control(update, Control::Discard, |_| &[]));
+        if self.update() == Some(update) {
+            self.select(update.base);
+        }
+    }
+
+    /// Sets the version that outgoing work uses.
+    fn use_version(&self, update: Update) {
+        let state = self.version.get_or_init(|| Mutex::new(update));
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = update;
+    }
+
+    /// Reads the update stamp without consulting a lock for a frozen link.
+    fn update(&self) -> Option<Update> {
+        self.version
+            .get()
+            .map(|state| *state.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Sends a control to every peer before waiting, and drains even after the first error.
+    fn update_control<'a>(
+        &self,
+        update: Update,
+        command: Control,
+        layout: impl Fn(u16) -> &'a [u8],
+    ) -> Result<()> {
+        let until = Instant::now() + PATIENCE;
+        let pending = self
+            .peers
+            .iter()
+            .map(|(&rank, peer)| {
+                let link = &*peer.link;
+                (
+                    rank,
+                    link,
+                    ControlReply::send(link, update, command, layout(rank), until),
+                )
+            })
+            .collect::<Vec<_>>();
+        pending
+            .into_iter()
+            .map(|(rank, link, sent)| {
+                sent.and_then(|reply| reply.wait(link, until))
+                    .map_err(|error| {
+                        of_rank(usize::from(rank), "coordinate an expert update", error)
+                    })
+            })
+            .fold(Ok(()), Result::and)
+    }
+
     /// The peer that `share` is for.
     fn peer(&self, share: &Share<'_, B>) -> Result<&Peer<B, L, M>> {
         let peer = share.target;
@@ -332,7 +467,7 @@ where
     }
 
     fn land(&self, share: &Share<'_, B>, first: bool) -> Result<Option<Self::Landed>> {
-        if !M::LANDS {
+        if !M::LANDS || self.version.get().is_some() {
             return Ok(None);
         }
         let peer = self.peer(share)?;
@@ -374,15 +509,30 @@ where
         let pack = |x: &[u8]| pack(share.layer, share.arithmetic, share.picks, x);
         let request = (share.backend.read_with(share.x, pack)?)
             .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
-        let reply = rows.byte_len();
+        let version = self.update().map(|mut update| {
+            let id = if let Some(id) = share.id {
+                id
+            } else {
+                update.attempt.id = 0;
+                BackwardId {
+                    step: share.step,
+                    occurrence: 0,
+                    layer: share.layer,
+                }
+            };
+            update::header(update, id, false)
+        });
+        let (request, reply) = frame(request, rows.byte_len(), version)?;
         let (signal, completion) = share.backend.host_completion()?;
         let writer = rows.writer();
         let until = Instant::now() + PATIENCE;
-        let ticket = (peer.link).submit(u64::from(share.layer), &request, reply, Some(until))?;
+        let tag = version.map_or(u64::from(share.layer), |_| update::UPDATE_FORWARD);
+        let ticket = (peer.link).submit(tag, &request, reply, Some(until))?;
         let job = Job::Copied {
             ticket,
             writer,
             signal,
+            version,
         };
         peer.wait(share, (request.len(), reply), until, job)?;
         Ok(Asked(completion))
@@ -448,16 +598,24 @@ where
         let reply = reply_len(lengths)?;
         let (x, dy) = read()?;
         let request = pack_backward(&share.with_rows(x, dy), &out)?;
+        let version = self
+            .update()
+            .map(|update| {
+                update.candidate()?;
+                Ok::<_, Error>(update::header(update, share.id, true))
+            })
+            .transpose()?;
+        let (request, reply) = frame(request, reply, version)?;
         let (signal, completion) = backend.host_completion()?;
         let writers = out.map(DeviceBuffer::writer);
         let until = Instant::now() + PATIENCE;
-        let ticket = peer
-            .link
-            .submit(BACKWARD_TAG, &request, reply, Some(until))?;
+        let tag = version.map_or(BACKWARD_TAG, |_| update::UPDATE_BACKWARD);
+        let ticket = peer.link.submit(tag, &request, reply, Some(until))?;
         peer.enqueue(Waiting {
             job: Job::Backward {
                 ticket,
                 id: share.id,
+                version,
                 writers,
                 lengths,
                 signal,

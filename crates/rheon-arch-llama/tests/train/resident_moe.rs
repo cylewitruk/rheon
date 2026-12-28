@@ -47,6 +47,8 @@ use rheon_train::{CrossEntropy, Trainer};
 
 use super::{FILE, RANK, SCALE, Weights, adam, fixture, key, source, update};
 
+#[path = "resident_moe/adapters.rs"]
+mod adapters;
 #[path = "resident_moe/adapters_local.rs"]
 mod adapters_local;
 #[path = "resident_moe/adapters_numerical.rs"]
