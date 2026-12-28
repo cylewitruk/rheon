@@ -21,6 +21,12 @@ use crate::{
 /// A stage cannot be lowered with the supplied captures, states or implementation.
 #[derive(Debug, thiserror::Error)]
 pub enum LowerError {
+    /// A router's derivative was already captured.
+    #[error("duplicate route capture at stage {at}")]
+    Route {
+        /// Stage index.
+        at: usize,
+    },
     /// No backward requested the capture.
     #[error("a capture of {key} at stage {at}, which no backward reads")]
     Capture {
@@ -102,6 +108,8 @@ pub struct Captures<B: Backend> {
     stages: BTreeSet<usize>,
     keys: BTreeSet<ParamKey>,
     kept: BTreeMap<usize, BTreeMap<ParamKey, B::Buffer>>,
+    routes: BTreeMap<usize, B::Buffer>,
+    listed: BTreeSet<usize>,
     puts: usize,
     takes: usize,
     /// The step whose forward alone kept into it, and its sequences, if one did.
@@ -121,6 +129,8 @@ impl<B: Backend> Captures<B> {
             stages,
             keys: keys.iter().cloned().collect(),
             kept: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            listed: BTreeSet::new(),
             puts: 0,
             takes: 0,
             forward: None,
@@ -147,6 +157,39 @@ impl<B: Backend> Captures<B> {
     pub fn wanted(&self, at: usize) -> impl Iterator<Item = &ParamKey> {
         let wanted = self.stages.contains(&at).then_some(&self.keys);
         wanted.into_iter().flatten()
+    }
+
+    /// Whether the forward stage at `at` has a backward.
+    pub fn reads_stage(&self, at: usize) -> bool {
+        self.stages.contains(&at)
+    }
+
+    /// Keeps a router's derivative at the stage that made its route.
+    pub fn put_route(&mut self, at: usize, buffer: B::Buffer) -> Result<()> {
+        match self.routes.entry(at) {
+            btree_map::Entry::Occupied(_) => Err(Error::contract(LowerError::Route { at })),
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(buffer);
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes the saved derivative of the forward route at `at`.
+    pub fn take_route(&mut self, at: usize) -> Option<B::Buffer> {
+        self.routes.remove(&at)
+    }
+
+    /// Notes that a routed block ran from a device route.
+    pub fn note_listed(&mut self, at: usize) {
+        if self.reads_stage(at) {
+            self.listed.insert(at);
+        }
+    }
+
+    /// Whether the routed forward block at this stage ran from a device route.
+    pub fn was_listed(&self, at: usize) -> bool {
+        self.listed.contains(&at)
     }
 
     /// Keeps `buffer` for the stage at `at` and `key`. Fails if it isn't wanted, or something is kept there.

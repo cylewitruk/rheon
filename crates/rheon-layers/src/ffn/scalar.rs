@@ -33,12 +33,23 @@ pub fn swiglu(
     rounding: SwigluRounding,
     weight: f32,
 ) -> f32 {
+    round(weight * before_weight(&round, gate, up, clamp, rounding))
+}
+
+/// The value multiplied by a pick's weight, before the final rounding.
+pub fn before_weight(
+    round: impl Fn(f32) -> f32,
+    gate: f32,
+    up: f32,
+    clamp: Option<f32>,
+    rounding: SwigluRounding,
+) -> f32 {
     let (gate, up) = match clamp.map(&round) {
         Some(limit) => (minimum(gate, limit), minimum(maximum(up, -limit), limit)),
         None => (gate, up),
     };
     match rounding {
-        SwigluRounding::Twice => round(weight * (round(silu(gate)) * up)),
-        SwigluRounding::Once => round(weight * (silu(gate) * up)),
+        SwigluRounding::Twice => round(silu(gate)) * up,
+        SwigluRounding::Once => silu(gate) * up,
     }
 }

@@ -10,23 +10,29 @@
 //!
 //! Outputs are taken as `&mut`, so a leased expert buffer (shared, read-only) can never be an output.
 
+mod back;
 mod cuts;
 mod parts;
 mod route;
 mod routed;
 
 pub use crate::base::{Binary, Elementwise, Unary};
-pub use cuts::{CutError, RouteBoundary, RoutedBlock, RoutedParts, boundaries};
+pub use back::{
+    ExpertBackward, MoeExpertsBack, RunsExpertsBack, check_listed_picks, moe_block_back,
+};
+pub use cuts::{CutError, RouteBoundary, RoutedBlock, RoutedParts, boundaries, boundary_at};
 pub use parts::{
     ByParts, ExactExpertSteps, ExactFormula, ExpertSteps, Formula, PartError, Steps, Values,
     check_take,
 };
 pub use route::{
-    Best, DeviceRoutes, ExactPackedRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores,
-    OfScoresParams, Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw,
-    RoundedSoftmax, RouteError, RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks,
-    SqrtSoftplus, Table, Weigh, check_finish, check_logits, check_packed, check_route_sizes,
-    packed_router, parted_rows, router_values,
+    Best, DeviceRoutes, DeviceScores, ExactPackedRoutes, ExactPart, ExactRouter, ExactRoutes,
+    Factors, FixedRouteBack, Fused, FusedRouteScores, OfScores, OfScoresParams, Packed,
+    PackedRouteScores, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw,
+    RoundedSoftmax, RouteDerivatives, RouteError, RouteSteps, RouterBackward, Routes, RoutesBack,
+    Score, ScoreBack, ScoreFactors, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
+    WeighBack, check_finish, check_fixed_route, check_logits, check_packed, check_route_sizes,
+    packed_router, parted_rows, route_back_table, router_values,
 };
 pub use routed::{
     Early, ExactMoeRouted, ExactRouted, Kept, Listed, Lists, MakeRouted, MoeEarly, MoeRouted,
@@ -50,6 +56,15 @@ use crate::{
 /// Route encoding and expert records.
 #[derive(Debug, thiserror::Error)]
 pub enum MoeError {
+    /// A listed replay does not describe the same picks as its forward.
+    #[error("listed replay has different pick rows")]
+    ListedPicks,
+    /// A leased row's weight differs from the route that picked it.
+    #[error("weight of {pick:?} differs from the route")]
+    PickWeight {
+        /// Pick whose supplied weight differs.
+        pick: PickId,
+    },
     /// A row has the wrong number of ids or weights.
     #[error("{ids} ids and {weights} weights, expected {expected} of each")]
     Picks {
@@ -374,7 +389,12 @@ pub fn check_block<B: Backend>(
     let rows = activations.rows(route.rows.len());
     rows.check_bytes(x.byte_len())?;
     rows.check_bytes(out.byte_len())?;
-    route.locate(pick_order(experts))?;
+    assignments(route, experts).map(|_| ())
+}
+
+/// Checks the picks' leases and finds their rows, in their original pick order.
+fn assignments<B: Backend>(route: &Routing, experts: &[ExpertRows<B>]) -> Result<Vec<Vec<usize>>> {
+    let places = route.locate(pick_order(experts))?;
     for ExpertRows {
         lease,
         picks,
@@ -393,7 +413,7 @@ pub fn check_block<B: Backend>(
             }));
         }
     }
-    Ok(())
+    Ok(places)
 }
 
 /// Shapes of the matrices of a SwiGLU expert, in the order of its record: gate, up and down.

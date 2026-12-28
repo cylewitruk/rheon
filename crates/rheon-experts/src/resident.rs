@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use rheon_core::{
     Backend, DType, Error, ExpertKey, ExpertStore, Lease, Priority, Result, Slot, TensorDesc,
+    capability::ResidentStore,
 };
 
 use crate::{AccessError, Reader, store::fill};
@@ -12,6 +13,8 @@ use crate::{AccessError, Reader, store::fill};
 pub struct Resident<B: Backend> {
     experts: BTreeMap<ExpertKey, Arc<Slot<B>>>,
 }
+
+impl<B: Backend> ResidentStore<B> for Resident<B> {}
 
 impl<B: Backend> fmt::Debug for Resident<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

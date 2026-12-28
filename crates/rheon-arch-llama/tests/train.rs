@@ -5,6 +5,8 @@
 mod chunks;
 #[path = "train/device.rs"]
 mod device;
+#[path = "train/resident_moe.rs"]
+mod resident_moe;
 #[path = "train/resume.rs"]
 mod resume;
 #[path = "sequences/mod.rs"]

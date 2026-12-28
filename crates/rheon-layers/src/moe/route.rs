@@ -12,9 +12,18 @@ use crate::{
     moe::{MoeRouter, Normalize, RouterParams, RouterWeights},
 };
 
+mod back;
+pub use back::*;
+
 /// Score inputs, expert indices and route sizes.
 #[derive(Debug, thiserror::Error)]
 pub enum RouteError {
+    /// A route has too many picks to index.
+    #[error("the route gradient cannot address its picks")]
+    GradientSize,
+    /// The backward is missing the host route's saved derivative.
+    #[error("the route's saved derivative is absent")]
+    Tape,
     /// Bias and score counts differ.
     #[error("{actual} of {expected} biases")]
     Bias {
@@ -310,15 +319,20 @@ pub struct SqrtSoftplus;
 impl Score for SqrtSoftplus {
     fn score(t: DType, logits: &mut [f32]) -> DType {
         for v in logits {
-            *v = round(t, round(t, softplus(*v)).sqrt());
+            *v = round(t, round(t, softplus(*v).0).sqrt());
         }
         t
     }
 }
 
-/// `ln(1 + exp(v))`, and `v` from where that is the same.
-fn softplus(v: f32) -> f32 {
-    if v > 20.0 { v } else { v.exp().ln_1p() }
+/// Softplus and the exponential its curved branch used.
+fn softplus(v: f32) -> (f32, Option<f32>) {
+    if v > 20.0 {
+        (v, None)
+    } else {
+        let exp = v.exp();
+        (exp.ln_1p(), Some(exp))
+    }
 }
 
 /// A softmax over all experts, in `f32`.
@@ -592,24 +606,36 @@ where
         route: &B::Buffer,
         tokens: Option<&B::Buffer>,
     ) -> Result<Routing> {
-        let tokens = tokens.map(|t| backend.bytes(t)).transpose()?;
-        let t = params.logits;
-        let bytes = backend.bytes(route)?;
-        let rows = TensorDesc::count_rows(t, params.experts, bytes.len())?;
-        if P::TOKENS {
-            let held = tokens.as_deref().unwrap_or_default().len();
-            TensorDesc::new(DType::U32, [rows]).check_bytes(held)?;
-        }
-        let words = tokens.as_deref().unwrap_or_default().as_chunks().0.iter();
-        let tokens: Vec<u32> = words.map(|&word| u32::from_le_bytes(word)).collect();
-        let desc = TensorDesc::new(t, [rows, params.experts]);
-        let mut logits = TensorView::new(desc, &bytes)?.to_f32s()?;
+        let (mut logits, tokens) =
+            read_parted::<B, P>(backend, params.logits, params.experts, route, tokens)?;
         let picks = (&weights.pick, weights.eligible.as_slice());
         Ok(Routing {
             rows: parted_rows::<S, P, W>(params, picks, &mut logits, &tokens)?,
             order: params.order,
         })
     }
+}
+
+/// Reads the logits and the token ids a parted route uses on the host.
+fn read_parted<B: RouteSteps, P: Pick>(
+    backend: &B,
+    dtype: DType,
+    experts: usize,
+    logits: &B::Buffer,
+    tokens: Option<&B::Buffer>,
+) -> Result<(Vec<f32>, Vec<u32>)> {
+    let tokens = tokens.map(|t| backend.bytes(t)).transpose()?;
+    let bytes = backend.bytes(logits)?;
+    let rows = TensorDesc::count_rows(dtype, experts, bytes.len())?;
+    if P::TOKENS {
+        TensorDesc::new(DType::U32, [rows])
+            .check_bytes(tokens.as_deref().unwrap_or_default().len())?;
+    }
+    let words = tokens.as_deref().unwrap_or_default().as_chunks().0.iter();
+    let tokens = words.map(|&word| u32::from_le_bytes(word)).collect();
+    let desc = TensorDesc::new(dtype, [rows, experts]);
+    let logits = TensorView::new(desc, &bytes)?.to_f32s()?;
+    Ok((logits, tokens))
 }
 
 /// The rows of a [`Parted`] route from `logits`, `[rows, experts]` of them in `f32`, with what its picks depend on and which experts
@@ -622,29 +648,43 @@ pub fn parted_rows<S: Score, P: Pick, W: Weigh>(
     tokens: &[u32],
 ) -> Result<Vec<RouteRow>> {
     let t = params.logits;
-    let eligible = |e: usize| eligible.get(e).copied().unwrap_or(true);
     logits
         .chunks_exact_mut(params.experts)
         .enumerate()
         .map(|(row, scores)| {
             let t = S::score(t, scores);
-            let token = tokens.get(row).copied();
-            let picks = P::pick(pick, params.top, scores, eligible, token)?;
-            let picked = picks.into_iter().map(|e| {
-                let (id, score) = (u16::try_from(e).ok(), scores.get(e).copied());
-                id.zip(score).ok_or_else(|| {
-                    Error::mismatch(RouteError::Expert {
-                        expert: e,
-                        count: scores.len(),
-                    })
-                })
-            });
-            let picked: Vec<(u16, f32)> = picked.collect::<Result<_>>()?;
-            let (ids, mut weights): (_, Vec<f32>) = picked.into_iter().unzip();
-            W::weigh(&params.weigh, t, &mut weights)?;
-            Ok(RouteRow { ids, weights })
+            let mut picked = choose_parted::<P>(
+                params.top,
+                (pick, eligible),
+                scores,
+                tokens.get(row).copied(),
+            )?;
+            W::weigh(&params.weigh, t, &mut picked.weights)?;
+            Ok(picked)
         })
         .collect()
+}
+
+/// Scores picked by a parted route, in their pick order, before weighing.
+fn choose_parted<P: Pick>(
+    top: usize,
+    (pick, eligible): (&P::Weights, &[bool]),
+    scores: &[f32],
+    token: Option<u32>,
+) -> Result<RouteRow> {
+    let eligible = |e: usize| eligible.get(e).copied().unwrap_or(true);
+    let ids = P::pick(pick, top, scores, eligible, token)?;
+    let picked = ids.into_iter().map(|expert| {
+        let (id, score) = (u16::try_from(expert).ok(), scores.get(expert).copied());
+        id.zip(score).ok_or_else(|| {
+            Error::mismatch(RouteError::Expert {
+                expert,
+                count: scores.len(),
+            })
+        })
+    });
+    let (ids, weights) = picked.collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    Ok(RouteRow { ids, weights })
 }
 
 /// Logits and their route both on the device: [`Parted`]'s settings and weights, its route finished on the device into packed picks

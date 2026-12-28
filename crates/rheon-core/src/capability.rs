@@ -5,12 +5,13 @@
 //! that a crate claims a property; fixtures prove it. What depends on the actual model, hardware or
 //! configuration is checked when the engine is built.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
-    Architecture, Backend, ExpertStore, FreezeStep, ParamKey, Result, SequenceState,
-    ir::{Back, Block, Stage, Training},
-    lower::LowerCx,
+    Architecture, Backend, Boundary, Cut, ExpertStore, FreezeStep, ParamKey, Queue, Result,
+    SequenceState,
+    ir::{self, Back, Backward, Bindings, Block, Stage, StepPlan, Training},
+    lower::{Captures, LowerCx},
     params::Lent,
 };
 
@@ -98,6 +99,15 @@ pub trait Hinted<B: Backend>: ExpertStore<B> {
     fn hint(&self, layer: u16, ids: &[u16]);
 }
 
+/// A store whose records are loaded for the life of the store.
+#[diagnostic::on_unimplemented(
+    message = "expert store `{Self}` does not keep resident records on `{B}`",
+    label = "this does not implement `ResidentStore<{B}>`"
+)]
+pub trait ResidentStore<B: Backend>: ExpertStore<B> {}
+
+impl<B: Backend, S: ResidentStore<B>> ResidentStore<B> for Arc<S> {}
+
 /// An architecture that makes statistics of its rows on backend `B`: it lowers [`Block::Stats`] and [`Block::HeadStats`] stages, with
 /// its own head, so that a term on the head or a cap on its scores stays. Every kind of training update needs it; its bounds are the
 /// statistics families, which a backend without backward passes may still have.
@@ -153,6 +163,36 @@ pub trait Trains<B: Backend>: Stats<B, State: FreezeStep<B>> {
     type Written: Send;
     /// A sequence's gradient of what a state keeps, by the chunks that wrote it.
     type KeptGrad: Send;
+
+    /// Where a training forward submits a segment or lands on the host.
+    fn forward_cuts(&self, forward: &StepPlan<B>) -> Vec<Cut> {
+        ir::part_cuts(forward, forward)
+    }
+
+    /// What a training forward's host does before stage `stage` at a landing.
+    fn training_land<Q: Queue<B>>(
+        &self,
+        at: &mut Boundary<'_, B, Q>,
+        plan: &StepPlan<B>,
+        stage: usize,
+        values: &mut Bindings<B>,
+        captures: &mut Captures<B>,
+    ) -> Result<()> {
+        let _ = (plan, stage, values, captures);
+        at.wait()
+    }
+
+    /// Lands any device values of a completed forward that the backward reads on the host.
+    fn finish_forward(
+        &self,
+        plan: &StepPlan<B>,
+        backward: &Backward<B>,
+        values: &mut Bindings<B>,
+        captures: &mut Captures<B>,
+    ) -> Result<()> {
+        let _ = (plan, backward, values, captures);
+        Ok(())
+    }
 
     /// An empty sequence's state, of its current version.
     fn state(&self) -> Result<Self::State>;

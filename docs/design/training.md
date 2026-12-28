@@ -1,15 +1,15 @@
 # Pruning and training
 
-rheon trains LoRA terms on a made-up Llama on the CPU, Metal and software Vulkan. CUDA and Vulkan await hardware qualification. The backward of routed experts, recurrent layers and other residuals,
-gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training aren't built:
-[backward passes](https://github.com/cylewitruk/rheon/issues/322) has the design of training's rest, and the sections below marked so are
-constraints that everything else must leave room for.
+rheon trains LoRA terms on made-up dense decoders on CPU, Metal and software Vulkan, and a routed decoder on CPU. CUDA has off-device checks.
+Routed training walks through frozen resident experts and routers. Training their parameters, recurrent layers and other residuals,
+gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training are planned:
+[backwards](https://github.com/cylewitruk/rheon/issues/322), [experts](https://github.com/cylewitruk/rheon/issues/324).
 
 | | Built | Where |
 | ---- | ---- | ---- |
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
-| [Backward families](#backward-families) | Dense Llama LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [Backward families](#backward-families) | Dense LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device. Resident routed LoRA on CPU | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
 See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
@@ -70,8 +70,42 @@ Not built.
   pick's input gradient and weight gradient ([#326](https://github.com/cylewitruk/rheon/issues/326)). Today's expert
   exchange (`Block::Exchange`) carries rows forward only.
 
-Of these, the trainer has adapters of the whole model; parameter stores, a layer alone, replays, and the backward of experts aren't
-built.
+The trainer has adapters of the whole model and the frozen resident path below. Trainable expert parameters, layer-only
+updates and replayed activations remain planned.
+
+### Resident routed layers with frozen weights
+
+Training can walk through a resident routed layer to a trainable term in an earlier part. Its expert and router weights are frozen.
+Backward support is a separate capability of the expert part, expert kind, route and backend. A model can still use a forward-only
+piece for inference. The layer uses the expert catalog's records and the forward plan's arithmetic for each matrix.
+
+- **Keep the route that ran.** A training forward captures the landed route by its producer's plan position, before binding the
+  host route in place of its device value. Routes used on device stay there for the forward. When its completed step makes those
+  routes readable, decode and capture their packed picks and weights for the backward. The snapshot belongs to that chunk and step,
+  with the original pick positions and combine order. It is kept under both activation-keeping policies.
+- **Request the same experts again.** When lowering a resident backward block, group the captured picks and obtain the records.
+  The batch waits on and retains the leases through completion. The route was kept by the forward, so recording the backward
+  needs no host landing. A future store that loads records on demand can request them at a landing.
+- **Differentiate at the weighting point.** With output weighting, run the expert backward from `w · dY` and give its weight the
+  dot of `dY` with the unweighted output. With activation weighting, send `dY` through the down product first, then give the activation
+  its weighted gradient and the weight its dot with the pre-weight activation. A zero-weight pick still gives a weight gradient.
+  Repeated picks have separate slots. Gather per-pick input gradients in the route's combine order, then add the gathered rows,
+  router input gradient and shared branch in the order of the backward plan. A shared expert in the combine receives `dY`.
+- **Differentiate scores with fixed picks.** Each route's backward follows its score and weight rules: the sigmoid and fixed
+  epsilon of `Fused`, the selected `Score` and `Weigh` rules of `Parted`, and the device score and weight rules of `Packed`.
+  Selection bias only ranks picks. Normalization uses the original pick order, epsilon, scale and forward values at rounding
+  points. A softmax over all experts can give an unselected score a gradient. As in the other backwards, casts pass gradients
+  through. The router matrix products and the expert and gradient row operations run on the backend that ran the forward.
+
+The [routed training fixture](../../crates/rheon-arch-llama/tests/train/resident_moe.rs) trains an adapter before a routed layer
+with a shared expert. It compares whole and segmented, chunked updates under both activation policies, including a failed lease
+and retry. Fixed-pick checks differentiate the three route forms numerically. Expert checks cover repeated and zero weights, both
+weighting points and listed dense experts.
+The host route keeps only its derivative factors, typically one float per score or none for raw scores.
+
+The resident path serves one owner. Tests emulate uneven ownership by running subsets on the CPU, then
+assembling reversed replies in the route's order. They check numerical agreement. Live [peer exchange](https://github.com/cylewitruk/rheon/issues/326),
+cross-device bitwise agreement, on-demand training and trainable expert and router parameters remain unqualified.
 
 ## Backward plans
 
@@ -207,9 +241,10 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
   that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
   `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.
 
-| Backward tested on CPU, Metal and software Vulkan | No backward yet |
+| Backward families | No backward yet |
 | ---- | ---- |
-| Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed, routed experts and routes |
+| Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed |
+| Resident SwiGLU experts with frozen routers on CPU | Expert and router parameters, on-demand expert training and expert gradients across ranks |
 | Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
 | The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
 
@@ -347,7 +382,7 @@ magnitude, bitwise its chunks' partials folded by hand, and against numerical gr
 failure in a later chunk's forward or backward changing nothing; and attention's gradient of kept rows against one chunk's, under
 windows, of another layer's rows and after a cache moved. Not shown: one chunk's partial alone against a reference, which needs one that splits a parameter's use by rows. With what they check, these come too:
 
-- Gradients that flow through the router, against numerical ones.
+- Gradients that flow through on-demand or distributed experts and routers, against numerical ones.
 - A pruned checkpoint, renumbered or not, equals the full one under the same mask, including a tie whose order renumbering
   would change.
 - A layer run alone from saved inputs equals its part of the full run, also after its experts were evicted.
