@@ -2,6 +2,8 @@
 
 use std::{iter, num::TryFromIntError, sync::Arc};
 
+mod back;
+
 use rheon_core::{
     Activations, BufferId, Error, Landed, Lease, PickId, QuantFormat, RecordArithmetic,
     RecordMatrix, RecordPart, Records, Result, Routing, TensorView, WeightArithmetic,
@@ -81,6 +83,7 @@ pub enum ExpertError {
 }
 
 pub enum Op {
+    Back(back::Op),
     Route(Route),
     Experts(Experts),
     Combine(Combine),
@@ -90,6 +93,7 @@ pub enum Op {
 impl Op {
     pub fn run(self) -> Result<()> {
         match self {
+            Self::Back(back) => back.run(),
             Self::Route(route) => route.run(),
             Self::Experts(experts) => experts.run(),
             Self::Combine(combine) => combine.run(),
@@ -114,10 +118,7 @@ impl Route {
         let (matrix, bias) = (self.matrix.f32s(), self.bias.f32s());
         let mut out = Vec::new();
         for x in self.t.read(&self.x).chunks_exact(p.hidden) {
-            let scores: Vec<f32> = matrix
-                .chunks_exact(p.hidden)
-                .map(|row| sigmoid(dot(row, x)))
-                .collect();
+            let scores: Vec<f32> = sigmoid_scores(&matrix, p.hidden, x).collect();
             let mut ids: Vec<(f32, u32)> = scores
                 .iter()
                 .zip(&bias)
@@ -141,8 +142,52 @@ impl Route {
     }
 }
 
+/// The fused router's unbiased scores for one row.
+fn sigmoid_scores<'a>(matrix: &'a [f32], hidden: usize, x: &'a [f32]) -> impl Iterator<Item = f32> {
+    matrix.chunks_exact(hidden).map(|row| sigmoid(dot(row, x)))
+}
+
 /// An expert's record, its gate, up and down in it, the picks it serves and their weights.
 type Served = (Buffer, [Stored; 3], Vec<PickId>, Vec<f32>);
+
+/// Uses of the experts' records, keeping their leases through the batch.
+fn serve<Q: QuantFormat<Layout: base::Stored>>(
+    batch: &mut Batch,
+    uses: &mut Uses,
+    t: Element,
+    params: &SwigluParams,
+    records: &impl Records<Q::Layout>,
+    arithmetic: &RecordArithmetic,
+    experts: Vec<ExpertRows<Backend>>,
+) -> Result<Vec<Served>> {
+    let served = experts
+        .into_iter()
+        .map(
+            |ExpertRows {
+                 lease,
+                 picks,
+                 weights,
+             }| {
+                let record = swiglu_record(params, records.of(lease.key())?)?;
+                // Without picks, nothing is read.
+                for (at, matrix) in record.iter().enumerate().filter(|_| !picks.is_empty()) {
+                    let rounds = base::Stored::rounds(&matrix.layout);
+                    base::check_rounded(t, arithmetic.at(at), rounds)?;
+                }
+                Ok((lease, record.each_ref().map(Stored::new), picks, weights))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    Ok(served
+        .into_iter()
+        .filter_map(|(lease, matrices, picks, weights)| {
+            let record = lease.buffer().read_by(uses);
+            batch.wait(lease.loaded());
+            batch.retain(lease);
+            (!picks.is_empty()).then_some((record, matrices, picks, weights))
+        })
+        .collect())
+}
 
 /// Runs experts on the rows their picks name.
 pub struct Experts {
@@ -653,32 +698,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Swiglu, Q> for Backend {
         }
         let picks = check_experts(records, rows, &experts)?;
         params.rows(picks).check_bytes(out.byte_len())?;
-        let served = experts
-            .into_iter()
-            .map(
-                |ExpertRows {
-                     lease,
-                     picks,
-                     weights,
-                 }| {
-                    let record = swiglu_record(params, records.of(lease.key())?)?;
-                    // Without picks, nothing is read.
-                    for (at, matrix) in record.iter().enumerate().filter(|_| !picks.is_empty()) {
-                        let rounds = base::Stored::rounds(&matrix.layout);
-                        base::check_rounded(t, arithmetic.at(at), rounds)?;
-                    }
-                    Ok((lease, record.each_ref().map(Stored::new), picks, weights))
-                },
-            )
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .filter_map(|(lease, matrices, picks, weights)| {
-                let record = lease.buffer().read_by(&mut uses);
-                batch.wait(lease.loaded());
-                batch.retain(lease);
-                (!picks.is_empty()).then_some((record, matrices, picks, weights))
-            })
-            .collect();
+        let served = serve::<Q>(batch, &mut uses, t, params, records, arithmetic, experts)?;
         batch.run(
             Command::Moe(Box::new(Op::Experts(Experts {
                 t,

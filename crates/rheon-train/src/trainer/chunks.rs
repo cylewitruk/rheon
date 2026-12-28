@@ -140,13 +140,15 @@ where
     step.run_ahead(SEGMENTS);
     step.stage(sequence, rows)?;
     let forward = (plan, &(Arch(model), ArchStats(model)), &mut values);
-    let cuts = ir::part_cuts(plan, plan);
-    step.encode_kept(
+    let cuts = model.forward_cuts(plan);
+    step.encode_kept_with(
         (&this.queue, &cuts),
         forward,
         (&[&*sequence], &mut captures),
+        |stage, at, values, captures| model.training_land(at, plan, stage, values, captures),
     )?;
     let forwarded = step.submit(&this.queue)?.forwarded(&mut [&mut *sequence])?;
+    model.finish_forward(plan, &backward, &mut values, &mut captures)?;
 
     let frozen = (forwarded.into_sequences().pop())
         .ok_or_else(|| Error::contract(TrainerError::NoForward))?;

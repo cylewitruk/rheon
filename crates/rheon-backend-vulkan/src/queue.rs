@@ -144,7 +144,29 @@ impl Ticket {
                 );
             }
             let pipelines = &device.pipelines[usize::from(tile.grouped)];
-            for (&pipeline, [x, y, z]) in pipelines.iter().zip(tile.groups) {
+            for (stage, (&pipeline, [x, y, z])) in pipelines.iter().zip(tile.groups).enumerate() {
+                if stage == 3 && !call.down {
+                    break;
+                }
+                if stage == 2
+                    && let Some([gate, up]) = call.saved
+                {
+                    // Activation and down do not read inputRows or pre.
+                    let mut constants = tile.constants;
+                    constants[8..16].copy_from_slice(&gate.to_le_bytes());
+                    constants[24..32].copy_from_slice(&up.to_le_bytes());
+                    constants[64] |= if call.down { 2 } else { 6 };
+                    // SAFETY: the call grants both saved output allocations through completion.
+                    unsafe {
+                        device.raw.cmd_push_constants(
+                            self.commands,
+                            device.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &constants,
+                        );
+                    }
+                }
                 self.barrier(
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
@@ -417,6 +439,8 @@ mod tests {
         let backend = Backend::new().unwrap();
         let table = || backend.pool.export_table(&backend.silu).unwrap().unwrap();
         let mut call = Call {
+            saved: None,
+            down: true,
             hint: Some(table()),
             tiles: vec![Tile {
                 grouped: false,

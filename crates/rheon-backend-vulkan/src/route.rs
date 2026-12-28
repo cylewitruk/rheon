@@ -5,11 +5,13 @@ use crate::{
     dispatch::{Kernel, activation, dispatch, indirect, kind, owns, read, table, word, write},
 };
 use rheon_core::backend::Batch as _;
-use rheon_core::{Activations, DType, Result, Routing, TensorDesc, backend::Backend as _};
+use rheon_core::{
+    Activations, DType, DeviceBuffer as _, Result, Routing, TensorDesc, backend::Backend as _,
+};
 use rheon_layers::moe::{
-    MoeCombine, MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows,
-    ROUTER_EPSILON, RouteSteps, RouterParams, RouterWeights, Softmax, Sum, check_combine,
-    check_finish, check_logits, check_router,
+    FusedRouteScores, MoeCombine, MoeRouter, OfScores, OfScoresParams, PackedRouteScores,
+    PackedRoutes, PartedParams, PickRows, ROUTER_EPSILON, RouteSteps, RouterParams, RouterWeights,
+    Softmax, Sum, check_combine, check_finish, check_logits, check_router,
 };
 
 impl RouteSteps for Backend {
@@ -56,18 +58,10 @@ impl MoeRouter for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let rows = check_router(p, weights, x, out)?;
-        let scores = self.alloc_unset(&TensorDesc::new(DType::F32, [rows, p.experts]))?;
+        let mut scores = self.alloc_unset(&TensorDesc::new(DType::F32, [rows, p.experts]))?;
         let experts = word(p.experts)?;
         batch.atomically(|batch| {
-            dispatch(
-                self,
-                batch,
-                Kernel::Route,
-                rows * p.experts,
-                1,
-                &[write(&scores), read(x), read(&weights.matrix)],
-                &[activation(p.dtype)?, word(p.hidden)?, experts, 0],
-            )?;
+            self.fused_scores(batch, p, &weights.matrix, x, &mut scores)?;
             dispatch(
                 self,
                 batch,
@@ -89,6 +83,52 @@ impl MoeRouter for Backend {
     }
     fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
         params.decode(&self.bytes(route)?)
+    }
+}
+
+impl FusedRouteScores for Backend {
+    fn fused_scores(
+        &self,
+        batch: &mut Batch,
+        p: &RouterParams,
+        matrix: &Buffer,
+        x: &Buffer,
+        scores: &mut Buffer,
+    ) -> Result<()> {
+        let [rows, _] =
+            check_logits::<Self>([p.dtype, DType::F32], p.hidden, matrix, None, x, scores)?;
+        TensorDesc::new(DType::F32, [rows, p.experts]).check_bytes(scores.byte_len())?;
+        dispatch(
+            self,
+            batch,
+            Kernel::Route,
+            rows * p.experts,
+            1,
+            &[write(scores), read(x), read(matrix)],
+            &[activation(p.dtype)?, word(p.hidden)?, word(p.experts)?, 0],
+        )
+    }
+}
+
+impl PackedRouteScores for Backend {
+    fn packed_scores(
+        &self,
+        batch: &mut Batch,
+        p: &PartedParams<OfScoresParams>,
+        logits: &Buffer,
+        scores: &mut Buffer,
+    ) -> Result<()> {
+        let rows = TensorDesc::count_rows(p.logits, p.experts, logits.byte_len())?;
+        TensorDesc::new(DType::F32, [rows, p.experts]).check_bytes(scores.byte_len())?;
+        dispatch(
+            self,
+            batch,
+            Kernel::Route,
+            rows,
+            7,
+            &[write(scores), read(logits)],
+            &[kind(p.logits)?, word(p.experts)?],
+        )
     }
 }
 

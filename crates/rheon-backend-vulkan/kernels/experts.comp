@@ -52,7 +52,7 @@ layout(local_size_x = 32) in;
 float activate(float g, float u, float w) {
     float gate = rounded(g);
     float up = rounded(u);
-    if (call.clamped != 0u) {
+    if ((call.clamped & 1u) != 0u) {
         gate = isnan(gate) || gate < call.limit ? gate : call.limit;
         up = isnan(up) || up > -call.limit ? up : -call.limit;
         up = isnan(up) || up < call.limit ? up : call.limit;
@@ -83,6 +83,21 @@ void main() {
     uint source = id * 2u * width + start;
     float w = uintBitsToFloat(call.tasks.data[taskWords * id + weight]);
     Words sums = Words(call.gateUp);
+    if ((call.clamped & 2u) != 0u) {
+        Output gate = Output(uint64_t(call.inputRows));
+        Output up = Output(call.pre);
+        uint at = (call.tasks.data[taskWords * id + destination] * width + start) / 2u;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint a = source + j * 2u;
+            uint g0 = bf16(uintBitsToFloat(sums.data[a]));
+            uint g1 = bf16(uintBitsToFloat(sums.data[a+1u]));
+            uint u0 = bf16(uintBitsToFloat(sums.data[a+width]));
+            uint u1 = bf16(uintBitsToFloat(sums.data[a+width+1u]));
+            gate.data[at+j] = g0 | (g1 << 16);
+            up.data[at+j] = u0 | (u1 << 16);
+        }
+        if ((call.clamped & 4u) != 0u) return;
+    }
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         x[j] = activate(uintBitsToFloat(sums.data[source + j]),
                         uintBitsToFloat(sums.data[source + width + j]), w);

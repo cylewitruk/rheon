@@ -1,6 +1,6 @@
 //! Matrices, embeddings, sums and norms.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, ops::Range, sync::Arc};
 
 use objc2_metal::MTLComputePipelineState as _;
 
@@ -1694,6 +1694,17 @@ impl CopyRows for Backend {
         width.is_multiple_of(ELEMENT)
     }
 
+    fn copy_indexed(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        source: &Buffer,
+        indices: &[usize],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::copy_indexed(self, batch, width, source, indices, out)
+    }
+
     fn copy_rows(
         &self,
         batch: &mut Batch,
@@ -2198,12 +2209,42 @@ pub fn linear_back<F: Format>(
     dy: &Buffer,
     Contribution { out, add }: Contribution<'_, Backend>,
 ) -> Result<()> {
-    F::check(matrix)?;
     let [outputs, inputs] = matrix.shape();
     let rows = TensorDesc::count_rows(DType::F32, outputs, dy.byte_len())?;
     TensorDesc::new(DType::F32, [rows, inputs]).check_bytes(out.byte_len())?;
+    linear_back_rows::<F>(
+        backend,
+        batch,
+        (dtype, arithmetic),
+        matrix,
+        0..rows,
+        dy,
+        Contribution { out, add },
+    )
+}
+
+/// Apply a frozen matrix to part of the rows of two gradient buffers.
+pub fn linear_back_rows<F: Format>(
+    backend: &Backend,
+    batch: &mut Batch,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    matrix: &Matrix,
+    range: Range<usize>,
+    dy: &Buffer,
+    Contribution { out, add }: Contribution<'_, Backend>,
+) -> Result<()> {
+    F::check(matrix)?;
+    let [outputs, inputs] = matrix.shape();
+    rheon_gpu_backward::moe::check_transpose_rows(
+        [outputs, inputs],
+        [dy.byte_len(), out.byte_len()],
+        &range,
+    )?;
+    let rows = range.len();
+    let seed = view(dy).part(DType::F32, range.start * outputs, rows * outputs);
+    let result = view(out).part(DType::F32, range.start * inputs, rows * inputs);
     let usage = Usage::new(Operation::LinearBack, dtype, arithmetic);
-    let ends = [(view(dy), Use::Read), (view(out), Use::Write)];
+    let ends = [(seed, Use::Read), (result, Use::Write)];
     let dims = [outputs, inputs, usize::from(add)];
     batch.atomically(|batch| {
         // The weight representation fixes the slots for dY, dX and the shape.
@@ -2211,7 +2252,7 @@ pub fn linear_back<F: Format>(
             Kind::Dense(dense) => {
                 Scalar::new(usage.dtype)?;
                 let weight = dense.plain(backend, batch)?;
-                let kind = u32::from(dense.shape.scalar == Scalar::Bf16);
+                let kind = u64::from(dense.shape.scalar == Scalar::Bf16);
                 let args =
                     Arguments::in_order([(weight, Use::Read)], []).constant(3, kind.to_ne_bytes());
                 ("grad_dense", args, 1, 4)

@@ -3,11 +3,11 @@
 use std::slice;
 
 use rheon_core::{
-    CacheRows, DType, DeviceBuffer, Error, Result, SequenceState, TensorDesc,
+    DeviceBuffer, Error, Result, SequenceState,
     ir::{Block, Bound, Stage, ValueKind},
     lower::{Lower, LowerCx},
 };
-use rheon_layers::base::{AddGradient, CopyRows};
+use rheon_layers::base::{AddGradient, CopyRows, copy_gradient};
 
 /// Invalid contributions to a gradient sum.
 #[derive(Debug, thiserror::Error)]
@@ -35,7 +35,7 @@ pub enum GradientError {
     },
 }
 
-/// The trainer's lowerer, on its backend, of [`Block::GradSum`] stages of activations' gradients: each contribution added to the
+/// The trainer's lowerer, on its backend, of [`Block::GradSum`] stages of activation and pick-weight gradients: each contribution added to the
 /// first, in the stage's order. The first is gone on in where nothing else reads it, and copied where something does.
 #[derive(Clone, Copy, Debug)]
 pub struct Sums<'a, B>(pub &'a B);
@@ -45,7 +45,7 @@ impl<B: AddGradient + CopyRows, S: SequenceState> Lower<B, S> for Sums<'_, B> {
         matches!(
             block,
             Block::GradSum {
-                kind: ValueKind::Activation,
+                kind: ValueKind::Activation | ValueKind::Weights,
                 ..
             }
         )
@@ -62,7 +62,7 @@ impl<B: AddGradient + CopyRows, S: SequenceState> Lower<B, S> for Sums<'_, B> {
         };
         let mut sum = match own {
             Some(own) => own,
-            None => copied(self.0, cx.batch, cx.values.buffer(first)?)?,
+            None => copy_gradient(self.0, cx.batch, cx.values.buffer(first)?)?,
         };
 
         for &part in rest {
@@ -72,19 +72,6 @@ impl<B: AddGradient + CopyRows, S: SequenceState> Lower<B, S> for Sums<'_, B> {
         }
         cx.values.bind(stage.outputs[0], Bound::Buffer(sum))
     }
-}
-
-/// A copy of `part`, encoded into `batch`.
-fn copied<B: CopyRows>(backend: &B, batch: &mut B::Batch, part: &B::Buffer) -> Result<B::Buffer> {
-    let len = part.byte_len();
-    let mut copy = backend.alloc_unset(&TensorDesc::new(DType::U8, [len]))?;
-    let whole = [CacheRows {
-        buffer: part,
-        start: 0,
-        rows: 1,
-    }];
-    backend.copy_rows(batch, len, &whole, &mut copy)?;
-    Ok(copy)
 }
 
 /// Fails unless `partial`'s tensors are as many and of the same sizes as `sum`'s.

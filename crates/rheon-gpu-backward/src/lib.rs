@@ -12,6 +12,7 @@ use rheon_layers::{
 
 pub mod attention;
 mod bindings;
+pub mod moe;
 
 /// Source shared by the Metal template compiler and the CUDA translation unit.
 pub const SOURCE: &str = include_str!("backward.h");
@@ -88,6 +89,14 @@ pub enum Invalid {
     /// A matrix has no cells.
     #[error("gradient of an empty matrix")]
     Empty,
+    /// A requested row or its exclusive span end cannot be addressed.
+    #[error("row index or boundary {row} is out of range for {held} rows")]
+    Row {
+        /// Requested row or boundary.
+        row: usize,
+        /// Number of available rows.
+        held: usize,
+    },
     /// The number of weights must divide the number of rows.
     #[error("{0} rows do not form groups of {1}")]
     Groups(usize, usize),

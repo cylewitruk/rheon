@@ -1,5 +1,8 @@
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
+mod back;
+pub use back::ExpertPartBack;
+
 use crate::DecoderError;
 use rheon_core::{
     Activations, Backend, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, NoExpert,
@@ -16,6 +19,9 @@ use rheon_layers::{
 /// Expert catalog and routing requirements of the decoder.
 #[derive(Debug, thiserror::Error)]
 pub enum ExpertError {
+    /// A routed backward is missing a saved operand or landing.
+    #[error("missing {0} for routed backward")]
+    Backward(&'static str),
     /// This decoder has no experts.
     #[error("a decoder without experts")]
     NoExperts,

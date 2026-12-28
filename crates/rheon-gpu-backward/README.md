@@ -29,6 +29,10 @@ Vulkan binds the same calls to [GLSL](../rheon-backend-vulkan/kernels/training.c
   eight query heads, two K/V heads and 32 channels, each layer requests 72 MiB of scratch on Metal and Vulkan,
   or 144 MiB with CUDA’s f64 workspace. See [segmented measurements](../../docs/benchmarks/training/metal-segmented-attention.md), [query reductions](../../docs/benchmarks/training/metal-narrow-attention.md)
   and [long-context sizing](../../docs/benchmarks/training/metal-long-attention.md).
+- Frozen resident SwiGLU experts replay the forward's projections, and the router pulls back score and weight gradients
+  over the recorded picks. [Routed decoder fixtures](../rheon-arch-llama/tests/train/resident_moe.rs) exercise both expert
+  weighting points, fused, parted and packed routes, and dense and MLX affine records. They pass on CPU, Metal and
+  software Vulkan. Qualification on physical CUDA and Vulkan devices is pending.
 - The [shared fixtures](../rheon-testing/src/ops/backward.rs) and [affine cases](../rheon-quant-mlx/src/testing/affine.rs)
   have run against the CPU on Metal and software Vulkan. The [Llama fixture](../rheon-arch-llama/tests/train/device.rs) checks a
   chunked update and checkpoint resume.
@@ -36,8 +40,8 @@ Vulkan binds the same calls to [GLSL](../rheon-backend-vulkan/kernels/training.c
 Run the device tests from the workspace root on the corresponding hardware.
 
 ```sh
-cargo nextest run -p rheon-backend-metal -p rheon-arch-llama --all-features -E 'binary(gradients) | test(metal_update_and_resume)'
-cargo nextest run -p rheon-backend-cuda -p rheon-arch-llama --all-features --run-ignored only -E 'binary(gradients) | test(cuda_update_and_resume)'
+cargo nextest run -p rheon-backend-metal -p rheon-arch-llama --all-features -E 'binary(gradients) | test(metal_update_and_resume) | test(/resident_moe::.*_metal$/)'
+cargo nextest run -p rheon-backend-cuda -p rheon-arch-llama --all-features --run-ignored only -E 'binary(gradients) | test(cuda_update_and_resume) | test(/resident_moe::.*_cuda$/)'
 ```
 
 See the [Vulkan checks](../rheon-backend-vulkan/README.md#check-inference-and-training) for hardware and software runs.

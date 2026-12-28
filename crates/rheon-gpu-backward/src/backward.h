@@ -102,7 +102,7 @@ G_KERNEL(grad_adam, G_READ(0, float, p), G_READ(1, float, g), G_READ(2, float, m
 #define G_UINT(n, x) G_PARAM(unsigned int) x G_SLOT(n)
 
 // dY is always float, even when the forward pass read lower precision weights.
-G_KERNEL(grad_dense, G_READ(0, grad_byte, w), G_READ(1, float, dy), G_WRITE(2, float, dx), G_UINT(3, kind),
+G_KERNEL(grad_dense, G_READ(0, grad_byte, w), G_READ(1, float, dy), G_WRITE(2, float, dx), G_SIZE(3, kind),
          G_SIZE(4, outputs), G_SIZE(5, inputs), G_SIZE(6, add)) {
     G_START;
     float sum = 0.0f;
@@ -262,6 +262,88 @@ G_KERNEL(grad_swiglu, G_READ(0, grad_byte, gate), G_READ(1, grad_byte, up), G_RE
     grad_put(dgate, i, gate_kept ? dy[i] * u * grad_silu(g) : 0.0f, ag);
     float factor = g * grad_sigmoid(g);
     grad_put(dup, i, up_kept ? dy[i] * (twice ? grad_round(factor, kind) : factor) : 0.0f, au);
+}
+
+// Weight applied before the SwiGLU's last rounding. Sum a row in channel order.
+G_KERNEL(grad_activation_weight, G_READ(0, grad_byte, gate), G_READ(1, grad_byte, up),
+         G_READ(2, float, da), G_WRITE(3, float, dw), G_SIZE(4, width), G_SIZE(5, kind),
+         G_SIZE(6, twice), G_SIZE(7, bounded), G_FLOAT(8, limit)) {
+    G_START;
+    float cap = grad_round(limit, kind), sum = -0.0f;
+    for (grad_size c = 0; c < width; ++c) {
+        grad_size at = grad_size(i) * width + c;
+        float g = grad_load(gate, at, kind), u = grad_load(up, at, kind);
+        if (bounded) {
+            g = g > cap ? cap : g;
+            u = u > cap ? cap : (u < -cap ? -cap : u);
+        }
+        float silu = g * grad_sigmoid(g);
+        float value = (twice ? grad_round(silu, kind) : silu) * u;
+        sum += da[at] * value;
+    }
+    dw[i] = sum;
+}
+
+// Move the named rows bit for bit, with one writer per element.
+G_KERNEL(grad_gather, G_READ(0, grad_byte, source), G_READ(1, unsigned int, rows),
+         G_WRITE(2, grad_byte, out), G_SIZE(3, width), G_SIZE(4, words)) {
+    G_START;
+    const grad_size at = grad_size(rows[i / width]) * width + i % width;
+    if (words)
+        ((G_DEVICE unsigned int*)out)[i] = ((const G_DEVICE unsigned int*)source)[at];
+    else
+        ((G_DEVICE unsigned short*)out)[i] = ((const G_DEVICE unsigned short*)source)[at];
+}
+
+// One row's ordered pullback through scoring and weighing, with its choices fixed.
+G_KERNEL(grad_route, G_READ(0, float, scores), G_READ(1, unsigned int, table),
+         G_READ(2, float, dw), G_WRITE(3, float, ds), G_SIZE(4, rows), G_SIZE(5, experts),
+         G_SIZE(6, mode), G_SIZE(7, norm), G_FLOAT(8, epsilon), G_FLOAT(9, scale)) {
+    G_START;
+    const grad_size first = table[i], end = table[grad_size(i) + 1];
+    const G_DEVICE unsigned int* ids = table + rows + 1;
+    const grad_size row = grad_size(i) * experts;
+    ds += row;
+    const bool native = mode == 1 || mode == 2;
+    const bool softmax = mode == 2 || mode == 5;
+    const grad_size pick_start = rows * experts * (mode == 0 ? 3 : mode == 3 ? 0 : 1);
+    const bool divide = norm == 2 || (norm == 1 && end - first > 1);
+    float denom = 1.0f;
+    if (native && divide) {
+        denom = 0.0f;
+        for (grad_size p = first; p != end; ++p) {
+            float picked = scores[row + ids[p]];
+            denom = p == first ? picked : denom + picked;
+        }
+        denom += epsilon;
+    }
+
+    float weight_dot = 0.0f;
+    for (grad_size p = first; p != end; ++p) {
+        float right = native ? (divide ? scores[row + ids[p]] / denom : 0.0f) : scores[pick_start + 3 * p + 2];
+        if (right != 0.0f) weight_dot += dw[p] * right;
+    }
+    for (grad_size e = 0; e != experts; ++e) ds[e] = 0.0f;
+    float score_dot = 0.0f;
+    for (grad_size p = first; p != end; ++p) {
+        grad_size e = ids[p];
+        grad_size factor = pick_start + 3 * p;
+        float diagonal = native ? scale / denom : scores[factor];
+        float left = native ? (divide ? -diagonal : 0.0f) : scores[factor + 1];
+        float share = diagonal * dw[p];
+        if (left != 0.0f) share += left * weight_dot;
+        ds[e] += share;
+        float right = softmax ? scores[row + e] : mode == 0 ? scores[(row + e) * 3 + 2] : 0.0f;
+        if (right != 0.0f) score_dot += share * right;
+    }
+    for (grad_size e = 0; e != experts; ++e) {
+        float score = mode == 3 ? 1.0f : scores[(row + e) * (mode == 0 ? 3 : 1)];
+        float diagonal = mode == 1 ? score * (1.0f - score) : score;
+        float left = softmax ? -score : mode == 0 ? scores[(row + e) * 3 + 1] : 0.0f;
+        float share = ds[e] == 0.0f ? 0.0f : diagonal * ds[e];
+        if (left != 0.0f) share += left * score_dot;
+        ds[e] = share;
+    }
 }
 
 // Match the forward projection's contraction on each device.

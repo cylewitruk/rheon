@@ -1,6 +1,6 @@
 //! Fused, per-pick products of leased affine records. All shader offsets are checked before recording.
 
-use std::{iter, sync::Arc};
+use std::{iter, ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_core::{
@@ -45,6 +45,10 @@ pub struct Tile {
 
 /// Each physical address is backed by a slot held through completion, including indirect reads.
 pub struct Call {
+    /// Capture addresses for the activation dispatch.
+    pub saved: Option<[u64; 2]>,
+    /// Whether the down projection has a destination.
+    pub down: bool,
     pub hint: Option<Arc<Hint>>,
     pub tiles: Vec<Tile>,
     pub memory: Vec<(Arc<Allocation>, Use)>,
@@ -62,11 +66,12 @@ struct Shape {
 
 impl Shape {
     /// Size the shared workspace for the largest window.
-    fn scratch(&self, windows: &[Window]) -> usize {
+    fn scratch(&self, windows: &[Window], down: bool) -> usize {
+        let per_pick = self.products + if down { self.activated } else { 0 };
         // A compute barrier before each dispatch allows all windows to use the same scratch.
         windows
             .iter()
-            .map(|w| w.rows() * self.pre + w.tasks.len() * (self.products + self.activated))
+            .map(|w| w.rows() * self.pre + w.tasks.len() * per_pick)
             .max()
             .unwrap_or(0)
     }
@@ -187,13 +192,18 @@ impl Window {
 
 impl Backend {
     /// Plan every tile before transferring the leases to the batch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checked tile layout and its push block"
+    )]
     fn call(
         &self,
         params: &SwigluParams,
         records: &impl Records<AffineLayout>,
         experts: &[ExpertRows<Self>],
         x: &Buffer,
-        out: &Buffer,
+        out: Option<&Buffer>,
+        saved: Option<[&Buffer; 2]>,
     ) -> Result<Call> {
         let shape = Shape::new(params, &self.device.limits)?;
         let minimum = self
@@ -201,11 +211,13 @@ impl Backend {
             .map(TilePicks::get)
             .filter(|_| shape.can_group(&self.device.limits));
         let silu = self.hint.as_ref().map_or(&self.silu, |hint| &hint.table);
-        let mut memory = vec![
-            (Arc::clone(&x.0), Use::Read),
-            (Arc::clone(silu), Use::Read),
-            (Arc::clone(&out.0), Use::Write),
-        ];
+        let mut memory = vec![(Arc::clone(&x.0), Use::Read), (Arc::clone(silu), Use::Read)];
+        if let Some(out) = out {
+            memory.push((Arc::clone(&out.0), Use::Write));
+        }
+        if let Some(saved) = saved {
+            memory.extend(saved.map(|buffer| (Arc::clone(&buffer.0), Use::Write)));
+        }
         let mut windows = Vec::new();
         let mut window = Window::default();
         let mut written = 0;
@@ -238,9 +250,9 @@ impl Backend {
         }
         windows.push(window);
 
-        let work = self
-            .pool
-            .allocate(&self.device, shape.scratch(&windows), false)?;
+        let work =
+            self.pool
+                .allocate(&self.device, shape.scratch(&windows, out.is_some()), false)?;
         let limit = params.clamp.map_or(0.0, |v| bf16::from_f32(v).to_f32());
         let mut tiles = Vec::with_capacity(windows.len());
         for mut window in windows {
@@ -263,7 +275,7 @@ impl Backend {
                 work.address(),
                 products,
                 act,
-                out.0.address(),
+                out.map_or(0, |buffer| buffer.0.address()),
             ];
             let mut constants = [0; PUSH_BYTES as usize];
             let (pointers, words) = constants.split_at_mut(7 * 8);
@@ -292,11 +304,30 @@ impl Backend {
         }
         memory.push((work, Use::Write));
         Ok(Call {
+            saved: saved.map(|buffers| buffers.map(|b| b.0.address())),
+            down: out.is_some(),
             hint: self.hint.clone(),
             tiles,
             memory,
         })
     }
+}
+
+/// Whether the affine expert uses the tiled products.
+fn tiled(
+    p: &SwigluParams,
+    records: &impl Records<AffineLayout>,
+    arithmetic: &RecordArithmetic,
+) -> bool {
+    p.dtype == DType::BF16
+        && p.hidden.is_multiple_of(fused::BLOCK)
+        && p.intermediate.is_multiple_of(fused::BLOCK)
+        && (0..3).all(|at| arithmetic.at(at) == WeightArithmetic::Fused)
+        && records.layouts().iter().all(|r| {
+            r.matrices()
+                .iter()
+                .all(|m| task::packing(&m.layout).is_ok())
+        })
 }
 
 impl MoeExperts<Swiglu, Affine> for Backend {
@@ -310,16 +341,7 @@ impl MoeExperts<Swiglu, Affine> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        let tiled = params.dtype == DType::BF16
-            && params.hidden.is_multiple_of(fused::BLOCK)
-            && params.intermediate.is_multiple_of(fused::BLOCK)
-            && (0..3).all(|at| arithmetic.at(at) == WeightArithmetic::Fused)
-            && records.layouts().iter().all(|r| {
-                r.matrices()
-                    .iter()
-                    .all(|m| task::packing(&m.layout).is_ok())
-            });
-        if !tiled {
+        if !tiled(params, records, arithmetic) {
             return resident::general(self, batch, params, records, arithmetic, x, experts, out);
         }
         owns(self, &x.0)?;
@@ -335,7 +357,7 @@ impl MoeExperts<Swiglu, Affine> for Backend {
         params.rows(picks).check_bytes(out.byte_len())?;
         word(out.byte_len() / 2)?;
         let call = (picks != 0)
-            .then(|| self.call(params, records, &experts, x, out))
+            .then(|| self.call(params, records, &experts, x, Some(out), None))
             .transpose()?;
         for expert in experts {
             batch.wait(expert.lease.loaded());
@@ -365,6 +387,178 @@ impl MoeExperts<Swiglu, Dense> for Backend {
 
 impl MoeBlock<Swiglu, Dense> for Backend {}
 impl MoeBlock<Swiglu, Affine> for Backend {}
+
+/// Transposes a checked record using the native matrix reader.
+fn transpose<L: crate::matrix::Stored>(
+    backend: &Backend,
+    batch: &mut Batch,
+    types: (DType, WeightArithmetic),
+    (record, lease): (&rheon_core::RecordMatrix<L>, &rheon_core::Lease<Backend>),
+    rows: Range<usize>,
+    dy: &Buffer,
+    rheon_layers::base::Contribution { out, add }: rheon_layers::base::Contribution<'_, Backend>,
+) -> Result<()> {
+    use crate::dispatch::{Kernel, activation, indirect, read, table, write};
+    rheon_gpu_backward::moe::check_transpose_rows(
+        [record.rows, record.cols],
+        [dy.byte_len(), out.byte_len()],
+        &rows,
+    )?;
+    activation(types.0)?;
+    owns(backend, &lease.buffer().0)?;
+    let descriptor = crate::matrix::record(lease.buffer(), record)?;
+    if descriptor[3] >= 3 {
+        return Err(Error::capability(VulkanError::Arithmetic));
+    }
+    if descriptor[4] != 0
+        && types.1 == WeightArithmetic::Rounded
+        && (descriptor[3] != 1 || types.0 != DType::BF16)
+    {
+        return Err(Error::capability(VulkanError::Operand(
+            "rounded affine needs BF16",
+        )));
+    }
+    let weights = table(backend, &descriptor)?;
+    let cols = word(record.cols)?;
+    indirect(
+        backend,
+        batch,
+        Kernel::Matrix,
+        rows.len() * record.cols,
+        0,
+        &[write(out), read(dy), read(&weights)],
+        &[
+            0,
+            word(record.rows)?,
+            cols,
+            1,
+            1,
+            crate::matrix::arithmetic_code(types.1),
+            0,
+            u32::from(add),
+            word(rows.start)?,
+        ],
+        &[read(lease.buffer())],
+    )
+}
+
+macro_rules! expert_backward {
+    ($format:ty, $replay:path) => {
+        impl rheon_gpu_backward::moe::ExpertBackProducts<$format> for Backend {
+            fn replay_experts(
+                &self,
+                batch: &mut Batch,
+                p: &SwigluParams,
+                records: &impl Records<<$format as rheon_core::QuantFormat>::Layout>,
+                arithmetic: &RecordArithmetic,
+                experts: &[ExpertRows<Self>],
+                replay: rheon_gpu_backward::moe::ExpertReplay<'_, Self>,
+            ) -> Result<()> {
+                $replay(self, batch, p, records, arithmetic, experts, replay)
+            }
+
+            fn transpose_record(
+                &self,
+                batch: &mut Batch,
+                types: (DType, WeightArithmetic),
+                leased: (
+                    &rheon_core::RecordMatrix<<$format as rheon_core::QuantFormat>::Layout>,
+                    &rheon_core::Lease<Self>,
+                ),
+                rows: Range<usize>,
+                dy: &Buffer,
+                dx: rheon_layers::base::Contribution<'_, Self>,
+            ) -> Result<()> {
+                transpose(self, batch, types, leased, rows, dy, dx)
+            }
+        }
+
+        impl rheon_layers::moe::MoeExpertsBack<Swiglu, $format> for Backend {
+            fn moe_experts_back(
+                &self,
+                batch: &mut Batch,
+                p: &SwigluParams,
+                records: &impl Records<<$format as rheon_core::QuantFormat>::Layout>,
+                arithmetic: &RecordArithmetic,
+                experts: Vec<ExpertRows<Self>>,
+                gradient: rheon_layers::moe::ExpertBackward<'_, Self>,
+            ) -> Result<()> {
+                rheon_gpu_backward::moe::experts_back::<Self, $format>(
+                    self, batch, p, records, arithmetic, experts, gradient,
+                )
+            }
+        }
+    };
+}
+
+/// Replays the general expert projection path.
+fn replay_general<L: crate::matrix::Stored>(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    records: &impl Records<L>,
+    arithmetic: &RecordArithmetic,
+    experts: &[ExpertRows<Backend>],
+    replay: rheon_gpu_backward::moe::ExpertReplay<'_, Backend>,
+) -> Result<()> {
+    let saved = replay.gate_up.map(|buffer| &*buffer);
+    resident::general_forward(
+        backend,
+        batch,
+        p,
+        records,
+        arithmetic,
+        replay.x,
+        experts,
+        replay.y.as_deref(),
+        Some(saved),
+    )
+}
+
+/// Replays the tiled affine path when the forward chose it.
+fn replay_affine(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    records: &impl Records<AffineLayout>,
+    arithmetic: &RecordArithmetic,
+    experts: &[ExpertRows<Backend>],
+    replay: rheon_gpu_backward::moe::ExpertReplay<'_, Backend>,
+) -> Result<()> {
+    if replay.listed.is_some() || !tiled(p, records, arithmetic) {
+        return replay_general(backend, batch, p, records, arithmetic, experts, replay);
+    }
+    let rows = TensorDesc::count_rows(p.dtype, p.hidden, replay.x.byte_len())?;
+    let picks = check_experts(records, rows, experts)?;
+    let [gate, up] = replay.gate_up.map(|b| &*b);
+    for buffer in [gate, up] {
+        owns(backend, &buffer.0)?;
+        p.inner(picks).check_bytes(buffer.byte_len())?;
+        word(buffer.byte_len() / 2)?;
+    }
+    owns(backend, &replay.x.0)?;
+    for expert in experts {
+        owns(backend, &expert.lease.buffer().0)?;
+    }
+    if let Some(out) = replay.y.as_deref() {
+        owns(backend, &out.0)?;
+        p.rows(picks).check_bytes(out.byte_len())?;
+        word(out.byte_len() / 2)?;
+    }
+    let call = backend.call(
+        p,
+        records,
+        experts,
+        replay.x,
+        replay.y.as_deref(),
+        Some([gate, up]),
+    )?;
+    batch.launch(Command::Experts(call));
+    Ok(())
+}
+
+expert_backward!(Dense, replay_general);
+expert_backward!(Affine, replay_affine);
 
 #[cfg(test)]
 mod tests {
@@ -430,6 +624,10 @@ mod tests {
     /// pick forces a sparse window between two dense windows sharing the same scratch.
     #[test]
     #[ignore = "needs a Vulkan device"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one tile fixture for products, outputs and saved values"
+    )]
     fn switching_paths_preserves_products() {
         let mut device = Device::new(0).unwrap();
         Arc::get_mut(&mut device).unwrap().limits.groups[1] = 8;
@@ -485,7 +683,18 @@ mod tests {
         let x = device::upload(&backend, DType::BF16, &values);
         let run = |backend: &Backend, grouped| {
             let out = backend.alloc(&params.rows(17)).unwrap();
-            let call = backend.call(&params, &layout, &experts, &x, &out).unwrap();
+            let gate = backend.alloc(&params.inner(17)).unwrap();
+            let up = backend.alloc(&params.inner(17)).unwrap();
+            let call = backend
+                .call(
+                    &params,
+                    &layout,
+                    &experts,
+                    &x,
+                    Some(&out),
+                    Some([&gate, &up]),
+                )
+                .unwrap();
             let flags = call.tiles.iter().map(|t| t.grouped).collect::<Vec<_>>();
             assert_eq!(flags, [grouped, false, grouped]);
             let scratch = Arc::clone(&call.memory.last().unwrap().0);
@@ -505,6 +714,23 @@ mod tests {
             let products = scratch
                 .read_with(|s| s[start..start + 8 * shape.products].to_vec())
                 .unwrap();
+            // Scratch holds only the last tile. Check its projections in their global pick positions.
+            let gate = values::floats(DType::BF16, &gate.to_bytes().unwrap());
+            let up = values::floats(DType::BF16, &up.to_bytes().unwrap());
+            let raw = values::floats(DType::F32, &products);
+            let width = params.intermediate;
+            for (pick, pair) in raw.chunks_exact(2 * width).enumerate() {
+                let saved = (pick + 9) * width;
+                for (source, saved) in [(0, &gate[saved..]), (width, &up[saved..])] {
+                    for (&value, &saved) in pair[source..][..width].iter().zip(saved) {
+                        let rounded = bf16::from_f32(value).to_f32();
+                        assert!(
+                            rounded.to_bits() == saved.to_bits()
+                                || (rounded.is_nan() && saved.is_nan())
+                        );
+                    }
+                }
+            }
             (products, out.to_bytes().unwrap())
         };
         let (plain, output) = run(&backend, false);

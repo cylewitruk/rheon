@@ -89,3 +89,28 @@ rheon_gpu_backward::linear_backward!(
 impl FeedForwardBack<rheon_core::Dense> for Backend {}
 #[cfg(feature = "quant-mlx")]
 impl FeedForwardBack<rheon_quant_mlx::Affine> for Backend {}
+
+impl rheon_layers::moe::FixedRouteBack for Backend {
+    fn fixed_route_back(
+        &self,
+        batch: &mut Batch,
+        experts: usize,
+        route: &rheon_core::Routing,
+        derivatives: rheon_layers::moe::RouteDerivatives<'_, Self>,
+        dy: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::fixed_route_back(self, batch, experts, route, derivatives, dy, out)
+    }
+
+    fn router_product_back(
+        &self,
+        batch: &mut Batch,
+        hidden: usize,
+        matrix: &Buffer,
+        dy: &Buffer,
+        dx: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::router_product_back(self, batch, hidden, matrix, dy, dx)
+    }
+}

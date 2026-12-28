@@ -43,6 +43,29 @@ pub trait AddGradient: Backend {
     ) -> Result<()>;
 }
 
+/// Copies a gradient whose original buffer may still have readers.
+pub fn copy_gradient<B: CopyRows>(
+    backend: &B,
+    batch: &mut B::Batch,
+    dy: &B::Buffer,
+) -> Result<B::Buffer> {
+    let len = dy.byte_len();
+    let mut out = backend.alloc_unset(&TensorDesc::new(DType::U8, [len]))?;
+    if len > 0 {
+        backend.copy_rows(
+            batch,
+            len,
+            &[CacheRows {
+                buffer: dy,
+                start: 0,
+                rows: 1,
+            }],
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
 /// The input gradient of products with matrices in format `Q`.
 pub trait LinearBack<Q: QuantFormat>: Linear<Q> {
     /// Encodes `dx = dy · matrix` for each `f32` row of `dy`, with the weights that the forward's product with activations of

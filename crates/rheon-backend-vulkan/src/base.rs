@@ -332,6 +332,17 @@ impl CopyRows for Backend {
         self.device.forward(Kernel::Copy).is_ok()
     }
 
+    fn copy_indexed(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        source: &Buffer,
+        indices: &[usize],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::copy_indexed(self, batch, width, source, indices, out)
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         reason = "split each 64-bit offset into low and high words"

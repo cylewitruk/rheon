@@ -646,10 +646,52 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     where
         S: FreezeStep<B>,
     {
+        self.encode_kept_with(
+            (queue, cuts),
+            (forward, lowerers, values),
+            (sequences, captures),
+            |_, _, _, _| Ok(()),
+        )
+    }
+
+    /// As [`encode_kept`](Self::encode_kept), with host work at each landing.
+    pub fn encode_kept_with<Q: Queue<B>>(
+        &mut self,
+        (queue, cuts): (&Q, &[Cut]),
+        (forward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
+        (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
+        mut land: impl FnMut(
+            usize,
+            &mut Boundary<'_, B, Q>,
+            &mut Bindings<B>,
+            &mut Captures<B>,
+        ) -> Result<()>,
+    ) -> Result<()>
+    where
+        S: FreezeStep<B>,
+    {
         self.preflight(forward, lowerers, sequences, cuts)?;
         captures.kept_by(self.began, sequences.len())?;
         let kept = (sequences, Some(captures));
-        self.encode_cuts(queue, forward, lowerers, values, kept, cuts, |_, _| Ok(()))?;
+        values.drop_early();
+        let encoded = self.encode_cuts(
+            queue,
+            forward,
+            lowerers,
+            values,
+            kept,
+            cuts,
+            |stage, at, values, captures| {
+                land(
+                    stage,
+                    at,
+                    values,
+                    captures.ok_or_else(|| Error::contract(StepError::NotItsForward))?,
+                )
+            },
+        );
+        values.drop_early();
+        encoded?;
 
         let batch = own_batch::<B>(&mut self.batch, self.id)?;
         let mut frozen = Vec::with_capacity(sequences.len());
@@ -695,7 +737,15 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         }
         self.preflight(backward, lowerers, sequences, cuts)?;
         let kept = (sequences, Some(captures));
-        self.encode_cuts(queue, backward, lowerers, values, kept, cuts, |_, _| Ok(()))?;
+        self.encode_cuts(
+            queue,
+            backward,
+            lowerers,
+            values,
+            kept,
+            cuts,
+            |_, _, _, _| Ok(()),
+        )?;
         self.state = StepState::Encoded;
         self.writes = written(backward).next().is_some();
         Ok(())
@@ -721,13 +771,21 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
         cuts: &[Cut],
-        at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
+        mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
         self.preflight(plan, lowerers, sequences, cuts)?;
         // Nothing of an earlier step is taken for this one's, and nothing of this one stays behind.
         values.drop_early();
         let all = (sequences, None);
-        let encoded = self.encode_cuts(queue, plan, lowerers, values, all, cuts, at_boundary);
+        let encoded = self.encode_cuts(
+            queue,
+            plan,
+            lowerers,
+            values,
+            all,
+            cuts,
+            |_, at, values, _| at_boundary(at, values),
+        );
         values.drop_early();
         encoded?;
         self.state = StepState::Encoded;
@@ -746,7 +804,12 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         values: &mut Bindings<B>,
         (sequences, mut captures): (&[&Sequence<S, B>], Option<&mut Captures<B>>),
         cuts: &[Cut],
-        mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
+        mut at_boundary: impl FnMut(
+            usize,
+            &mut Boundary<'_, B, Q>,
+            &mut Bindings<B>,
+            Option<&mut Captures<B>>,
+        ) -> Result<()>,
     ) -> Result<()> {
         self.state = StepState::Poisoned;
         let mut start = 0;
@@ -767,7 +830,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                         most: self.most_ahead,
                         at,
                     };
-                    at_boundary(&mut boundary, values)?;
+                    at_boundary(end, &mut boundary, values, captures.as_deref_mut())?;
                     // The segment may have succeeded on what one before it left behind.
                     self.wait_for(at)?;
                     self.continue_after(queue, Some(&done));

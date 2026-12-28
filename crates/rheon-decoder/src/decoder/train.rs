@@ -8,21 +8,21 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, ReadBack,
-    RecordArithmetic, Result, TensorDesc, TensorFile,
+    Backend, Boundary, Cut, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, Queue,
+    ReadBack, RecordArithmetic, Result, TensorDesc, TensorFile,
     capability::{Stats, Trains},
     ir::{
-        Back, Block, Bound, Effect, GradientUse, Passing, Stage, Training, ValueId, ValueKind,
-        Wiring,
+        self, Back, Backward, Bindings, Block, Bound, Effect, GradientUse, Passing, Stage,
+        StepPlan, Training, ValueId, ValueKind, Wiring,
     },
-    lower::LowerCx,
+    lower::{Captures, LowerCx},
     params::Lent,
 };
 use rheon_layers::{
     base::{
         Adapted, AddAt, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad,
         ProductGrads, SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats,
-        TokenStatsBack, Version, decode, encode, within,
+        TokenStatsBack, Version, copy_gradient, decode, encode, within,
     },
     residual::{Residual, ResidualBack, Streams as _},
 };
@@ -36,6 +36,7 @@ use super::{
 use crate::{
     Asked, Blocking, DecoderError, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart,
     Feed, FeedBack, FeedSlots, JoinSlots, Model, StateBeside as _, TokenPart, TokenSlots, Work,
+    experts::ExpertPartBack,
 };
 
 /// Training operands, product addresses and replacement records.
@@ -359,7 +360,7 @@ fn needed(value: Option<ValueId>, what: &'static str) -> Result<ValueId> {
     value.ok_or_else(|| Error::contract(TrainingError::Operand { operand: what }))
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Trains<B>
+impl<M: Model, B, E: ExpertPartBack<B, M::Quant>, T, S: TermsOf<M, B>> Trains<B>
     for Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
@@ -383,6 +384,36 @@ where
     type Record = T::Record;
     type Written = <MixerState<M, B> as StateBack<B>>::Written;
     type KeptGrad = <MixerState<M, B> as StateBack<B>>::KeptGrad;
+
+    fn forward_cuts(&self, forward: &StepPlan<B>) -> Vec<Cut> {
+        let mut cuts = ir::part_cuts(forward, forward);
+        let (routes, _) = self.experts.cuts(&self.backend, forward);
+        cuts.extend(routes);
+        ordered_cuts(cuts)
+    }
+
+    fn training_land<Q: Queue<B>>(
+        &self,
+        at: &mut Boundary<'_, B, Q>,
+        plan: &StepPlan<B>,
+        stage: usize,
+        values: &mut Bindings<B>,
+        captures: &mut Captures<B>,
+    ) -> Result<()> {
+        self.experts
+            .training_land(&self.backend, at, (plan, stage), values, captures)
+    }
+
+    fn finish_forward(
+        &self,
+        plan: &StepPlan<B>,
+        backward: &Backward<B>,
+        values: &mut Bindings<B>,
+        captures: &mut Captures<B>,
+    ) -> Result<()> {
+        self.experts
+            .finish_forward(&self.backend, plan, backward, values, captures)
+    }
 
     fn state(&self) -> Result<Self::State> {
         Decoder::state(self)
@@ -507,6 +538,7 @@ where
                 matches!(work, Work::TokenMixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
             }),
             Block::FeedForward { .. }
+            | Block::Add
             | Block::ResidualEnter {
                 previous: false, ..
             }
@@ -519,7 +551,7 @@ where
                 targets: ValueKind::Tokens,
                 ..
             } => true,
-            _ => false,
+            _ => self.experts.owns_back(&back.of),
         }
     }
 
@@ -551,9 +583,28 @@ where
                 arithmetic,
             } => self.feed_back((*sublayer, arithmetic), (back.forward, &wiring), lent, cx),
             Block::HeadStats { block, .. } => self.head_back(*block, &wiring, lent, cx),
+            Block::Add => {
+                let seed = needed(wiring.gradients[0], "sum's gradient")?;
+                for output in wiring.contributions.iter().flatten().copied() {
+                    let dy = cx.values.buffer(seed)?;
+                    let copy = copy_gradient(&*self.backend, cx.batch, dy)?;
+                    cx.values.bind(output, Bound::Buffer(copy))?;
+                }
+                Ok(())
+            }
+            Block::Router { .. } | Block::Moe { .. } => {
+                self.experts.lower_back(&self.backend, back, &wiring, cx)
+            }
             _ => self.residual_back(&back.of, &wiring, cx),
         }
     }
+}
+
+/// Combines overlapping cuts, preserving a host landing at a shared boundary.
+fn ordered_cuts(mut cuts: Vec<Cut>) -> Vec<Cut> {
+    cuts.sort_by_key(|cut| (cut.stage(), matches!(cut, Cut::Submit(_))));
+    cuts.dedup_by_key(|cut| cut.stage());
+    cuts
 }
 
 /// A decoder's terms, replaced and saved.
@@ -655,7 +706,7 @@ where
 /// The context a decoder's stages lower in.
 type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
+impl<M: Model, B, E: ExpertPartBack<B, M::Quant>, T, S: TermsOf<M, B>> Decoder<M, B, E, T, S>
 where
     B: Residual<M::Shortcut>
         + Residual<DraftShortcut<M>>

@@ -77,6 +77,18 @@ pub enum PlacementError {
 ///
 /// A failed read fails its load, not the request: whoever reads the lease sees the failure. The slot then serves no one,
 /// and can be loaded again once nothing uses it.
+///
+/// Training that replays resident records requires a [`ResidentStore`](rheon_core::capability::ResidentStore).
+///
+/// ```compile_fail,E0277
+/// use rheon_core::{Backend, capability::ResidentStore};
+/// use rheon_experts::{OnDemand, Reader};
+///
+/// fn require_resident<B: Backend>(_: &impl ResidentStore<B>) {}
+/// fn replay<B: Backend, R: Reader>(store: &OnDemand<B, R>) {
+///     require_resident(store);
+/// }
+/// ```
 pub struct OnDemand<B: Backend, R, K = Recent, P = EqualSlots> {
     shared: Arc<Shared<B, R, K, P>>,
     workers: Option<Workers<B>>,
