@@ -47,6 +47,9 @@ use rheon_train::{CrossEntropy, Trainer};
 
 use super::{FILE, RANK, SCALE, Weights, adam, fixture, key, source, update};
 
+#[path = "resident_moe/distributed.rs"]
+mod distributed;
+
 type Choices<R, D> =
     Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, R, D>>;
 type Experts = Set<Swiglu, Dense, Own>;
@@ -63,15 +66,32 @@ struct WeightsOf {
 
 impl TensorSource for WeightsOf {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        self.extras.tensor(name).or_else(|| self.base.tensor(name))
+        self.extras
+            .tensor(name)
+            .or_else(|| self.base.tensor(name))
+            .or_else(|| {
+                name.strip_prefix("model.layers.1.")
+                    .and_then(|tail| self.base.tensor(&format!("model.layers.0.{tail}")))
+            })
     }
+}
+
+fn described<R, D>(weight: PickWeight) -> (spec::Resolved<Choices<R, D>>, WeightsOf)
+where
+    R: spec::Describe<Description = RouteSpec<OfScoresSpec>>,
+    D: 'static,
+{
+    described_layers(weight, 1)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one decoder description and its frozen weights"
 )]
-fn described<R, D>(weight: PickWeight) -> (spec::Resolved<Choices<R, D>>, WeightsOf)
+fn described_layers<R, D>(
+    weight: PickWeight,
+    layers: usize,
+) -> (spec::Resolved<Choices<R, D>>, WeightsOf)
 where
     R: spec::Describe<Description = RouteSpec<OfScoresSpec>>,
     D: 'static,
@@ -137,7 +157,7 @@ where
                 pick: (),
             },
         })
-        .layers(1, |layer| {
+        .layers(layers, |layer| {
             layer
                 .token_mixer(attention.clone(), "self_attn")
                 .after("input_layernorm");
@@ -177,11 +197,13 @@ where
             }
         }
     }
-    write(
-        "model.layers.0.moe.router.weight".into(),
-        [COUNT, c.hidden],
-        values(COUNT * c.hidden, 0.3),
-    );
+    for layer in 0..layers {
+        write(
+            format!("model.layers.{layer}.moe.router.weight"),
+            [COUNT, c.hidden],
+            values(COUNT * c.hidden, 0.3),
+        );
+    }
     (resolved, WeightsOf { base, extras })
 }
 
@@ -190,11 +212,7 @@ fn store<B: Device>(
     weights: &WeightsOf,
     layers: Vec<(rheon_core::LayerNames, rheon_layers::ffn::SwigluParams)>,
 ) -> (Arc<ExpertCatalog<Experts>>, Resident<B>) {
-    let mut catalog = ExpertCatalog::default();
-    for (names, params) in layers {
-        catalog.add_held(&Dense, weights, params, &names).unwrap();
-    }
-    let catalog = Arc::new(catalog);
+    let catalog = expert_catalog(weights, layers);
     let reader = SourceReader::new(Arc::clone(&catalog), weights);
     let keys: Vec<_> = catalog
         .layers()
@@ -202,6 +220,18 @@ fn store<B: Device>(
         .collect();
     let store = Resident::load(backend, &reader, keys).unwrap();
     (catalog, store)
+}
+
+/// The layouts of the fixture's experts, independent of which device holds their records.
+fn expert_catalog(
+    weights: &WeightsOf,
+    layers: Vec<(rheon_core::LayerNames, SwigluParams)>,
+) -> Arc<ExpertCatalog<Experts>> {
+    let mut catalog = ExpertCatalog::default();
+    for (names, params) in layers {
+        catalog.add_held(&Dense, weights, params, &names).unwrap();
+    }
+    Arc::new(catalog)
 }
 
 /// One failed lease can be injected after the listed forward pinned its real records.

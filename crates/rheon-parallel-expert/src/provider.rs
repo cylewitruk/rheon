@@ -13,7 +13,7 @@ use rheon_core::{
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_transport::{TransportError, once_free};
 
-use crate::{Acknowledged, Marks, Never, Placement, SplitError};
+use crate::{Acknowledged, BackwardShare, Marks, Never, PickGradients, Placement, SplitError};
 
 /// What one target is to run of one layer in one step.
 pub struct Share<'a, B: Backend> {
@@ -81,6 +81,48 @@ pub trait Provides<B: Backend>: Send + Sync + 'static {
 
     /// Ends it, by `until` if given, once nothing else uses it.
     fn finish(self, until: Option<Instant>) -> Result<()>;
+}
+
+/// A provider whose owners can differentiate frozen resident experts.
+///
+/// ```compile_fail,E0277
+/// use rheon_core::Backend;
+/// use rheon_parallel_expert::{Provides, ProvidesBackward};
+///
+/// fn needs_backward<B: Backend, P: ProvidesBackward<B>>() {}
+/// fn can_provide<B: Backend, P: Provides<B>>() {
+///     needs_backward::<B, P>();
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't provide expert backwards on backend `{B}`",
+    label = "a training pass needs `ProvidesBackward<{B}>`"
+)]
+pub trait ProvidesBackward<B: Backend>: Provides<B> {
+    /// Sends a frozen backward and starts claiming its reply before returning.
+    /// The completion covers every requested output, including reply validation.
+    /// A copying provider calls `read` for the finished host rows. A device-local provider can use the buffers directly.
+    fn send_backward<'a>(
+        &self,
+        backend: &B,
+        share: &BackwardShare<'_, &B::Buffer>,
+        read: impl FnOnce() -> Result<(&'a [u8], &'a [u8])>,
+        out: PickGradients<&mut B::Buffer>,
+    ) -> Result<B::Completion>;
+}
+
+impl<B: Backend> ProvidesBackward<B> for () {
+    fn send_backward<'a>(
+        &self,
+        _: &B,
+        share: &BackwardShare<'_, &B::Buffer>,
+        _: impl FnOnce() -> Result<(&'a [u8], &'a [u8])>,
+        _: PickGradients<&mut B::Buffer>,
+    ) -> Result<B::Completion> {
+        Err(Error::contract(crate::ExchangeError::Link {
+            peer: share.target,
+        }))
+    }
 }
 
 /// A target's share of a layer, sent. Dropping it leaves nothing for the next step to find.
