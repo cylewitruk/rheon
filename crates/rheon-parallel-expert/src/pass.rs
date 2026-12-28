@@ -166,6 +166,9 @@ pub enum SplitError {
 /// An expert exchange could not be performed.
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {
+    /// The backward reply does not match the request's identity or roles.
+    #[error("unexpected expert backward reply identity or kind")]
+    Identity,
     /// The same exchange was claimed twice.
     #[error("a second claim")]
     Claim,

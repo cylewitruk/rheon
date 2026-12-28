@@ -741,3 +741,289 @@ fn a_stopped_link_takes_no_further_request() {
     let kinds = [(); 2].map(|()| receive(&mut from, tuned.most).unwrap().0 as u8);
     assert_eq!(kinds, [Kind::Request as u8, Kind::Stop as u8]);
 }
+
+/// The same framed link carries inference and optional cotangents, including the weight of a zero pick.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one native owner and both kinds of exchange"
+)]
+fn resident_experts_differentiate_picks_over_tcp() {
+    use std::collections::BTreeMap;
+
+    use rheon::parallel_expert::{
+        BackwardId, BackwardShare, Linked, Marks, PickGradients, Provides as _,
+        ProvidesBackward as _, Share, Underway as _, serve_training,
+    };
+    use rheon_core::{
+        Activations, CombineOrder, Completion as _, DType, ExpertCatalog, ExpertKey, Picks,
+        Queue as _, RecordArithmetic, RouteRow, Routing, Set, TensorDesc, TensorFile,
+    };
+    use rheon_experts::{Resident, SourceReader};
+    use rheon_layers::{
+        ffn::{SwigluArithmetic, SwigluParams},
+        moe::{Own, Swiglu},
+    };
+    use rheon_testing::values::near;
+
+    let (asks, answers) = both_ends();
+    let backend = cpu::Backend::new();
+    let keys = ExpertKey {
+        layer: 0,
+        expert: 0,
+    };
+    let params = SwigluParams {
+        hidden: 2,
+        intermediate: 2,
+        dtype: DType::F32,
+        clamp: None,
+        stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
+    };
+    let values = |floats: &[f32]| {
+        floats
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut tensors = TensorFile::default();
+    let names = ["gate", "up", "down"];
+    for name in names {
+        tensors
+            .insert(
+                format!("{name}.weight"),
+                TensorDesc::new(DType::F32, [2, 2]),
+                values(&[1.0, 0.0, 0.0, 1.0]),
+            )
+            .unwrap();
+    }
+    let mut records = ExpertCatalog::<Set<Swiglu, Dense, Own>>::default();
+    records
+        .add(
+            &Dense,
+            &tensors,
+            0,
+            params,
+            &[names.map(str::to_owned).into()],
+        )
+        .unwrap();
+    let records = Arc::new(records);
+
+    thread::scope(|scope| {
+        let peer = cpu::Backend::new();
+        let owners = Resident::load(
+            &peer,
+            &SourceReader::new(Arc::clone(&records), &tensors),
+            [keys],
+        )
+        .unwrap();
+        let server = scope.spawn(move || {
+            let queue = peer.new_queue().unwrap();
+            serve_training(&answers, (&peer, &queue), &records, &owners)
+        });
+        let link = Linked::new(BTreeMap::from([(1, asks)]));
+        let picks = Picks::all(&Routing {
+            rows: vec![
+                RouteRow {
+                    ids: vec![0, 0],
+                    weights: vec![0.0, 0.5],
+                },
+                RouteRow {
+                    ids: vec![],
+                    weights: vec![],
+                },
+            ],
+            order: CombineOrder::ExpertId,
+        });
+        let arithmetic = RecordArithmetic::default();
+        let activations = Activations {
+            dtype: DType::F32,
+            width: 2,
+        };
+        let x = cpu::Buffer::from_f32s(&[1.0, 2.0, 40.0, 50.0]);
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let mut output = backend.alloc_unset(&activations.rows(2)).unwrap();
+        let marks = Arc::new(Marks::default());
+        let share = Share {
+            backend: &backend,
+            step: 1,
+            layer: 0,
+            target: 1,
+            placed: 1,
+            arithmetic: &arithmetic,
+            picks: &picks,
+            x: &x,
+            activations,
+            marks: &marks,
+            begun: Instant::now(),
+        };
+        link.send(&share, &mut output)
+            .unwrap()
+            .receive(&backend, &mut batch, &mut output)
+            .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+
+        let dy_values = [0.25, -0.5, 60.0, 70.0];
+        let dy = cpu::Buffer::from_f32s(&dy_values);
+        let (host_x, host_dy) = (values(&x.to_f32s()), values(&dy_values));
+        let read = || Ok((host_x.as_slice(), host_dy.as_slice()));
+        let mut dx = backend.alloc_unset(&activations.rows(2)).unwrap();
+        let mut dw = backend
+            .alloc_unset(&TensorDesc::new(DType::F32, [2]))
+            .unwrap();
+        let mut backward = BackwardShare {
+            target: 1,
+            placed: 1,
+            id: BackwardId {
+                step: 1,
+                occurrence: 2,
+                layer: 0,
+            },
+            arithmetic: &arithmetic,
+            picks: &picks,
+            activations,
+            x: &x,
+            dy: &dy,
+        };
+        let out = PickGradients {
+            inputs: Some(&mut dx),
+            weights: Some(&mut dw),
+        };
+        link.send_backward(&backend, &backward, read, out)
+            .unwrap()
+            .wait_host()
+            .unwrap();
+
+        let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let y = |x: f32| x * x * sigmoid(x);
+        near(
+            &output.to_f32s(),
+            &[y(1.0), y(2.0), y(1.0), y(2.0)],
+            1e-6,
+            "peer forward",
+        );
+        let deriv = |x: f32| 2.0 * x * sigmoid(x) + y(x) * (1.0 - sigmoid(x));
+        near(
+            &dx.to_f32s(),
+            &[0.0, 0.0, 0.125 * deriv(1.0), -0.25 * deriv(2.0)],
+            1e-6,
+            "pick dx",
+        );
+        let weight = 0.25 * y(1.0) - 0.5 * y(2.0);
+        near(&dw.to_f32s(), &[weight, weight], 1e-6, "pick dw");
+
+        backward.id.occurrence += 1;
+        let mut dw = cpu::Buffer::from_f32s(&[f32::NAN; 2]);
+        let out = PickGradients {
+            inputs: None,
+            weights: Some(&mut dw),
+        };
+        link.send_backward(&backend, &backward, read, out)
+            .unwrap()
+            .wait_host()
+            .unwrap();
+        near(&dw.to_f32s(), &[weight, weight], 1e-6, "weight-only reply");
+        link.stop(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), 3);
+    });
+}
+
+/// A custom owner can carry out local work and send only the receipt for the picked backwards.
+#[test]
+fn an_owner_only_backward_has_a_receipt_over_tcp() {
+    use std::collections::BTreeMap;
+
+    use rheon::parallel_expert::{
+        BackwardId, BackwardShare, Linked, PickGradients, Provides as _, ProvidesBackward as _,
+        serve_requests,
+    };
+    use rheon_core::{Activations, Completion as _, DType, PickId, Picks, RecordArithmetic};
+
+    let (asks, answers) = both_ends();
+    let backend = cpu::Backend::new();
+    let (x, dy) = (1.0_f32.to_le_bytes(), 2.0_f32.to_le_bytes());
+    let rows = cpu::Buffer::from_f32s(&[1.0]);
+    let seed = cpu::Buffer::from_f32s(&[2.0]);
+    let arithmetic = RecordArithmetic::default();
+    let picks = Picks {
+        rows: 1,
+        picks: vec![(
+            PickId {
+                row: 0,
+                position: 0,
+            },
+            7,
+        )],
+        weights: vec![0.5],
+    };
+    let id = BackwardId {
+        step: 12,
+        occurrence: 5,
+        layer: 3,
+    };
+    let share = BackwardShare {
+        target: 1,
+        placed: 1,
+        id,
+        arithmetic: &arithmetic,
+        picks: &picks,
+        activations: Activations {
+            dtype: DType::F32,
+            width: 1,
+        },
+        x: &rows,
+        dy: &seed,
+    };
+
+    thread::scope(|scope| {
+        let mut finished = Vec::new();
+        let expected = &picks;
+        let server = scope.spawn(move || {
+            serve_requests::<Copied, _, _>(
+                &answers,
+                &backend,
+                None,
+                (
+                    |_, _| unreachable!("fixture only sends backward"),
+                    |work| {
+                        std::assert_matches!(
+                            work.out,
+                            PickGradients {
+                                inputs: None,
+                                weights: None
+                            }
+                        );
+                        assert_eq!(&work.asked.picks, expected);
+                        assert_eq!(work.asked.x, x);
+                        assert_eq!(work.dy, dy);
+                        finished.push(work.id);
+                        Ok(PickGradients {
+                            inputs: None,
+                            weights: None,
+                        })
+                    },
+                ),
+            )
+            .map(|count| (count, finished))
+        });
+        let sender = cpu::Backend::new();
+        let link = Linked::new(BTreeMap::from([(1, asks)]));
+        link.send_backward(
+            &sender,
+            &share,
+            || Ok((&x, &dy)),
+            PickGradients {
+                inputs: None,
+                weights: None,
+            },
+        )
+        .unwrap()
+        .wait_host()
+        .unwrap();
+        link.stop(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), (1, vec![id]));
+    });
+}

@@ -67,8 +67,8 @@ Not built.
 - **Expert leases are taken again for the backward pass;** its picks are known, so its reads can be planned. A step can keep
   values and commit nothing to its sequence.
 - **Across ranks,** the owning peer gets the rows, their unweighted output gradients and the picks' weights, and returns each
-  pick's input gradient and weight gradient ([#326](https://github.com/cylewitruk/rheon/issues/326)). Today's expert
-  exchange (`Block::Exchange`) carries rows forward only.
+  pick's input gradient and weight gradient ([#326](https://github.com/cylewitruk/rheon/issues/326)).
+  The backward uses its own frame and reuses the existing links.
 
 The trainer has adapters of the whole model and the frozen resident path below. Trainable expert parameters, layer-only
 updates and replayed activations remain planned.

@@ -77,12 +77,26 @@ pub fn pack_into(
     picks: &Picks,
     x: &[u8],
 ) -> Option<()> {
+    pack_rows(bytes, layer, arithmetic, picks, x.len(), |into| {
+        into.copy_from_slice(x);
+    })
+}
+
+/// Writes the request's metadata and fills its rows directly.
+pub fn pack_rows(
+    bytes: &mut [u8],
+    layer: u16,
+    arithmetic: &RecordArithmetic,
+    picks: &Picks,
+    row_bytes: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Option<()> {
     picks.check_weights().ok()?;
     let (rows, weights) = (picks.rows, &picks.weights);
     let picks = &picks.picks;
     let choices = arithmetic.choices();
     let (listed, at) = offsets(choices.len(), picks.len())?;
-    if bytes.len() != at.checked_add(x.len())? {
+    if bytes.len() != at.checked_add(row_bytes)? {
         return None;
     }
     bytes[..at].fill(0);
@@ -100,7 +114,7 @@ pub fn pack_into(
         to[4..6].copy_from_slice(&expert.to_le_bytes());
         to[6..].copy_from_slice(&weight.to_bits().to_le_bytes());
     }
-    bytes[at..].copy_from_slice(x);
+    fill(&mut bytes[at..]);
     Some(())
 }
 
