@@ -41,7 +41,7 @@ impl Platform for Backend {
         adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Cuda, InMemory>, Failure> {
         let cuda = Self::driver(&Map::new(), settings, adapter)?;
-        Ok(this_host().device("gpu").driven_by(cuda).own_memory())
+        Ok(this_host().device(cuda).named("gpu").own_memory())
     }
 
     fn freed_kept(cuda: &Cuda, purpose: Purpose) -> Option<(&'static str, usize)> {

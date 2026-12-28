@@ -46,7 +46,7 @@ impl Works for Way {
 #[test]
 fn a_way_is_made_once_for_the_parts_loaded_in_one_place() {
     let desk = Host::local("desk");
-    let cores = desk.device("cores").driven_by(Cores).host_memory();
+    let cores = desk.device(Cores).named("cores").host_memory();
     let cores = cores.reference();
     let mut devices = Devices::new();
     devices.open(&cores, Purpose::Model).unwrap();

@@ -134,6 +134,11 @@ impl Vulkan {
 impl Driver for Vulkan {
     const NAME: &'static str = "vulkan";
 
+    /// By its number: `vulkan0`.
+    fn label(&self) -> String {
+        format!("{}{}", Self::NAME, self.ordinal)
+    }
+
     fn options(&self) -> Map<String, Value> {
         Map::from_iter([("ordinal".to_owned(), self.ordinal.into())])
     }
@@ -173,6 +178,7 @@ mod tests {
         assert!(!plain.preflight());
         assert!(inference.preflight());
         assert_eq!(inference.options(), plain.options());
+        assert_eq!(inference.label(), "vulkan2");
         assert_eq!(inference.i915_wait(), plain.i915_wait());
         assert_eq!(
             inference.freed_kept(Purpose::Experts),

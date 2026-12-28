@@ -55,7 +55,7 @@ impl Platform for Backend {
         adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Metal, InMemory>, Failure> {
         let metal = Self::driver(&Map::new(), settings, adapter)?;
-        Ok(this_host().device("gpu").driven_by(metal).host_memory())
+        Ok(this_host().device(metal).named("gpu").host_memory())
     }
 
     fn freed_kept(metal: &Metal, purpose: Purpose) -> Option<(&'static str, usize)> {

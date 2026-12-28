@@ -23,7 +23,7 @@ pub const LAYERS: usize = 2;
 /// This host's cores.
 pub fn cores() -> Device<Cpu, InMemory> {
     let desk = Host::local("desk");
-    desk.device("cores").driven_by(Cpu).host_memory()
+    desk.device(Cpu).named("cores").host_memory()
 }
 
 /// A model of choices `C`, `HIDDEN` wide, joined by plain norms, of untied ends and a last norm, under `model`; nothing declared yet.

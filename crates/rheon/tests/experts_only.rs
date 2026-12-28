@@ -388,9 +388,9 @@ fn a_device_beside_needs_only_the_experts_ops() {
 
     for (share, fails) in [(1.0, None), (0.5, None), (0.5, Some(LaunchFailed))] {
         let desk = Host::local("desk");
-        let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+        let gpu = desk.device(Cpu).named("gpu").host_memory();
         let driver = Given::new(ExpertsOnly::default(), Kept(fails));
-        let only = desk.device("only").driven_by(driver).own_memory();
+        let only = desk.device(driver).named("only").own_memory();
         let mut ready = Engine::for_model::<MadeUpRouted>()
             .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
             .on(&gpu)
@@ -446,13 +446,11 @@ fn a_worker_serves_from_devices_of_unlike_backends() {
         let [desk, tower] = ["desk", "tower"].map(Host::local);
         for (host, other) in [(&desk, "tower"), (&tower, "desk")] {
             let rdma = Rdma::device(format!("rdma_{other}"));
-            host.port("cable")
-                .offers(rdma)
-                .leads_to(&Host::remote(other));
+            host.port(rdma).leads_to(&Host::remote(other));
         }
-        let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
-        let cores = tower.device("cores").driven_by(Cpu).host_memory();
-        let only = tower.device("only").driven_by(Narrow).own_memory();
+        let gpu = desk.device(Cpu).named("gpu").host_memory();
+        let cores = tower.device(Cpu).named("cores").host_memory();
+        let only = tower.device(Narrow).named("only").own_memory();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let join = Join::to(listener.local_addr().unwrap().to_string());
@@ -513,10 +511,10 @@ fn a_pools_device_is_given_only_what_its_backend_runs() {
     let tensors = Checkpoint::read(dir).unwrap();
 
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+    let gpu = desk.device(Cpu).named("gpu").host_memory();
     let narrow = |name| {
         let driver = Given::new(ExpertsOnly::refusing(DType::BF16), Kept(None));
-        desk.device(name).driven_by(driver).own_memory()
+        desk.device(driver).named(name).own_memory()
     };
     let builder = || {
         Engine::for_model::<MadeUpRouted>()
@@ -655,7 +653,7 @@ fn a_workers_device_is_opened_for_its_service() {
     let tensors = Checkpoint::read(&made.0).unwrap();
     let driver = Telling::default();
     let desk = Host::local("desk");
-    let device = desk.device("cores").driven_by(driver.clone()).host_memory();
+    let device = desk.device(driver.clone()).named("cores").host_memory();
 
     let (asks, answers) = inproc::link();
     drop(asks);
@@ -673,7 +671,7 @@ fn a_workers_device_is_opened_for_its_service() {
     // One that says nothing of it runs no experts.
     let driver = Telling::default();
     let desk = Host::local("desk");
-    let device = desk.device("cores").driven_by(driver.clone()).host_memory();
+    let device = desk.device(driver.clone()).named("cores").host_memory();
     let (_asks, answers) = inproc::link();
     worker(&device, Idles).run_over(answers).unwrap();
     assert_eq!(driver.told(), [Purpose::Model]);

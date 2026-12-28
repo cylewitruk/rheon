@@ -427,7 +427,7 @@ mod tests {
     }
 
     fn device(host: &Host<Local>, name: &str, driver: &Counting) -> Device<Counting, InMemory> {
-        host.device(name).driven_by(driver.clone()).host_memory()
+        host.device(driver.clone()).named(name).host_memory()
     }
 
     #[test]

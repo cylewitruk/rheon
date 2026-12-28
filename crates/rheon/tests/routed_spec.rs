@@ -706,11 +706,9 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
 
     let hosts = [("desk", "shelf"), ("shelf", "desk")].map(|(own, other)| {
         let host = Host::local(own);
-        let port = host
-            .port("left")
-            .offers(Rdma::device(format!("rdma_{own}")));
+        let port = host.port(Rdma::device(format!("rdma_{own}")));
         port.leads_to(&Host::remote(other));
-        let gpu = host.device("gpu").driven_by(Cpu).host_memory();
+        let gpu = host.device(Cpu).host_memory();
         (host, gpu)
     });
     let [(_, desk), (shelf, there)] = &hosts;
@@ -734,7 +732,7 @@ fn a_model_composed_in_code_uses_another_hosts_device() {
         .start(Join::to(at))
         .unwrap();
     // One engine after another, which the same worker serves.
-    let shared = Host::remote("shelf").device("gpu");
+    let shared = Host::remote("shelf").device("cpu");
     for _ in 0..2 {
         // Joined first, as steps may come in either order.
         let mut ready = engine()
@@ -822,8 +820,7 @@ fn a_layer_started_early_leaves_its_slots_to_one_split_over_devices() {
     let c = Config::routed();
     let file = Arc::new(with_bias(&weights(&c), &c));
     let desk = Host::local("desk");
-    let [gpu, beside] =
-        ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let [gpu, beside] = ["gpu", "beside"].map(|name| desk.device(Cpu).named(name).host_memory());
     let _alone = EARLY.lock().unwrap_or_else(PoisonError::into_inner);
     let run = |room, layers: Vec<Vec<u16>>| {
         let store = |slots| held(slots).evicted_by(KeepAll);
@@ -1747,10 +1744,10 @@ fn records_alone_need_a_device_that_holds_them_and_no_more() {
     }
     let file = Arc::new(file);
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+    let gpu = desk.device(Cpu).named("gpu").host_memory();
     let run = |name, layers: [Vec<u16>; 3]| {
         let driver = InPlace::new(ExpertsOnly::refusing(DType::BF16), ());
-        let narrow = desk.device(name).driven_by(driver).own_memory();
+        let narrow = desk.device(driver).named(name).own_memory();
         let store = |slots| held(slots).evicted_by(KeepAll);
         let built = Engine::composed(with_records(&c))
             .with_tensors(Tensors::of(Arc::clone(&file)).stored_as::<Dense>())

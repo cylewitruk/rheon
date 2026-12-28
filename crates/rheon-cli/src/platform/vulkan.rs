@@ -30,6 +30,10 @@ pub struct Selected {
 impl Driver for Selected {
     const NAME: &'static str = Vulkan::NAME;
 
+    fn label(&self) -> String {
+        self.gpu.label()
+    }
+
     fn options(&self) -> Map<String, Value> {
         self.gpu.options()
     }
@@ -86,7 +90,7 @@ impl Platform for Backend {
         if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
             driver.gpu = driver.gpu.inference();
         }
-        Ok(this_host().device("gpu").driven_by(driver).host_memory())
+        Ok(this_host().device(driver).named("gpu").host_memory())
     }
 
     fn freed_kept(driver: &Selected, purpose: Purpose) -> Option<(&'static str, usize)> {

@@ -37,7 +37,7 @@
 //!
 //! // The desk.
 //! let desk = Host::local("desk");
-//! desk.port("left").offers(Wire).leads_to(&Host::remote("shelf"));
+//! desk.port(Wire).leads_to(&Host::remote("shelf"));
 //! let leading = Listen::on(listener).gather(desk.description()?, ["shelf"], until)?;
 //! assert_eq!(leading.says["shelf"], json!({ "serves": "experts" }));
 //! leading.start.tell("shelf", json!("run"))?;

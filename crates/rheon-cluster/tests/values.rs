@@ -8,10 +8,10 @@ use std::{
 
 use rheon_cluster::{
     Driver, Forms, Host, Kinds, Known, Local, Map, Network, NetworkInterface, NetworkKind, Paths,
-    Profile, Result, SharedLane, Switch, Topology, Value, Wires,
+    Profile, Remote, Result, SharedLane, Switch, Topology, Value, Wires,
     description::To,
     json,
-    testing::{Apart, Direct, MadeUp, Wire},
+    testing::{Apart, Direct, MadeUp, Socket, Wire},
 };
 
 /// `result`'s failure, in words.
@@ -30,13 +30,13 @@ impl Driver for Vulkan {
     }
 }
 
-/// Whose memory a device works in is its own to say, not its driver's; in either order.
+/// Whose memory a device works in is its own to say, not its driver's.
 #[test]
 fn one_driver_has_devices_of_both_memories() {
     let tower = Host::local("tower");
-    tower.device("built-in").driven_by(Vulkan(0)).host_memory();
-    tower.device("card").own_memory_gib(6).driven_by(Vulkan(1));
-    tower.device("other").driven_by(Vulkan(2)).own_memory();
+    tower.device(Vulkan(0)).named("built-in").host_memory();
+    tower.device(Vulkan(1)).named("card").own_memory_gib(6);
+    tower.device(Vulkan(2)).named("other").own_memory();
 
     let written = serde_json::to_value(tower.description().unwrap()).unwrap();
     assert_eq!(
@@ -53,18 +53,25 @@ fn one_driver_has_devices_of_both_memories() {
 #[derive(Clone)]
 struct Looks {
     at: Arc<Host<Local>>,
-    seen: mpsc::Sender<String>,
+    seen: mpsc::Sender<usize>,
 }
 
 impl Looks {
     fn look(&self) -> Map<String, Value> {
-        self.seen.send(why(self.at.description())).unwrap();
+        let host = self.at.description().unwrap();
+        let has = host.devices.len() + host.ports.len();
+        self.seen.send(has).unwrap();
         Map::new()
     }
 }
 
 impl Driver for Looks {
     const NAME: &'static str = "looks";
+
+    fn label(&self) -> String {
+        self.look();
+        "driver".into()
+    }
 
     fn options(&self) -> Map<String, Value> {
         self.look()
@@ -73,6 +80,11 @@ impl Driver for Looks {
 
 impl NetworkInterface for Looks {
     const NAME: &'static str = "looks";
+
+    fn label(&self) -> String {
+        self.look();
+        "interface".into()
+    }
 
     fn open(self) -> Map<String, Value> {
         self.look()
@@ -83,18 +95,35 @@ impl NetworkInterface for Looks {
 #[test]
 fn what_is_said_may_ask_its_host() {
     let desk = Arc::new(Host::local("desk"));
-    let gpu = desk.device("gpu").host_memory();
     let (seen, told) = mpsc::channel();
     let looks = Looks {
         at: Arc::clone(&desk),
         seen,
     };
-    drop(desk.port("left").offers(looks.clone()));
-    drop(gpu.driven_by(looks));
+    drop(desk.port(looks.clone()));
+    desk.device(looks).host_memory();
 
-    let says = r#"host "desk": nothing says what drives device "gpu""#;
-    assert_eq!(told.iter().collect::<Vec<_>>(), [says; 2]);
-    assert!(desk.description().is_ok());
+    // The port's name and what opens it, then the device's name and its options.
+    assert_eq!(told.iter().collect::<Vec<_>>(), [0, 0, 1, 1]);
+    let desk = desk.description().unwrap();
+    assert!(desk.ports.contains_key("interface") && desk.devices.contains_key("driver"));
+}
+
+/// So may what a name is made of.
+#[test]
+fn a_name_may_ask_the_host_that_it_is_for() {
+    struct Asks(Host<Remote>);
+
+    impl From<Asks> for String {
+        fn from(Asks(host): Asks) -> Self {
+            host.name()
+        }
+    }
+
+    let tower = Host::remote("tower");
+    assert_eq!(tower.device(Asks(tower.clone())).name(), "tower");
+    let port = tower.port(Asks(tower.clone()));
+    assert_eq!(format!("{port:?}"), r#"Port("tower.tower")"#);
 }
 
 /// Where things are written may ask their host too.
@@ -111,9 +140,9 @@ fn what_is_written_doesnt_hold_its_host() {
     }
 
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(MadeUp(0)).host_memory();
-    let internal = desk.disk("internal").at("/");
-    let left = desk.port("left");
+    let gpu = desk.device(MadeUp(0)).named("gpu").host_memory();
+    let internal = desk.disk("/").named("internal");
+    let left = desk.port(Wire).named("left");
     let mut asks = Asks(&desk, String::new());
     write!(asks, "{desk:?} {gpu:?} {internal:?} {left:?}").unwrap();
     assert_eq!(
@@ -156,7 +185,7 @@ impl NetworkInterface for Opens {
 fn a_name_that_a_file_has_for_something_else_is_refused() {
     for name in ["backend", "memory", "own_memory_gib"] {
         let desk = Host::local("desk");
-        desk.device("gpu").driven_by(Says(name)).host_memory();
+        desk.device(Says(name)).named("gpu").host_memory();
         assert_eq!(
             why(desk.description()),
             format!(r#"host "desk": an option of "says" is called "{name}", as a device's own"#)
@@ -164,7 +193,7 @@ fn a_name_that_a_file_has_for_something_else_is_refused() {
     }
 
     let desk = Host::local("desk");
-    drop(desk.port("left").offers(Through));
+    drop(desk.port(Through).named("left"));
     assert_eq!(
         why(desk.description()),
         r#"host "desk": an interface is called "through", which isn't a name for one"#
@@ -172,7 +201,7 @@ fn a_name_that_a_file_has_for_something_else_is_refused() {
 
     for name in ["network", "kind"] {
         let desk = Host::local("desk");
-        desk.port("left").offers(Opens(name));
+        desk.port(Opens(name)).named("left");
         assert_eq!(
             why(desk.description()),
             format!(r#"host "desk": "opens" is opened by "{name}", which says what it is for"#)
@@ -186,7 +215,7 @@ fn crossed_controllers_are_refused_and_dont_wait() {
     for _ in 0..200 {
         let (a, b) = (Host::local("a"), Host::local("b"));
         let (on_a, on_b) = (a.controller("nhi"), b.controller("nhi"));
-        let (left, right) = (a.port("left"), b.port("right"));
+        let (left, right) = (a.port(Wire), b.port(Wire));
         thread::scope(|scope| {
             scope.spawn(|| drop(left.on(&on_b)));
             scope.spawn(|| drop(right.on(&on_a)));
@@ -200,50 +229,103 @@ fn crossed_controllers_are_refused_and_dont_wait() {
 #[test]
 fn a_device_has_its_driver() {
     let gpu = Host::local("desk")
-        .device("gpu")
-        .driven_by(MadeUp(3))
+        .device(MadeUp(3))
+        .named("gpu")
         .host_memory();
     assert_eq!(gpu.driver().0, 3);
 }
 
-/// A port says what it leads to, before or after what it offers; and what that is for, where it isn't left to be found.
+/// A port says what it leads to, before or after what else it offers; and what that is for, where it isn't left to be found.
 #[test]
 fn a_port_says_what_it_leads_to() {
     let desk = Host::local("desk");
     let tower = Host::remote("tower");
-    desk.port("1").offers(Wire).leads_to(&tower);
-    desk.port("2").leads_to(tower.port("left")).offers(Wire);
-    desk.port("3").leads_to(&Switch::new("lan"));
+    desk.port(Wire).named("1").leads_to(&tower);
+    desk.port(Wire)
+        .named("2")
+        .leads_to(tower.port("left"))
+        .offers(Socket);
+    desk.port(Wire).named("3").leads_to(&Switch::new("lan"));
     let fast = Network::new().named("fast");
-    desk.port("4")
-        .offers_for(&fast.clone().of::<Direct>(), Wire);
-    desk.port("5").offers_for(&fast, Wire).offers_for(
-        &Network::new().of::<Apart>(),
-        rheon_cluster::testing::Socket,
-    );
+    desk.port_for(&fast.clone().of::<Direct>(), Wire).named("4");
+    desk.port_for(&fast, Wire)
+        .named("5")
+        .offers_for(&Network::new().of::<Apart>(), Socket);
 
     let written = serde_json::to_value(desk.description().unwrap()).unwrap();
     assert_eq!(
         written["ports"],
         json!({
             "1": { "to": "tower", "wire": {} },
-            "2": { "to": { "host": "tower", "port": "left" }, "wire": {} },
-            "3": { "to": { "switch": "lan" } },
+            "2": { "to": { "host": "tower", "port": "left" }, "wire": {}, "socket": {} },
+            "3": { "to": { "switch": "lan" }, "wire": {} },
             "4": { "wire": { "network": "fast", "kind": "direct" } },
             "5": { "wire": { "network": "fast" }, "socket": { "kind": "apart" } },
         })
     );
 }
 
+/// Hardware is called as its driver or its first interface says, and a disk by where it is, unless it is given a name. That is as a file that
+/// has these as its keys.
+#[test]
+fn hardware_has_names_of_its_own() {
+    let desk = Host::local("desk");
+    let gpu = desk.device(MadeUp(0)).host_memory();
+    let card = desk.device(MadeUp(1)).named("card").own_memory_gib(6);
+    desk.device(Vulkan(1)).host_memory();
+    desk.disk("/");
+    desk.port(Wire).leads_to(&Host::remote("tower"));
+    drop(desk.port(Socket).offers(Wire));
+    assert_eq!(gpu.id().to_string(), "desk.made-up0");
+    assert_eq!(card.id().to_string(), "desk.card");
+
+    let file = json!({
+        "name": "desk",
+        "devices": {
+            "made-up0": { "backend": "made-up", "memory": "host", "number": 0 },
+            "card": { "backend": "made-up", "own_memory_gib": 6, "number": 1 },
+            "vulkan": { "backend": "vulkan", "memory": "host", "index": 1 },
+        },
+        "disks": { "/": "/" },
+        "ports": {
+            "wire": { "to": "tower", "wire": {} },
+            "socket": { "socket": {}, "wire": {} },
+        },
+    });
+    let file: rheon_cluster::description::Host = serde_json::from_value(file).unwrap();
+    assert_eq!(desk.description().unwrap(), file);
+}
+
+/// One thing that is said twice has one name twice, unless it is given another.
+#[test]
+fn hardware_that_is_there_twice_is_refused_by_its_name() {
+    let devices = Host::local("desk");
+    let twice = [0; 2].map(|number| devices.device(MadeUp(number)).host_memory());
+    assert_eq!(twice[0].id().name(), "made-up0");
+    let ports = Host::local("desk");
+    drop([Wire, Wire].map(|wire| ports.port(wire)));
+    for (host, says) in [
+        (&devices, r#"two devices named "made-up0""#),
+        (&ports, r#"two ports named "wire""#),
+    ] {
+        assert_eq!(why(host.description()), format!("host \"desk\": {says}"));
+    }
+
+    let named = Host::local("desk");
+    named.device(MadeUp(0)).host_memory();
+    named.device(MadeUp(0)).named("other").host_memory();
+    assert_eq!(named.description().unwrap().devices.len(), 2);
+}
+
 /// A host that a file describes is that host, whose devices are had by what drives them.
 #[test]
 fn a_described_host_is_as_it_says() {
     let desk = Host::local("desk").memory_gib(40);
-    desk.device("cores").driven_by(Vulkan(0)).host_memory();
-    desk.device("card").driven_by(MadeUp(3)).own_memory_gib(6);
-    desk.disk("internal").at("/");
+    desk.device(Vulkan(0)).named("cores").host_memory();
+    desk.device(MadeUp(3)).named("card").own_memory_gib(6);
+    desk.disk("/").named("internal");
     desk.controller("nhi");
-    let left = desk.port("left").offers(Wire);
+    let left = desk.port(Wire).named("left");
     left.through(&SharedLane::new("dock"))
         .leads_to(&Host::remote("tower"));
     let mut read = desk.description().unwrap();
@@ -319,7 +401,7 @@ fn a_host_says_which_kinds_it_connects() {
 fn a_host_is_described_as_it_is_then() {
     let desk = Host::local("desk");
     let before = desk.description().unwrap();
-    desk.device("late").driven_by(MadeUp(1)).host_memory();
+    desk.device(MadeUp(1)).named("late").host_memory();
     let after = desk.description().unwrap();
     assert!(before.devices.is_empty());
     assert!(after.devices.contains_key("late"));
@@ -329,8 +411,8 @@ fn a_host_is_described_as_it_is_then() {
 #[test]
 fn hosts_dont_share_what_has_one_name() {
     let (desk, tower) = (Host::local("desk"), Host::local("tower"));
-    desk.device("gpu").driven_by(MadeUp(0)).host_memory();
-    tower.device("gpu").driven_by(MadeUp(1)).own_memory();
+    desk.device(MadeUp(0)).named("gpu").host_memory();
+    tower.device(MadeUp(1)).named("gpu").own_memory();
     let devices = [desk, tower].map(|host| host.description().unwrap().devices);
     assert_ne!(devices[0]["gpu"], devices[1]["gpu"]);
 }
@@ -347,20 +429,25 @@ fn what_a_host_says_twice_or_leaves_out_is_refused() {
     refused(
         &|desk| {
             for number in 0..2 {
-                desk.device("gpu").driven_by(MadeUp(number)).host_memory();
+                desk.device(MadeUp(number)).named("gpu").host_memory();
             }
         },
         &two("devices", "gpu"),
     );
     refused(
-        &|desk| drop([desk.port("left"), desk.port("left")]),
+        &|desk| drop([Wire, Wire].map(|wire| desk.port(wire).named("left"))),
         &two("ports", "left"),
     );
     refused(
         &|desk| {
             let fast = Network::new().named("fast");
-            desk.port("left").offers_for(&fast, Wire).offers(Wire);
+            desk.port_for(&fast, Wire).named("left").offers(Wire);
         },
+        r#"port "left" offers "wire" twice"#,
+    );
+    // By the name that the port ends up with.
+    refused(
+        &|desk| drop(desk.port(Wire).offers(Wire).named("left")),
         r#"port "left" offers "wire" twice"#,
     );
     refused(
@@ -370,7 +457,7 @@ fn what_a_host_says_twice_or_leaves_out_is_refused() {
     refused(
         &|desk| {
             for place in ["/", "/x"] {
-                desk.disk("internal").at(place);
+                desk.disk(place).named("internal");
             }
         },
         &two("disks", "internal"),
@@ -378,28 +465,20 @@ fn what_a_host_says_twice_or_leaves_out_is_refused() {
     refused(
         &|desk| {
             let docks = [SharedLane::new("dock"), SharedLane::new("dock")];
-            drop(desk.port("left").through(&docks[0]));
-            drop(desk.port("right").through(&docks[1]));
+            drop(desk.port(Wire).named("left").through(&docks[0]));
+            drop(desk.port(Wire).named("right").through(&docks[1]));
         },
         &two("shared lanes", "dock"),
     );
 
     refused(
-        &|desk| drop(desk.device("gpu").host_memory()),
-        r#"nothing says what drives device "gpu""#,
-    );
-    refused(
-        &|desk| drop(desk.device("gpu").driven_by(MadeUp(0))),
+        &|desk| drop(desk.device(MadeUp(0)).named("gpu")),
         r#"nothing says whose memory device "gpu" works in"#,
-    );
-    refused(
-        &|desk| drop(desk.disk("internal")),
-        r#"nothing says where disk "internal" is mounted"#,
     );
     refused(
         &|desk| {
             let nhi = Host::local("tower").controller("nhi");
-            drop(desk.port("left").on(&nhi));
+            drop(desk.port(Wire).on(&nhi).named("left"));
         },
         r#"port "left" is on a controller of another host, tower.nhi"#,
     );
@@ -431,14 +510,12 @@ impl NetworkKind for Ring {
 fn hosts_come_together_over_a_kind_of_ones_own() {
     let desk = Host::local("desk");
     let tower = Host::remote("tower");
-    desk.port("first").offers(Fibre).leads_to(tower.port("one"));
-    desk.port("second")
-        .offers(Fibre)
-        .leads_to(tower.port("two"));
+    desk.port(Fibre).named("first").leads_to(tower.port("one"));
+    desk.port(Fibre).named("second").leads_to(tower.port("two"));
 
     let own = Host::local("tower");
     for port in ["one", "two"] {
-        own.port(port).offers(Fibre).leads_to(&Host::remote("desk"));
+        own.port(Fibre).named(port).leads_to(&Host::remote("desk"));
     }
     let hosts = [desk, own].map(|host| host.description().unwrap().connecting::<Ring>().unwrap());
     assert_eq!(
@@ -502,7 +579,7 @@ fn a_kind_that_leaves_paths_out_is_refused() {
     fn refused<K: Kinds>() -> String {
         let hosts = [("a", "b"), ("b", "a")].map(|(name, other)| {
             let host = Host::local(name);
-            host.port("x").offers(Fibre).leads_to(&Host::remote(other));
+            host.port(Fibre).named("x").leads_to(&Host::remote(other));
             host.description().unwrap().connecting::<K>().unwrap()
         });
         let pair = Topology {
@@ -525,9 +602,9 @@ fn a_kind_that_leaves_paths_out_is_refused() {
 #[test]
 fn a_folder_is_on_the_disk_it_is_under() {
     let desk = Host::local("desk");
-    desk.disk("internal").at("/");
-    desk.disk("external").at("/Volumes/external");
-    desk.disk("inner").at("/Volumes/external/inner");
+    desk.disk("/").named("internal");
+    desk.disk("/Volumes/external").named("external");
+    desk.disk("/Volumes/external/inner").named("inner");
     let desk = desk.description().unwrap();
     let on = |path: &str| desk.disk_of(path);
     assert_eq!(on("/models/glm"), Some("internal"));
@@ -537,6 +614,6 @@ fn a_folder_is_on_the_disk_it_is_under() {
     assert_eq!(on("/Volumes/external-2/glm"), Some("internal"));
 
     let only = Host::local("shelf");
-    only.disk("external").at("/Volumes/external");
+    only.disk("/Volumes/external").named("external");
     assert_eq!(only.description().unwrap().disk_of("/models"), None);
 }

@@ -7,8 +7,8 @@
 //! ```
 //! use rheon::{builder::placement::{ByUse, HelperShare}, cluster::Host};
 //!
-//! let desk = Host::local("desk");
-//! let card = desk.device("card");
+//! let tower = Host::remote("tower");
+//! let card = tower.device("cuda0");
 //!
 //! let _ = ByUse::read_from("uses.json")
 //!     .with_room_on(&card, 128)
@@ -441,7 +441,7 @@ mod tests {
 
     use rheon_testing::folder::Folder;
 
-    use rheon_cluster::Host;
+    use rheon_cluster::{Host, testing::MadeUp};
     use rheon_testing::cause;
 
     use super::*;
@@ -449,7 +449,7 @@ mod tests {
 
     /// The model's device, and a rank for every other of `count` targets.
     fn targets(count: usize) -> Vec<Option<Who>> {
-        let gpu = Host::local("desk").device("gpu").id();
+        let gpu = Host::local("desk").device(MadeUp(0)).named("gpu").id();
         let ranks = (1..).map(Who::Rank);
         let who = std::iter::once(gpu.into()).chain(ranks);
         who.take(count).map(Some).collect()
@@ -567,8 +567,11 @@ mod tests {
     #[test]
     fn what_is_said_of_no_target_is_refused() {
         let desk = Host::local("desk");
-        let (gpu, cores) = (desk.device("gpu"), desk.device("cores"));
-        let namesake = Host::local("desk").device("cores");
+        let (gpu, cores) = (
+            desk.device(MadeUp(0)).named("gpu"),
+            desk.device(MadeUp(0)).named("cores"),
+        );
+        let namesake = Host::local("desk").device(MadeUp(0)).named("cores");
         let folder = Folder::new("nobody");
         let uses = folder.path().join("uses.json");
         fs::write(&uses, "[]").unwrap();
@@ -606,7 +609,7 @@ mod tests {
         let folder = Folder::new("uses");
         let uses = folder.path().join("uses.json");
         fs::write(&uses, "[[0, 1, 5], [0, 0, 2]]").unwrap();
-        let gpu = Host::local("desk").device("gpu").id();
+        let gpu = Host::local("desk").device(MadeUp(0)).named("gpu").id();
         let who = [
             Some(Who::from(gpu.clone())),
             Some(Who::Rank(1)),

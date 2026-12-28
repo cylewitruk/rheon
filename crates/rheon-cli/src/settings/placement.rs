@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn ranks_are_placed_as_their_section_says() {
-        let gpu = Host::local("desk").device("gpu");
+        let gpu = Host::local("desk").device(Cpu).named("gpu");
         let who = [Who::from(&gpu), Who::Rank(1), Who::Rank(2)];
         let offer = Offer::default();
         let targets = who.each_ref().map(|who| Target {
@@ -239,8 +239,7 @@ mod tests {
     /// By name it is as by number, and a name of nobody is refused.
     #[test]
     fn devices_are_placed_by_their_names() {
-        let gpu = Host::local("desk").device("gpu");
-        let gpu = gpu.driven_by(Cpu).host_memory();
+        let gpu = Host::local("desk").device(Cpu).named("gpu").host_memory();
         let there = Host::remote("shelf").device("gpu");
         let who = [Who::from(&gpu), Who::from(&there), Who::Rank(2)];
         let offer = Offer::default();
@@ -287,7 +286,7 @@ mod tests {
 
         // A device whose own name looks like another's with its host's.
         let desk = Host::local("desk");
-        let device = |name: &str| Who::from(&desk.device(name).driven_by(Cpu).host_memory());
+        let device = |name: &str| Who::from(&desk.device(Cpu).named(name).host_memory());
         let who = ["gpu", "desk.gpu"].map(device);
         let who = who.each_ref().map(Some);
         let weights = r#"placement.weights={"gpu":1,"desk.gpu":2}"#;

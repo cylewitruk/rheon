@@ -77,6 +77,11 @@ impl Cuda {
 impl Driver for Cuda {
     const NAME: &'static str = "cuda";
 
+    /// By its number: `cuda0`.
+    fn label(&self) -> String {
+        format!("{}{}", Self::NAME, self.ordinal)
+    }
+
     fn options(&self) -> Map<String, Value> {
         Map::from_iter([("ordinal".to_owned(), self.ordinal.into())])
     }
@@ -111,6 +116,7 @@ mod tests {
             .with_freed_kept(7);
 
         assert_eq!(tuned.options(), Cuda::ordinal(1).options());
+        assert_eq!(tuned.label(), "cuda1");
         assert_eq!(Value::Object(tuned.options()), json!({"ordinal": 1}));
     }
 

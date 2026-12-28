@@ -190,6 +190,12 @@ pub trait NetworkInterface {
     /// these, nor empty.
     const NAME: &'static str;
 
+    /// Returns the default name of a port that offers this interface first: [`NAME`](Self::NAME), unless the interface overrides it. A port's name
+    /// can't contain dots.
+    fn label(&self) -> String {
+        Self::NAME.to_owned()
+    }
+
     /// What opens it, for the transport.
     fn open(self) -> Map<String, Value>
     where

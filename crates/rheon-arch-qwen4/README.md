@@ -40,7 +40,7 @@ use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cpu::Cpu, 
 use rheon_arch_qwen4::family::{Qwen4Moe, Options};
 
 let tensors = Checkpoint::read(&dir)?;
-let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+let cores = Host::local("desk").device(Cpu).host_memory();
 let mut ready = Engine::for_model::<Qwen4Moe>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&cores)

@@ -86,6 +86,12 @@ pub fn device_at(port: &Port) -> Option<String> {
 impl NetworkInterface for Rdma {
     const NAME: &'static str = "rdma";
 
+    /// The device, by the last part of its path: `rdma_en5`, and `tbuc-0-1_1` for `/dev/tbuc-0-1.1`, as a port's name has no dots.
+    fn label(&self) -> String {
+        let last = self.device.rsplit('/').next();
+        last.unwrap_or(&self.device).replace('.', "_")
+    }
+
     fn open(self) -> Map<String, Value> {
         let mut open = Map::from_iter([("device".to_owned(), self.device.into())]);
         if let Some(gid) = self.gid {

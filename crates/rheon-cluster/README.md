@@ -8,7 +8,7 @@ request gets from one host to another. It doesn't say what the hosts are for, an
 ## Where it fits
 
 - **`Host`** is the one a program runs on (`Host::local`), described in full, or another (`Host::remote`), which is only named. Devices,
-  ports, controllers and disks are made from it. A port **leads to** another host, a port of one, or a `Switch`. What drives a device
+  ports, controllers and disks are made from it: a device from what drives it, a port from what it offers. A port **leads to** another host, a port of one, or a `Switch`. What drives a device
   (`Driver`), what a port offers (`NetworkInterface`) and what a network is (`NetworkKind`) are types of the crates that have to do with
   it: rheon's own drivers are in its backends' crates. The facade re-exports all of this as `rheon::cluster`.
 - **`description::Host`** is the same in plain data ([`description`](src/description.rs)), read from a file by
@@ -42,19 +42,19 @@ use rheon_cluster::testing::{Direct, FewestHops, MadeUp, Wire};
 
 # fn main() -> rheon_cluster::Result<()> {
 let desk = Host::local("desk").memory_gib(40);
-desk.device("gpu").driven_by(MadeUp(0)).host_memory();
-desk.disk("internal").at("/");
-desk.port("left").offers(Wire).leads_to(&Host::remote("tower"));
+desk.device(MadeUp(0)).named("gpu").host_memory();
+desk.disk("/").named("internal");
+desk.port(Wire).named("left").leads_to(&Host::remote("tower"));
 
 let tower = Host::local("tower").memory_gib(24);
-tower.device("card").driven_by(MadeUp(0)).own_memory_gib(6);
-tower.device("built-in").driven_by(MadeUp(1)).host_memory();
-tower.port("left").offers(Wire).leads_to(&Host::remote("desk"));
-tower.port("right").offers(Wire).leads_to(&Host::remote("shelf"));
+tower.device(MadeUp(0)).named("card").own_memory_gib(6);
+tower.device(MadeUp(1)).named("built-in").host_memory();
+tower.port(Wire).named("left").leads_to(&Host::remote("desk"));
+tower.port(Wire).named("right").leads_to(&Host::remote("shelf"));
 
 let shelf = Host::local("shelf");
-shelf.device("gpu").driven_by(MadeUp(0)).host_memory();
-shelf.port("left").offers(Wire).leads_to(&Host::remote("tower"));
+shelf.device(MadeUp(0)).named("gpu").host_memory();
+shelf.port(Wire).named("left").leads_to(&Host::remote("tower"));
 
 // Put together, the leader's first.
 let hosts = [desk, tower, shelf].map(|host| Ok(host.description()?.connecting::<FewestHops>()?));
@@ -129,8 +129,11 @@ stops reading, one that is stopped, and an end at any point. Not tried between r
 - **A network that isn't named is called by its kind and where it begins,** `jaccl-routed:desk.left`. A profile names it so.
 - **Order doesn't depend on who comes first:** the leader, then hosts as ports lead to them, by the ports' names, then the rest by name.
 - **Each host value is a host of its own,** and what is made from it is added to it. It is described as it is then.
-- **Mistakes in one host are told when it is described:** two things of one name, a device that nothing says how to drive. A port that
-  leads to two things, saying twice what drives a device, and describing another host's port don't compile.
+- **Hardware provides default names:** a device's comes from its driver (`metal`, `cuda0`), a port's from its first interface (`rdma_en5`), and a
+  disk's is its mount point. `named` replaces the name, before a device's memory is chosen and before a port leads anywhere. Other hosts,
+  profiles and placement settings refer to these names, and hosts and networks are ordered by the names of ports.
+- **Mistakes in one host are told when it is described:** two devices, ports, disks or controllers with the same name, or a device whose memory isn't chosen. A device
+  without a driver, a port without an interface, a port that leads to two things, and describing another host's port don't compile.
 - **A lane that ports share** (`through`) is one wherever it is named, on whichever host.
 - **Whose memory a device works in is the device's to say,** not its driver's: one may drive GPUs that are part of a host, and cards.
 - **A key that nothing reads is listed,** but for a device's options and what a port offers: those are for what drives the device, and for

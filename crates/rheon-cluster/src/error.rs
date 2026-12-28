@@ -113,9 +113,6 @@ pub enum DescriptionError {
     /// A name is missing or there twice.
     #[error("{0}")]
     Name(#[from] NameError),
-    /// A device has no driver.
-    #[error("nothing says what drives device {0:?}")]
-    Driver(String),
     /// A device has no memory.
     #[error("nothing says whose memory device {0:?} works in")]
     Memory(String),
@@ -127,9 +124,6 @@ pub enum DescriptionError {
     /// A written device works in its host's memory, and has some of its own.
     #[error("a device that works in its host's memory has no own_memory_gib")]
     BothMemories,
-    /// A disk has no place.
-    #[error("nothing says where disk {0:?} is mounted")]
-    Unmounted(String),
     /// A port is on what isn't its host's.
     #[error("port {port:?} is on a controller of another host, {controller}")]
     Controller {

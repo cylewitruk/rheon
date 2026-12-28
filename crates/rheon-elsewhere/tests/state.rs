@@ -30,7 +30,7 @@ impl Opens for Cores {
 
 fn cores() -> DeviceRef<Cores> {
     let desk = Host::local("desk");
-    let cores = desk.device("cores").driven_by(Cores).host_memory();
+    let cores = desk.device(Cores).named("cores").host_memory();
     cores.reference()
 }
 

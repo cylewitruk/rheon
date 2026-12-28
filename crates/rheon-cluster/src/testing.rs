@@ -214,6 +214,11 @@ pub struct MadeUp(pub u32);
 impl Driver for MadeUp {
     const NAME: &'static str = "made-up";
 
+    /// By its number: `made-up0`.
+    fn label(&self) -> String {
+        format!("{}{}", Self::NAME, self.0)
+    }
+
     fn options(&self) -> Map<String, serde_json::Value> {
         Map::from_iter([("number".to_owned(), self.0.into())])
     }

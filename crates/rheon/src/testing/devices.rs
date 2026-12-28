@@ -23,10 +23,7 @@ pub fn driven_by<D: Driver>(driver: D) -> Device<D, InMemory> {
 
 /// A device of this host called `name`.
 fn named<D: Driver>(name: &str, driver: D) -> Device<D, InMemory> {
-    Host::local("host")
-        .device(name)
-        .driven_by(driver)
-        .host_memory()
+    Host::local("host").device(driver).named(name).host_memory()
 }
 
 /// A device that runs on `backend`, which a test made itself, and tuned.

@@ -12,7 +12,7 @@
 //! ```compile_fail,E0277
 #![doc = include_str!("rotated.txt")]
 //! fn built(spec: Spec<Composed<Rotated>>, file: &TensorFile) {
-//!     let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+//!     let cores = Host::local("desk").device(Cpu).host_memory();
 //!     let ready = Engine::composed(spec)
 //!         .with_tensors(Tensors::of(file).stored_as::<Dense>())
 //!         .on(&cores)
@@ -27,7 +27,7 @@
 //! impl RotateRows for cpu::Backend {}
 //!
 //! fn built(spec: Spec<Composed<Rotated>>, file: &TensorFile) {
-//!     let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+//!     let cores = Host::local("desk").device(Cpu).host_memory();
 //!     let ready = Engine::composed(spec)
 //!         .with_tensors(Tensors::of(file).stored_as::<Dense>())
 //!         .on(&cores)

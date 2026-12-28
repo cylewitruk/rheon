@@ -54,32 +54,29 @@ fn whole() -> Topology {
     let lan = Switch::new("lan");
 
     let desk = Host::local("desk").memory_gib(40);
-    desk.device("gpu").driven_by(MadeUp(0)).host_memory();
-    desk.disk("internal").at("/");
-    desk.disk("external").at("/Volumes/external");
+    desk.device(MadeUp(0)).named("gpu").host_memory();
+    desk.disk("/").named("internal");
+    desk.disk("/Volumes/external").named("external");
     let nhi = desk.controller("nhi");
     let tower = Host::remote("tower");
-    desk.port("left")
+    desk.port_for(&mesh, Wire)
+        .named("left")
         .on(&nhi)
-        .offers_for(&mesh, Wire)
         .leads_to(tower.port("left"));
-    desk.port("right")
+    desk.port_for(&straight, Wire)
+        .named("right")
         .through(&SharedLane::new("uplink"))
         .leads_to(&lan)
-        .offers_for(&straight, Wire)
         .offers(Socket);
 
     let tower = Host::local("tower");
-    tower.device("arc").driven_by(MadeUp(0)).host_memory();
-    tower.device("ada").driven_by(MadeUp(1)).own_memory_gib(6);
+    tower.device(MadeUp(0)).named("arc").host_memory();
+    tower.device(MadeUp(1)).named("ada").own_memory_gib(6);
     let desk_is = Host::remote("desk");
+    tower.port_for(&mesh, Wire).named("left").leads_to(&desk_is);
     tower
-        .port("left")
-        .offers_for(&mesh, Wire)
-        .leads_to(&desk_is);
-    tower
-        .port("right")
-        .offers_for(&straight, Wire)
+        .port_for(&straight, Wire)
+        .named("right")
         .leads_to(&lan);
 
     let hosts = [desk, tower].map(|host| {
@@ -206,20 +203,17 @@ back-right = { controller = "back", to = "laptop", wire = {} }
 fn a_mixed_host_leads_on_to_others() {
     let desk = Host::remote("desk");
     let studio = Host::local("studio").memory_gib(48);
-    studio.device("cores").driven_by(MadeUp(0)).host_memory();
-    studio.device("arc").driven_by(MadeUp(1)).host_memory();
-    studio
-        .device("nvidia")
-        .driven_by(MadeUp(2))
-        .own_memory_gib(7);
-    studio.disk("internal").at("/");
+    studio.device(MadeUp(0)).named("cores").host_memory();
+    studio.device(MadeUp(1)).named("arc").host_memory();
+    studio.device(MadeUp(2)).named("nvidia").own_memory_gib(7);
+    studio.disk("/").named("internal");
     let (front, back) = (studio.controller("front"), studio.controller("back"));
     for (port, there) in [("front-left", "first"), ("front-right", "second")] {
-        let port = studio.port(port).on(&front).offers(Wire);
+        let port = studio.port(Wire).named(port).on(&front);
         port.leads_to(desk.port(there));
     }
     for (port, there) in [("back-left", "shelf"), ("back-right", "laptop")] {
-        let port = studio.port(port).on(&back).offers(Wire);
+        let port = studio.port(Wire).named(port).on(&back);
         port.leads_to(&Host::remote(there));
     }
     let studio = studio
@@ -232,7 +226,7 @@ fn a_mixed_host_leads_on_to_others() {
     let leading = |name: &str, ports: &[&str]| {
         let host = Host::local(name);
         for port in ports {
-            let port = host.port(*port).offers(Wire);
+            let port = host.port(Wire).named(*port);
             port.leads_to(&Host::remote("studio"));
         }
         host.description()

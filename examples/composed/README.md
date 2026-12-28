@@ -36,7 +36,7 @@ let spec = Spec::<Composed<Shift>>::new(hidden)
         layer.token_mixer(ShiftSpec::default(), "shift").after("input_layernorm");
         layer.feed(feed.clone(), "mlp").after("post_attention_layernorm");
     });
-let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+let cores = Host::local("desk").device(Cpu).host_memory();
 let mut ready = Engine::composed(spec)
     .with_tensors(Tensors::of(file).stored_as::<Dense>())
     .on(&cores)

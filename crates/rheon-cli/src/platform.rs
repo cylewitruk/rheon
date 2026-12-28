@@ -142,7 +142,7 @@ impl Platform for cpu::Backend {
         adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Cpu, InMemory>, Failure> {
         let cpu = Self::driver(&Map::new(), settings, adapter)?;
-        Ok(this_host().device("cores").driven_by(cpu).host_memory())
+        Ok(this_host().device(cpu).named("cores").host_memory())
     }
 
     fn among(others: &mut Others) -> &mut Vec<Beside<Self>> {

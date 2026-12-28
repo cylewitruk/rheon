@@ -24,7 +24,7 @@ use rheon::{Engine, builder::store::EqualSlots, cluster::{Host, gib}, cuda::Cuda
 use rheon_arch_glm5::family::{Glm5, Options};
 
 let tensors = Checkpoint::read(&dir)?;
-let gpu = Host::local("desk").device("gpu").driven_by(Cuda::ordinal(0)).own_memory();
+let gpu = Host::local("desk").device(Cuda::ordinal(0)).own_memory();
 let mut ready = Engine::for_model::<Glm5>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
     .on(&gpu)

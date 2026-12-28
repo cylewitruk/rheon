@@ -2,8 +2,8 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk").memory_gib(40);
-//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
-//! let cores = desk.device("cores").driven_by(Cpu).host_memory();
+//! let gpu = desk.device(Metal::new()).host_memory();
+//! let cores = desk.device(Cpu).host_memory();
 //!
 //! let ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(tensors.stored_as::<Affine>())
