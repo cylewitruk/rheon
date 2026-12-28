@@ -61,7 +61,7 @@ fn desk() -> [Cores; 2] {
 }
 
 fn of<const N: usize>(host: &Host<Local>, names: [&str; N]) -> [Cores; N] {
-    names.map(|name| host.device(name).driven_by(Cpu).host_memory())
+    names.map(|name| host.device(Cpu).named(name).host_memory())
 }
 
 /// The model of `$spec` through the builder over `$file` on `$device`.
@@ -495,7 +495,7 @@ fn devices_are_opened_once_for_what_they_do() {
     let devices = |[gpu, cores]: &[Telling; 2]| {
         let desk = Host::local("desk");
         [("gpu", gpu), ("cores", cores)]
-            .map(|(name, driver)| desk.device(name).driven_by(driver.clone()).host_memory())
+            .map(|(name, driver)| desk.device(driver.clone()).named(name).host_memory())
     };
 
     // A dense model, a layer's piece of which is elsewhere.
@@ -937,7 +937,7 @@ fn a_gpu_and_its_hosts_cores_run_parts_for_each_other() {
     use rheon::metal::Metal;
 
     let desk = Host::local("desk");
-    let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+    let gpu = desk.device(Metal::new()).named("gpu").host_memory();
     let [cores] = of(&desk, ["cores"]);
     let file = weights();
     let mut devices = Devices::new();

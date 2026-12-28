@@ -21,8 +21,7 @@ use crate::{Awake, Backend};
 /// use rheon_cluster::Host;
 ///
 /// let gpu = Host::local("desk")
-///     .device("gpu")
-///     .driven_by(Metal::new().with_keepalive(Duration::from_micros(50)))
+///     .device(Metal::new().with_keepalive(Duration::from_micros(50)))
 ///     .host_memory();
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

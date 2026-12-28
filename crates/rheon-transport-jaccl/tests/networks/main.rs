@@ -141,8 +141,8 @@ fn joined_up(names: &[&str], cables: &[(&str, &str, &str)]) -> Vec<Host<Local>> 
             let port = format!("p{at}");
             let rdma = Rdma::device(format!("rdma_{own}_{at}"));
             let port = hosts[place]
-                .port(port.as_str())
-                .offers_for(&of_its_name, rdma);
+                .port_for(&of_its_name, rdma)
+                .named(port.as_str());
             port.leads_to(Host::remote(*other).port(format!("p{at}")));
         }
     }

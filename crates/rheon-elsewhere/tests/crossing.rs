@@ -494,7 +494,7 @@ impl Hold for Asks {
 #[test]
 fn devices_outlast_what_is_on_its_way() {
     let desk = Host::local("desk");
-    let cores = desk.device("cores").driven_by(Cores).host_memory();
+    let cores = desk.device(Cores).named("cores").host_memory();
     for held_up in 0..2 {
         *gate() = (held_up, false);
         GONE.store(false, Ordering::Release);

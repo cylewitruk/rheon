@@ -167,7 +167,7 @@ fn a_rule_of_ones_own_places_by_what_is_offered() {
             let want = said!(dir, |experts| experts);
             let desk = Host::local("desk");
             let [gpu, beside] =
-                ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+                ["gpu", "beside"].map(|name| desk.device(Cpu).named(name).host_memory());
             let tensors = Checkpoint::read(dir).unwrap();
             // Two of a layer's six on the device beside, and the rest with the halves, which say no slots.
             let beside = LocalExperts::on(&beside).cached_in(EqualSlots::with_slots(2));
@@ -204,7 +204,7 @@ fn halves_are_one_of_a_pool() {
             let want = said!(dir, |experts| experts);
             let desk = Host::local("desk");
             let [gpu, beside] =
-                ["gpu", "beside"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+                ["gpu", "beside"].map(|name| desk.device(Cpu).named(name).host_memory());
             let tensors = Checkpoint::read(dir).unwrap();
             let halves = Halves::beside(Backend::new());
             // Known by the name that it gives itself.

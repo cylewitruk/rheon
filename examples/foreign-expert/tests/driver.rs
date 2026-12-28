@@ -53,7 +53,7 @@ macro_rules! picked {
 fn a_model_runs_on_a_device_that_ones_own_driver_opens() {
     let driver = Mine::default();
     let desk = Host::local("desk");
-    let device = desk.device("mine").driven_by(driver.clone()).host_memory();
+    let device = desk.device(driver.clone()).named("mine").host_memory();
     assert_eq!(driver.0.load(Ordering::Relaxed), 0);
 
     assert_eq!(picked!(&device), picked!(&cores()));

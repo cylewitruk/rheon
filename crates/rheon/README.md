@@ -43,7 +43,7 @@ use rheon::{Dense, Engine, cluster::Host, cpu::Cpu, family::Tensors, safetensors
 
 let tensors = Checkpoint::read(&dir)?;
 let desk = Host::local("desk");
-let cores = desk.device("cores").driven_by(Cpu).host_memory();
+let cores = desk.device(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUp>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)
@@ -80,8 +80,8 @@ Two devices of one host, which share the experts (`tests/pool.rs`):
 
 ```rust,ignore
 let desk = Host::local("desk").memory_gib(40);
-let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
-let cores = desk.device("cores").driven_by(Cpu).host_memory();
+let gpu = desk.device(Metal::new()).host_memory();
+let cores = desk.device(Cpu).host_memory();
 
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
@@ -102,8 +102,8 @@ A device of another host, which joins the engine as it is built (`rheon-transpor
 
 ```rust,ignore
 let shelf = Host::remote("shelf");
-let other = shelf.device("gpu");
-desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
+let other = shelf.device("metal");
+desk.port(Rdma::device("rdma_en5")).leads_to(&shelf);
 
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
@@ -119,8 +119,8 @@ let mut ready = Engine::for_model::<MadeUpRouted>()
 
 // On that host:
 let shelf = Host::local("shelf").memory_gib(40);
-let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
-shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
+let gpu = shelf.device(Metal::new()).host_memory();
+shelf.port(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
 
 let worker = Worker::on(&shelf)
     .connecting(JacclRouted::new())

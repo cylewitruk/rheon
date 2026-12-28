@@ -45,7 +45,7 @@ fn door() -> (TcpListener, String) {
 fn host(name: &str, leads: &[&str]) -> description::Host {
     let host: Host<Local> = Host::local(name);
     for (port, to) in leads.iter().enumerate() {
-        let port = host.port(format!("p{port}")).offers(Wire);
+        let port = host.port(Wire).named(format!("p{port}"));
         port.leads_to(&Host::remote(*to));
     }
     host.description().unwrap()
@@ -152,7 +152,7 @@ fn hosts_come_together_in_whatever_order_they_come() {
 fn hosts_behind_a_switch_are_the_leaders_to_name() {
     let behind = |name: &str| {
         let host = Host::local(name);
-        let port = host.port("wire").offers(Wire);
+        let port = host.port(Wire).named("wire");
         port.leads_to(&Switch::new("hub"));
         host.description().unwrap()
     };

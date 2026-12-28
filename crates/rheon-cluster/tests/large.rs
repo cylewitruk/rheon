@@ -14,10 +14,10 @@ fn name(place: usize) -> String {
 fn a_ring_of_32_hosts() {
     let hosts = (0..32).map(|place| {
         let host = Host::local(name(place));
-        host.device("gpu").driven_by(MadeUp(0)).host_memory();
+        host.device(MadeUp(0)).named("gpu").host_memory();
         for (port, to) in [("left", place + 31), ("right", place + 1)] {
             let beside = Host::remote(name(to % 32));
-            host.port(port).offers(Wire).leads_to(&beside);
+            host.port(Wire).named(port).leads_to(&beside);
         }
         host.description()
             .unwrap()

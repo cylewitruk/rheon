@@ -255,7 +255,7 @@ fn a_reply_may_take_another_way_back() {
         let host = Host::local(name);
         for (at, other) in beside.iter().enumerate() {
             let device = format!("rdma{at}");
-            let port = host.port(format!("{at}")).offers(Rdma::device(device));
+            let port = host.port(Rdma::device(device)).named(format!("{at}"));
             port.leads_to(&Host::remote(*other));
         }
         host.description()
@@ -287,6 +287,28 @@ fn a_linux_port_has_an_address_for_its_gid() {
         serde_json::Value::from(open),
         serde_json::json!({ "device": "/dev/tbuc-0-1.1", "gid": "192.0.2.1" })
     );
+}
+
+/// A port is called as its RDMA device, on Linux by the last part of the node's path without dots, so that hosts are put together by it.
+#[test]
+fn a_port_is_called_as_its_device() {
+    let (mac, linux) = (Host::local("mac"), Host::local("linux"));
+    let node = Rdma::linux("/dev/tbuc-0-1.1", [192, 0, 2, 1].into());
+    mac.port(Rdma::device("rdma_en5"))
+        .leads_to(Host::remote("linux").port("tbuc-0-1_1"));
+    linux.port(node).leads_to(&Host::remote("mac"));
+
+    let hosts = [mac, linux].map(|host| {
+        let described = host.description().unwrap();
+        described.connecting::<JacclPair>().unwrap()
+    });
+    let device = &hosts[1].ports["tbuc-0-1_1"].offers[Rdma::NAME].open["device"];
+    assert_eq!(device, "/dev/tbuc-0-1.1");
+    let both = Topology {
+        hosts: hosts.into(),
+    };
+    let resolved = both.resolve::<JacclPair>(&Profile::default()).unwrap();
+    assert_eq!(resolved.networks()[0].name, "jaccl-pair:mac.rdma_en5");
 }
 
 /// A network that `jaccl-rs` couldn't connect is refused when hosts are put together, by its name.
@@ -324,15 +346,14 @@ fn a_pair_is_two_hosts() {
     assert_eq!(pair.limits.under_way, Some(4));
 }
 
-/// Two cables between two hosts are two pairs, or a routed set each.
+/// Two cables between two hosts are two pairs, or a routed set each. Which end is which is said by the names that the ports have of their own.
 #[test]
 fn two_cables_are_two_networks() {
     let (desk, tower) = (Host::remote("desk"), Host::remote("tower"));
     let hosts = [("desk", &tower), ("tower", &desk)].map(|(name, other)| {
         let host = Host::local(name);
         for port in ["first", "second"] {
-            let here = host.port(port).offers(Rdma::device(port));
-            here.leads_to(other.port(port));
+            host.port(Rdma::device(port)).leads_to(other.port(port));
         }
         host.description().unwrap()
     });

@@ -36,7 +36,7 @@ impl Opens for Mine {
 }
 
 let desk = Host::local("desk");
-let cores = desk.device("cores").driven_by(Mine).host_memory();
+let cores = desk.device(Mine).host_memory();
 
 let mut devices = Devices::new();
 let backend = devices.open(&cores.reference(), Purpose::Model)?;

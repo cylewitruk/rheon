@@ -774,7 +774,7 @@ fn what_is_wrong_on_its_own_host_fails_a_worker_as_it_starts() {
     let tower = cluster.host("tower");
     let device = |name: &str, fails| {
         let driver = Counted(Arc::default(), fails);
-        tower.device(name).driven_by(driver).host_memory()
+        tower.device(driver).named(name).host_memory()
     };
     let fails = |device: &Device<Counted, InMemory>, store: EqualSlots| {
         let started = starts_on(&cluster, device, store, |_| ());
@@ -813,8 +813,7 @@ fn a_worker_that_isnt_asked_goes_on_too() {
         .unwrap();
     let opened = Counted::default();
     let (hears_shelf, shelf) = hears();
-    let device = cluster.host("shelf").device("counted");
-    let device = device.driven_by(opened.clone()).host_memory();
+    let device = cluster.host("shelf").device(opened.clone()).host_memory();
     let unasked = starts_on(&cluster, &device, preloaded(), hears_shelf).unwrap();
     let attic = cluster.starts("attic", cluster.experts());
     // Once, to see that it can be.
@@ -1075,8 +1074,8 @@ fn a_link_by_hand_that_goes_beside_hosts_that_joined_is_named_itself() {
 fn a_panic_on_a_workers_thread_is_whoever_waits_for_its() {
     let cluster = pair_of();
     let panics = |_: SessionEnded<Served>| panic!("out of ink");
-    let device = cluster.host("tower").device("counted");
-    let device = device.driven_by(Counted::default()).host_memory();
+    let device = cluster.host("tower").device(Counted::default());
+    let device = device.host_memory();
     let tower = starts_on(&cluster, &device, preloaded(), panics).unwrap();
     drop(cluster.gathers());
     let waited = panic::catch_unwind(AssertUnwindSafe(|| tower.wait()));

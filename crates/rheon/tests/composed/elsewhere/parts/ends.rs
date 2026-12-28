@@ -742,7 +742,7 @@ mod gpu {
     fn a_gpu_and_its_hosts_cores_run_ends_and_joins_for_each_other() {
         type OnMetal<P> = Elsewhere<Metal, P>;
         let desk = Host::local("desk");
-        let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+        let gpu = desk.device(Metal::new()).named("gpu").host_memory();
         let [cores] = of(&desk, ["cores"]);
         let file = guessing_weights();
         let mut devices = Devices::new();

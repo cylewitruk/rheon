@@ -53,7 +53,7 @@ fn soon() -> Instant {
 #[test]
 fn a_worker_takes_its_own_hosts_devices_alone() {
     let [shelf, other] = ["shelf"; 2].map(Host::local);
-    let far = other.device("gpu").driven_by(Cpu).host_memory();
+    let far = other.device(Cpu).named("gpu").host_memory();
     let worker = Worker::on(&shelf).serving(&far, Echo::default());
     let (_, link) = inproc::link();
     let refused = worker.run_over(link).unwrap_err();

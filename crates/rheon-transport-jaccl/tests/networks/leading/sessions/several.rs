@@ -20,7 +20,7 @@ use super::*;
 impl Cluster {
     /// The device `name` of the host `host`, which is its cores.
     fn device(&self, host: &str, name: &str) -> Device<Cpu, InMemory> {
-        self.host(host).device(name).driven_by(Cpu).host_memory()
+        self.host(host).device(Cpu).named(name).host_memory()
     }
 }
 
@@ -104,7 +104,7 @@ fn a_service_that_alone_is_asked_has_the_link_to_itself() {
     let opened: [Arc<AtomicUsize>; 2] = Default::default();
     let devices = [("gpu", 0), ("cores", 1)].map(|(name, at)| {
         let driver = Counted(Arc::clone(&opened[at]), false);
-        let device = cluster.host("tower").device(name).driven_by(driver);
+        let device = cluster.host("tower").device(driver).named(name);
         device.host_memory()
     });
     let tower = serves!(cluster, "tower", |worker| {
@@ -316,7 +316,7 @@ fn a_device_may_give_several_services() {
     let cluster = pair_of();
     let opened = Arc::new(AtomicUsize::new(0));
     let driver = Counted(Arc::clone(&opened), false);
-    let gpu = cluster.host("tower").device("gpu").driven_by(driver);
+    let gpu = cluster.host("tower").device(driver).named("gpu");
     let (gpu, cores) = (gpu.host_memory(), cluster.device("tower", "cores"));
     let tower = serves!(cluster, "tower", |worker| {
         let worker = worker
@@ -582,8 +582,8 @@ fn a_device_that_opened_beside_one_that_did_not_is_let_go_of() {
         };
         cluster
             .host("tower")
-            .device(name)
-            .driven_by(driver)
+            .device(driver)
+            .named(name)
             .host_memory()
     });
     let tower = serves!(cluster, "tower", |worker| {
@@ -786,7 +786,7 @@ fn services_that_cannot_be_told_apart_or_found_are_refused() {
     assert_matches!(cause(&refused), WorkerError::Host { device, .. } if device == "desk.gpu");
 
     let broken = Counted(Arc::default(), true);
-    let broken = cluster.host("tower").device("broken").driven_by(broken);
+    let broken = cluster.host("tower").device(broken).named("broken");
     let broken = worker()
         .serving(&gpu, Echo::<0>::default())
         .serving(&broken.host_memory(), Echo::<0>::default());

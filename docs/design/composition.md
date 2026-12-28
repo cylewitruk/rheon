@@ -295,7 +295,7 @@ connects and where those hosts join it ([`connecting`, `joined_at`](cluster.md#a
 
 ```rust
 let desk = Host::local("desk");
-let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+let gpu = desk.device(Metal::new()).host_memory();
 
 let mut ready = Engine::for_model::<Glm53Flash>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())

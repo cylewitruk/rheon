@@ -20,7 +20,7 @@ room for every expert:
 use rheon::{Dense, Engine, builder::store::EqualSlots, cluster::Host, cpu::Cpu, family::Tensors, safetensors::Checkpoint, testing::MadeUpRouted};
 
 let tensors = Checkpoint::read(&dir)?;
-let cores = Host::local("desk").device("cores").driven_by(Cpu).host_memory();
+let cores = Host::local("desk").device(Cpu).host_memory();
 let mut ready = Engine::for_model::<MadeUpRouted>()
     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Dense>())
     .on(&cores)

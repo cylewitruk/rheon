@@ -3,7 +3,7 @@
 //!
 //! ```ignore
 //! let shelf = Host::local("shelf").memory_gib(40);
-//! let gpu = shelf.device("gpu").driven_by(Metal::new()).host_memory();
+//! let gpu = shelf.device(Metal::new()).host_memory();
 //!
 //! let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Affine>()).cached_in(EqualSlots::with_room(gib(30)));
 //! let served = Worker::on(&shelf)
@@ -17,7 +17,7 @@
 //!
 //! ```ignore
 //! let shelf = Host::local("shelf").memory_gib(40);
-//! shelf.port("left").offers(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
+//! shelf.port(Rdma::device("rdma_en5")).leads_to(&Host::remote("desk"));
 //!
 //! let worker = Worker::on(&shelf)
 //!     .connecting(JacclRouted::new())
@@ -36,8 +36,8 @@
 //!
 //! ```ignore
 //! let tower = Host::local("tower").memory_gib(24);
-//! let nvidia = tower.device("nvidia").driven_by(Cuda::ordinal(0)).own_memory_gib(7);
-//! let arc = tower.device("arc").driven_by(Vulkan::ordinal(0)).host_memory();
+//! let nvidia = tower.device(Cuda::ordinal(0)).own_memory_gib(7);
+//! let arc = tower.device(Vulkan::ordinal(0)).host_memory();
 //!
 //! let worker = Worker::on(&tower)
 //!     .connecting(JacclRouted::new())
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn services_hold_their_hosts_memory_together() {
         let tower = Host::local("tower").memory_gib(1);
-        let device = |name: &str| tower.device(name).driven_by(Cpu).host_memory().reference();
+        let device = |name: &str| tower.device(Cpu).named(name).host_memory().reference();
         let (one, two) = (device("one"), device("two"));
         let backend = Arc::new(Cpus::new());
         let half = 1 << 29;

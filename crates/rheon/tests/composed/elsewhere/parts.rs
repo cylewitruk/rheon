@@ -619,7 +619,7 @@ mod gpu {
     #[test]
     fn a_gpu_and_its_hosts_cores_run_feeds_and_ngrams_for_each_other() {
         let desk = Host::local("desk");
-        let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+        let gpu = desk.device(Metal::new()).named("gpu").host_memory();
         let [cores] = of(&desk, ["cores"]);
         let folder = InFolder::new("elsewhere-gpu");
         let file = &folder.file;

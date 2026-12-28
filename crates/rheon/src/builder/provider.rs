@@ -917,7 +917,7 @@ mod tests {
 
     /// Of a device of `host` that works in its memory, or has its own.
     fn room(host: &Host<Local>, name: &str, own: bool, [store, rows, copies]: [usize; 3]) -> Room {
-        let device = host.device(name).driven_by(MadeUp(0));
+        let device = host.device(MadeUp(0)).named(name);
         let device = if own {
             device.own_memory()
         } else {
@@ -978,7 +978,7 @@ mod tests {
     fn a_device_takes_as_much_of_its_own_memory_as_it_may_and_no_more() {
         let host = Host::local("desk");
         let [gpu, card] =
-            ["gpu", "card"].map(|name| host.device(name).driven_by(MadeUp(0)).own_memory_gib(1));
+            ["gpu", "card"].map(|name| host.device(MadeUp(0)).named(name).own_memory_gib(1));
         let of = |device: &Device<MadeUp, InMemory>, [store, rows]: [usize; 2]| Room {
             rows,
             results: 500,

@@ -189,8 +189,8 @@ impl Driver for Only {
 /// kinds `K` it can connect. Ports into a switch are for a network of the kind that doesn't forward, if `straight`.
 fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_cluster::description::Host {
     let host = Host::local(name).memory_gib(48);
-    host.device("gpu").driven_by(Only).host_memory();
-    host.disk("internal").at("/");
+    host.device(Only).named("gpu").host_memory();
+    host.disk("/").named("internal");
 
     let (on_nhi, ports) = match ports.strip_prefix("nhi:") {
         Some(ports) => (Some(host.controller("nhi")), ports),
@@ -198,23 +198,21 @@ fn host<K: Kinds>(name: &str, ports: &str, straight: bool) -> rheon_cluster::des
     };
     for port in ports.split_whitespace() {
         let (port, to) = port.split_once('>').unwrap();
-        let port = host.port(port);
+        let switch = to.strip_prefix('>');
+        let network = if switch.is_some() && straight {
+            Network::new().of::<Direct>()
+        } else {
+            Network::new()
+        };
+        let port = host.port_for(&network, Wire).named(port);
         let port = match &on_nhi {
             Some(nhi) => port.on(nhi),
             None => port,
         };
-        if let Some(switch) = to.strip_prefix('>') {
-            let network = Network::new();
-            let network = if straight {
-                network.of::<Direct>()
-            } else {
-                network
-            };
-            port.offers_for(&network, Wire)
-                .leads_to(&Switch::new(switch));
-        } else {
-            port.offers(Wire).leads_to(&Host::remote(to));
-        }
+        match switch {
+            Some(switch) => port.leads_to(&Switch::new(switch)),
+            None => port.leads_to(&Host::remote(to)),
+        };
     }
     host.description().unwrap().connecting::<K>().unwrap()
 }

@@ -328,7 +328,7 @@ fn devices_of_one_host_that_share_experts_give_one_devices_bytes() {
     let folder = guessing_folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
     let desk = Host::local("desk");
-    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(Cpu).named(name).host_memory());
     let builder = |drafts: bool| {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
@@ -394,8 +394,7 @@ fn experts_that_a_model_does_not_run_are_sent_no_rows() {
     // Bytes that the device beside the model's takes with `slots` slots, more than its host has.
     let takes = |drafts: bool, room: u32| {
         let desk = Host::local("desk").memory_gib(1);
-        let [gpu, beside] =
-            ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+        let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(Cpu).named(name).host_memory());
         let built = Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
             .on(&gpu)
@@ -426,7 +425,7 @@ fn experts_that_a_model_does_not_run_take_no_slots() {
     let folder = guessing_folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
     let desk = Host::local("desk");
-    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory());
+    let [gpu, beside] = ["gpu", "cores"].map(|name| desk.device(Cpu).named(name).host_memory());
     let build = |drafts| {
         Engine::for_model::<Glm5>()
             .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())

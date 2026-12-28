@@ -43,7 +43,7 @@ const TOKENS: [u32; 9] = [1, 7, 3, 20, 8, 34, 6, 11, 2];
 /// Two devices of one host.
 fn desk() -> [Device<Cpu, InMemory>; 2] {
     let desk = Host::local("desk");
-    ["gpu", "cores"].map(|name| desk.device(name).driven_by(Cpu).host_memory())
+    ["gpu", "cores"].map(|name| desk.device(Cpu).named(name).host_memory())
 }
 
 /// The bits of every row's scores of the model that `$spec` describes, on `$gpu` over `$file`, read in pieces and after a check that keeps one row.

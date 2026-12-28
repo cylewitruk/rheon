@@ -10,7 +10,7 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk");
-//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+//! let gpu = desk.device(Metal::new()).host_memory();
 //!
 //! let mut ready = rheon::Engine::for_model::<M>()
 //!     .with_tensors(Tensors::new(&dir, tensors).stored_as::<Affine>())
@@ -35,7 +35,7 @@
 //!     const NAME: &'static str = "unknown";
 //! }
 //!
-//! let npu = Host::local("desk").device("npu").driven_by(Unknown).host_memory();
+//! let npu = Host::local("desk").device(Unknown).host_memory();
 //! let builder = Engine::for_model::<MadeUp>().on(&npu);
 //! ```
 //!
@@ -43,7 +43,7 @@
 //!
 //! ```compile_fail,E0308
 //! # use rheon::{Engine, cluster::Host, cpu::Cpu, testing::MadeUp};
-//! let cores = Host::local("desk").device("cores").driven_by(Cpu);
+//! let cores = Host::local("desk").device(Cpu);
 //! let builder = Engine::for_model::<MadeUp>().on(&cores);
 //! ```
 //!

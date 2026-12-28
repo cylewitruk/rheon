@@ -151,7 +151,7 @@ impl Cluster {
 
 /// A GPU of `host`, which is its cores.
 fn gpu(host: &Host<Local>) -> Device<Cpu, InMemory> {
-    host.device("gpu").driven_by(Cpu).host_memory()
+    host.device(Cpu).named("gpu").host_memory()
 }
 
 /// What the host `name` calls its GPU, for others.

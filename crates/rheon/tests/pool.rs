@@ -51,7 +51,7 @@ type Cores = Device<Cpu, InMemory>;
 
 /// Devices called `names` of `host`, each its cores.
 fn of<const N: usize>(host: &Host<Local>, names: [&str; N]) -> [Cores; N] {
-    names.map(|name| host.device(name).driven_by(Cpu).host_memory())
+    names.map(|name| host.device(Cpu).named(name).host_memory())
 }
 
 /// Slots for every expert.
@@ -778,7 +778,7 @@ fn a_devices_own_memory_is_held_to_what_it_says() {
     let dir = &folder.0;
     let desk = Host::local("desk");
     let [gpu] = of(&desk, ["gpu"]);
-    let card = desk.device("card").driven_by(Cpu).own_memory_gib(1);
+    let card = desk.device(Cpu).named("card").own_memory_gib(1);
     let run = |pooled, bytes| {
         let made = Arc::new(AtomicBool::new(false));
         let sized = |bytes| Sized {
@@ -833,7 +833,7 @@ fn a_devices_own_memory_is_held_to_what_it_says() {
     // A rank that serves over a link: its store.
     let far = Host::local("far");
     let run = |name: &str, bytes: usize| {
-        let card = far.device(name).driven_by(Cpu).own_memory_gib(1);
+        let card = far.device(Cpu).named(name).own_memory_gib(1);
         let (asks, answers) = inproc::link();
         let tensors = Checkpoint::read(dir).unwrap();
         thread::scope(|scope| {
@@ -865,7 +865,7 @@ fn a_devices_own_memory_is_held_to_what_it_says() {
     assert_matches!(cause(&over), ProviderError::OwnMemory { device, .. } if device == "far.smaller");
 
     // The model's own device, which nothing is provided for.
-    let card = desk.device("own").driven_by(Cpu).own_memory_gib(1);
+    let card = desk.device(Cpu).named("own").own_memory_gib(1);
     let run = |bytes: usize| {
         let sized = Sized {
             bytes,
@@ -1071,8 +1071,8 @@ fn the_cpu_beside_metal_gives_its_own_bytes() {
     let dir = &made.0;
     let desk = Host::local("desk");
     let gpu = desk
-        .device("gpu")
-        .driven_by(Metal::new().with_freed_kept(0))
+        .device(Metal::new().with_freed_kept(0))
+        .named("gpu")
         .host_memory();
     let [cores, far] = of(&desk, ["cores", "far"]);
 

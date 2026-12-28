@@ -2,10 +2,10 @@
 //!
 //! ```ignore
 //! let desk = Host::local("desk").memory_gib(40);
-//! let gpu = desk.device("gpu").driven_by(Metal::new()).host_memory();
+//! let gpu = desk.device(Metal::new()).host_memory();
 //! let shelf = Host::remote("shelf");
-//! let other = shelf.device("gpu");
-//! desk.port("left").offers(Rdma::device("rdma_en5")).leads_to(&shelf);
+//! let other = shelf.device("metal");
+//! desk.port(Rdma::device("rdma_en5")).leads_to(&shelf);
 //!
 //! let ready = Engine::for_model::<M>()
 //!     .with_tensors(tensors.stored_as::<Affine>())
