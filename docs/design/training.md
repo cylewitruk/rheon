@@ -1,7 +1,7 @@
 # Pruning and training
 
 rheon trains LoRA terms on made-up dense and routed decoders on the CPU, Metal and software Vulkan. CUDA has off-device checks.
-Routed training walks through frozen resident experts and routers. Training their parameters, recurrent layers and other residuals,
+Routed training walks through frozen resident experts and routers, with experts on one rank or split among peers. Training their parameters, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training are planned:
 [backwards](https://github.com/cylewitruk/rheon/issues/322), [experts](https://github.com/cylewitruk/rheon/issues/324).
 
@@ -70,7 +70,7 @@ Not built.
   pick's input gradient and weight gradient ([#326](https://github.com/cylewitruk/rheon/issues/326)).
   The backward uses its own frame and reuses the existing links.
 
-The trainer has adapters of the whole model and the frozen resident path below. Trainable expert parameters, layer-only
+The trainer has model adapters and the frozen resident paths below. Trainable expert parameters, layer-only
 updates and replayed activations remain planned.
 
 ### Resident routed layers with frozen weights
@@ -103,9 +103,52 @@ and retry. Fixed-pick checks differentiate the three route forms numerically. Ex
 weighting points, and dense and MLX affine records. Device replay is checked with listed dense and paletted affine experts.
 The host route keeps only its derivative factors, typically one float per score or none for raw scores.
 
-The resident path serves one owner. Tests emulate uneven ownership by running subsets on the CPU and the tested backend, then
-assembling reversed replies in the route's order. They check numerical agreement. Live [peer exchange](https://github.com/cylewitruk/rheon/issues/326),
-cross-device bitwise agreement, on-demand training and trainable expert and router parameters remain unqualified.
+The single-rank fixture also runs subsets on the CPU and the tested backend, then checks numerical agreement after assembling
+reversed replies in route order.
+
+### Distributed backward with frozen experts
+
+The trainer applies a tuple of passes before deriving each chunk's backward. Each pass contributes its forward and
+`TrainsPass` lowerers. Expert parallelism keeps the landed route and each owner's picks from that forward, under either
+activation-keeping policy. The model's parts, including the router and shared expert, stay on the routing rank. Only it
+updates parameters. A routing rank needs the layouts of remote records and loads only the experts it owns.
+
+- **Differentiate each owner's picks.** The existing fragment's `Back(Exchange)` sends the saved rows and their unweighted
+  `f32` output cotangents once per used row and peer. It sends every pick with its weight, including repeats and zeros.
+  The owning service leases its resident records and runs the same expert backward as `Back(MoeLocal)`. It makes only
+  the intermediates of that backward and keeps nothing between requests. A backward never resends a forward exchange.
+- **Land after both operands are ready.** If a segment makes the input or seed, the pass lands before the next segment reads them.
+  Empty shares send nothing. A segment records its local expert work, then sends peer requests before submitting the batch.
+  Its local work runs before the batch waits on the peer replies. The original part cuts still bound the queued work.
+- **Keep the model's order.** Each reply gives the requested input and weight cotangents in the share's pick order.
+  `Back(Dispatch)` gathers inputs in the route's combine order and restores weights to their original pick positions.
+  The shared expert in a fused combine receives the original cotangent in the same fragment. The router then
+  differentiates the captured scores with fixed picks.
+- **Use the existing links.** A frozen-backward provider and serving mode opt into an expert request/reply frame on
+  `Requests` and `Serves`. It reuses the forward's arithmetic and pick encoding and keeps forward frames unchanged.
+  The unversioned backward frame and reply carry the chunk step, layer and original block occurrence. Each reply
+  must match its link ticket and echoed identity. A contained refusal fails the attempted update without publishing local parameters or moments.
+  A retry reads the new forward's captures and uses new request identities. A lost link follows the transport's failure
+  contract. If a receiver worker has stopped, the sender claims its submitted ticket by the original deadline before
+  reporting worker loss. Peers hold no optimizer state or unfinished gradient sums.
+- **Leave expert parameters with their owners.** The fragment preserves parameter uses even when no activation or pick-weight
+  gradient is needed. Those uses keep the local and remote backward stages live even without returned cotangents.
+  The frozen lowerer currently refuses expert parameter uses. `serve_requests` exposes the same forward and backward operands to
+  owner-local handlers, which can later apply a consistent version of projection terms and accumulate their gradients.
+  A header-only backward reply can acknowledge owner-local work. Rank, layer, chunk step and block occurrence identify contributions
+  on a link. A future owner update lifecycle can add a distinct frame tag with a version and attempt identity for forward
+  and backward work, then publish or discard owner-local gradients together. Frozen requests need no such state.
+
+For a copied backward, let `P` be the number of picks at a peer, `U` its distinct input rows, `H` the row width, `S` the
+activation scalar bytes, and `A` the number of record arithmetic choices. The request is
+`24 + align16(12 + A + 10P) + UH(S + 4)` bytes. The reply is `16` bytes plus `4PH` for input cotangents and `4P` for
+pick-weight cotangents when requested. These are application-frame bytes. Transport framing and link traffic add their own bytes.
+
+The [distributed trainer fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/distributed.rs) compares two and three
+in-process ranks to one, with uneven placement, reversed replies, failure and retry. Same-backend cases assert bitwise agreement
+at fixed chunk length. Mixed CPU–Metal and CPU–software Vulkan cases compare numerically. A
+[loopback TCP test](../../crates/rheon/tests/tcp.rs) exercises framed expert requests with a native owner.
+Physical peer-fabric training, cross-device bitwise agreement, paging and trainable expert and router parameters remain open.
 
 ## Backward plans
 
@@ -129,8 +172,7 @@ nothing.
 - **A pass declares its blocks' backward** as one `Fragment`: its stages and the edges between them, from the replaced block's output
   gradient to its input gradients. It covers stateless stages in one block's place, runs whole on the gradient of the one covered
   value that later places read, or not at all. Expert parallelism makes one only for a training plan (one that uses parameters, or
-  says `StepPlan::for_training`), and refuses to train a block of experts that uses a state or takes the shared expert in its sum.
-  Its stages can't be lowered yet.
+  says `StepPlan::for_training`). A block that uses an expert state still needs its own backward design.
 - **States.** A backward stage reads a state as the forward's step left it, and never writes it. Its block says which states' gradients
   it adds to or reads (`GradientUse`): a stage that read what the step wrote adds to that gradient, and the stage that wrote it takes the
   sum. A state's gradient types are its `StateBack<B>` (`rheon-states`), which `Rows` and `Either` implement: `Written`, the `f32`
@@ -244,7 +286,7 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
 | Backward tested on CPU, Metal and software Vulkan | No backward yet |
 | ---- | ---- |
 | Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed |
-| Resident SwiGLU experts in dense and MLX affine records, with frozen routers | Expert and router parameters, on-demand expert training and expert gradients across ranks |
+| Resident SwiGLU experts in dense and MLX affine records, with frozen routers | Expert and router parameters, on-demand expert training |
 | Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
 | The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
 
@@ -255,7 +297,7 @@ maxima and sums in `f32`, CUDA in `f64`. Query, key and value gradients each hav
 The [shared tests](../../crates/rheon-testing/src/ops/backward.rs) compare with CPU results. A
 [chunked Llama update](../../crates/rheon-arch-llama/tests/train/device.rs) checks gradients against the CPU, factors
 against the PyTorch fixture and the next update after resume against an uninterrupted run on the same backend.
-These tests have run on the CPU, Metal and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
+These backward tests have run on the CPU, Metal and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
 The software Vulkan diagnostic relaxes denormal and FMA requirements. CUDA has compilation and host checks only.
 Vulkan reuses the forward BF16 SiLU table and reduces the log of a softmax denominator to a power of two
 and a mantissa in `[1, 2)`. Division and square root in gradients and Adam use native device arithmetic.
@@ -385,7 +427,7 @@ magnitude, bitwise its chunks' partials folded by hand, and against numerical gr
 failure in a later chunk's forward or backward changing nothing; and attention's gradient of kept rows against one chunk's, under
 windows, of another layer's rows and after a cache moved. Not shown: one chunk's partial alone against a reference, which needs one that splits a parameter's use by rows. With what they check, these come too:
 
-- Gradients that flow through on-demand or distributed experts and routers, against numerical ones.
+- Gradients that flow through on-demand experts and routers, against numerical ones.
 - A pruned checkpoint, renumbered or not, equals the full one under the same mask, including a tie whose order renumbering
   would change.
 - A layer run alone from saved inputs equals its part of the full run, also after its experts were evicted.

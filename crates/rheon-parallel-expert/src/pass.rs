@@ -30,6 +30,10 @@ use crate::{
     request::{counted, needed},
 };
 
+mod back;
+
+pub use back::BackwardLowerer;
+
 /// A serving rank cannot observe the inputs its guesser requires.
 #[derive(Debug, thiserror::Error)]
 pub enum ObservationError {
@@ -100,9 +104,6 @@ pub enum SplitError {
     /// Training a split stateful block is unsupported.
     #[error("training a block of experts that uses a state, split over ranks")]
     State,
-    /// Training a split sum with a shared expert is unsupported.
-    #[error("training a block of experts with a shared expert in their sum, split over ranks")]
-    Shared,
     /// Dispatch or combine is missing.
     #[error("a split block of experts without its dispatch or combine")]
     Incomplete,
@@ -158,6 +159,12 @@ pub enum SplitError {
         /// The target.
         target: u16,
     },
+    /// Split expert backward only crosses frozen expert records.
+    #[error("training expert parameters on their owners")]
+    Trainable,
+    /// The backward fragment's operands do not match a split expert block.
+    #[error("invalid operands of a split expert backward")]
+    Backward,
     /// The block belongs to another rank.
     #[error("a block of somebody else's")]
     Foreign,
@@ -525,16 +532,13 @@ fn operands(
     if trains && !moe.states.is_empty() {
         return Err(Error::capability(SplitError::State));
     }
-    if trains && in_sum {
-        return Err(Error::capability(SplitError::Shared));
-    }
     Ok(operands)
 }
 
 /// Carries what block of experts `moe` declares of its gradients onto the `stages` put in its place: the rows' through each part,
 /// the route's through the combine. For a plan that `trains`, also returns their backward.
 fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragment>> {
-    let (&[x, route, ..], &[into_x, into_route, ..]) =
+    let ([x, route, shared @ ..], [into_x, into_route, into_shared @ ..]) =
         (&moe.inputs[..], &moe.grads.differentiable[..])
     else {
         return Err(Error::contract(SplitError::Block));
@@ -542,9 +546,14 @@ fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragm
     for stage in &mut *stages {
         match stage.block {
             Block::MoeLocal { .. } | Block::Exchange { .. } => {
-                stage.grads.differentiable[0] = into_x;
+                stage.grads.differentiable[0] = *into_x;
             }
-            Block::Combine { .. } => stage.grads.differentiable[0] = into_route,
+            Block::Combine { shared, .. } => {
+                stage.grads.differentiable[0] = *into_route;
+                if shared && let Some(last) = stage.grads.differentiable.last_mut() {
+                    *last = into_shared.first().copied().unwrap_or_default();
+                }
+            }
             _ => {}
         }
     }
@@ -553,10 +562,14 @@ fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragm
         return Ok(None);
     }
     let into = Contributes {
-        x: into_x.then_some(x),
-        route: into_route.then_some(route),
+        x: into_x.then_some(*x),
+        route: into_route.then_some(*route),
+        shared: shared
+            .first()
+            .copied()
+            .filter(|_| into_shared.first() == Some(&true)),
     };
-    fragment(moe.origin, &moe.params, stages, x, route, into).map(Some)
+    fragment(moe.origin, &moe.params, stages, *x, *route, into).map(Some)
 }
 
 /// What a split block of experts' backward contributes to: the rows' gradient, the route's, each if the block declared it.
@@ -564,12 +577,17 @@ fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragm
 struct Contributes {
     x: Option<ValueId>,
     route: Option<ValueId>,
+    shared: Option<ValueId>,
 }
 
 /// The backward of a block of experts split over ranks: each part, local or a peer's, gives its picks' input gradient and weight
 /// gradient (each only if `into` has it) from the rows' output gradient, and a gather in [`Block::Dispatch`]'s place adds them, in
 /// route-combine order, into one contribution to the rows' gradient and one to the route's. A stage's signature says which it
 /// gives.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the declarations of a single backward fragment"
+)]
 fn fragment(
     origin: u32,
     params: &[ParamUse],
@@ -598,6 +616,7 @@ fn fragment(
         return Err(Error::contract(SplitError::Incomplete));
     };
     let gradient = FragmentInput::Gradient(combine.outputs[0]);
+    let mut local = None;
     let mut parts = Vec::new();
     let mut gather = vec![FragmentInput::Saved(route)];
     let mut gather_kinds = vec![Route];
@@ -625,7 +644,7 @@ fn fragment(
             gather_kinds.push(*kind);
             gather.push(FragmentInput::Local(local));
         }
-        parts.push(FragmentStage {
+        let backwards = FragmentStage {
             block: declared(
                 &part.block,
                 vec![Activation, Activation, Route, Picks],
@@ -640,6 +659,22 @@ fn fragment(
             ],
             outputs,
             params: params.to_vec(),
+        };
+        if matches!(part.block, Block::Exchange { .. }) {
+            parts.push(backwards);
+        } else {
+            local = Some(backwards);
+        }
+    }
+    // Record local work first so the submitted batch runs it before the peer waits. Requests are sent while recording.
+    parts.splice(0..0, local);
+    if let Some(shared) = into.shared {
+        parts.push(FragmentStage {
+            block: declared(&combine.block, vec![Activation], vec![Activation]),
+            lane: combine.lane,
+            inputs: vec![gradient],
+            outputs: vec![FragmentOutput::Contribution(shared)],
+            params: Vec::new(),
         });
     }
     let contributions: Vec<_> = [into.x, into.route].into_iter().flatten().collect();

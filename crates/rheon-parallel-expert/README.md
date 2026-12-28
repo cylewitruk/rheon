@@ -72,6 +72,14 @@ impl Routed for MyModel { /* … */ }
 ranks_suite!(MyModel);
 ```
 
+## Frozen expert training
+
+Use `ExpertParallel` in `Trainer::with_passes`, with a resident store and a `ProvidesBackward` provider such as
+`Linked`. Start each owning peer with `serve_training` or `serve_training_by`. The routing rank keeps its landed
+picks, sends each owner's part of their backward and gathers the replies in route order. The peer only needs its owned
+records. `serve_requests` accepts custom handlers for both directions, including owner work whose reply only acknowledges
+completion. See the [training contract](../../docs/design/training.md#distributed-backward-with-frozen-experts).
+
 ## State
 
 Built, on any number of ranks. Tested on the CPU over `rheon-transport`'s in-process links: 2 to 4 ranks give one rank's bytes,
