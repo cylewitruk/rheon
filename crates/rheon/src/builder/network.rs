@@ -8,6 +8,7 @@
 
 mod links;
 mod owner;
+mod shared;
 
 use std::{net::TcpStream, sync::Arc, time::Instant};
 
@@ -23,6 +24,7 @@ pub use links::{AsItsKind, Limited, LinkError, WithinLimit};
 pub use owner::{
     Connected, Connecting, FirstFailure, KindError, Linked, NetworkWork, Networks, StartError,
 };
+pub use shared::{Among, Mine, Numbered, Own, Shares};
 
 /// One host asking another over a network, by their places in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]

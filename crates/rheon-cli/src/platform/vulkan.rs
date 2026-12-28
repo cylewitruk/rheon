@@ -14,6 +14,7 @@ use super::{Copied, Platform, copied, ordinal, this_host};
 use crate::{
     Command, Failure,
     args::Role,
+    hosts::{Beside, Others},
     settings::{Section as _, Settings, link, vulkan::Tuning},
 };
 
@@ -90,6 +91,10 @@ impl Platform for Backend {
 
     fn freed_kept(driver: &Selected, purpose: Purpose) -> Option<(&'static str, usize)> {
         Some((Tuning::NAME, driver.gpu.freed_kept(purpose)))
+    }
+
+    fn among(others: &mut Others) -> &mut Vec<Beside<Self>> {
+        &mut others.vulkan
     }
 
     fn link(_: &link::Tuning) -> Option<Unlinked> {

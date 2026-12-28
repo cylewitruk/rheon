@@ -9,7 +9,7 @@ use rheon_parallel_expert::{Exchange, Reads};
 use rheon_transport::{Lengths, Request, Requests, Serves};
 use serde_json::Value;
 
-use super::Either;
+use super::{Among, Either};
 use crate::builder::link::{MakeLink, MakeRequesting, MakeServing, Requesting, ServingLink};
 
 /// A link that isn't used as it can be.
@@ -28,6 +28,15 @@ pub enum LinkError {
     /// A request, or what waits for its reply, is another link's.
     #[error("a request of another link's")]
     Another,
+    /// A request's tag has no room for whom it is for. It wasn't sent.
+    #[error("a request tagged {0:#x}, of which 48 bits are its own")]
+    Tag(u64),
+    /// More would ask over one link than there are numbers for.
+    #[error("{0} to ask over one link, which has numbers for 65536")]
+    Users(usize),
+    /// A request on a shared link is for none of those that answer over it, or for one that has gone.
+    #[error("nobody has number {0} on this link")]
+    Nobody(u16),
 }
 
 /// That something is of another link than it is given to.
@@ -67,6 +76,23 @@ impl<L> Limited<L> {
     /// The link, held to nothing.
     pub fn into_link(self) -> L {
         self.link
+    }
+
+    /// The link for each of `users` that ask over it, each held as it is, numbered in this order. Fails if there are more than have numbers.
+    pub fn shared_by(self, users: usize) -> Result<Vec<Limited<Among<L>>>> {
+        let Self {
+            link,
+            network,
+            largest,
+        } = self;
+        let of_each = |link| Limited {
+            link,
+            network: Arc::clone(&network),
+            largest,
+        };
+        Ok((Among::each(link, users)?.into_iter())
+            .map(of_each)
+            .collect())
     }
 
     /// Fails if a message of any of `lengths` is larger than the network carries.

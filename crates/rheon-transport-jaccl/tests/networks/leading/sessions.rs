@@ -17,7 +17,7 @@ use std::{
 
 use rheon::builder::{
     Opens,
-    joined::told::{Ends, tell},
+    joined::told::{Asked, Ends, tell},
     network::{Closed, Connects, ConnectsOn, Control, Member, Wiring},
     parts::trusting,
     store::{self, EqualSlots, ExpertFiles, MakeReader, OnDemand},
@@ -205,6 +205,7 @@ fn a_worker_goes_on_after_each_way_that_a_leader_goes() {
         &Begins {
             networks,
             rows: 512,
+            asks: asks_the_tower(&[("gpu", "experts")]),
         },
     )
     .unwrap();
@@ -285,12 +286,28 @@ impl Service<Backend> for Quiet {
     }
 }
 
+/// What the leader says that it asks of the tower: of each device, a service.
+fn asks_the_tower(asked: &[(&str, &str)]) -> Vec<Asked> {
+    let asked = asked.iter().map(|(device, service)| Asked {
+        host: "tower".into(),
+        device: (*device).into(),
+        service: (*service).into(),
+    });
+    asked.collect()
+}
+
 impl Cluster {
-    /// The desk by hand, whose network `name` to the tower is connected, over which nothing was said yet.
-    fn connects(&self, name: &str) -> ByHand {
+    /// The desk by hand, which asks for `asked`, each a device of the tower and its service, and whose network `name` to the tower is connected.
+    /// Nothing was said over that yet.
+    fn connects(&self, name: &str, asked: &[(&str, &str)]) -> ByHand {
         let start = self.gathers();
         let networks = self.wired(name);
-        let begins = Begins { networks, rows: 1 };
+        let asks = asks_the_tower(asked);
+        let begins = Begins {
+            networks,
+            rows: 1,
+            asks,
+        };
         tell(&start, &begins).unwrap();
 
         let connecting = Connecting::of(start, self.kinds());
@@ -327,7 +344,7 @@ fn a_worker_goes_on_after_a_leader_that_goes_as_it_ends() {
         let Connected {
             networks,
             mut links,
-        } = cluster.connects("copied");
+        } = cluster.connects("copied", &[("gpu", "quiet")]);
         let link = links.remove(0).link;
         link.stop(Some(soon())).unwrap();
         link.close(Some(soon())).unwrap();
@@ -400,7 +417,7 @@ fn a_worker_goes_on_after_a_start_that_is_lost_before_it_runs() {
     let cables = [("left", "desk", "tower"), ("set", "desk", "shelf")];
     let cluster = Cluster::of(&["desk", "tower"], &cables[..1]);
     let tower = cluster.starts("tower", cluster.experts().without_model_agreement());
-    let connected = cluster.connects("left");
+    let connected = cluster.connects("left", &[("gpu", "experts")]);
     // It has answered that, and waits to be told what it runs.
     parallel::agree(&connected.links[0].link, &trusting()).unwrap();
     connected.networks.start().abort("never mind");
@@ -1035,7 +1052,7 @@ fn a_link_by_hand_that_goes_beside_hosts_that_joined_is_named_itself() {
     let Connected {
         networks,
         mut links,
-    } = elsewhere.connects("left");
+    } = elsewhere.connects("left", &[("gpu", "experts")]);
     let linked = LinkedExperts::over(links.remove(0).link);
     let goes = Nowhere("place", move || {
         fails.send("enough").unwrap();
@@ -1066,3 +1083,5 @@ fn a_panic_on_a_workers_thread_is_whoever_waits_for_its() {
     let why = waited.unwrap_err();
     assert_eq!(why.downcast_ref::<&str>(), Some(&"out of ink"));
 }
+
+mod several;

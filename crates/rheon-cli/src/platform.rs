@@ -20,6 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Command, Failure, Offered,
+    hosts::{Beside, Others},
     settings::{Settings, link},
 };
 
@@ -105,6 +106,9 @@ pub trait Platform: Backend {
         None
     }
 
+    /// Those of `others` that are of this backend.
+    fn among(others: &mut Others) -> &mut Vec<Beside<Self>>;
+
     /// What makes the link, tuned as `link` says; none for a backend whose ranks run alone.
     fn link(link: &link::Tuning) -> Option<Self::Link>;
 
@@ -139,6 +143,10 @@ impl Platform for cpu::Backend {
     ) -> Result<Device<Cpu, InMemory>, Failure> {
         let cpu = Self::driver(&Map::new(), settings, adapter)?;
         Ok(this_host().device("cores").driven_by(cpu).host_memory())
+    }
+
+    fn among(others: &mut Others) -> &mut Vec<Beside<Self>> {
+        &mut others.cpu
     }
 
     fn link(_: &link::Tuning) -> Option<Unlinked> {

@@ -138,7 +138,7 @@ device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which o
 | Key | Of | Says |
 | ---- | ---- | ---- |
 | `leader` | A worker | Where it joins |
-| `[[serves]]` `experts`, `on` | A worker | The folder of the model whose experts it serves, and the device. There is one at most. Also `family`, `stored_as`, `experts_from`, as the options say them for a leader (`--experts` is `experts_from`). A host that only passes on what others say has none |
+| `[[serves]]` `experts`, `on` | A worker | The folder of the model whose experts it serves, and the device, or a list of them: `on = ["ada", "cores"]`, each with its own `devices.NAME` settings. With several, requests are copied from a link, also if a leader asks one alone. There is one at most. Also `family`, `stored_as`, `experts_from`, as the options say them for a leader (`--experts` is `experts_from`). A host that only passes on what others say has none |
 | `listen` | A leader | Where others join. Needed if `over` names a device of another host, and refused if not |
 | `also_wait_for` | A leader | Hosts that no cable says, such as one that passes messages on behind a switch |
 | `[model]` `folder`, `on` | A leader | The model's folder, unless `--model` names one, and the device that it runs on. Also `family`, `stored_as`, `experts_from`, `text` |
@@ -156,7 +156,7 @@ device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which o
 - **Once the engine is built,** `run` and `serve` say on standard error how many experts are assigned to each device, and over which networks. The report
   has it as `experts`, and each device's work under `link.exchanges`. Once `run` or `serve` has ended in order, a device of another host has
   there, as `served`, what its worker says that it did: `jq '.link.exchanges["shelf.gpu"].served' report.json`.
-- **A worker writes a line of JSON for each session** with a leader: `served` with what it did, `unasked`, or `lost` or `refused` and why. It exits with
+- **A worker writes a line of JSON for each session** with a leader: `served` with what each of its devices did, by name under `devices`, `unasked`, or `lost` or `refused` and why. It exits with
   0 once it is stopped, and with 1 if something of its own is wrong or it can't go on. A second Ctrl-C ends it at once.
 - **Joining is for networks that you trust:** it isn't encrypted, and asks nobody who they are.
 - Paths in a file are from where the program is run, as those on its command line.

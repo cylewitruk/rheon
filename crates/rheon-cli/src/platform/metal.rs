@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use super::{Platform, this_host};
 use crate::{
     Command, Failure, Offered,
+    hosts::{Beside, Others},
     settings::{Section as _, Settings, link, metal::Tuning},
 };
 
@@ -59,6 +60,10 @@ impl Platform for Backend {
 
     fn freed_kept(metal: &Metal, purpose: Purpose) -> Option<(&'static str, usize)> {
         Some((Tuning::NAME, metal.freed_kept(purpose)))
+    }
+
+    fn among(others: &mut Others) -> &mut Vec<Beside<Self>> {
+        &mut others.metal
     }
 
     fn link(link: &link::Tuning) -> Option<ThunderboltRdma> {

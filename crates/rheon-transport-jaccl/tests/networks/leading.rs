@@ -356,11 +356,14 @@ fn what_cannot_be_asked_is_refused_at_once() {
         JoinedError::Own("desk.gpu".into())
     );
 
-    let two = ["gpu", "cores"].map(|name| Host::remote("tower").device(name));
+    let two = ["tower"; 2].map(of);
     let built = leads!(cluster(), ExpertPool::over(&two[0]).and(&two[1]));
     assert_eq!(
         refused!(built, JoinedError),
-        JoinedError::Several("tower".into())
+        JoinedError::Twice {
+            device: "tower.gpu".into(),
+            service: "experts".into()
+        }
     );
 }
 

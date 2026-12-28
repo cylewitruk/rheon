@@ -229,8 +229,13 @@ pub enum ConfigError {
     #[error("{0} is said, and experts.over names no device of another host")]
     Listens(&'static str),
     /// A host has several services.
-    #[error("a host serves one model's experts from one device, and [[serves]] is there {0} times")]
+    #[error(
+        "a host serves one model's experts, and [[serves]] is there {0} times: its `on` takes a list of devices"
+    )]
     Services(usize),
+    /// A host is to serve experts from no device.
+    #[error("[[serves]] names no device: `on` is empty")]
+    Nowhere,
 }
 
 /// An invalid input field or token.

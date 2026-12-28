@@ -31,17 +31,31 @@ pub struct Begins {
     pub networks: Vec<Wiring>,
     /// Rows of the longest step.
     pub rows: usize,
+    /// What the leader asks of the others. Those of one host share the link to it, on which each has its place among them as its number.
+    pub asks: Vec<Asked>,
+}
+
+/// A service that the leader asks.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Asked {
+    /// The host.
+    pub host: String,
+    /// What that calls the device.
+    pub device: String,
+    /// The service.
+    pub service: String,
 }
 
 /// What it tells them last, once nobody asks any more: that each closes its networks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Ends;
 
-/// What the service of a host that was asked did, which that host tells the leader last, once its networks have closed and its device has ended.
+/// What the services of a host that was asked did, which that host tells the leader last, once its networks have closed and its devices have
+/// ended.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Did {
-    /// As the service [reports](crate::builder::Service::report) it.
-    pub report: Value,
+    /// As each [reports](crate::builder::Service::report) it, in the order in which they were asked.
+    pub reports: Vec<Value>,
 }
 
 /// `told`, as it is written.
