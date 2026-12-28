@@ -1,5 +1,6 @@
 //! Scalar math shared by the kernels, in `f32`.
 
+pub use rheon_core::arithmetic::{dot, dots, dots_into};
 pub use rheon_layers::ffn::scalar::{maximum, minimum, sigmoid, silu};
 use rheon_layers::{
     base::Unary,
@@ -8,8 +9,24 @@ use rheon_layers::{
 
 use crate::element::Element;
 
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// Applies one step of the delta rule to a recurrent head's `state`, which has a row for each value of `v`, and returns
+/// `state · q`. The update is `state += (v − state · k) · beta · kᵀ`. Products add their terms in order, starting from `+0.0`.
+pub fn delta_step(state: &mut [f32], [q, k, v]: [&[f32]; 3], beta: f32) -> Vec<f32> {
+    // `dots` starts from `-0.0`. Adding `+0.0` gives the same result as starting from `+0.0`.
+    let products = |state: &[f32], by: &[f32]| {
+        let sums = dots(state.chunks_exact(by.len()), by);
+        sums.into_iter().map(|sum| 0.0 + sum)
+    };
+
+    let stored = products(state, k);
+    for ((row, v), stored) in state.chunks_exact_mut(k.len()).zip(v).zip(stored) {
+        let error = (v - stored) * beta;
+        for (s, k) in row.iter_mut().zip(k) {
+            *s += k * error;
+        }
+    }
+
+    products(state, q).collect()
 }
 
 /// `ln(1 + e^v)`, as `v` itself once that is all `f32` can hold.

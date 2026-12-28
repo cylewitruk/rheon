@@ -63,7 +63,8 @@ queue.commit(batch).wait_host()?;
   logits are the authors' without error where their `f32` sums are taken in rheon's order and it follows their picks (its own
   differ at exact ties), against their code with its kernels replaced by torch functions
   ([the record](../rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md)).
-- **Measured:** gradients and updates ([training records](../../docs/benchmarks/training/README.md)); against the authors' code in
+- **Measured:** products and a layer of routed experts when [computing eight outputs at a time](../../docs/benchmarks/backends/cpu-outputs-together.md);
+  gradients and updates ([training records](../../docs/benchmarks/training/README.md)); against the authors' code in
   each family's records ([benchmarks](../../docs/benchmarks/README.md)).
 - **Open:** whether *Portable*, the CPU's bytes on every tested GPU, becomes a profile
   ([the arithmetic contract](https://github.com/cylewitruk/rheon/issues/274)).

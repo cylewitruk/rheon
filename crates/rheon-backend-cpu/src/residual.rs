@@ -18,7 +18,7 @@ use crate::{
     back::contribute,
     cores,
     element::Element,
-    math::{dot, inverse_rms, rms_norm, rms_norm_once, sigmoid, silu, softmax},
+    math::{dots, inverse_rms, rms_norm, rms_norm_once, sigmoid, silu, softmax},
 };
 
 pub enum Op {
@@ -112,19 +112,21 @@ impl GatedMix {
                     x.iter().zip(w).map(move |(x, w)| t.round(x * inverse * w))
                 })
                 .collect();
-            let low: Vec<f32> = (down.chunks_exact(width))
-                .map(|d| t.round(silu(t.round(t.round(dot(d, &normed)) / count))))
+            let low: Vec<f32> = (dots(down.chunks_exact(width), &normed).into_iter())
+                .map(|v| t.round(silu(t.round(t.round(v) / count))))
                 .collect();
-            let gated: Vec<f32> = (up.chunks_exact(p.rank).zip(&normed))
-                .map(|(u, n)| t.round(t.round(sigmoid(t.round(dot(u, &low)))) * n))
+            let gated: Vec<f32> = (dots(up.chunks_exact(p.rank), &low).into_iter())
+                .zip(&normed)
+                .map(|(v, n)| t.round(t.round(sigmoid(t.round(v))) * n))
                 .collect();
             out.extend((0..p.hidden).map(|c| {
                 let column = gated.iter().skip(c).step_by(p.hidden).copied();
                 t.round(column.reduce(|a, b| a + b).unwrap_or(0.0) / count)
             }));
             if let Some(inject) = &inject {
-                injected.extend(inject.chunks_exact(width).map(|k| {
-                    let k = t.round(sigmoid(t.round(t.round(dot(k, &normed)) / count)));
+                let products = dots(inject.chunks_exact(width), &normed);
+                injected.extend(products.into_iter().map(|v| {
+                    let k = t.round(sigmoid(t.round(t.round(v) / count)));
                     t.round(2.0 * k)
                 }));
             }
@@ -242,14 +244,18 @@ impl Split {
         let split = cores::flat_map(&rows, mix.len(), |(r, row)| {
             let inverse = inverse_rms(row, norm_eps);
             let z: Vec<f32> = row.iter().map(|x| x * inverse).collect();
-            let mixes: Vec<f32> = mix
-                .chunks_exact(width)
+            let from = match arithmetic.mixes {
+                MixesFrom::Normed => &z[..],
+                MixesFrom::Raw => row,
+            };
+            let mixes: Vec<f32> = dots(mix.chunks_exact(width), from)
+                .into_iter()
                 .zip(&base)
                 .enumerate()
-                .map(|(i, (w, base))| {
+                .map(|(i, (product, base))| {
                     let mixed = match arithmetic.mixes {
-                        MixesFrom::Normed => dot(w, &z),
-                        MixesFrom::Raw => dot(w, row) * inverse,
+                        MixesFrom::Normed => product,
+                        MixesFrom::Raw => product * inverse,
                     };
                     mixed * scale[(i / s).min(2)] + base
                 })

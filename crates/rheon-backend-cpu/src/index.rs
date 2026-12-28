@@ -13,7 +13,7 @@ use crate::{
     Backend, Batch, Buffer, Command, Uses,
     attn::{self, Segment},
     element::Element,
-    math::{dot, maximum},
+    math::{dots, maximum},
 };
 
 pub enum Op {
@@ -207,8 +207,8 @@ pub fn row_places(
 
 /// A row's score of key `k`, as [`RectifiedScores`] says.
 fn rectified(params: &RectifiedParams, row: &[f32], k: &[f32]) -> f32 {
-    let heads = row.chunks_exact(params.dim);
-    heads.map(|q| maximum(dot(q, k), 0.0)).sum::<f32>() / params.divisor
+    let heads = dots(row.chunks_exact(params.dim), k);
+    heads.into_iter().map(|v| maximum(v, 0.0)).sum::<f32>() / params.divisor
 }
 
 impl PoolKeys for Backend {
@@ -275,12 +275,9 @@ impl<'a> RowScores<'a> {
 
     /// The row's score of `key`.
     pub fn score(&self, key: &[f32]) -> f32 {
-        let heads = self
-            .queries
-            .chunks_exact(self.params.dim)
-            .zip(&self.weights);
-        let terms = heads.map(|(q, w)| {
-            let product = self.round(dot(q, key));
+        let products = dots(self.queries.chunks_exact(self.params.dim), key);
+        let terms = products.into_iter().zip(&self.weights).map(|(product, w)| {
+            let product = self.round(product);
             let product = (self.params.inner).map_or(product, |s| self.round(product * s));
             self.round(w * maximum(product, 0.0))
         });

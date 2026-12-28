@@ -11,7 +11,7 @@ use rheon_layers::moe::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command, Uses, base, cores, element::Element, math::dot, moe::Stored,
+    Backend, Batch, Buffer, Command, Uses, base, cores, element::Element, math::dots, moe::Stored,
 };
 
 /// An expert record cannot supply a product operand.
@@ -142,8 +142,8 @@ impl Op {
                 let bias = |expert: usize| bias.as_ref().map_or(0.0, |b| b[expert]);
                 let mut values = Vec::new();
                 for x in x.chunks_exact(hidden) {
-                    let experts = matrix.chunks_exact(hidden).enumerate();
-                    values.extend(experts.map(|(e, m)| dot(m, x) + bias(e)));
+                    let experts = dots(matrix.chunks_exact(hidden), x);
+                    values.extend(experts.iter().enumerate().map(|(e, v)| v + bias(e)));
                 }
                 to.write(&out, &values)
             }

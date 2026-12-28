@@ -1,5 +1,7 @@
 //! Matrices, embeddings and norms.
 
+#[cfg(feature = "quant-fp")]
+use std::array;
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
@@ -17,6 +19,8 @@ use rheon_layers::base::{
 #[cfg(feature = "quant-mlx")]
 use half::bf16;
 #[cfg(feature = "quant-fp")]
+use rheon_core::arithmetic::{TOGETHER, dot_each, dots_of};
+#[cfg(feature = "quant-fp")]
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, Split};
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
@@ -25,7 +29,7 @@ use rheon_sample::{Chooser, Limit, choose_counted};
 use crate::{
     Backend, Batch, Buffer, Command, Uses, cores,
     element::{Element, decode},
-    math::{dot, inverse_rms, layer_norm, rms_norm, unary},
+    math::{dots, inverse_rms, layer_norm, rms_norm, unary},
 };
 
 /// The CPU cannot load or use a matrix with these dimensions.
@@ -287,10 +291,7 @@ impl Matrix {
     fn sums(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.cols, "checked when encoded");
         match (&self.values, arithmetic) {
-            (Values::Dense(values), _) => values
-                .chunks_exact(self.cols)
-                .map(|row| dot(row, x))
-                .collect(),
+            (Values::Dense(values), _) => dots(values.chunks_exact(self.cols), x),
             #[cfg(feature = "quant-fp")]
             (Values::Blocks { split, inputs }, arithmetic) => {
                 assert_ne!(
@@ -300,7 +301,7 @@ impl Matrix {
                 );
                 match inputs {
                     Some(inputs) => blocks_product(split, inputs, x),
-                    None => (0..self.rows).map(|row| dot(&split.row(row), x)).collect(),
+                    None => dots_of(self.rows, |row| split.row(row), x),
                 }
             }
             #[cfg(feature = "quant-mlx")]
@@ -439,23 +440,43 @@ fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> 
     inputs
         .split(x, &mut elements, &mut scales)
         .expect("checked when encoded");
-    let per_row = cols / split.block;
-    let rows = split
-        .elements
-        .chunks_exact(cols)
-        .zip(split.scales.chunks_exact(per_row));
-    rows.map(|(row, weight_scales)| {
-        let (mut sum, mut at) = (0.0, 0);
-        while at < cols {
-            let end = (at / block + 1) * block;
-            let end = end.min((at / split.block + 1) * split.block);
-            let run = dot(&row[at..end], &elements[at..end]);
-            sum += run * scales[at / block] * weight_scales[at / split.block];
-            at = end;
+
+    let input = (block, &elements[..], &scales[..]);
+    let rows = split.elements.len() / cols;
+    let whole = rows - rows % TOGETHER;
+    let mut sums = Vec::with_capacity(rows);
+    for first in (0..whole).step_by(TOGETHER) {
+        sums.extend(blocks_rows::<TOGETHER>(split, first, input));
+    }
+    for row in whole..rows {
+        sums.extend(blocks_rows::<1>(split, row, input));
+    }
+    sums
+}
+
+/// [`blocks_product`] for `N` rows, starting at row `first`. The input is split into `elements` and one of `scales` per `block`.
+#[cfg(feature = "quant-fp")]
+fn blocks_rows<const N: usize>(
+    split: &Split,
+    first: usize,
+    (block, elements, scales): (usize, &[f32], &[f32]),
+) -> [f32; N] {
+    let (cols, per_row) = (split.cols, split.cols / split.block);
+    let rows: [&[f32]; N] = array::from_fn(|r| &split.elements[(first + r) * cols..][..cols]);
+    let weights: [&[f32]; N] =
+        array::from_fn(|r| &split.scales[(first + r) * per_row..][..per_row]);
+
+    let (mut sums, mut at) = ([0.0_f32; N], 0);
+    while at < cols {
+        let end = (at / block + 1) * block;
+        let end = end.min((at / split.block + 1) * split.block);
+        let runs = dot_each(rows.map(|row| &row[at..end]), &elements[at..end]);
+        for ((sum, run), weights) in sums.iter_mut().zip(runs).zip(weights) {
+            *sum += run * scales[at / block] * weights[at / split.block];
         }
-        sum
-    })
-    .collect()
+        at = end;
+    }
+    sums
 }
 
 /// `x · rows`, rows of `cols` columns: each output sums its column over the rows, in order, in `f32`.

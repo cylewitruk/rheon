@@ -15,7 +15,7 @@ use crate::{
     Backend, Batch, Buffer, Command, Uses,
     base::Matrix,
     element::Element,
-    math::{dot, inverse_rms, sigmoid, silu},
+    math::{delta_step, dot, inverse_rms, sigmoid, silu},
 };
 
 pub struct Op {
@@ -116,23 +116,13 @@ impl Op {
                 .collect();
             let beta = t.round(sigmoid(b[h]));
             let state = &mut state[h * p.dim * p.dim..][..p.dim * p.dim];
-            let y: Vec<f32> = state
-                .chunks_exact_mut(p.dim)
-                .zip(v)
-                .map(|(row, v)| {
-                    let mut stored = 0.0_f32;
-                    for ((s, g), k) in row.iter_mut().zip(&decay).zip(&k) {
-                        *s *= g;
-                        stored += *s * k;
-                    }
-                    let error = (v - stored) * beta;
-                    let mut y = 0.0_f32;
-                    for ((s, k), q) in row.iter_mut().zip(&k).zip(&q) {
-                        *s += k * error;
-                        y += *s * q;
-                    }
-                    t.round(y)
-                })
+            for row in state.chunks_exact_mut(p.dim) {
+                for (s, g) in row.iter_mut().zip(&decay) {
+                    *s *= g;
+                }
+            }
+            let y: Vec<f32> = (delta_step(state, [&q, &k, v], beta).into_iter())
+                .map(|y| t.round(y))
                 .collect();
             let inverse = inverse_rms(&y, p.norm_eps);
             out.extend(y.iter().enumerate().map(|(i, y)| {

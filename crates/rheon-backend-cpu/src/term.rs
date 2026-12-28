@@ -5,7 +5,12 @@ use std::cell::Cell;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers::base::{AddTerm, LowRankBack, LowRankOuts, LowRankProduct, LowRankStacked};
 
-use crate::{Backend, Batch, Buffer, Command, Uses, back::Out, element::Element, math::dot};
+use crate::{
+    Backend, Batch, Buffer, Command, Uses,
+    back::Out,
+    element::Element,
+    math::{dots, dots_into},
+};
 
 /// Low-rank product dimensions disagree.
 #[derive(Debug, thiserror::Error)]
@@ -176,7 +181,7 @@ impl Op {
                     }
                     if let (Some(lows), Some(xs)) = (&mut lows, &xs) {
                         let x = &xs[row * inputs..][..inputs];
-                        lows.extend(a.chunks_exact(inputs).map(|a| dot(a, x)));
+                        dots_into(a.chunks_exact(inputs), x, lows);
                     }
                     if let Some([scaled, dlows]) = &mut made {
                         scaled.extend(g);
@@ -208,8 +213,9 @@ fn low_rank(
     let (x, a, b) = (t.read(x), a.f32s(), b.f32s());
     let mut values = Vec::with_capacity(x.len() / inputs * outputs);
     for x in x.chunks_exact(inputs) {
-        let low: Vec<f32> = a.chunks_exact(inputs).map(|a| dot(a, x)).collect();
-        values.extend(b.chunks_exact(rank).map(|b| dot(b, &low) * scale));
+        let low = dots(a.chunks_exact(inputs), x);
+        let up = dots(b.chunks_exact(rank), &low);
+        values.extend(up.into_iter().map(|v| v * scale));
     }
     Element::F32.write(out, &values)
 }
@@ -227,7 +233,7 @@ fn low_rank_down(
     let mut hs: Vec<Vec<f32>> = factors.iter().map(|_| Vec::new()).collect();
     for x in x.chunks_exact(inputs) {
         for ((a, _), h) in factors.iter().zip(&mut hs) {
-            h.extend(a.chunks_exact(inputs).map(|a| dot(a, x)));
+            dots_into(a.chunks_exact(inputs), x, h);
         }
     }
     for ((_, out), h) in factors.iter().zip(&hs) {
@@ -246,7 +252,8 @@ fn low_rank_up(
     let (h, b) = (h.f32s(), b.f32s());
     let mut values = Vec::with_capacity(h.len() / rank * outputs);
     for low in h.chunks_exact(rank) {
-        values.extend(b.chunks_exact(rank).map(|b| dot(b, low) * scale));
+        let up = dots(b.chunks_exact(rank), low);
+        values.extend(up.into_iter().map(|v| v * scale));
     }
     Element::F32.write(out, &values)
 }
