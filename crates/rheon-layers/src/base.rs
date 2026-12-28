@@ -15,7 +15,7 @@ mod term_back;
 
 pub use back::{
     AdamParams, AdamStep, AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder,
-    LinearBack, LinearGrad, RmsNormBack, RmsNormOnceBack, Running, Shares,
+    LinearBack, LinearGrad, RmsNormBack, RmsNormOnceBack, Running, Shares, copy_gradient,
 };
 pub use choose::{
     ChoiceError, Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome,
@@ -411,6 +411,26 @@ pub trait CopyRows: Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
+
+    /// Copies named rows of one buffer in the order given, including repetitions.
+    fn copy_indexed(
+        &self,
+        batch: &mut Self::Batch,
+        width: usize,
+        source: &Self::Buffer,
+        indices: &[usize],
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        let from: Vec<_> = indices
+            .iter()
+            .map(|&start| CacheRows {
+                buffer: source,
+                start,
+                rows: 1,
+            })
+            .collect();
+        self.copy_rows(batch, width, &from, out)
+    }
 
     /// Whether it copies rows `width` bytes wide. By default, any.
     fn copies(&self, width: usize) -> bool {

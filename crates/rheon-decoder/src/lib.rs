@@ -31,7 +31,7 @@ pub use ends::{
     TableWeights, Whole,
 };
 pub use exact::{ExactModel, ExactPiece};
-pub use experts::{ExpertError, ExpertPart, NoExperts, Routed};
+pub use experts::{ExpertError, ExpertPart, ExpertPartBack, NoExperts, Routed};
 pub use feed::{
     Feed, FeedBack, FeedSlots, Gated, GatedWeights, NoFeed, Scaled, ScaledParams, ScaledWeights,
 };

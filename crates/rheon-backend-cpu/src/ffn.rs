@@ -57,35 +57,47 @@ impl Back {
     pub fn run(self) -> Result<()> {
         let (gate, up) = (self.t.read(&self.gate), self.t.read(&self.up));
         let dy = Element::F32.read(&self.dy);
-        let limit = self.clamp.map(|limit| self.t.round(limit));
         let mut dgate = Vec::with_capacity(dy.len());
         let mut dup = Vec::with_capacity(dy.len());
         for ((&g, &u), &dy) in gate.iter().zip(&up).zip(&dy) {
-            // What lies at or past a limit has no gradient.
-            let (g, u, gate_kept, up_kept) = match limit {
-                Some(limit) => (
-                    minimum(g, limit),
-                    minimum(maximum(u, -limit), limit),
-                    g < limit,
-                    u > -limit && u < limit,
-                ),
-                None => (g, u, true, true),
-            };
-            dgate.push(if gate_kept {
-                dy * u * silu_slope(g)
-            } else {
-                0.0
-            });
-            // The forward multiplies `up` by `T(silu(gate))`, or `silu(gate)` rounding once.
-            let factor = match self.rounding {
-                SwigluRounding::Twice => self.t.round(silu(g)),
-                SwigluRounding::Once => silu(g),
-            };
-            dup.push(if up_kept { dy * factor } else { 0.0 });
+            let [g, u] = activation_back(self.t, self.clamp, self.rounding, g, u, dy);
+            dgate.push(g);
+            dup.push(u);
         }
         self.dgate.put(dgate)?;
         self.dup.put(dup)
     }
+}
+
+/// The two cotangents at one SwiGLU cell.
+pub fn activation_back(
+    t: Element,
+    clamp: Option<f32>,
+    rounding: SwigluRounding,
+    gate: f32,
+    up: f32,
+    dy: f32,
+) -> [f32; 2] {
+    let (gate, up, gate_kept, up_kept) = match clamp.map(|limit| t.round(limit)) {
+        Some(limit) => (
+            minimum(gate, limit),
+            minimum(maximum(up, -limit), limit),
+            gate < limit,
+            up > -limit && up < limit,
+        ),
+        None => (gate, up, true, true),
+    };
+    let dgate = if gate_kept {
+        dy * up * silu_slope(gate)
+    } else {
+        0.0
+    };
+    let factor = match rounding {
+        SwigluRounding::Twice => t.round(silu(gate)),
+        SwigluRounding::Once => silu(gate),
+    };
+    let dup = if up_kept { dy * factor } else { 0.0 };
+    [dgate, dup]
 }
 
 impl SwigluActivation for Backend {

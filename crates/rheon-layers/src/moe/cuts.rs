@@ -2,7 +2,8 @@
 
 use rheon_core::{
     Backend, Completion as _, DeviceBuffer as _, Error, Expert as _, ExpertCatalog, ExpertStore,
-    Experts, Lease, Picks, Priority, Queue, RecordArithmetic, Result, SequenceState, TensorDesc,
+    Experts, Lease, Picks, Priority, Queue, RecordArithmetic, Result, Routing, SequenceState,
+    TensorDesc,
     ir::{Bindings, Block, Bound, Early, Stage, StepPlan, ValueId},
     lower::LowerCx,
     sequence::{Boundary, Cut},
@@ -51,19 +52,24 @@ pub struct RoutedBlock {
 /// Where to end segments of `plan`, as passes left it, as [`encode_segmented`](rheon_core::Step::encode_segmented) takes them: right
 /// after each router.
 pub fn boundaries<B: Backend>(plan: &StepPlan<B>) -> Vec<RouteBoundary> {
-    let stages = plan.stages().iter().enumerate();
-    stages
-        .filter_map(|(at, stage)| match stage.block {
-            Block::Router { layer, .. } => Some(RouteBoundary {
-                stage: at + 1,
-                layer,
-                tokens: stage.inputs.get(1).copied(),
-                route: stage.outputs[0],
-                block: only_reader(plan, at, stage.outputs[0]),
-            }),
-            _ => None,
-        })
+    (0..plan.stages().len())
+        .filter_map(|at| boundary_at(plan, at))
         .collect()
+}
+
+/// The boundary of the router at stage `at`, if the stage is a router.
+pub fn boundary_at<B: Backend>(plan: &StepPlan<B>, at: usize) -> Option<RouteBoundary> {
+    let stage = plan.stages().get(at)?;
+    let Block::Router { layer, .. } = stage.block else {
+        return None;
+    };
+    Some(RouteBoundary {
+        stage: at + 1,
+        layer,
+        tokens: stage.inputs.get(1).copied(),
+        route: stage.outputs[0],
+        block: only_reader(plan, at, stage.outputs[0]),
+    })
 }
 
 /// The block of experts that reads `route`, which stage `router` writes, if nothing else does.
@@ -181,10 +187,23 @@ where
         if let Some(block) = boundary.block.as_ref().filter(|block| block.is_next) {
             self.start(at, boundary, block, values)?;
         }
+        self.land_with(at, boundary, values, |route, tokens| {
+            R::land(self.backend, self.route, weights, route, tokens)
+        })
+    }
+
+    /// Lands the route with a reader that may keep values of the forward route.
+    pub fn land_with<Q: Queue<B>>(
+        &self,
+        at: &mut Boundary<'_, B, Q>,
+        boundary: &RouteBoundary,
+        values: &mut Bindings<B>,
+        read: impl FnOnce(&B::Buffer, Option<&B::Buffer>) -> Result<Routing>,
+    ) -> Result<()> {
         at.wait()?;
         let tokens = boundary.tokens.map(|t| values.buffer(t)).transpose()?;
         let route = values.device_route(boundary.route)?;
-        let landed = R::land(self.backend, self.route, weights, route, tokens)?;
+        let landed = read(route, tokens)?;
         values.bind(boundary.route, Bound::Route(landed))
     }
 
@@ -271,6 +290,9 @@ where
             (self.routed).block(
                 b, cx.batch, layer, params, arithmetic, route, picks, x, &mut out,
             )?;
+            if let Some(captures) = cx.captures.as_mut() {
+                captures.note_listed(cx.at);
+            }
             return cx.values.bind(output, Bound::Buffer(out));
         }
         let route = cx.values.route(stage.inputs[1])?;

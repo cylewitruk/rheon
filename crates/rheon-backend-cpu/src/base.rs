@@ -459,7 +459,11 @@ fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> 
 }
 
 /// `x · rows`, rows of `cols` columns: each output sums its column over the rows, in order, in `f32`.
-fn transposed<R: AsRef<[f32]>>(rows: impl Iterator<Item = R>, cols: usize, x: &[f32]) -> Vec<f32> {
+pub fn transposed<R: AsRef<[f32]>>(
+    rows: impl Iterator<Item = R>,
+    cols: usize,
+    x: &[f32],
+) -> Vec<f32> {
     let mut out = vec![0.0_f32; cols];
     for (x, row) in x.iter().zip(rows) {
         for (o, w) in out.iter_mut().zip(row.as_ref()) {
