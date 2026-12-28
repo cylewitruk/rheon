@@ -15,7 +15,7 @@ extern "C" __global__ void finish_route(const void* logits, float* scores, u32* 
         sum += row[i];
     }
     for (u64 i = 0; i < experts; ++i) row[i] /= sum;
-    select_picks(row, nullptr, out + 2 * r * top, experts, top, normalize, epsilon, scale, to);
+    if (top != 0) select_picks(row, nullptr, out + 2 * r * top, experts, top, normalize, epsilon, scale, to);
 }
 
 // Three eight-word matrix descriptors per expert. Sort stably so every following

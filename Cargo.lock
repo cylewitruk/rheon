@@ -1869,6 +1869,7 @@ dependencies = [
  "rheon-layers",
  "rheon-mixers",
  "rheon-parallel-expert",
+ "rheon-quant-mlx",
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",

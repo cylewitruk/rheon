@@ -2,8 +2,8 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Backend as _, Batch as _, CombineOrder, DType, Error, Lease, QuantFormat, RecordArithmetic,
-    Records, Result, TensorDesc, WeightArithmetic,
+    Backend as _, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Lease, QuantFormat,
+    RecordArithmetic, Records, Result, TensorDesc, WeightArithmetic,
 };
 use rheon_layers::{
     ffn::SwigluParams,
@@ -66,6 +66,42 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
             Arg::F32(w.epsilon),
             Arg::F32(w.scale),
             Kind::of(w.to.unwrap_or(DType::F32))?.arg(),
+        ];
+        record(
+            batch,
+            Launch::over(
+                &self.device,
+                kernel(self, "finish_route")?,
+                u64_of(rows),
+                args,
+            )?,
+        );
+        Ok(())
+    }
+}
+
+impl rheon_layers::moe::PackedRouteScores for Backend {
+    fn packed_scores(
+        &self,
+        batch: &mut Batch,
+        p: &PartedParams<OfScoresParams>,
+        logits: &Buffer,
+        scores: &mut Buffer,
+    ) -> Result<()> {
+        let rows = TensorDesc::count_rows(p.logits, p.experts, logits.byte_len())?;
+        TensorDesc::new(DType::F32, [rows, p.experts]).check_bytes(scores.byte_len())?;
+        let args = vec![
+            Arg::input(logits),
+            Arg::output(scores),
+            Arg::Null,
+            Arg::U64(u64_of(rows)),
+            Arg::U64(u64_of(p.experts)),
+            Arg::U64(0),
+            Kind::of(p.logits)?.arg(),
+            Arg::U32(0),
+            Arg::F32(0.),
+            Arg::F32(0.),
+            Arg::U32(0),
         ];
         record(
             batch,
@@ -204,83 +240,25 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         if !<Self as MoeRouted<Swiglu, Q>>::takes(self, list, arithmetic) {
             return Err(Error::capability(RouteError::Unsupported));
         }
-        let matrices = list
-            .table
-            .device
-            .as_ref()
-            .ok_or_else(|| Error::capability(RouteError::Storage))?;
         let rows = check_routed::<Self>(router, list.table.identities.len(), picks, x, out)?;
         let total = rows * router.top;
         let gate = self.alloc_unset(&p.inner(total))?;
         let up = self.alloc_unset(&p.inner(total))?;
-        let act = self.alloc_unset(&p.inner(total))?;
         let outputs = self.alloc_unset(&p.rows(total))?;
-        let ids = self.alloc_unset(&TensorDesc::new(DType::U32, [total]))?;
-        let weights = self.alloc_unset(&TensorDesc::new(DType::F32, [total]))?;
-        let project = |at: usize, input: &Buffer, output: &Buffer| {
-            let (cols, height, repeat) = if at == 2 {
-                (p.intermediate, p.hidden, 1)
-            } else {
-                (p.hidden, p.intermediate, router.top)
-            };
-            let mut args = vec![
-                Arg::input(matrices),
-                Arg::input(&ids),
-                Arg::input(input),
-                Arg::output(output),
-            ];
-            args.extend([total, cols, height, repeat, at].map(|n| Arg::U64(u64_of(n))));
-            args.push(Arg::U32(u32::from(
-                arithmetic.at(at) == WeightArithmetic::Rounded,
-            )));
-            args.extend(
-                list.leases
-                    .iter()
-                    .map(|lease| Arg::Held(Arc::clone(&lease.buffer().0))),
-            );
-            let family = Family::new("routed_product_f32", "routed_product_bf16");
-            launch_over(self, t, family, total * height, args)
-        };
         batch.atomically(|batch| {
-            if batch.route_error.is_none() {
-                batch.route_error = Some(table(self, &[0_u32])?.0);
-            }
-            let flag = batch.route_error.as_ref().expect("initialized above");
-            let mut args = vec![
-                Arg::input(picks),
-                Arg::input(matrices),
-                Arg::output(&ids),
-                Arg::output(&weights),
-                Arg::Out(Arc::clone(flag)),
-            ];
-            args.extend([rows, router.experts, router.top].map(|n| Arg::U64(u64_of(n))));
-            args.push(Arg::U32(u32::from(router.order == CombineOrder::ExpertId)));
-            record(
+            let weights = routed_products(
+                self,
                 batch,
-                Launch::over(
-                    &self.device,
-                    kernel(self, "route_order")?,
-                    u64_of(rows),
-                    args,
-                )?,
-            );
-
-            record(batch, project(0, x, &gate)?);
-            record(batch, project(1, x, &up)?);
-            let args = [Arg::input(&gate), Arg::input(&up), Arg::output(&act)];
-            let at_activation = p.arithmetic.weighs();
-            let factors = if at_activation {
-                Arg::input(&weights)
-            } else {
-                Arg::Null
-            };
-            record(
-                batch,
-                swiglu_launch(self, p, args, total * p.intermediate, factors)?,
-            );
-            record(batch, project(2, &act, &outputs)?);
-
-            let factors = if at_activation {
+                p,
+                list,
+                arithmetic,
+                router,
+                picks,
+                x,
+                [&gate, &up],
+                Some(&outputs),
+            )?;
+            let factors = if p.arithmetic.weighs() {
                 Arg::Null
             } else {
                 Arg::input(&weights)
@@ -293,4 +271,137 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             Ok(())
         })
     }
+}
+
+/// The native listed projections, optionally stopping at gate and up.
+#[expect(clippy::too_many_arguments, reason = "listed device operands")]
+fn routed_products(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    list: &List,
+    arithmetic: &RecordArithmetic,
+    router: &RouterParams,
+    picks: &Buffer,
+    x: &Buffer,
+    [gate, up]: [&Buffer; 2],
+    outputs: Option<&Buffer>,
+) -> Result<Buffer> {
+    let t = Element::new(p.dtype)?;
+    let rows = TensorDesc::count_rows(p.dtype, p.hidden, x.byte_len())?;
+    router.route(rows).check_bytes(picks.byte_len())?;
+    let total = rows * router.top;
+    let inner = p.inner(total);
+    inner.check_bytes(gate.byte_len())?;
+    inner.check_bytes(up.byte_len())?;
+    if let Some(out) = outputs {
+        p.rows(total).check_bytes(out.byte_len())?;
+    }
+    let matrices = list
+        .table
+        .device
+        .as_ref()
+        .ok_or_else(|| Error::capability(RouteError::Storage))?;
+    let ids = backend.alloc_unset(&TensorDesc::new(DType::U32, [total]))?;
+    let weights = backend.alloc_unset(&TensorDesc::new(DType::F32, [total]))?;
+    let project = |at: usize, input: &Buffer, output: &Buffer| {
+        let (cols, height, repeat) = if at == 2 {
+            (p.intermediate, p.hidden, 1)
+        } else {
+            (p.hidden, p.intermediate, router.top)
+        };
+        let mut args = vec![
+            Arg::input(matrices),
+            Arg::input(&ids),
+            Arg::input(input),
+            Arg::output(output),
+        ];
+        args.extend([total, cols, height, repeat, at].map(|n| Arg::U64(u64_of(n))));
+        args.push(Arg::U32(u32::from(
+            arithmetic.at(at) == WeightArithmetic::Rounded,
+        )));
+        args.extend(
+            list.leases
+                .iter()
+                .map(|lease| Arg::Held(Arc::clone(&lease.buffer().0))),
+        );
+        let family = Family::new("routed_product_f32", "routed_product_bf16");
+        launch_over(backend, t, family, total * height, args)
+    };
+    if batch.route_error.is_none() {
+        batch.route_error = Some(table(backend, &[0_u32])?.0);
+    }
+    let flag = batch.route_error.as_ref().expect("initialized above");
+    let mut args = vec![
+        Arg::input(picks),
+        Arg::input(matrices),
+        Arg::output(&ids),
+        Arg::output(&weights),
+        Arg::Out(Arc::clone(flag)),
+    ];
+    args.extend([rows, router.experts, router.top].map(|n| Arg::U64(u64_of(n))));
+    args.push(Arg::U32(u32::from(router.order == CombineOrder::ExpertId)));
+    record(
+        batch,
+        Launch::over(
+            &backend.device,
+            kernel(backend, "route_order")?,
+            u64_of(rows),
+            args,
+        )?,
+    );
+
+    record(batch, project(0, x, gate)?);
+    record(batch, project(1, x, up)?);
+    let Some(outputs) = outputs else {
+        return Ok(weights);
+    };
+    let act = backend.alloc_unset(&inner)?;
+    let args = [Arg::input(gate), Arg::input(up), Arg::output(&act)];
+    let at_activation = p.arithmetic.weighs();
+    let factors = if at_activation {
+        Arg::input(&weights)
+    } else {
+        Arg::Null
+    };
+    record(
+        batch,
+        swiglu_launch(backend, p, args, total * p.intermediate, factors)?,
+    );
+    record(batch, project(2, &act, outputs)?);
+
+    Ok(weights)
+}
+
+/// Uses the listed forward's projections for the captured picks.
+pub fn replay_listed<Q: QuantFormat<Layout: Stored>>(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    records: &impl Records<Q::Layout>,
+    arithmetic: &RecordArithmetic,
+    experts: &[rheon_layers::moe::ExpertRows<Backend>],
+    replay: rheon_gpu_backward::moe::ExpertReplay<'_, Backend>,
+) -> Result<()> {
+    let x = replay.x;
+    rheon_gpu_backward::moe::replay_listed(
+        backend,
+        batch,
+        p,
+        experts,
+        replay,
+        |batch, router, picks, gate_up, y| {
+            let leases = experts.iter().map(|expert| expert.lease.clone()).collect();
+            let list =
+                MoeRouted::<Swiglu, Q>::list(backend, p, records, router.experts, leases, None)?;
+            if !MoeRouted::<Swiglu, Q>::takes(backend, &list, arithmetic) {
+                return Err(Error::capability(RouteError::Unsupported));
+            }
+            routed_products(
+                backend, batch, p, &list, arithmetic, router, picks, x, gate_up, y,
+            )?;
+            batch.keep(list);
+            Ok(())
+        },
+    )
 }

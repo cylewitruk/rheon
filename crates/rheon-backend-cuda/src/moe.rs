@@ -1,11 +1,11 @@
 //! Mixture-of-experts: the router, an expert's steps on its record in its lease's buffer, SwiGLU experts made of those steps, and
 //! the weighted combination of their outputs.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    Activations, DType, Error, ExpertKey, PickId, QuantFormat, Records, Result, Routing,
-    TensorDesc, WeightArithmetic,
+    Activations, DType, Error, ExpertKey, PickId, QuantFormat, RecordArithmetic, Records, Result,
+    Routing, TensorDesc, WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
 use rheon_layers::{
@@ -285,59 +285,174 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        let t = Element::new(params.dtype)?;
-        let rows = t.rows(x, params.hidden)?;
-        for layout in records.layouts() {
-            swiglu_record(params, layout)?;
-        }
-        let picks = check_experts(records, rows, &experts)?;
-        params.rows(picks).check_bytes(out.byte_len())?;
-        let activations = params.activations();
-        let order = pick_order(&experts);
-        let mut taken = self.alloc_unset(&params.rows(picks))?;
-        let mut gate = self.alloc_unset(&params.inner(picks))?;
-        let mut up = self.alloc_unset(&params.inner(picks))?;
-        let act = self.alloc_unset(&params.inner(picks))?;
-        let weights = match pick_weights(params, &experts) {
-            Some(weights) if picks > 0 => Arg::In(table(self, &weights)?.0),
-            _ => Arg::Null,
-        };
-        let product = |batch: &mut Batch, at: usize, x: &Buffer, out: &mut Buffer| {
-            ExpertSteps::<Q>::record_product(
-                self,
-                batch,
-                params.dtype,
-                arithmetic.at(at),
-                records,
-                &experts,
-                at,
-                x,
-                out,
-            )
-        };
         batch.atomically(|batch| {
             for expert in &experts {
                 batch.wait(expert.lease.loaded());
             }
-            if picks > 0 {
-                ExpertSteps::<Q>::take(self, batch, &activations, x, &order, &mut taken)?;
-                product(batch, 0, &taken, &mut gate)?;
-                product(batch, 1, &taken, &mut up)?;
-                let args = [
-                    Arg::In(Arc::clone(&gate.0)),
-                    Arg::In(Arc::clone(&up.0)),
-                    Arg::Out(Arc::clone(&act.0)),
-                ];
-                let n = picks * params.intermediate;
-                record(batch, swiglu_launch(self, params, args, n, weights)?);
-                product(batch, 2, &act, out)?;
-            }
-            Ok(())
+            experts_forward::<Q>(
+                self,
+                batch,
+                params,
+                records,
+                arithmetic,
+                x,
+                &experts,
+                Some(out),
+                None,
+            )
         })?;
         for expert in experts {
             batch.retain(expert.lease);
         }
         Ok(())
+    }
+}
+
+/// Records the native expert projections, exposing gate and up for the backward.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "record projections and their optional intermediates"
+)]
+fn experts_forward<Q: QuantFormat<Layout: Stored>>(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &SwigluParams,
+    records: &impl Records<Q::Layout>,
+    arithmetic: &RecordArithmetic,
+    x: &Buffer,
+    experts: &[ExpertRows<Backend>],
+    out: Option<&mut Buffer>,
+    saved: Option<[&mut Buffer; 2]>,
+) -> Result<()> {
+    let t = Element::new(params.dtype)?;
+    let rows = t.rows(x, params.hidden)?;
+    for layout in records.layouts() {
+        swiglu_record(params, layout)?;
+    }
+    let picks = check_experts(records, rows, experts)?;
+    if let Some(out) = &out {
+        params.rows(picks).check_bytes(out.byte_len())?;
+    }
+    let activations = params.activations();
+    let order = pick_order(experts);
+    let mut taken = backend.alloc_unset(&params.rows(picks))?;
+    let inner = params.inner(picks);
+    let [mut gate_alloc, mut up_alloc];
+    let [gate, up] = if let Some([gate, up]) = saved {
+        inner.check_bytes(gate.byte_len())?;
+        inner.check_bytes(up.byte_len())?;
+        [gate, up]
+    } else {
+        gate_alloc = backend.alloc_unset(&inner)?;
+        up_alloc = backend.alloc_unset(&inner)?;
+        [&mut gate_alloc, &mut up_alloc]
+    };
+    let weights = match pick_weights(params, experts) {
+        Some(weights) if picks > 0 => Arg::In(table(backend, &weights)?.0),
+        _ => Arg::Null,
+    };
+    let product = |batch: &mut Batch, at: usize, x: &Buffer, out: &mut Buffer| {
+        ExpertSteps::<Q>::record_product(
+            backend,
+            batch,
+            params.dtype,
+            arithmetic.at(at),
+            records,
+            experts,
+            at,
+            x,
+            out,
+        )
+    };
+    batch.atomically(|batch| {
+        if picks > 0 {
+            ExpertSteps::<Q>::take(backend, batch, &activations, x, &order, &mut taken)?;
+            product(batch, 0, &taken, gate)?;
+            product(batch, 1, &taken, up)?;
+            let Some(out) = out else {
+                return Ok(());
+            };
+            let act = backend.alloc_unset(&inner)?;
+            let args = [
+                Arg::In(Arc::clone(&gate.0)),
+                Arg::In(Arc::clone(&up.0)),
+                Arg::Out(Arc::clone(&act.0)),
+            ];
+            let n = picks * params.intermediate;
+            record(batch, swiglu_launch(backend, params, args, n, weights)?);
+            product(batch, 2, &act, out)?;
+        }
+        Ok(())
+    })
+}
+
+impl<Q: QuantFormat<Layout: Stored>> rheon_gpu_backward::moe::ExpertBackProducts<Q> for Backend
+where
+    Backend: rheon_layers::base::LinearBack<Q, Matrix = crate::matrix::Matrix>,
+{
+    fn replay_experts(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        records: &impl Records<Q::Layout>,
+        arithmetic: &RecordArithmetic,
+        experts: &[ExpertRows<Self>],
+        replay: rheon_gpu_backward::moe::ExpertReplay<'_, Self>,
+    ) -> Result<()> {
+        if replay.listed.is_some() {
+            return crate::routed::replay_listed::<Q>(
+                self, batch, params, records, arithmetic, experts, replay,
+            );
+        }
+        experts_forward::<Q>(
+            self,
+            batch,
+            params,
+            records,
+            arithmetic,
+            replay.x,
+            experts,
+            replay.y,
+            Some(replay.gate_up),
+        )
+    }
+
+    fn transpose_record(
+        &self,
+        batch: &mut Batch,
+        types: (DType, rheon_core::WeightArithmetic),
+        (record, lease): (
+            &rheon_core::RecordMatrix<Q::Layout>,
+            &rheon_core::Lease<Self>,
+        ),
+        rows: Range<usize>,
+        dy: &Buffer,
+        dx: rheon_layers::base::Contribution<'_, Self>,
+    ) -> Result<()> {
+        let matrix =
+            record
+                .layout
+                .matrix(&lease.buffer().0, [record.rows, record.cols], &record.parts)?;
+        crate::backward::linear_rows(self, batch, types, &matrix, rows, dy, dx)
+    }
+}
+
+impl<Q: QuantFormat<Layout: Stored>> rheon_layers::moe::MoeExpertsBack<Swiglu, Q> for Backend
+where
+    Backend: rheon_layers::base::LinearBack<Q, Matrix = crate::matrix::Matrix>,
+{
+    fn moe_experts_back(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        records: &impl Records<Q::Layout>,
+        arithmetic: &RecordArithmetic,
+        experts: Vec<ExpertRows<Self>>,
+        gradient: rheon_layers::moe::ExpertBackward<'_, Self>,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::experts_back::<Self, Q>(
+            self, batch, p, records, arithmetic, experts, gradient,
+        )
     }
 }
 
@@ -424,22 +539,9 @@ impl MoeRouter for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let t = Element::new(params.dtype)?;
         let rows = check_router(params, weights, x, out)?;
         let sigmoids = self.alloc_unset(&TensorDesc::new(DType::F32, [rows, params.experts]))?;
-        let scored = Launch::over(
-            &self.device,
-            kernel(self, t.kernel(ROUTER_SCORES))?,
-            u64_of(rows * params.experts),
-            vec![
-                Arg::In(Arc::clone(&x.0)),
-                Arg::In(Arc::clone(&weights.matrix.0)),
-                Arg::Out(Arc::clone(&sigmoids.0)),
-                Arg::U64(u64_of(rows)),
-                Arg::U64(u64_of(params.hidden)),
-                Arg::U64(u64_of(params.experts)),
-            ],
-        )?;
+        let scored = fused_scores(self, params, &weights.matrix, x, &sigmoids)?;
         let picked = Launch::over(
             &self.device,
             kernel(self, "router_picks")?,
@@ -462,6 +564,47 @@ impl MoeRouter for Backend {
 
     fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
         params.decode(&route.to_bytes()?)
+    }
+}
+
+/// Records the same unbiased scores in either pass.
+fn fused_scores(
+    backend: &Backend,
+    p: &RouterParams,
+    matrix: &Buffer,
+    x: &Buffer,
+    scores: &Buffer,
+) -> Result<Launch> {
+    let [rows, _] =
+        check_logits::<Backend>([p.dtype, DType::F32], p.hidden, matrix, None, x, scores)?;
+    TensorDesc::new(DType::F32, [rows, p.experts]).check_bytes(scores.byte_len())?;
+    let t = Element::new(p.dtype)?;
+    Launch::over(
+        &backend.device,
+        kernel(backend, t.kernel(ROUTER_SCORES))?,
+        u64_of(rows * p.experts),
+        vec![
+            Arg::input(x),
+            Arg::input(matrix),
+            Arg::output(scores),
+            Arg::U64(u64_of(rows)),
+            Arg::U64(u64_of(p.hidden)),
+            Arg::U64(u64_of(p.experts)),
+        ],
+    )
+}
+
+impl rheon_layers::moe::FusedRouteScores for Backend {
+    fn fused_scores(
+        &self,
+        batch: &mut Batch,
+        p: &RouterParams,
+        matrix: &Buffer,
+        x: &Buffer,
+        scores: &mut Buffer,
+    ) -> Result<()> {
+        record(batch, fused_scores(self, p, matrix, x, scores)?);
+        Ok(())
     }
 }
 

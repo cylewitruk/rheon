@@ -496,6 +496,17 @@ matrix_families!(
 );
 
 impl CopyRows for Backend {
+    fn copy_indexed(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        source: &Buffer,
+        indices: &[usize],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::copy_indexed(self, batch, width, source, indices, out)
+    }
+
     fn copy_rows(
         &self,
         batch: &mut Batch,
