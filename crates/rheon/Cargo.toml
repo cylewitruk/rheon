@@ -27,6 +27,8 @@ quant-fp = [
     "rheon-backend-cuda?/quant-fp",
     "rheon-backend-vulkan?/quant-fp",
 ]
+# The trainer and resident expert adapter policy.
+training = ["dep:rheon-train", "dep:rheon-train-experts"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend; and the engine's suites, which a
 # model's tests declare.
 testing = [
@@ -59,6 +61,8 @@ rheon-chat.workspace = true
 rheon-tokens.workspace = true
 rheon-cluster.workspace = true
 rheon-parallel-expert.workspace = true
+rheon-train = { workspace = true, optional = true }
+rheon-train-experts = { workspace = true, optional = true }
 rheon-testing = { workspace = true, optional = true }
 rheon-transport.workspace = true
 rheon-predict.workspace = true

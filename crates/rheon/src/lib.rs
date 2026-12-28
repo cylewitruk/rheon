@@ -62,5 +62,9 @@ pub use rheon_sample as sample;
 pub use rheon_sched_single as sched_single;
 pub use rheon_states as states;
 pub use rheon_tokens as tokens;
+#[cfg(feature = "training")]
+pub use rheon_train as train;
+#[cfg(feature = "training")]
+pub use rheon_train_experts as train_experts;
 pub use rheon_transport as transport;
 pub use rheon_weights_safetensors as safetensors;

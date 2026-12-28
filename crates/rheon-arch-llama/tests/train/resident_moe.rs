@@ -47,13 +47,15 @@ use rheon_train::{CrossEntropy, Trainer};
 
 use super::{FILE, RANK, SCALE, Weights, adam, fixture, key, source, update};
 
+#[path = "resident_moe/adapters_local.rs"]
+mod adapters_local;
 #[path = "resident_moe/adapters_numerical.rs"]
 mod adapters_numerical;
 #[path = "resident_moe/distributed.rs"]
 mod distributed;
 
-type Choices<R, D> =
-    Composed<Attention, Gated, Plain, Table, NoTokens, NoDraft, RoutedExperts<Swiglu, R, D>>;
+type Choices<R, D, H = Table> =
+    Composed<Attention, Gated, Plain, H, NoTokens, NoDraft, RoutedExperts<Swiglu, R, D>>;
 type Experts = Set<Swiglu, Dense, Own>;
 type Soft = Packed<Softmax, Best, OfScores>;
 type HostScores = Parted<SqrtSoftplus, Best, OfScores>;
@@ -86,10 +88,6 @@ where
     described_layers(weight, 1)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one decoder description and its frozen weights"
-)]
 fn described_layers<R, D>(
     weight: PickWeight,
     layers: usize,
@@ -97,6 +95,22 @@ fn described_layers<R, D>(
 where
     R: spec::Describe<Description = RouteSpec<OfScoresSpec>>,
     D: 'static,
+{
+    described_with_head::<R, D, Table>(weight, layers)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one decoder description and its frozen weights"
+)]
+fn described_with_head<R, D, H>(
+    weight: PickWeight,
+    layers: usize,
+) -> (spec::Resolved<Choices<R, D, H>>, WeightsOf)
+where
+    R: spec::Describe<Description = RouteSpec<OfScoresSpec>>,
+    D: 'static,
+    H: spec::Describe<Description = TableSpec>,
 {
     let (c, base) = source();
     let attention = AttentionSpec {
@@ -131,7 +145,7 @@ where
         rounded: false,
         pick: None,
     };
-    let resolved = Spec::<Choices<R, D>>::new(c.hidden)
+    let resolved = Spec::<Choices<R, D, H>>::new(c.hidden)
         .rows(DType::F32)
         .joins(PlainSpec {
             eps: c.norm_eps,

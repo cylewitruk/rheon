@@ -5,7 +5,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -14,7 +14,7 @@ use rheon_core::{
     capability::Trains,
     ir::{Block, StepPlan, ValueId},
     lower::Lower,
-    pass::{Takes, TrainsPass},
+    pass::{Takes, TrainAttempt, TrainsPass},
 };
 use rheon_layers::base::{AddGradient, CopyRows};
 
@@ -43,6 +43,9 @@ pub enum TrainerError {
     /// The plan omitted its head statistics.
     #[error("a training plan without statistics")]
     NoStatistics,
+    /// The optimizer's update number cannot advance.
+    #[error("no update number after {0}")]
+    UpdateCount(u32),
 }
 
 /// A model's trainer: its backend, queue and model, the records that train and what its optimizer keeps of each, its objective and
@@ -179,6 +182,11 @@ where
         &self.model
     }
 
+    /// The trainer's plan passes.
+    pub const fn passes(&self) -> &R {
+        &self.passes
+    }
+
     /// The updates published.
     pub const fn count(&self) -> u32 {
         self.count
@@ -208,19 +216,49 @@ where
     /// over the rows that count, or none if it had nothing to learn and changed nothing. A failure leaves the model, the optimizer's
     /// state and the count as they were.
     pub fn update(&mut self, update: &[Example]) -> Result<Option<f32>> {
-        let Some(gradients) = self.gradients(update)? else {
+        let Some(seeds) = self.objective.seeds(update)? else {
             return Ok(None);
         };
-        self.step(&gradients.sums)?;
-        Ok(Some(gradients.loss))
+        let attempt = self.attempt();
+        let outcome = (|| {
+            self.passes.begin_attempt(attempt)?;
+            let gradients = self.compute_gradients(update, &seeds)?;
+            self.step(attempt, &gradients.sums)?;
+            self.passes.publish_attempt(attempt);
+            Ok(Some(gradients.loss))
+        })();
+        if outcome.is_err() {
+            self.passes.discard_attempt(attempt);
+        }
+        outcome
     }
 
-    /// The gradients of `update`'s sequences, in order: each one's forward and backward, its partials added to the update's sums,
-    /// the first written, each next added; and its mean loss over the rows that count. None if it has nothing to learn.
+    /// The gradients of `update`'s sequences, in order, and its mean loss. Parameter owners keep
+    /// their sums private to the attempt, and discard them when this preview ends.
     pub fn gradients(&self, update: &[Example]) -> Result<Option<Gradients<B>>> {
         let Some(seeds) = self.objective.seeds(update)? else {
             return Ok(None);
         };
+        let attempt = self.attempt();
+        let outcome = self
+            .passes
+            .begin_attempt(attempt)
+            .and_then(|()| self.compute_gradients(update, &seeds));
+        self.passes.discard_attempt(attempt);
+        outcome.map(Some)
+    }
+
+    /// An attempt identity distinct across trainers in this process.
+    fn attempt(&self) -> TrainAttempt {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        TrainAttempt {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            base: self.count,
+        }
+    }
+
+    /// Runs the forward and backward sequence walk in an open attempt.
+    fn compute_gradients(&self, update: &[Example], seeds: &[Vec<f32>]) -> Result<Gradients<B>> {
         // Every sequence's seeds, before anything runs.
         if seeds.len() != update.len() {
             return Err(Error::mismatch(ObjectiveError::Sequences {
@@ -228,7 +266,7 @@ where
                 expected: update.len(),
             }));
         }
-        for (sequence, (example, values)) in update.iter().zip(&seeds).enumerate() {
+        for (sequence, (example, values)) in update.iter().zip(seeds).enumerate() {
             let expected = 2 * example.tokens.len();
             if values.len() != expected {
                 return Err(Error::mismatch(ObjectiveError::Seeds {
@@ -241,7 +279,7 @@ where
 
         let mut sums: BTreeMap<ParamKey, Option<Vec<B::Buffer>>> = BTreeMap::new();
         let mut stats = Vec::with_capacity(update.len());
-        for (example, seeds) in update.iter().zip(&seeds) {
+        for (example, seeds) in update.iter().zip(seeds) {
             example.check()?;
             stats.push(chunks::sequence(self, (example, seeds), &mut sums)?);
         }
@@ -257,13 +295,20 @@ where
                 key: key.clone(),
             }));
         }
-        Ok(Some(Gradients { loss, sums }))
+        Ok(Gradients { loss, sums })
     }
 
     /// The optimizer's step of every trained record from `sums`, published together once it has succeeded.
-    fn step(&mut self, sums: &BTreeMap<ParamKey, Vec<B::Buffer>>) -> Result<()> {
+    fn step(
+        &mut self,
+        attempt: TrainAttempt,
+        sums: &BTreeMap<ParamKey, Vec<B::Buffer>>,
+    ) -> Result<()> {
         let (b, model) = (&*self.backend, &self.model);
-        let number = self.count + 1;
+        let number = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| Error::request(TrainerError::UpdateCount(self.count)))?;
         let mut batch = self.queue.batch();
         let (mut records, mut states) = (Vec::new(), Vec::new());
         for key in &self.keys {
@@ -286,6 +331,7 @@ where
             states.push((key.clone(), state));
         }
         self.queue.commit(batch).wait_host()?;
+        self.passes.prepare_attempt(attempt)?;
         self.model.publish(records)?;
         self.states.extend(states);
         self.count = number;

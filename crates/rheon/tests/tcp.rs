@@ -846,6 +846,7 @@ fn resident_experts_differentiate_picks_over_tcp() {
         let mut output = backend.alloc_unset(&activations.rows(2)).unwrap();
         let marks = Arc::new(Marks::default());
         let share = Share {
+            id: None,
             backend: &backend,
             step: 1,
             layer: 0,

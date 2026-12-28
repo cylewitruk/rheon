@@ -63,8 +63,11 @@ where
     // Every chunk's plan first: which states pass a gradient between chunks is all of theirs.
     let (b, model, this) = (&*trainer.backend, &trainer.model, trainer);
     let mut plans = Vec::with_capacity(ranges.len());
+    let mut uses = Vec::new();
+    this.passes.training_uses(&mut uses);
     for range in &ranges {
-        let mut ctx = PlanCtx::new(b).training(model.uses(&this.keys, range.len())?);
+        let mut ctx =
+            PlanCtx::new(b).training(model.uses_alongside(&this.keys, range.len(), &uses)?);
         let shape = StepShape::Prefill {
             tokens: range.len(),
         };

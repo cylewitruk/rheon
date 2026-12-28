@@ -7,7 +7,8 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    Architecture, Backend, Cut, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower,
+    Architecture, Backend, Cut, ExpertCatalog, Experts, ParamUse, Result, ir::StepPlan,
+    lower::Lower,
 };
 
 /// A rewrite of a step plan.
@@ -123,6 +124,26 @@ where
     passes.lowerer::<A::Experts>(model.experts())
 }
 
+/// One try at the training update after `base`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrainAttempt {
+    /// Identity of this try within the coordinator's run.
+    pub id: u64,
+    /// Number of updates already published by the trainer.
+    pub base: u32,
+}
+
+/// A pass's parameter owner in a checkpoint operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterOwner {
+    /// The owner's manifest key.
+    pub name: String,
+    /// The live endpoint's identity.
+    pub instance: u64,
+    /// The published version of its parameters.
+    pub version: u64,
+}
+
 /// A pass whose inserted blocks have backwards: it lowers the [`Block::Back`](crate::ir::Block::Back) stages of the fragments it
 /// declares. An update that runs backward needs it of every pass; inference needs only [`Pass`].
 ///
@@ -143,6 +164,31 @@ pub trait TrainsPass<B: Backend>: Pass<B> {
     type LowerBack<'a, X: Experts>
     where
         Self: 'a;
+
+    /// Declares parameters owned by this pass before the model plans its head backward.
+    fn training_uses(&self, _: &mut Vec<ParamUse>) {}
+
+    /// Lists checkpoint owners of parameters held by this pass, with their published versions.
+    fn parameter_owners(&self, _: &mut Vec<ParameterOwner>) {}
+
+    /// Selects owner versions after their staged checkpoint state has been installed.
+    fn resume_owners(&self, _: &[(String, u64)], _: u32) {}
+
+    /// Begins isolated work for this try.
+    fn begin_attempt(&self, _: TrainAttempt) -> Result<()> {
+        Ok(())
+    }
+
+    /// Prepares replacements, with the current version still selected.
+    fn prepare_attempt(&self, _: TrainAttempt) -> Result<()> {
+        Ok(())
+    }
+
+    /// Selects the prepared version after the routing rank has published.
+    fn publish_attempt(&self, _: TrainAttempt) {}
+
+    /// Clears the try's work, if it started. The selected version is unchanged.
+    fn discard_attempt(&self, _: TrainAttempt) {}
 
     /// Adds cuts at which the host needs already-completed operands of this pass's backward.
     fn backward_cuts(&self, _: &StepPlan<B>, _: &mut Vec<Cut>) {}
@@ -215,6 +261,50 @@ macro_rules! impl_trains_pass_tuple {
     ($($p:ident),+) => {
         impl<B: Backend, $($p: TrainsPass<B>),+> TrainsPass<B> for ($($p,)+) {
             type LowerBack<'a, X: Experts> = ($($p::LowerBack<'a, X>,)+) where Self: 'a;
+
+            #[allow(non_snake_case)]
+            fn training_uses(&self, uses: &mut Vec<ParamUse>) {
+                let ($($p,)+) = self;
+                $($p.training_uses(uses);)+
+            }
+
+            #[allow(non_snake_case)]
+            fn parameter_owners(&self, names: &mut Vec<ParameterOwner>) {
+                let ($($p,)+) = self;
+                $($p.parameter_owners(names);)+
+            }
+
+            #[allow(non_snake_case)]
+            fn resume_owners(&self, versions: &[(String, u64)], count: u32) {
+                let ($($p,)+) = self;
+                $($p.resume_owners(versions, count);)+
+            }
+
+            #[allow(non_snake_case)]
+            fn begin_attempt(&self, attempt: TrainAttempt) -> Result<()> {
+                let ($($p,)+) = self;
+                $($p.begin_attempt(attempt)?;)+
+                Ok(())
+            }
+
+            #[allow(non_snake_case)]
+            fn prepare_attempt(&self, attempt: TrainAttempt) -> Result<()> {
+                let ($($p,)+) = self;
+                $($p.prepare_attempt(attempt)?;)+
+                Ok(())
+            }
+
+            #[allow(non_snake_case)]
+            fn publish_attempt(&self, attempt: TrainAttempt) {
+                let ($($p,)+) = self;
+                $($p.publish_attempt(attempt);)+
+            }
+
+            #[allow(non_snake_case)]
+            fn discard_attempt(&self, attempt: TrainAttempt) {
+                let ($($p,)+) = self;
+                $($p.discard_attempt(attempt);)+
+            }
 
             #[allow(non_snake_case)]
             fn backward_cuts(&self, plan: &StepPlan<B>, cuts: &mut Vec<Cut>) {

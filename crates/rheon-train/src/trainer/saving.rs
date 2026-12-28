@@ -5,11 +5,14 @@ use std::{
     num::ParseIntError,
 };
 
-use rheon_core::{Backend, Error, ParamKey, ReadBack, TensorFile, TensorView, capability::Trains};
+use rheon_core::{
+    Backend, Error, ParamKey, ReadBack, TensorFile, TensorView, capability::Trains,
+    pass::TrainsPass,
+};
 use rheon_layers::base::{Adapted, SavesTerms, Version, adapted_of, name_adapted};
 
 use super::Trainer;
-use crate::{Run, RunError, SavesState};
+use crate::{Manifest, Run, RunError, SavesState};
 
 /// Failures reading or writing a trainer checkpoint.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +26,9 @@ pub enum CheckpointError {
     /// The trainer metadata or tensor names are invalid.
     #[error("{0}")]
     State(#[from] StateError),
+    /// The checkpoint must account for parameter owners outside the trainer.
+    #[error("checkpoint requires files for every parameter owner")]
+    Owners,
 }
 
 /// The outcome of a trainer checkpoint operation.
@@ -151,10 +157,12 @@ where
     B: Backend + ReadBack,
     A: Trains<B> + SavesTerms<B>,
     P: SavesState<B>,
+    R: TrainsPass<B>,
 {
     /// Saves the trainer's current version into `run`, between updates, with `data`, the caller's place in its data: its owner's
     /// folder, then the manifest. Gives the version's generation.
     pub fn save(&self, run: &mut Run, data: &str) -> Result<u64> {
+        self.trainer_only()?;
         let generation = run.next_generation()?;
         let mut owning = run.stage(generation, OWNER)?;
         for (name, file) in self.files(run, generation, data)? {
@@ -163,6 +171,26 @@ where
         let owned = owning.publish()?;
         run.commit(generation, self.count, vec![owned])?;
         Ok(generation)
+    }
+
+    /// Rejects a trainer-only checkpoint when a pass owns trainable records.
+    fn trainer_only(&self) -> Result<()> {
+        let mut owners = Vec::new();
+        self.passes.parameter_owners(&mut owners);
+        if !owners.is_empty() {
+            return Err(CheckpointError::Owners);
+        }
+        Ok(())
+    }
+
+    /// Checks that resuming will restore every parameter owner.
+    fn trainer_manifest<'r>(&self, run: &'r Run) -> Result<&'r Manifest> {
+        self.trainer_only()?;
+        let manifest = run.manifest();
+        if manifest.owners.keys().any(|name| name != OWNER) {
+            return Err(CheckpointError::Owners);
+        }
+        Ok(manifest)
     }
 
     /// The files of the trainer's version `generation` of `run`, with `data`, by name: its terms' and its own state's.
@@ -200,7 +228,7 @@ where
     /// Goes on from `run`'s current version: its terms in place of the model's, its optimizer's states and its count. Gives back the
     /// caller's place in its data. Reads and checks the version whole first; a refusal leaves the trainer as it was.
     pub fn go_on(&mut self, run: &Run) -> Result<String> {
-        let manifest = run.manifest();
+        let manifest = self.trainer_manifest(run)?;
         let terms = run.read(OWNER, TERMS)?;
         let state = run.read(OWNER, STATE)?;
         let meta = |key: &'static str| {

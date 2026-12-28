@@ -32,6 +32,7 @@ rheon-settings.workspace = true
 rheon-states.workspace = true
 rheon-testing.workspace = true
 rheon-train.workspace = true
+rheon-train-experts.workspace = true
 rheon-weights-safetensors.workspace = true
 tempfile = "3.27"
 

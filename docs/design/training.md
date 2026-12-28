@@ -159,6 +159,22 @@ the native record products, transpose and row operations. CPU commands decode le
 for an expert's work. GPU commands read the record through native views. The term path is opt-in. Expert products without
 terms use the existing frozen expert operations.
 
+The pass declares its parameter uses before the architecture budgets the head backward. It marks each trained layer with
+`ParamUse::Experts`, including when no model term trains, and uses the existing route, partition and gather. The forward and backward of every share use the same
+term version and actual picks, with one slot for every repeated pick. The backward recomputes only the expert intermediates.
+It applies pick weighting at the forward's activation or output boundary, and returns only the input and weight cotangents
+needed upstream. A zero-weight pick can still give a weight cotangent. The router and shared branch stay on the routing rank.
+
+Owners allocate and sum term gradient partials on their devices in the original per-expert pick order, then fold chunks in
+the trainer's backward order. The optimizer steps each owned record once after the attempt's gradients are complete.
+Regular Adam gives an unpicked record a zero gradient, so its moments and parameter evolve as for an explicit zero. A
+future touched-only optimizer can use the picked-record set. Neither parameter gradients nor optimizer state are reduced
+over ranks.
+
+The resident owner prepares parameters and optimizer state together before the routing trainer selects a new version.
+A gradient preview discards its owner-local sums. A failed update leaves the selected version in place.
+Trainer-only checkpoint entry points refuse a pass with trainable owners.
+
 The [projection fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters_numerical.rs) uses independent numerical
 derivatives for all three slots and both weighting points.
 

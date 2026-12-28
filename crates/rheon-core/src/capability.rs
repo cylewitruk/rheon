@@ -8,8 +8,8 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::{
-    Architecture, Backend, Boundary, Cut, ExpertStore, FreezeStep, ParamKey, Queue, Result,
-    SequenceState,
+    Architecture, Backend, Boundary, Cut, ExpertStore, FreezeStep, ParamKey, ParamUse, Queue,
+    Result, SequenceState,
     ir::{self, Back, Backward, Bindings, Block, Stage, StepPlan, Training},
     lower::{Captures, LowerCx},
     params::Lent,
@@ -201,6 +201,12 @@ pub trait Trains<B: Backend>: Stats<B, State: FreezeStep<B>> {
     /// them, and how its head takes the rows for what the backward is asked. Fails on a key it has no record for, or whose record has
     /// no tensors to step and rebuild.
     fn uses(&self, keys: &[ParamKey], rows: usize) -> Result<Training>;
+
+    /// As [`uses`](Self::uses), with parameters contributed by passes before head planning.
+    /// An architecture whose head has a budget uses all of them to decide its backward operands.
+    fn uses_alongside(&self, keys: &[ParamKey], rows: usize, _: &[ParamUse]) -> Result<Training> {
+        self.uses(keys, rows)
+    }
 
     /// A gradient in progress for `key`'s record, with no rows yet.
     fn grads(&self, key: &ParamKey) -> Result<Self::Grads>;
