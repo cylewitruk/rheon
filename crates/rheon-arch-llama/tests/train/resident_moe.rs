@@ -10,10 +10,10 @@ use std::{
 };
 
 use rheon_core::{
-    Backend as Device, CombineOrder, Cut, DType, Dense, DenseLayout, DeviceBuffer as _, Error,
-    ExpertCatalog, ExpertKey, ExpertStore, Lease, PickId, Picks, Priority, ProductKey, ReadBack,
-    RecordArithmetic, Records, Result, RouteRow, Routing, Set, Slot, TensorDesc, TensorFile,
-    TensorSource, TensorView,
+    Backend as Device, BufferWriter as _, CombineOrder, Cut, DType, Dense, DenseLayout,
+    DeviceBuffer as _, Error, ExpertCatalog, ExpertKey, ExpertStore, Lease, PickId, Picks,
+    Priority, ProductKey, ReadBack, RecordArithmetic, RecordLayout, Records, Result, RouteRow,
+    Routing, Set, Slot, TensorDesc, TensorFile, TensorSource, TensorView, WeightArithmetic,
     capability::{ResidentStore, Trains},
     ir::{Block, PlanCtx, StepShape},
 };
@@ -30,17 +30,18 @@ use rheon_layers::{
     ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
     moe::{
         Best, ExpertBackward, ExpertRows, FixedRouteBack, Fused, FusedRouteScores, Listed,
-        MoeBlock, MoeExpertsBack, Normalize, OfScores, OfScoresParams, OnHost, Own, Packed,
-        PackedRouteScores, Parted, PartedParams, PartedWeights, Raw, RouteSteps, RouterBackward,
-        RouterParams, RouterWeights, Routes, RoutesBack, ScoreBack as _, Softmax, SqrtSoftplus,
-        Swiglu, Table as TokenTable, moe_block_back, pick_order, request,
+        MoeBlock, MoeExpertsBack, MoeRouted, Normalize, OfScores, OfScoresParams, OnHost, Own,
+        Packed, PackedRouteScores, Parted, PartedParams, PartedWeights, Raw, RouteSteps,
+        RouterBackward, RouterParams, RouterWeights, Routes, RoutesBack, ScoreBack as _, Softmax,
+        SqrtSoftplus, Swiglu, Table as TokenTable, moe_block_back, pick_order, request,
     },
     residual::{NormRounding, Plain},
 };
 use rheon_mixers::Attention;
+use rheon_quant_mlx::{Affine, AffineLayout, testing::experts::record};
 use rheon_testing::{
     device::{read, run, upload},
-    values::near,
+    values::{near, pattern},
 };
 use rheon_train::{CrossEntropy, Trainer};
 
@@ -411,6 +412,32 @@ macro_rules! check {
     }};
 }
 
+macro_rules! families {
+    ($backend:ty) => {{
+        check!(
+            <$backend>::new().unwrap(),
+            Fused,
+            OnHost,
+            PickWeight::Output,
+            false
+        );
+        check!(
+            <$backend>::new().unwrap(),
+            HostScores,
+            OnHost,
+            PickWeight::Activation,
+            false
+        );
+        check!(
+            <$backend>::new().unwrap(),
+            Soft,
+            Listed,
+            PickWeight::Output,
+            true
+        );
+    }};
+}
+
 #[test]
 fn resident_cpu() {
     check!(
@@ -434,6 +461,18 @@ fn resident_cpu() {
         PickWeight::Output,
         true
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn resident_metal() {
+    families!(rheon_backend_metal::Backend);
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn resident_cuda() {
+    families!(rheon_backend_cuda::Backend);
 }
 
 /// Numerical input and weight derivatives on a repeated pick of weight zero.
@@ -813,6 +852,211 @@ fn fixed_cpu() {
     fixed_experts!(rheon_backend_cpu::Backend::new());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn fixed_metal() {
+    fixed_experts!(rheon_backend_metal::Backend::new().unwrap());
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn fixed_cuda() {
+    fixed_experts!(rheon_backend_cuda::Backend::new().unwrap());
+}
+
+/// Applies the same seed to one leased affine record on every backend.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same affine lease is used by forward and backward"
+)]
+fn affine_back<B>(
+    backend: &B,
+    params: &SwigluParams,
+    layout: &RecordLayout<AffineLayout>,
+    record: &[u8],
+    (arithmetic, listed): (WeightArithmetic, bool),
+) -> (Vec<f32>, Vec<f32>)
+where
+    B: ReadBack + MoeExpertsBack<Swiglu, Affine> + MoeRouted<Swiglu, Affine>,
+{
+    let key = ExpertKey {
+        layer: 0,
+        expert: 0,
+    };
+    let mut slot = Slot::new(backend, 0, &TensorDesc::new(DType::U8, [record.len()])).unwrap();
+    let fill = Slot::assign(&mut slot, key, backend).unwrap();
+    fill.writer().write(0, record).unwrap();
+    fill.finish(Ok(()));
+
+    let x = upload(backend, params.dtype, &pattern(2 * params.hidden, 17));
+    let seed = pattern(2 * params.hidden, 22);
+    let dy = upload(backend, DType::F32, &seed);
+    let weights = if listed { [1.0; 2] } else { [0.75, 0.0] };
+    let route = Routing {
+        rows: weights
+            .into_iter()
+            .rev()
+            .map(|w| RouteRow {
+                ids: vec![0],
+                weights: vec![w],
+            })
+            .collect(),
+        order: CombineOrder::Pick,
+    };
+    let expert = ExpertRows {
+        lease: Slot::lease(&slot).unwrap(),
+        picks: vec![
+            PickId {
+                row: 1,
+                position: 0,
+            },
+            PickId {
+                row: 0,
+                position: 0,
+            },
+        ],
+        weights: weights.to_vec(),
+    };
+    let mut dx = backend
+        .alloc_unset(&TensorDesc::new(DType::F32, [2, params.hidden]))
+        .unwrap();
+    let mut dw = backend
+        .alloc_unset(&TensorDesc::new(DType::F32, [2]))
+        .unwrap();
+    let arithmetic = RecordArithmetic::from([arithmetic; 3]);
+    run(backend, |batch| {
+        backend.moe_experts_back(
+            batch,
+            params,
+            layout,
+            &arithmetic,
+            vec![expert],
+            ExpertBackward {
+                listed: listed.then_some(&route),
+                x: &x,
+                dy: &dy,
+                inputs: Some(&mut dx),
+                weights: Some(&mut dw),
+            },
+        )
+    })
+    .unwrap();
+
+    let weights = read(backend, DType::F32, &dw);
+    if listed {
+        let router = RouterParams {
+            dtype: params.dtype,
+            hidden: params.hidden,
+            experts: 1,
+            top: 1,
+            normalize: Normalize::Never,
+            scale: 1.0,
+            order: route.order,
+        };
+        let packed = router.encode(&route.rows).unwrap();
+        let packed = backend
+            .upload(&TensorView::new(router.route(2), &packed).unwrap())
+            .unwrap();
+        let list = Arc::new(
+            backend
+                .list(params, layout, 1, vec![Slot::lease(&slot).unwrap()], None)
+                .unwrap(),
+        );
+        assert!(backend.takes(&list, &arithmetic));
+        let mut y = backend.alloc_unset(&params.rows(2)).unwrap();
+        run(backend, |batch| {
+            backend.moe_routed(
+                batch,
+                params,
+                &list,
+                &arithmetic,
+                &router,
+                &packed,
+                &x,
+                &mut y,
+            )
+        })
+        .unwrap();
+        let y = read(backend, params.dtype, &y);
+        let expected: Vec<_> = y
+            .chunks_exact(params.hidden)
+            .zip(seed.chunks_exact(params.hidden))
+            .rev()
+            .map(|(y, seed)| y.iter().zip(seed).map(|(y, seed)| y * seed).sum())
+            .collect();
+        near(
+            &weights,
+            &expected,
+            1e-6,
+            "affine weight gradient from the listed forward",
+        );
+    }
+    (read(backend, DType::F32, &dx), weights)
+}
+
+/// Both weight points, three matrix arithmetic modes and independent record layouts.
+fn affine<B: ReadBack + MoeExpertsBack<Swiglu, Affine> + MoeRouted<Swiglu, Affine>>(backend: &B) {
+    let cpu = rheon_backend_cpu::Backend::new();
+    let params = SwigluParams {
+        dtype: DType::BF16,
+        hidden: 256,
+        intermediate: 256,
+        clamp: Some(0.5),
+        stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
+    };
+    let (layout, record) = record(&params, 0, [(32, true, 5), (64, true, 5), (128, false, 5)]);
+    for weight in [PickWeight::Output, PickWeight::Activation] {
+        let mut params = params;
+        params.arithmetic.weight = weight;
+        for arithmetic in [
+            WeightArithmetic::Stored,
+            WeightArithmetic::Rounded,
+            WeightArithmetic::Fused,
+        ] {
+            let (cpu_inputs, cpu_picks) =
+                affine_back(&cpu, &params, &layout, &record, (arithmetic, false));
+            let (input_gradient, pick_gradient) =
+                affine_back(backend, &params, &layout, &record, (arithmetic, false));
+            let case = format!("{weight:?}, {arithmetic:?}");
+            assert!(cpu_inputs.iter().any(|v| v.abs() > 0.01), "{case}");
+            assert!(
+                cpu_picks[1].abs() > 0.01,
+                "{case}: the zero-weight pick's cotangent"
+            );
+            near(&input_gradient, &cpu_inputs, 0.002, &case);
+            near(&pick_gradient, &cpu_picks, 0.002, &case);
+        }
+    }
+
+    let fused = (WeightArithmetic::Fused, true);
+    let (cpu_inputs, cpu_picks) = affine_back(&cpu, &params, &layout, &record, fused);
+    let (input_gradient, pick_gradient) = affine_back(backend, &params, &layout, &record, fused);
+    near(
+        &input_gradient,
+        &cpu_inputs,
+        0.002,
+        "listed affine input gradient",
+    );
+    near(
+        &pick_gradient,
+        &cpu_picks,
+        0.002,
+        "listed affine pick gradient",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn affine_metal() {
+    affine(&rheon_backend_metal::Backend::new().unwrap());
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn affine_cuda() {
+    affine(&rheon_backend_cuda::Backend::new().unwrap());
+}
 /// A tiny normalized sum must give finite gradients, even for a zero seed.
 fn fused_small_scores<B: ReadBack + FusedRouteScores + FixedRouteBack>(backend: &B) {
     let params = RouterParams {

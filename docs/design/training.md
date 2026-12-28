@@ -1,6 +1,6 @@
 # Pruning and training
 
-rheon trains LoRA terms on made-up dense decoders on CPU, Metal and software Vulkan, and a routed decoder on CPU. CUDA has off-device checks.
+rheon trains LoRA terms on made-up dense and routed decoders on CPU and Metal, and a dense decoder on software Vulkan. CUDA has off-device checks.
 Routed training walks through frozen resident experts and routers. Training their parameters, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training are planned:
 [backwards](https://github.com/cylewitruk/rheon/issues/322), [experts](https://github.com/cylewitruk/rheon/issues/324).
@@ -9,7 +9,7 @@ gradients of recurrent states between chunks, replayed or spilled values, pruned
 | ---- | ---- | ---- |
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
-| [Backward families](#backward-families) | Dense LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device. Resident routed LoRA on CPU | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [Backward families](#backward-families) | Dense and resident routed LoRA on CPU and Metal, dense LoRA on software Vulkan, and CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
 
 See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
@@ -100,10 +100,10 @@ piece for inference. The layer uses the expert catalog's records and the forward
 The [routed training fixture](../../crates/rheon-arch-llama/tests/train/resident_moe.rs) trains an adapter before a routed layer
 with a shared expert. It compares whole and segmented, chunked updates under both activation policies, including a failed lease
 and retry. Fixed-pick checks differentiate the three route forms numerically. Expert checks cover repeated and zero weights, both
-weighting points and listed dense experts.
+weighting points, and dense and MLX affine records. Device replay is checked with listed dense and paletted affine experts.
 The host route keeps only its derivative factors, typically one float per score or none for raw scores.
 
-The resident path serves one owner. Tests emulate uneven ownership by running subsets on the CPU, then
+The resident path serves one owner. Tests emulate uneven ownership by running subsets on the CPU and the tested backend, then
 assembling reversed replies in the route's order. They check numerical agreement. Live [peer exchange](https://github.com/cylewitruk/rheon/issues/326),
 cross-device bitwise agreement, on-demand training and trainable expert and router parameters remain unqualified.
 
@@ -244,7 +244,7 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
 | Backward families | No backward yet |
 | ---- | ---- |
 | Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed |
-| Resident SwiGLU experts with frozen routers on CPU | Expert and router parameters, on-demand expert training and expert gradients across ranks |
+| Resident SwiGLU experts in dense and MLX affine records, with frozen routers on CPU, Metal and CUDA | Expert and router parameters, on-demand expert training and expert gradients across ranks |
 | Rotations; attention over rows (`All`, `Window`), by softmax, with a sink and score steps, plain or gated keys | Attention by an index or over several sources, latent attention, recurrent layers |
 | The plain residual; a head (`Table`) and token statistics | Other residuals, n-gram parts, the join of the layer that guesses, embeddings |
 

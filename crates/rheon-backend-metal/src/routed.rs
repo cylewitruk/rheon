@@ -248,7 +248,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         let scalar = Scalar::new(params.dtype)?;
         let count = list.table.experts.len();
         let rows = check_routed::<Self>(router, count, picks, x, out)?;
-        let call = Call::new::<Q>(self, params, list, arithmetic, router, picks, rows)?;
+        let call = Call::new::<Q>(self, params, list, arithmetic, router, picks, rows, None)?;
         let (hidden, total) = (params.hidden, call.total);
         let outputs = self.alloc(&params.rows(total))?;
         let outputs = view(&outputs).part(params.dtype, 0, total * hidden);
@@ -275,7 +275,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             let kernel = Kernel::new(Family::Moe, "order_route", &arguments);
             // SAFETY: the route holds its rows, the table an entry per expert, and the tables what `combine` needs for them.
             unsafe { base::values(self, batch, kernel, [rows, 1], order) }?;
-            call.record(self, batch, view(x), outputs.clone())?;
+            call.record(self, batch, view(x), Some(outputs.clone()))?;
             let combine = Arguments::default().buffer(0, outputs, Use::Read);
             let combine = combine
                 .buffer(1, sources, Use::Read)
@@ -309,7 +309,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
     ) -> Result<()> {
         let count = list.table.experts.len();
         let rows = check_early::<Self>(router, count, picks, x, outputs)?;
-        let call = Call::new::<Q>(self, params, list, arithmetic, router, picks, rows)?;
+        let call = Call::new::<Q>(self, params, list, arithmetic, router, picks, rows, None)?;
         let outputs = view(outputs).part(params.dtype, 0, call.total * params.hidden);
         batch.atomically(|batch| {
             let check = Arguments::in_order(
@@ -320,7 +320,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
             let kernel = Kernel::new(Family::Moe, "check_route", &["2".into()]);
             // SAFETY: the route holds its rows.
             unsafe { base::values(self, batch, kernel, [rows, 1], check) }?;
-            call.record(self, batch, view(x), outputs)
+            call.record(self, batch, view(x), Some(outputs))
         })
     }
 
@@ -375,12 +375,16 @@ struct Call<'a> {
     picks: Picks,
     /// How many there are.
     total: usize,
-    /// What gates, ups and activations are written to.
-    scratch: [View; 3],
+    /// What gates and ups are written to.
+    projected: [View; 2],
 }
 
 impl<'a> Call<'a> {
     /// Fails unless the list is of such experts, and takes them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "device route and saved projections"
+    )]
     fn new<Q: QuantFormat<Layout: Stored>>(
         backend: &Backend,
         params: &'a SwigluParams,
@@ -389,6 +393,7 @@ impl<'a> Call<'a> {
         router: &RouterParams,
         picks: &Buffer,
         rows: usize,
+        projected: Option<[&Buffer; 2]>,
     ) -> Result<Self> {
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
         if list.table.params != *params || !own {
@@ -410,12 +415,22 @@ impl<'a> Call<'a> {
             })
         };
         let total = rows.checked_mul(router.top).ok_or_else(too_large)?;
+        router.route(rows).check_bytes(picks.byte_len())?;
         let values = total
             .checked_mul(params.intermediate)
             .ok_or_else(too_large)?;
         let narrow = params.inner(total);
-        let [gate, up, act] = [(); 3].map(|()| backend.alloc(&narrow));
-        let scratch = [gate?, up?, act?].map(|b| view(&b).part(params.dtype, 0, values));
+        let projected = if let Some([gate, up]) = projected {
+            narrow.check_bytes(gate.byte_len())?;
+            narrow.check_bytes(up.byte_len())?;
+            [view(gate), view(up)]
+        } else {
+            [
+                view(&backend.alloc(&narrow)?),
+                view(&backend.alloc(&narrow)?),
+            ]
+        };
+        let projected = projected.map(|b| b.part(params.dtype, 0, values));
         Ok(Self {
             params,
             places,
@@ -426,13 +441,19 @@ impl<'a> Call<'a> {
                 top: router.top,
             },
             total,
-            scratch,
+            projected,
         })
     }
 
     /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros. Matrices read decoded
     /// are decoded first, together.
-    fn record(&self, backend: &Backend, batch: &mut Batch, x: View, outputs: View) -> Result<()> {
+    fn record(
+        &self,
+        backend: &Backend,
+        batch: &mut Batch,
+        x: View,
+        outputs: Option<View>,
+    ) -> Result<()> {
         match self.places {
             #[cfg(feature = "quant-mlx")]
             Projections::Affine(places) => self.record_affine(backend, batch, places, x, outputs),
@@ -448,20 +469,33 @@ impl<'a> Call<'a> {
         batch: &mut Batch,
         places: &[Places; 3],
         x: View,
-        outputs: View,
+        outputs: Option<View>,
     ) -> Result<()> {
         let matrices = [0, 1, 2].map(|at| (&places[at], self.arithmetic[at]));
         // SAFETY: the route holds its picks, and the list its experts.
         let decoded = unsafe {
-            affine::decode_routed(
-                backend,
-                batch,
-                matrices,
-                self.found,
-                &self.picks,
-                self.total,
-            )
-        }?;
+            if outputs.is_some() {
+                affine::decode_routed(
+                    backend,
+                    batch,
+                    matrices,
+                    self.found,
+                    &self.picks,
+                    self.total,
+                )?
+            } else {
+                let [gate, up, _] = matrices;
+                let [gate, up] = affine::decode_routed(
+                    backend,
+                    batch,
+                    [gate, up],
+                    self.found,
+                    &self.picks,
+                    self.total,
+                )?;
+                [gate, up, None]
+            }
+        };
         let product = |batch: &mut Batch, at: usize, own, views| {
             let (places, arithmetic) = (&places[at], self.arithmetic[at]);
             let [outputs, inputs] = places.shape();
@@ -487,9 +521,13 @@ impl<'a> Call<'a> {
                 )
             }
         };
-        let [gate, up, act] = self.scratch.clone();
+        let [gate, up] = self.projected.clone();
         product(batch, 0, false, [x.clone(), gate.clone()])?;
         product(batch, 1, false, [x, up.clone()])?;
+        let Some(outputs) = outputs else {
+            return Ok(());
+        };
+        let act = view(&backend.alloc(&self.params.inner(self.total))?);
         let (views, values) = (
             [gate, up, act.clone()],
             self.total * self.params.intermediate,
@@ -508,7 +546,7 @@ impl Call<'_> {
         batch: &mut Batch,
         places: &[DensePlaces; 3],
         x: View,
-        outputs: View,
+        outputs: Option<View>,
     ) -> Result<()> {
         let product = |batch: &mut Batch, at: usize, own, views| {
             let [outputs, inputs] = places[at].shape();
@@ -533,9 +571,13 @@ impl Call<'_> {
                 )
             }
         };
-        let [gate, up, act] = self.scratch.clone();
+        let [gate, up] = self.projected.clone();
         product(batch, 0, false, [x.clone(), gate.clone()])?;
         product(batch, 1, false, [x, up.clone()])?;
+        let Some(outputs) = outputs else {
+            return Ok(());
+        };
+        let act = view(&backend.alloc(&self.params.inner(self.total))?);
         let (views, values) = (
             [gate, up, act.clone()],
             self.total * self.params.intermediate,
@@ -544,6 +586,51 @@ impl Call<'_> {
         unsafe { ffn::activation(backend, batch, self.params, values, views, None) }?;
         product(batch, 2, true, [act, outputs])
     }
+}
+
+/// Uses the listed forward's own projections for the captured picks.
+pub fn replay_listed<Q: QuantFormat<Layout: Stored>>(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    records: &impl Records<Q::Layout>,
+    arithmetic: &RecordArithmetic,
+    experts: &[rheon_layers::moe::ExpertRows<Backend>],
+    replay: rheon_gpu_backward::moe::ExpertReplay<'_, Backend>,
+) -> Result<()> {
+    let x = replay.x;
+    let rows = TensorDesc::count_rows(p.dtype, p.hidden, x.byte_len())?;
+    rheon_gpu_backward::moe::replay_listed(
+        backend,
+        batch,
+        p,
+        experts,
+        replay,
+        |batch, router, picks, gate_up, y| {
+            let leases = experts.iter().map(|expert| expert.lease.clone()).collect();
+            let list = Arc::new(MoeRouted::<Swiglu, Q>::list(
+                backend,
+                p,
+                records,
+                router.experts,
+                leases,
+                None,
+            )?);
+            let call = Call::new::<Q>(
+                backend,
+                p,
+                &list,
+                arithmetic,
+                router,
+                picks,
+                rows,
+                Some(gate_up),
+            )?;
+            call.record(backend, batch, view(x), y.map(view))?;
+            batch.keep(list);
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

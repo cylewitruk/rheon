@@ -614,6 +614,36 @@ static void gradients() {
     assert(grouped_dv[1] == 7 && grouped_dv[3] == 14);
 }
 
+static void routed_gradients() {
+    blockIdx.x = 0;
+    threadIdx.x = 0;
+    auto bytes = [](const float* data) { return reinterpret_cast<const grad_byte*>(data); };
+    const float scores[] = {0.2f, 0.3f, 0.5f};
+    const unsigned picks[] = {0, 2, 1, 1};
+    const float dw[] = {1.0f, 3.0f};
+    float logits[3] = {};
+    grad_route(scores, picks, dw, logits, 1, 3, 2, 0, 0.0f, 2.0f, 1);
+    assert(std::abs(logits[0] + 0.48f) < 1e-6f);
+    assert(std::abs(logits[1] - 1.68f) < 1e-6f);
+    assert(std::abs(logits[2] + 1.20f) < 1e-6f);
+
+    const unsigned source[] = {0x7fc01234, 0x80000000, 0xdeadbeef};
+    const unsigned rows[] = {2, 0, 2};
+    unsigned gathered[3] = {};
+    for (threadIdx.x = 0; threadIdx.x < 3; ++threadIdx.x) {
+        grad_gather(reinterpret_cast<const grad_byte*>(source), rows,
+                    reinterpret_cast<grad_byte*>(gathered), 1, 1, 3);
+    }
+    assert(gathered[0] == source[2] && gathered[1] == source[0] && gathered[2] == source[2]);
+    threadIdx.x = 0;
+
+    const float gate[] = {0.0f, 1.0f}, up[] = {3.0f, 2.0f};
+    const float da[] = {4.0f, -2.0f};
+    float weight = 0.0f;
+    grad_activation_weight(bytes(gate), bytes(up), da, &weight, 2, 0, 0, 0, 0.0f, 1);
+    assert(std::abs(weight + 4.0f / (1.0f + std::exp(-1.0f))) < 1e-6f);
+}
+
 int main() {
     ordinary();
     rows();
@@ -628,5 +658,6 @@ int main() {
     latent(513);
     extremes();
     gradients();
+    routed_gradients();
     puts("CUDA host checks passed for projections, reductions, index scores, attention, streams, routing and gradients");
 }

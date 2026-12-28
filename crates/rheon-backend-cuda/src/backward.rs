@@ -1,5 +1,5 @@
 //! Bind shared gradient kernels to the CUDA stream.
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
     Backend as _, Batch as _, DType, DeviceBuffer as _, Result, TensorDesc, WeightArithmetic,
@@ -85,20 +85,52 @@ fn linear(
     dy: &Buffer,
     Contribution { out, add }: Contribution<'_, Backend>,
 ) -> Result<()> {
-    Element::new(dtype)?;
     let (outputs, inputs) = (matrix.rows(), matrix.cols());
     let rows = TensorDesc::count_rows(DType::F32, outputs, dy.byte_len())?;
     TensorDesc::new(DType::F32, [rows, inputs]).check_bytes(out.byte_len())?;
+    linear_rows(
+        b,
+        batch,
+        (dtype, arithmetic),
+        matrix,
+        0..rows,
+        dy,
+        Contribution { out, add },
+    )
+}
+
+/// Apply a frozen projection to consecutive rows within existing gradients.
+pub fn linear_rows(
+    b: &Backend,
+    batch: &mut Batch,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    matrix: &Matrix,
+    range: Range<usize>,
+    dy: &Buffer,
+    Contribution { out, add }: Contribution<'_, Backend>,
+) -> Result<()> {
+    let (outputs, inputs) = (matrix.rows(), matrix.cols());
+    Element::new(dtype)?;
+    rheon_gpu_backward::moe::check_transpose_rows(
+        [outputs, inputs],
+        [dy.byte_len(), out.byte_len()],
+        &range,
+    )?;
+    let rows = range.len();
     let usage = Usage::new(Operation::LinearBack, dtype, arithmetic);
     batch.atomically(|batch| {
         let read = matrix::read(b, batch, usage, matrix)?;
-        let ends = [Arg::input(dy), Arg::output(out)];
+        let at = range.start * size_of::<f32>();
+        let ends = [
+            Arg::input(dy).shifted(at * outputs),
+            Arg::output(out).shifted(at * inputs),
+        ];
         let dims = [outputs, inputs, usize::from(add)].map(|n| Arg::U64(u64_of(n)));
         let (name, args) = match read.values() {
             Values::Dense { weight, kind } => {
                 let mut args = vec![weight.arg()];
                 args.extend(ends);
-                args.push(kind.arg());
+                args.push(Arg::U64(*kind as u64));
                 args.extend(dims);
                 ("grad_dense", args)
             }
@@ -126,3 +158,28 @@ fn linear(
 impl FeedForwardBack<rheon_core::Dense> for Backend {}
 #[cfg(feature = "quant-mlx")]
 impl FeedForwardBack<rheon_quant_mlx::Affine> for Backend {}
+
+impl rheon_layers::moe::FixedRouteBack for Backend {
+    fn fixed_route_back(
+        &self,
+        batch: &mut Batch,
+        experts: usize,
+        route: &rheon_core::Routing,
+        derivatives: rheon_layers::moe::RouteDerivatives<'_, Self>,
+        dy: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::fixed_route_back(self, batch, experts, route, derivatives, dy, out)
+    }
+
+    fn router_product_back(
+        &self,
+        batch: &mut Batch,
+        hidden: usize,
+        matrix: &Buffer,
+        dy: &Buffer,
+        dx: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::router_product_back(self, batch, hidden, matrix, dy, dx)
+    }
+}

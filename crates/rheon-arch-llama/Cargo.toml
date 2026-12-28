@@ -26,6 +26,7 @@ rheon-backend-cpu.workspace = true
 rheon-backend-cuda.workspace = true
 rheon-experts.workspace = true
 rheon-parallel-expert = { workspace = true, features = ["testing"] }
+rheon-quant-mlx = { workspace = true, features = ["testing"] }
 rheon-sched-single = { workspace = true, features = ["testing"] }
 rheon-settings.workspace = true
 rheon-states.workspace = true

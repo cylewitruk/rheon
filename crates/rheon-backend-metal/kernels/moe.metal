@@ -62,6 +62,8 @@ template <int N>
 // A softmax over a row's logits, in `float`, its best `top` scores (NaN last, the lower of equals first), and their weights: divided by
 // their sum (from the first, in pick order) plus `epsilon` if `normalize`, times `scale`, rounded to `To`. A threadgroup of one SIMD
 // group per row; lane `l` looks at experts `l`, `l + 32`, and so on.
+constant bool route_scores_only [[function_constant(379)]];
+
 template <typename T, typename To>
 [[kernel]] void route_softmax(
     const device T* logits [[buffer(0)]],
@@ -74,8 +76,6 @@ template <typename T, typename To>
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   logits += size_t(row) * experts;
-  device uint* ids = out + size_t(row) * 2 * top;
-  device float* weights = (device float*)(ids + top);
 
   // The largest logit, NaN ignored, as the host's fold does; then the sum of each one's exp.
   float most = -INFINITY;
@@ -88,6 +88,17 @@ template <typename T, typename To>
     sum += metal::precise::exp(float(logits[e]) - most);
   }
   sum = lanes_sum(sum);
+  if (route_scores_only) {
+    device float* scores = (device float*)out + size_t(row) * experts;
+    for (uint e = lane; e < uint(experts); e += 32) {
+      scores[e] = metal::precise::divide(metal::precise::exp(float(logits[e]) - most), sum);
+    }
+    return;
+  }
+
+
+  device uint* ids = out + size_t(row) * 2 * top;
+  device float* weights = (device float*)(ids + top);
 
   const uint none = UINT_MAX;
   float last = 0;
