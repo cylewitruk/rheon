@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod back_request;
 mod hello;
 mod landing;
 mod linked;
@@ -19,6 +20,7 @@ mod serve;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use back_request::{AskedBackward, BACKWARD_TAG, BackwardId, BackwardShare, PickGradients};
 pub use hello::{
     Acknowledged, Answers, ExpertTensors, FromCatalog, HandshakeError, Has, MatrixTensors, PIECE,
     Quantized, Runs, Told, agree, ask, described, differing, has, hear, of_rank, offered,
@@ -30,6 +32,11 @@ pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
 pub use offer::{CannotRun, Offer, can_run};
 pub use pass::{ExchangeError, ExpertParallel, Lowerer, ObservationError, Peers, SplitError};
 pub use placement::Placement;
-pub use provider::{Placed, Provides, Share, StillUsed, Underway, finish_when_free, give_up};
+pub use provider::{
+    Placed, Provides, ProvidesBackward, Share, StillUsed, Underway, finish_when_free, give_up,
+};
 pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
-pub use serve::{ServeError, serve, serve_by, serve_in_place, serve_with};
+pub use serve::{
+    ServeError, serve, serve_by, serve_in_place, serve_requests, serve_training, serve_training_by,
+    serve_with,
+};

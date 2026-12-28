@@ -12,17 +12,19 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, Backend, Batch as _, BufferWriter as _, DeviceBuffer as _, Error, PickId,
-    ReadBack, Result, Routing, Signal as _,
+    Activations, Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer, Error, PickId,
+    ReadBack, Result, Routing, Signal as _, TensorDesc,
 };
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_transport::{Lengths, Requests};
 
 use crate::{
-    Acknowledged, ExchangeError, Mark, Marks, Placement, Sent,
+    Acknowledged, BACKWARD_TAG, BackwardId, BackwardShare, ExchangeError, Mark, Marks,
+    PickGradients, Placement, Sent,
+    back_request::{gradient_lengths, pack_backward, reply_len, reply_ranges},
     landing::{Copied, Exchange},
     of_rank,
-    provider::{Placed, Provides, Share, Underway, when_free},
+    provider::{Placed, Provides, ProvidesBackward, Share, Underway, when_free},
     request::{pack, pack_into, packed_len},
     tell,
 };
@@ -33,12 +35,23 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// What a rank was doing when a reply failed, for its error.
 const RECEIVING: &str = "receive expert replies";
 
+/// Exclusive write access to the step's replies.
+type Writer<B> = <<B as Backend>::Buffer as DeviceBuffer>::Writer;
+
 /// A reply to wait for: copied, or landing where the device reads it.
 enum Job<B: Backend, L: Requests, M: Exchange<B, L>> {
     /// Where to write it, and what to tell then.
     Copied {
         ticket: L::Ticket,
-        writer: <B::Buffer as rheon_core::DeviceBuffer>::Writer,
+        writer: Writer<B>,
+        signal: B::Signal,
+    },
+    /// A copied backward reply with independent output buffers.
+    Backward {
+        ticket: L::Ticket,
+        id: BackwardId,
+        writers: PickGradients<Writer<B>>,
+        lengths: PickGradients<usize>,
         signal: B::Signal,
     },
     Landed(M::Landing),
@@ -47,11 +60,11 @@ enum Job<B: Backend, L: Requests, M: Exchange<B, L>> {
 /// An exchange whose reply is waited for.
 struct Waiting<B: Backend, L: Requests, M: Exchange<B, L>> {
     job: Job<B, L, M>,
-    sent: Sent,
+    peer: u16,
     /// The reply's bytes.
     reply: usize,
     until: Instant,
-    marks: Arc<Marks>,
+    marked: Option<(Sent, Arc<Marks>)>,
 }
 
 /// Another rank: its link, and the thread that waits for its replies.
@@ -125,10 +138,10 @@ impl<B: Backend, L: Requests + 'static, M: Exchange<B, L>> Linked<B, L, M> {
 fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waiting<B, L, M>) {
     let Waiting {
         job,
-        sent,
+        peer,
         reply,
         until,
-        marks,
+        marked,
     } = waiting;
     let (ticket, writer, signal) = match job {
         Job::Copied {
@@ -138,9 +151,25 @@ fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waitin
         } => (ticket, writer, signal),
         Job::Landed(landing) => {
             // The combine waits for the reply to land, which is marked first; a failure fails it.
-            let landed = || marks.answered(sent, reply, true);
-            let failed = |error| of_rank(usize::from(sent.peer), RECEIVING, error);
+            let landed = || {
+                if let Some((sent, marks)) = marked {
+                    marks.answered(sent, reply, true);
+                }
+            };
+            let failed = |error| of_rank(usize::from(peer), RECEIVING, error);
             drop(M::wait(link, landing, Some(until), landed, failed));
+            return;
+        }
+        Job::Backward {
+            ticket,
+            id,
+            writers,
+            lengths,
+            signal,
+        } => {
+            let outcome =
+                receive_backward::<B, L>(link, ticket, id, writers, lengths, (reply, until));
+            signal.complete(outcome.map_err(|error| of_rank(usize::from(peer), RECEIVING, error)));
             return;
         }
     };
@@ -164,14 +193,38 @@ fn receive<B: Backend, L: Requests, M: Exchange<B, L>>(link: &L, waiting: Waitin
 
     // Marked before the step goes on, so that a step that ended has all its answers.
     let whole = outcome.is_ok();
-    if whole {
-        marks.answered(sent, reply, false);
+    if whole && let Some((sent, marks)) = &marked {
+        marks.answered(*sent, reply, false);
     }
     let signalling = Instant::now();
-    signal.complete(outcome.map_err(|error| of_rank(usize::from(sent.peer), RECEIVING, error)));
-    if whole {
+    signal.complete(outcome.map_err(|error| of_rank(usize::from(peer), RECEIVING, error)));
+    if whole && let Some((sent, marks)) = marked {
         marks.add(Mark::Signal, sent.rows, signalling);
     }
+}
+
+/// Claims and validates the whole frame before writing either output.
+fn receive_backward<B: Backend, L: Requests>(
+    link: &L,
+    ticket: L::Ticket,
+    id: BackwardId,
+    writers: PickGradients<Writer<B>>,
+    lengths: PickGradients<usize>,
+    (reply, until): (usize, Instant),
+) -> Result<()> {
+    let mut bytes = vec![0; reply];
+    let got = link.wait(ticket, &mut bytes, Some(until))?;
+    if got != reply {
+        return Err(Error::mismatch(ExchangeError::Reply { got, len: reply }));
+    }
+    let ranges = reply_ranges(&bytes, id, lengths)?;
+    if let (Some(writer), Some(range)) = (writers.inputs, ranges.inputs) {
+        writer.write(0, &bytes[range])?;
+    }
+    if let (Some(writer), Some(range)) = (writers.weights, ranges.weights) {
+        writer.write(0, &bytes[range])?;
+    }
+    Ok(())
 }
 
 impl<B: Backend, L: Requests, M: Exchange<B, L>> Linked<B, L, M> {
@@ -201,16 +254,28 @@ impl<B: Backend, L: Requests, M: Exchange<B, L>> Peer<B, L, M> {
             request,
             at,
         };
-        let waiting = Waiting {
+        self.enqueue(Waiting {
             job,
-            sent,
+            peer: share.placed,
             reply,
             until,
-            marks: Arc::clone(share.marks),
-        };
-        (self.waiting.lock().unwrap_or_else(PoisonError::into_inner))
-            .send(waiting)
-            .map_err(|_| of_rank(usize::from(share.placed), RECEIVING, Error::WorkerLost))
+            marked: Some((sent, Arc::clone(share.marks))),
+        })
+    }
+
+    /// Makes the reply the receiver's responsibility. If it has stopped, drain the ticket here, by its original deadline.
+    fn enqueue(&self, waiting: Waiting<B, L, M>) -> Result<()> {
+        let peer = waiting.peer;
+        let queued = self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(waiting);
+        if let Err(waiting) = queued {
+            receive(&*self.link, waiting.0);
+            return Err(of_rank(usize::from(peer), RECEIVING, Error::WorkerLost));
+        }
+        Ok(())
     }
 }
 
@@ -343,5 +408,65 @@ where
             (self.close)(link, until)
         });
         closed.fold(Ok(()), Result::and)
+    }
+}
+
+impl<B, L, M> ProvidesBackward<B> for Linked<B, L, M>
+where
+    B: Backend + ReadBack,
+    L: Requests + 'static,
+    M: Exchange<B, L>,
+{
+    fn send_backward<'a>(
+        &self,
+        backend: &B,
+        share: &BackwardShare<'_, &B::Buffer>,
+        read: impl FnOnce() -> Result<(&'a [u8], &'a [u8])>,
+        out: PickGradients<&mut B::Buffer>,
+    ) -> Result<B::Completion> {
+        let rank = share.target;
+        let peer = self
+            .peers
+            .get(&rank)
+            .ok_or_else(|| Error::contract(ExchangeError::Link { peer: rank }))?;
+        let rows = share.picks.rows;
+        share
+            .activations
+            .rows(rows)
+            .check_bytes(share.x.byte_len())?;
+        TensorDesc::new(DType::F32, [rows, share.activations.width])
+            .check_bytes(share.dy.byte_len())?;
+        let stride = share
+            .activations
+            .width
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| Error::mismatch(ExchangeError::Length))?;
+        let lengths = gradient_lengths(&out, share.picks.picks.len(), stride)?;
+        if out.lengths(|buffer| buffer.byte_len()) != lengths {
+            return Err(Error::mismatch(ExchangeError::Length));
+        }
+        let reply = reply_len(lengths)?;
+        let (x, dy) = read()?;
+        let request = pack_backward(&share.with_rows(x, dy), &out)?;
+        let (signal, completion) = backend.host_completion()?;
+        let writers = out.map(DeviceBuffer::writer);
+        let until = Instant::now() + PATIENCE;
+        let ticket = peer
+            .link
+            .submit(BACKWARD_TAG, &request, reply, Some(until))?;
+        peer.enqueue(Waiting {
+            job: Job::Backward {
+                ticket,
+                id: share.id,
+                writers,
+                lengths,
+                signal,
+            },
+            peer: share.placed,
+            reply,
+            until,
+            marked: None,
+        })?;
+        Ok(completion)
     }
 }
