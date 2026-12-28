@@ -60,7 +60,9 @@ bash crates/rheon-backend-vulkan/tools/check.sh device
 ```
 
 This checks the production modules, layer contracts, affine bytes, all five families and standalone CLI generation and chat.
-It also runs the shared CPU comparisons for gradients and the Llama update and checkpoint resume.
+It also runs the shared CPU comparisons for gradients, the Llama update and checkpoint resume, and the
+[resident MoE training cases](../rheon-arch-llama/tests/train/resident_moe.rs) for a routed update, fixed picks and affine
+experts. The resident cases pass on lavapipe. Qualification on a physical Vulkan device is pending.
 The two i915 DMA-BUF checks and expert timings are separate. See
 [forward inference](../../docs/design/backends.md#vulkan-forward-inference) for coverage.
 

@@ -23,5 +23,5 @@ case "${1:-}" in
         exit 2
         ;;
 esac
-"${run[@]}" "${families[@]}" --test suite -E 'test(/^devices::vulkan::/) | test(=train::device::vulkan_update_and_resume)'
+"${run[@]}" "${families[@]}" --test suite -E 'test(/^devices::vulkan::/) | test(=train::device::vulkan_update_and_resume) | test(/^train::resident_moe::.*_vulkan$/)'
 "${run[@]}" -p rheon-cli --features backend-vulkan --test program -E 'test(/^vulkan_(runs|serves)_/)'

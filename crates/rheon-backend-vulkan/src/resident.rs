@@ -67,10 +67,15 @@ fn project(
     picks: &Buffer,
     total: usize,
     x: &Buffer,
-    out: &Buffer,
+    out: Option<&Buffer>,
+    saved: Option<[&Buffer; 2]>,
     held: &[Binding<'_>],
 ) -> Result<()> {
-    let act = backend.alloc_unset(&p.inner(total))?;
+    let act = out
+        .map(|_| backend.alloc_unset(&p.inner(total)))
+        .transpose()?;
+    let [saved_gate, saved_up] = saved.map_or([None; 2], |[gate, up]| [write(gate), write(up)]);
+    let capture = u32::from(saved.is_some()) | (u32::from(out.is_none()) << 1);
     let dtype = activation(p.dtype)?;
     let hidden = word(p.hidden)?;
     let inner = word(p.intermediate)?;
@@ -82,11 +87,13 @@ fn project(
         total * p.intermediate,
         2,
         &[
-            write(&act),
+            act.as_ref().and_then(write),
             read(x),
             read(matrices),
             read(picks),
             Some((&backend.silu, Use::Read)),
+            saved_gate,
+            saved_up,
         ],
         &[
             dtype,
@@ -100,9 +107,13 @@ fn project(
             p.clamp.unwrap_or_default().to_bits(),
             u32::from(p.arithmetic.rounding == SwigluRounding::Twice),
             u32::from(p.arithmetic.weighs()),
+            capture,
         ],
         held,
     )?;
+    let (Some(act), Some(out)) = (act, out) else {
+        return Ok(());
+    };
     indirect(
         backend,
         batch,
@@ -127,12 +138,59 @@ pub fn general<L: Stored>(
     experts: Vec<ExpertRows<Backend>>,
     out: &Buffer,
 ) -> Result<()> {
+    batch.atomically(|batch| {
+        for expert in &experts {
+            batch.wait(expert.lease.loaded());
+        }
+        general_forward(
+            backend,
+            batch,
+            p,
+            records,
+            arithmetic,
+            x,
+            &experts,
+            Some(out),
+            None,
+        )
+    })?;
+    for expert in experts {
+        batch.retain(expert.lease);
+    }
+    Ok(())
+}
+
+/// The general projection path, with optional saved gate and up before their clamp.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MoeExperts operands and optional intermediates"
+)]
+pub fn general_forward<L: Stored>(
+    backend: &Backend,
+    batch: &mut Batch,
+    p: &SwigluParams,
+    records: &impl Records<L>,
+    arithmetic: &RecordArithmetic,
+    x: &Buffer,
+    experts: &[ExpertRows<Backend>],
+    out: Option<&Buffer>,
+    saved: Option<[&Buffer; 2]>,
+) -> Result<()> {
     let rows = TensorDesc::count_rows(p.dtype, p.hidden, x.0.len)?;
-    let total = check_experts(records, rows, &experts)?;
-    p.rows(total).check_bytes(out.0.len)?;
+    let total = check_experts(records, rows, experts)?;
+
     activation(p.dtype)?;
     owns(backend, &x.0)?;
-    owns(backend, &out.0)?;
+    if let Some(out) = out {
+        p.rows(total).check_bytes(out.0.len)?;
+        owns(backend, &out.0)?;
+    }
+    if let Some(saved) = saved {
+        for buffer in saved {
+            p.inner(total).check_bytes(buffer.0.len)?;
+            owns(backend, &buffer.0)?;
+        }
+    }
     for layout in records.layouts() {
         swiglu_record(p, layout)?;
     }
@@ -159,18 +217,10 @@ pub fn general<L: Stored>(
     }
     let matrices = table(backend, descriptors.as_flattened())?;
     let picks = table(backend, &picks)?;
-    batch.atomically(|batch| {
-        for expert in &experts {
-            batch.wait(expert.lease.loaded());
-        }
-        project(
-            backend, batch, p, arithmetic, &matrices, &picks, total, x, out, &held,
-        )
-    })?;
-    for expert in experts {
-        batch.retain(expert.lease);
-    }
-    Ok(())
+
+    project(
+        backend, batch, p, arithmetic, &matrices, &picks, total, x, out, saved, &held,
+    )
 }
 
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
@@ -279,7 +329,17 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             )?;
             batch.check(Check::Index(flag.0, "invalid resident expert"));
             project(
-                self, batch, p, arithmetic, matrices, &ordered, total, x, &products, &held,
+                self,
+                batch,
+                p,
+                arithmetic,
+                matrices,
+                &ordered,
+                total,
+                x,
+                Some(&products),
+                None,
+                &held,
             )?;
             dispatch(
                 self,

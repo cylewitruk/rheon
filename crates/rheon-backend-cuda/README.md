@@ -213,6 +213,9 @@ bash crates/rheon-backend-cuda/tools/device-tests.sh
 
 Use `list` to inventory the same selection without a device. The script runs the backend and five families' ignored CUDA
 tests serially and reports the revision, toolchain, device, driver API and NVRTC versions. Run separately from benchmarks.
+The [resident MoE training cases](../rheon-arch-llama/tests/train/resident_moe.rs) cover a routed update, fixed picks and
+affine experts. Host checks and PTX compilation pass. Qualification on a physical CUDA device is pending.
+
 With two devices, also run:
 
 ```bash

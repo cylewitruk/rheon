@@ -84,6 +84,14 @@ impl Dispatch for Backend {
             "grad_triple" => 11,
             "grad_rank" => 12,
             "grad_stats" => 13,
+            "grad_route" => 15,
+            "grad_dense" => 16,
+            "grad_activation_weight" => {
+                slots[len] = Some((&self.silu, Use::Read));
+                len += 1;
+                17
+            }
+            "grad_gather" => 18,
             _ => return Err(mismatch("training operation")),
         };
         let mut args = [0; 12];
@@ -192,5 +200,30 @@ fn linear(
             [dy, out],
             DType::F32,
         )
+    }
+}
+
+impl rheon_layers::moe::FixedRouteBack for Backend {
+    fn fixed_route_back(
+        &self,
+        batch: &mut Batch,
+        experts: usize,
+        route: &rheon_core::Routing,
+        derivatives: rheon_layers::moe::RouteDerivatives<'_, Self>,
+        dy: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::fixed_route_back(self, batch, experts, route, derivatives, dy, out)
+    }
+
+    fn router_product_back(
+        &self,
+        batch: &mut Batch,
+        hidden: usize,
+        matrix: &Buffer,
+        dy: &Buffer,
+        dx: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::router_product_back(self, batch, hidden, matrix, dy, dx)
     }
 }

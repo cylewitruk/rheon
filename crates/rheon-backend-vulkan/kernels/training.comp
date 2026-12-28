@@ -182,6 +182,92 @@ void tokenStats(uint64_t i) {
     }
 }
 
+// Pull back two Jacobians in the captured pick order, one row per invocation.
+void routeBack(uint64_t i) {
+    uint rows=pc.arg[0], experts=pc.arg[1], mode=pc.arg[2], norm=pc.arg[3];
+    uint first=Word(pc.ptr[1]+i*4).value;
+    uint end=Word(pc.ptr[1]+(i+1)*4).value;
+    uint64_t ids=pc.ptr[1]+(uint64_t(rows)+1)*4;
+    uint64_t row=i*experts;
+    bool native=mode==1 || mode==2, softmax=mode==2 || mode==5;
+    uint64_t pickStart=uint64_t(rows)*experts*(mode==0 ? 3 : mode==3 ? 0 : 1);
+    bool divide=norm==2 || (norm==1 && end-first>1);
+    precise float denom=1.0;
+    if (native && divide) {
+        denom=0.0;
+        for (uint p=first;p<end;++p) {
+            float picked=f32(0,row+Word(ids+uint64_t(p)*4).value);
+            denom=p==first ? picked : denom+picked;
+        }
+        denom+=scalar(4);
+    }
+    precise float wd=0.0;
+    for (uint p=first;p<end;++p) {
+        uint e=Word(ids+uint64_t(p)*4).value;
+        float right=native ? (divide ? f32(0,row+e)/denom : 0.0) : f32(0,pickStart+uint64_t(p)*3+2);
+        if (right!=0.0) wd+=f32(2,p)*right;
+    }
+    for (uint e=0;e<experts;++e) storeValue(pc.ptr[3],row+e,0.0,0);
+    precise float sd=0.0;
+    for (uint p=first;p<end;++p) {
+        uint e=Word(ids+uint64_t(p)*4).value;
+        uint64_t factor=pickStart+uint64_t(p)*3;
+        precise float diagonal=native ? scalar(5)/denom : f32(0,factor);
+        precise float left=native ? (divide ? -diagonal : 0.0) : f32(0,factor+1);
+        precise float share=diagonal*f32(2,p);
+        if (left!=0.0) share+=left*wd;
+        precise float sum=f32(3,row+e)+share;
+        storeValue(pc.ptr[3],row+e,sum,0);
+        float right=softmax ? f32(0,row+e) : mode==0 ? f32(0,(row+e)*3+2) : 0.0;
+        if (right!=0.0) sd+=share*right;
+    }
+    for (uint e=0;e<experts;++e) {
+        float score=mode==3 ? 1.0 : f32(0,(row+e)*(mode==0 ? 3 : 1));
+        precise float diagonal=mode==1 ? score*(1.0-score) : score;
+        float left=softmax ? -score : mode==0 ? f32(0,(row+e)*3+1) : 0.0;
+        float old=f32(3,row+e);
+        precise float share=old==0.0 ? 0.0 : diagonal*old;
+        if (left!=0.0) share+=left*sd;
+        storeValue(pc.ptr[3],row+e,share,0);
+    }
+}
+
+void routerProductBack(uint64_t i) {
+    uint experts=pc.arg[1], hidden=pc.arg[2];
+    uint64_t row=i/hidden, c=i%hidden;
+    precise float sum=0.0;
+    for (uint e=0;e<experts;++e)
+        sum+=f32(1,row*experts+e)*f32(0,uint64_t(e)*hidden+c);
+    storeValue(pc.ptr[2],i,sum,0);
+}
+
+void gatherRows(uint64_t i) {
+    uint width=pc.arg[0];
+    uint64_t at=uint64_t(Word(pc.ptr[1]+(i/width)*4).value)*width+i%width;
+    if (pc.arg[1]!=0) Word(pc.ptr[2]+i*4).value=Word(pc.ptr[0]+at*4).value;
+    else Short(pc.ptr[2]+i*2).value=Short(pc.ptr[0]+at*2).value;
+}
+
+void activationWeightBack(uint64_t i) {
+    uint width=pc.arg[0], kind=pc.arg[1];
+    bool twice=pc.arg[2]!=0, bounded=pc.arg[3]!=0;
+    float limit=kind==1 ? uintBitsToFloat(bf16(scalar(4))<<16) : scalar(4);
+    precise float sum=-0.0;
+    for (uint j=0;j<width;++j) {
+        uint64_t at=i*width+j;
+        float gate=loadValue(pc.ptr[0],at,kind), up=loadValue(pc.ptr[1],at,kind);
+        if (bounded) {
+            gate=gate>limit?limit:gate;
+            up=up>limit?limit:(up< -limit ? -limit:up);
+        }
+        float silu=kind==1 ? f32(4,floatBitsToUint(gate)>>16) : unaryValue(1,gate,0,0,0,0);
+        if (twice && kind==1) silu=uintBitsToFloat(bf16(silu)<<16);
+        precise float value=silu*up;
+        sum+=f32(2,at)*value;
+    }
+    storeValue(pc.ptr[3],i,sum,0);
+}
+
 void main() {
     EACH(i) {
         switch (pc.op) {
@@ -227,6 +313,10 @@ void main() {
             }
             break;
         }
+        case 15: routeBack(i); break;
+        case 16: routerProductBack(i); break;
+        case 17: activationWeightBack(i); break;
+        case 18: gatherRows(i); break;
         }
     }
 }

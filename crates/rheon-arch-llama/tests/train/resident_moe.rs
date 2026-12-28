@@ -475,6 +475,13 @@ fn resident_cuda() {
     families!(rheon_backend_cuda::Backend);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn resident_vulkan() {
+    families!(rheon_backend_vulkan::Backend);
+}
+
 /// Numerical input and weight derivatives on a repeated pick of weight zero.
 #[expect(
     clippy::too_many_lines,
@@ -864,6 +871,13 @@ fn fixed_cuda() {
     fixed_experts!(rheon_backend_cuda::Backend::new().unwrap());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn fixed_vulkan() {
+    fixed_experts!(rheon_backend_vulkan::Backend::new().unwrap());
+}
+
 /// Applies the same seed to one leased affine record on every backend.
 #[expect(
     clippy::too_many_lines,
@@ -1057,6 +1071,14 @@ fn affine_metal() {
 fn affine_cuda() {
     affine(&rheon_backend_cuda::Backend::new().unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn affine_vulkan() {
+    affine(&rheon_backend_vulkan::Backend::new().unwrap());
+}
+
 /// A tiny normalized sum must give finite gradients, even for a zero seed.
 fn fused_small_scores<B: ReadBack + FusedRouteScores + FixedRouteBack>(backend: &B) {
     let params = RouterParams {
