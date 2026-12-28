@@ -1,7 +1,8 @@
 # Pruning and training
 
 rheon trains LoRA terms on made-up dense and routed decoders on the CPU, Metal and software Vulkan. CUDA has off-device checks.
-Routed training walks through frozen resident experts and routers, with experts on one rank or split among peers. Training their parameters, recurrent layers and other residuals,
+Routed training walks through frozen resident experts and routers, with experts on one rank or split among peers. Owners
+can also train projection terms on their resident experts. Training the base expert and router weights, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training are planned:
 [backwards](https://github.com/cylewitruk/rheon/issues/322), [experts](https://github.com/cylewitruk/rheon/issues/324).
 
@@ -10,7 +11,7 @@ gradients of recurrent states between chunks, replayed or spilled values, pruned
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
 | [Backward families](#backward-families) | Dense and resident routed LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
-| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one owner | `rheon-train` |
+| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, checkpoints for a trainer without external parameter owners | `rheon-train` |
 
 See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
 
@@ -133,11 +134,9 @@ updates parameters. A routing rank needs the layouts of remote records and loads
   reporting worker loss. Peers hold no optimizer state or unfinished gradient sums.
 - **Leave expert parameters with their owners.** The fragment preserves parameter uses even when no activation or pick-weight
   gradient is needed. Those uses keep the local and remote backward stages live even without returned cotangents.
-  The frozen lowerer currently refuses expert parameter uses. `serve_requests` exposes the same forward and backward operands to
-  owner-local handlers, which can later apply a consistent version of projection terms and accumulate their gradients.
-  A header-only backward reply can acknowledge owner-local work. Rank, layer, chunk step and block occurrence identify contributions
-  on a link. A future owner update lifecycle can add a distinct frame tag with a version and attempt identity for forward
-  and backward work, then publish or discard owner-local gradients together. Frozen requests need no such state.
+  The frozen policy refuses expert parameter uses. The
+  [resident term policy](#trainable-terms-on-resident-expert-owners) handles them over versioned frames. A header-only reply
+  can acknowledge owner-local work.
 
 For a copied backward, let `P` be the number of picks at a peer, `U` its distinct input rows, `H` the row width, `S` the
 activation scalar bytes, and `A` the number of record arithmetic choices. The request is
@@ -148,7 +147,7 @@ The [distributed trainer fixture](../../crates/rheon-arch-llama/tests/train/resi
 in-process ranks to one, with uneven placement, reversed replies, failure and retry. Same-backend cases assert bitwise agreement
 at fixed chunk length. Mixed CPU–Metal and CPU–software Vulkan cases compare numerically. A
 [loopback TCP test](../../crates/rheon/tests/tcp.rs) exercises framed expert requests with a native owner.
-Physical peer-fabric training, cross-device bitwise agreement, paging and trainable expert and router parameters remain open.
+Physical peer-fabric training, cross-device bitwise agreement, paging and training the base expert and router weights remain open.
 
 ### Trainable terms on resident expert owners
 
@@ -160,10 +159,11 @@ for an expert's work. GPU commands read the record through native views. The ter
 terms use the existing frozen expert operations.
 
 The pass declares its parameter uses before the architecture budgets the head backward. It marks each trained layer with
-`ParamUse::Experts`, including when no model term trains, and uses the existing route, partition and gather. The forward and backward of every share use the same
+`ParamUse::Experts`, including when no model term trains, and uses the existing route, partition and gather for one rank or many. The forward and backward of every share use the same
 term version and actual picks, with one slot for every repeated pick. The backward recomputes only the expert intermediates.
 It applies pick weighting at the forward's activation or output boundary, and returns only the input and weight cotangents
-needed upstream. A zero-weight pick can still give a weight cotangent. The router and shared branch stay on the routing rank.
+needed upstream. A zero-weight pick can still give a weight cotangent. Parameter-only work returns a receipt with no
+cotangents. The router and shared branch stay on the routing rank.
 
 Owners allocate and sum term gradient partials on their devices in the original per-expert pick order, then fold chunks in
 the trainer's backward order. The optimizer steps each owned record once after the attempt's gradients are complete.
@@ -171,12 +171,31 @@ Regular Adam gives an unpicked record a zero gradient, so its moments and parame
 future touched-only optimizer can use the picked-record set. Neither parameter gradients nor optimizer state are reduced
 over ranks.
 
-The resident owner prepares parameters and optimizer state together before the routing trainer selects a new version.
-A gradient preview discards its owner-local sums. A failed update leaves the selected version in place.
+The routing trainer coordinates one resident update attempt. It names the published base version, the next update count and
+a fresh attempt in each versioned request. Forward and backward additionally name the same captured chunk and original
+block. The owner retains request metadata until its backward consumes it, then keeps the identity until the attempt ends.
+Mismatched backward operands for a live forward and failures recording or executing its work invalidate the attempt. Owners advertise their rank, endpoint identity and
+projection layout as portable metadata. An empty owner accepts the original stateless expert frames.
+
+- **Prepare.** Each owner, including the routing rank, computes replacements in private storage and acknowledges a
+  candidate identified by the attempt. The base remains available. Work from an obsolete or duplicate attempt is refused.
+- **Publish.** The routing trainer publishes its records, count and the new selected owner version after every candidate is
+  ready. Subsequent requests explicitly select that version. Each owner can retire the prior version after observing that
+  selection. A lost prepare reply cannot partially publish a version. On failure the routing rank keeps the old version and
+  discards the attempt, and the next attempt can discard an unclaimed candidate before starting. Replaying a failed
+  request cannot add gradients twice. A permanently lost owner needs restoration to a common saved version.
 Trainer-only checkpoint entry points refuse a pass with trainable owners.
 
+[Shared fixtures](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters.rs) compare one, two and three ranks,
+including expert-only and mixed updates, retained and recomputed intermediates, and interrupted prepare with retry.
 The [projection fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters_numerical.rs) uses independent numerical
-derivatives for all three slots and both weighting points.
+derivatives for all three slots and both weighting points. The [loopback TCP fixture](../../crates/rheon/tests/tcp.rs) checks
+version selection, rejected duplicates, owner-only receipts and Adam momentum when a rank receives no picks.
+
+The versioned data header adds 35 bytes to each request and reply. Control frames carry a 21-byte header, with the expected
+owner layout appended to begin. The three-rank expert-only fixture sent 20,920 request bytes and received 2,040 reply bytes
+over 40 backward frames across a preview, interrupted update and two successful updates. All backward replies were 51 bytes.
+These count application frames and exclude transport overhead.
 
 ## Backward plans
 

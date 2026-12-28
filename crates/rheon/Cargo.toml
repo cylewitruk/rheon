@@ -81,7 +81,7 @@ rheon-backend-metal = { workspace = true, optional = true }
 rheon-devices = { workspace = true, features = ["testing"] }
 rheon-cluster = { workspace = true, features = ["testing"] }
 half.workspace = true
-rheon = { path = ".", features = ["testing"] }
+rheon = { path = ".", features = ["testing", "training"] }
 rheon-chat = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true
 

@@ -132,6 +132,12 @@ impl Layout {
         })
     }
 
+    /// Decodes a portable owner descriptor, validating its tag, addresses and shapes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let registered = serde_json::from_slice(bytes).map_err(Error::mismatch)?;
+        Self::validated(registered)
+    }
+
     /// Validates and stores the canonical descriptor.
     fn validated(registered: Registration) -> Result<Self> {
         if registered.format != 1 || registered.profile.term.is_empty() {

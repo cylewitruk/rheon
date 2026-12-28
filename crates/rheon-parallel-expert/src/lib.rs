@@ -45,4 +45,7 @@ pub use serve::{
     serve_with,
 };
 
-pub use update::{OwnerVersion, Update, UpdateError};
+pub use update::{
+    HEAD as UPDATE_HEAD, OwnerVersion, UPDATE_BACKWARD, UPDATE_CONTROL, UPDATE_FORWARD, Update,
+    UpdateError, UpdateOwner, serve_updates,
+};

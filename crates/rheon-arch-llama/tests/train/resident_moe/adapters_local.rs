@@ -141,9 +141,14 @@ fn resident_expert_adapter_updates_cpu() {
     )
     .unwrap();
     let config = model.config().clone();
-    let pass = Ranks::local(Arc::clone(&owner), &placement)
-        .unwrap()
-        .into_pass();
+    let pass = Ranks::new(
+        Arc::clone(&owner),
+        Arc::new(()),
+        &placement,
+        BTreeMap::new(),
+    )
+    .unwrap()
+    .into_pass();
     let mut trainer = Trainer::new(
         (Arc::clone(&backend), backend.new_queue().unwrap()),
         (model, config),
@@ -222,7 +227,9 @@ fn expert_only_blocked_head_accounts_for_input_gradient_cpu() {
     }
     assert!(fits, "the head fits a budget without expert gradients");
 
-    let pass = Ranks::local(owner, &placement).unwrap().into_pass();
+    let pass = Ranks::new(owner, Arc::new(()), &placement, BTreeMap::new())
+        .unwrap()
+        .into_pass();
     let mut trainer = Trainer::new(
         (Arc::clone(&backend), backend.new_queue().unwrap()),
         (model, config),
