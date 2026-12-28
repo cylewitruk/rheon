@@ -389,7 +389,7 @@ where
         let mut cuts = ir::part_cuts(forward, forward);
         let (routes, _) = self.experts.cuts(&self.backend, forward);
         cuts.extend(routes);
-        ordered_cuts(cuts)
+        Cut::ordered(cuts)
     }
 
     fn training_land<Q: Queue<B>>(
@@ -598,13 +598,6 @@ where
             _ => self.residual_back(&back.of, &wiring, cx),
         }
     }
-}
-
-/// Combines overlapping cuts, preserving a host landing at a shared boundary.
-fn ordered_cuts(mut cuts: Vec<Cut>) -> Vec<Cut> {
-    cuts.sort_by_key(|cut| (cut.stage(), matches!(cut, Cut::Submit(_))));
-    cuts.dedup_by_key(|cut| cut.stage());
-    cuts
 }
 
 /// A decoder's terms, replaced and saved.

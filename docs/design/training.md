@@ -264,6 +264,9 @@ and a mantissa in `[1, 2)`. Division and square root in gradients and Adam use n
 
 `rheon-train`'s `Trainer` holds a backend, a queue, a model, the keys that train (`ParamKey`), an `Objective` and an `Optimizer`.
 
+- **Plan passes** supplied through `Trainer::with_passes` rewrite each chunk before the trainer derives its backward plan.
+  Each pass supplies its own backward implementation and can require a segment to finish before the host reads its outputs.
+  The trainer drops stages whose results are unused and preserves parameter and state updates.
 - **An update** takes sequences, each with its targets and a mask. `CrossEntropy` seeds each row that counts with `(−1/N, 0)`, `N` the
   rows that count in the whole update; with none, the update is skipped and changes nothing.
 - **Each sequence runs in data order,** by a training plan (`PlanCtx::training`), whose forward scores every row into statistics and
