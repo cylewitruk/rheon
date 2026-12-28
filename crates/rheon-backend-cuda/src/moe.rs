@@ -437,6 +437,68 @@ where
     }
 }
 
+impl<Q: QuantFormat<Layout: Stored>> rheon_layers::moe::terms::LeasedMatrices<Q> for Backend
+where
+    Self: rheon_layers::base::LinearBack<Q, Matrix = Matrix>,
+{
+    fn leased_matrix(
+        &self,
+        matrix: &rheon_core::RecordMatrix<Q::Layout>,
+        lease: &rheon_core::Lease<Self>,
+    ) -> Result<Matrix> {
+        matrix
+            .layout
+            .matrix(&lease.buffer().0, [matrix.rows, matrix.cols], &matrix.parts)
+    }
+}
+
+impl rheon_layers::moe::terms::PickedSwiglu for Backend {
+    fn picked_swiglu(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        [gate, up]: [&Buffer; 2],
+        weights: &[f32],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let inner = p.inner(weights.len());
+        inner.check_bytes(gate.byte_len())?;
+        inner.check_bytes(up.byte_len())?;
+        inner.check_bytes(out.byte_len())?;
+        let weights = rheon_layers::base::load::f32s(self, weights)?;
+        let args = [
+            Arg::In(Arc::clone(&gate.0)),
+            Arg::In(Arc::clone(&up.0)),
+            Arg::Out(Arc::clone(&out.0)),
+        ];
+        let weights = Arg::In(weights.0);
+        record(batch, swiglu_launch(self, p, args, inner.numel(), weights)?);
+        Ok(())
+    }
+
+    fn expert_output_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        out: &Buffer,
+        dy: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::output_weight_back(self, batch, p, out, dy, dw)
+    }
+
+    fn expert_activation_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        gate_up: [&Buffer; 2],
+        da: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::activation_weight_back(self, batch, p, gate_up, da, dw)
+    }
+}
+
 impl<Q: QuantFormat<Layout: Stored>> rheon_layers::moe::MoeExpertsBack<Swiglu, Q> for Backend
 where
     Backend: rheon_layers::base::LinearBack<Q, Matrix = crate::matrix::Matrix>,

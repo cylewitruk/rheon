@@ -81,6 +81,31 @@ pub fn router_product_back<B: Dispatch>(
     )
 }
 
+/// Dots each pick's unweighted output with its f32 cotangent in row order.
+pub fn output_weight_back<B: Dispatch>(
+    backend: &B,
+    batch: &mut B::Batch,
+    p: &SwigluParams,
+    y: &B::Buffer,
+    dy: &B::Buffer,
+    dw: &mut B::Buffer,
+) -> Result<()> {
+    let rows = TensorDesc::count_rows(p.dtype, p.hidden, y.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, p.hidden]).check_bytes(dy.byte_len())?;
+    TensorDesc::new(DType::F32, [rows]).check_bytes(dw.byte_len())?;
+    backend.dispatch(
+        batch,
+        Call {
+            name: "grad_dot",
+            count: rows,
+            inputs: &[y, dy],
+            outputs: &[dw],
+            sizes: &[kind(p.dtype)?, 0, p.hidden],
+            scalars: &[],
+        },
+    )
+}
+
 /// Dots each f32 activation cotangent with its gate's unrounded weighted input.
 pub fn activation_weight_back<B: Dispatch>(
     backend: &B,
@@ -341,17 +366,7 @@ pub fn experts_back<B: ExpertBackProducts<Q>, Q: QuantFormat>(
             }
         } else {
             if let (Some(y), Some(dw)) = (y.as_ref(), gradient.weights) {
-                backend.dispatch(
-                    batch,
-                    Call {
-                        name: "grad_dot",
-                        count: picks,
-                        inputs: &[y, &dy],
-                        outputs: &[dw],
-                        sizes: &[kind(p.dtype)?, 0, p.hidden],
-                        scalars: &[],
-                    },
-                )?;
+                output_weight_back(backend, batch, p, y, &dy, dw)?;
             }
             if let Some(da) = da.as_mut() {
                 let mut weighted = backend.alloc_unset(&pick_desc)?;

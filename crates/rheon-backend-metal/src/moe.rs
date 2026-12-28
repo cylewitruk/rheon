@@ -572,6 +572,70 @@ where
     }
 }
 
+impl<Q: crate::base::Format<Layout: Stored>> rheon_layers::moe::terms::LeasedMatrices<Q> for Backend
+where
+    Self: rheon_layers::base::LinearBack<Q, Matrix = base::Matrix>,
+{
+    fn leased_matrix(
+        &self,
+        matrix: &rheon_core::RecordMatrix<Q::Layout>,
+        lease: &rheon_core::Lease<Self>,
+    ) -> Result<base::Matrix> {
+        matrix
+            .layout
+            .matrix([matrix.rows, matrix.cols], &matrix.parts, &lease.buffer().0)
+    }
+}
+
+impl rheon_layers::moe::terms::PickedSwiglu for Backend {
+    fn picked_swiglu(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        [gate, up]: [&Buffer; 2],
+        weights: &[f32],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let inner = p.inner(weights.len());
+        inner.check_bytes(gate.byte_len())?;
+        inner.check_bytes(up.byte_len())?;
+        inner.check_bytes(out.byte_len())?;
+        // SAFETY: each view has a cell per activation, and the weights have one entry per row.
+        unsafe {
+            ffn::activation(
+                self,
+                batch,
+                p,
+                inner.numel(),
+                [view(gate), view(up), view(out)],
+                Some(weights),
+            )
+        }
+    }
+
+    fn expert_output_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        out: &Buffer,
+        dy: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::output_weight_back(self, batch, p, out, dy, dw)
+    }
+
+    fn expert_activation_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        gate_up: [&Buffer; 2],
+        da: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::activation_weight_back(self, batch, p, gate_up, da, dw)
+    }
+}
+
 impl<Q: crate::base::Format<Layout: Stored>> rheon_layers::moe::MoeExpertsBack<Swiglu, Q>
     for Backend
 where

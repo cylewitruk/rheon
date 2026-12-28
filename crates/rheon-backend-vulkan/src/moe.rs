@@ -491,6 +491,57 @@ macro_rules! expert_backward {
     };
 }
 
+impl<Q: rheon_core::QuantFormat<Layout: crate::matrix::Stored>>
+    rheon_layers::moe::terms::LeasedMatrices<Q> for Backend
+where
+    Self: rheon_layers::base::LinearBack<Q, Matrix = crate::base::Matrix>,
+{
+    fn leased_matrix(
+        &self,
+        matrix: &rheon_core::RecordMatrix<Q::Layout>,
+        lease: &rheon_core::Lease<Self>,
+    ) -> Result<crate::base::Matrix> {
+        owns(self, &lease.buffer().0)?;
+        crate::matrix::record_matrix(lease.buffer(), matrix)
+    }
+}
+
+impl rheon_layers::moe::terms::PickedSwiglu for Backend {
+    fn picked_swiglu(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        gate_up: [&Buffer; 2],
+        weights: &[f32],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let weights = rheon_layers::base::load::f32s(self, weights)?;
+        crate::base::swiglu(self, batch, p, gate_up, Some(&weights), out)
+    }
+
+    fn expert_output_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        out: &Buffer,
+        dy: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::output_weight_back(self, batch, p, out, dy, dw)
+    }
+
+    fn expert_activation_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        gate_up: [&Buffer; 2],
+        da: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        rheon_gpu_backward::moe::activation_weight_back(self, batch, p, gate_up, da, dw)
+    }
+}
+
 /// Replays the general expert projection path.
 fn replay_general<L: crate::matrix::Stored>(
     backend: &Backend,
