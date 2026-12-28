@@ -31,7 +31,8 @@ Vulkan binds the same calls to [GLSL](../rheon-backend-vulkan/kernels/training.c
   and [long-context sizing](../../docs/benchmarks/training/metal-long-attention.md).
 - Frozen resident SwiGLU experts replay the forward's projections, and the router pulls back score and weight gradients
   over the recorded picks. [Routed decoder fixtures](../rheon-arch-llama/tests/train/resident_moe.rs) exercise both expert
-  weighting points, fused, parted and packed routes, and dense and MLX affine records.
+  weighting points, fused, parted and packed routes, and dense and MLX affine records. They pass on CPU, Metal and
+  software Vulkan. Qualification on physical CUDA and Vulkan devices is pending.
 - The [shared fixtures](../rheon-testing/src/ops/backward.rs) and [affine cases](../rheon-quant-mlx/src/testing/affine.rs)
   have run against the CPU on Metal and software Vulkan. The [Llama fixture](../rheon-arch-llama/tests/train/device.rs) checks a
   chunked update and checkpoint resume.

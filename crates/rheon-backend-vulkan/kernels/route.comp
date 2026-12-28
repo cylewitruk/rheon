@@ -21,25 +21,30 @@ void logits(uint64_t i) {
     storeValue(pc.ptr[0],i,sum,pc.arg[3]);
 }
 
+// The packed route's exact scores before choosing any picks.
+void softmaxScores(uint64_t start, uint experts, uint64_t scores) {
+    float peak=uintBitsToFloat(0xff800000u);
+    for (uint e=0;e<experts;++e) peak=max(peak,loadValue(pc.ptr[1],start+e,pc.arg[0]));
+    precise float sum=-0.0;
+    for (uint e=0;e<experts;++e) {
+        precise float centered=loadValue(pc.ptr[1],start+e,pc.arg[0])-peak;
+        float v=portableExp(centered);
+        sum+=v;
+        storeValue(scores,start+e,v,0);
+    }
+    for (uint e=0;e<experts;++e) {
+        precise float score=loadValue(scores,start+e,0)/sum;
+        storeValue(scores,start+e,score,0);
+    }
+}
+
 void pick(uint64_t row) {
     uint experts=pc.arg[1], top=pc.arg[2];
     uint64_t start=row*experts, outAt=row*top*2;
     uint64_t scores=pc.ptr[1];
     if (pc.op==3) {
         scores=pc.ptr[3];
-        float peak=uintBitsToFloat(0xff800000u);
-        for (uint e=0;e<experts;++e) peak=max(peak,loadValue(pc.ptr[1],start+e,pc.arg[0]));
-        precise float sum=-0.0;
-        for (uint e=0;e<experts;++e) {
-            precise float centered=loadValue(pc.ptr[1],start+e,pc.arg[0])-peak;
-            float v=portableExp(centered);
-            sum+=v;
-            storeValue(scores,start+e,v,0);
-        }
-        for (uint e=0;e<experts;++e) {
-            precise float score=loadValue(scores,start+e,0)/sum;
-            storeValue(scores,start+e,score,0);
-        }
+        softmaxScores(start,experts,scores);
     }
     float last=0.0;
     uint lastId=0;
@@ -132,6 +137,7 @@ void main() {
         if (pc.op<=1) logits(i);
         else if (pc.op<=3) pick(i);
         else if (pc.op==4) orderPicks(i);
+        else if (pc.op==7) softmaxScores(i*pc.arg[1],pc.arg[1],pc.ptr[0]);
         else combine(i);
     }
 }

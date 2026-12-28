@@ -17,6 +17,11 @@ void main() {
             uint64_t inputRow=field(pc.ptr[3],row*3+1)*inputs;
             float gate=roundedValue(product(matrixAt(pc.ptr[2],record),inputRow,col,inputs,outputs,false,pc.arg[5]));
             float up=roundedValue(product(matrixAt(pc.ptr[2],record+1),inputRow,col,inputs,outputs,false,pc.arg[6]));
+            if ((pc.arg[11]&1u)!=0u) {
+                storeValue(pc.ptr[5],i,gate,pc.arg[0]);
+                storeValue(pc.ptr[6],i,up,pc.arg[0]);
+            }
+            if ((pc.arg[11]&2u)!=0u) continue;
             if (pc.arg[7]!=0) {
                 float limit=roundedValue(uintBitsToFloat(pc.arg[8]));
                 gate=isnan(gate)||gate<limit?gate:limit;
@@ -35,8 +40,9 @@ void main() {
             uint64_t token=Word(pc.ptr[1]+row*4).value;
             outputValue(i,weightValue(m,token*outputs+col,true));
         } else {
-            precise float sum=product(m,row*inputs,col,inputs,outputs,pc.arg[4]!=0,pc.arg[5]);
-            finishProduct(i,col,sum,pc.arg[6]);
+            uint64_t first=pc.arg[8];
+            precise float sum=product(m,(row+first)*inputs,col,inputs,outputs,pc.arg[4]!=0,pc.arg[5]);
+            finishProduct(i+first*outputs,col,sum,pc.arg[6]);
         }
     }
 }
