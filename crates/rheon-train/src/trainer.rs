@@ -23,7 +23,7 @@ use crate::{Example, Objective, ObjectiveError, Optimizer};
 mod chunks;
 mod saving;
 
-pub use saving::{CheckpointError, OWNER, STATE, StateError, TERMS};
+pub use saving::{CheckpointError, OWNER, OwnerRestore, RestoresOwners, STATE, StateError, TERMS};
 
 /// The training plan or its backward is incomplete.
 #[derive(Debug, thiserror::Error)]

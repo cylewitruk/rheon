@@ -15,7 +15,10 @@ peers. Use a dedicated session for one routing trainer. When the routing model h
 an empty list of model parameter keys. The owner gradients remain private; `Trainer::gradients` previews the routing
 gradients and does not advance any owner.
 
-Trainer-only save and resume refuse a pass that owns terms.
+Save between updates with `Trainer::save_with_owners`. Its closure calls `Owner::save` for each rank at the pass's selected
+version, returning all receipts. To resume, load each owner with `Owner::prepare_resume` and pass the resulting tuple or vector to
+`Trainer::go_on_with_owners`. It checks that the prepared states belong to the current manifest before installing the
+trainer and owners. Resume with the same owner assignment and term layouts and with no outstanding work on the old session.
 
 See [training design](../../docs/design/training.md#trainable-terms-on-resident-expert-owners) for ordering,
 version selection and failure semantics.

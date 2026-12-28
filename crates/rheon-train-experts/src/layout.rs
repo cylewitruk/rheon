@@ -187,4 +187,9 @@ impl Layout {
     pub fn kind(&self) -> &str {
         &self.registered.profile.term
     }
+
+    /// The stable checkpoint layout, separate from the live endpoint identity.
+    pub(super) fn profile(&self) -> Result<String> {
+        serde_json::to_string(&self.registered.profile).map_err(Error::contract)
+    }
 }

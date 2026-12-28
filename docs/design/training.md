@@ -11,7 +11,7 @@ gradients of recurrent states between chunks, replayed or spilled values, pruned
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
 | [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
 | [Backward families](#backward-families) | Dense and resident routed LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
-| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, checkpoints for a trainer without external parameter owners | `rheon-train` |
+| [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one manifest for the trainer and its owners | `rheon-train` |
 
 See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
 
@@ -184,10 +184,14 @@ projection layout as portable metadata. An empty owner accepts the original stat
   selection. A lost prepare reply cannot partially publish a version. On failure the routing rank keeps the old version and
   discards the attempt, and the next attempt can discard an unclaimed candidate before starting. Replaying a failed
   request cannot add gradients twice. A permanently lost owner needs restoration to a common saved version.
-Trainer-only checkpoint entry points refuse a pass with trainable owners.
+- **Checkpoint.** The `Run` manifest is the commit point for a save of the routing rank and all term owners. Owner
+  records and optimizer state can be exported from a selected version as ordinary term and state files and staged by owner.
+  Save receipts and prepared restores must match the live owner endpoints. Files check the saved rank and stable term layout,
+  so a new endpoint can resume the same owner's state. The resident attempt protocol needs no working-file writes.
+  Automatic checkpoint transfer, paging and recovery after process loss are separate capabilities.
 
 [Shared fixtures](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters.rs) compare one, two and three ranks,
-including expert-only and mixed updates, retained and recomputed intermediates, and interrupted prepare with retry.
+including expert-only and mixed updates, retained and recomputed intermediates, interrupted prepare and resume on new links.
 The [projection fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters_numerical.rs) uses independent numerical
 derivatives for all three slots and both weighting points. The [loopback TCP fixture](../../crates/rheon/tests/tcp.rs) checks
 version selection, rejected duplicates, owner-only receipts and Adam momentum when a rank receives no picks.
