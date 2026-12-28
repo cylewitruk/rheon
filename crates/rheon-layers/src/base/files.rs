@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     fmt,
     num::ParseIntError,
 };
@@ -11,11 +12,14 @@ use rheon_core::{
     TensorView,
 };
 
-use crate::base::{AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord, Term, TermSlot};
+use crate::base::{AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermSlot};
 
 /// Product addresses, metadata and tensors of a term file.
 #[derive(Debug, thiserror::Error)]
 pub enum TermFileError {
+    /// A model without terms cannot hold one.
+    #[error("a term record in a file for a model without terms")]
+    NoRecord,
     /// The product address uses a reserved prefix.
     #[error("a product at {key}, of the prefix term files keep for their own")]
     Reserved {
@@ -496,6 +500,23 @@ pub fn within<'v, R>(segment: &'v str, visit: &'v mut impl SlotVisit<R>) -> impl
 
 /// The segments of a path that [`within`] joins without allocating.
 const ROOM: usize = 8;
+
+impl<B: Backend> TermFile<B> for NoTerm {
+    const KIND: &'static str = "none";
+    const FIELDS: &'static [&'static str] = &[];
+
+    fn write(_: &B, record: &Infallible) -> Result<Written> {
+        match *record {}
+    }
+
+    fn read(
+        _: &B,
+        _: &BTreeMap<&str, TensorView<'_>>,
+        _: &BTreeMap<&str, &str>,
+    ) -> Result<Infallible> {
+        Err(Error::mismatch(TermFileError::NoRecord))
+    }
+}
 
 impl<B: LowRankProduct + AddTerm> TermFile<B> for LowRank {
     const KIND: &'static str = "low_rank";

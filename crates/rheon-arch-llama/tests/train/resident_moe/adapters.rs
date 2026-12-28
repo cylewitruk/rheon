@@ -367,6 +367,232 @@ fn adapters_vulkan() {
     heterogeneous!(rheon_backend_vulkan::Backend::new().unwrap());
 }
 
+/// Both versions resume onto fresh owners, trainer and links.
+macro_rules! checkpoint_case {
+    (@routing false, $model:ident, $backend:ident) => { $model };
+    (@routing true, $model:ident, $backend:ident) => {{
+        let a = upload(&*$backend, DType::F32, &fixture(FILE, &format!("{PRODUCT}.a")));
+        let b = upload(&*$backend, DType::F32, &fixture(FILE, &format!("{PRODUCT}.b")));
+        let record = LowRankRecord { a, b, rank: RANK, scale: SCALE };
+        $model.with_term_records::<LowRank>(BTreeMap::from([
+            (ProductKey::parse(PRODUCT).unwrap(), (record, AddAt::Rounded)),
+        ])).unwrap()
+    }};
+    ($mixed:tt) => {{
+    use rheon_backend_cpu::Backend;
+    use rheon_layers::base::Version;
+    use rheon_train::{CheckpointError, RestoresOwners as _, Run};
+
+    let backend = Arc::new(Backend::new());
+    let (desc, weights) = described::<Fused, OnHost>(PickWeight::Output);
+    let names = desc.experts().unwrap();
+    let placement = Placement::new(
+        0,
+        names
+            .iter()
+            .map(|(n, _)| (n.layer, vec![0, 1, 1]))
+            .collect(),
+    );
+    let catalog = expert_catalog(&weights, names);
+    let with_scale = |rank, scale| {
+        let resident = resident_at(&*backend, &catalog, &weights, &placement, rank);
+        let mut terms = if rank == 0 || $mixed {
+            terms_at(&*backend, &catalog, &placement, rank)
+        } else {
+            BTreeMap::new()
+        };
+        for term in terms.values_mut() {
+            term.scale = scale;
+        }
+        Arc::new(
+            Owner::<_, _, LowRank, _, _>::new(
+                rank,
+                (Arc::clone(&backend), backend.new_queue().unwrap()),
+                Arc::clone(&catalog),
+                resident,
+                (terms, adam()),
+            )
+            .unwrap(),
+        )
+    };
+    let make_owner = |rank| with_scale(rank, SCALE);
+    let build = |(local, peer): (
+        &Arc<Owner<_, _, LowRank, _, _>>,
+        &Arc<Owner<_, _, LowRank, _, _>>,
+    ),
+                 link: inproc::Requester,
+                 keep| {
+        let model = spec::build_with(
+            described::<Fused, OnHost>(PickWeight::Output).0,
+            Arc::clone(&backend),
+            &Dense,
+            &weights,
+            (Arc::clone(&catalog), Arc::clone(&local.store)),
+        )
+        .unwrap();
+        let config = model.config().clone();
+        let model = checkpoint_case!(@routing $mixed, model, backend);
+        let provider = Arc::new(Linked::new(BTreeMap::from([(1, link)])));
+        let work = Ranks::new(
+            Arc::clone(local),
+            Arc::clone(&provider),
+            &placement,
+            BTreeMap::from([(1, peer.layout().clone())]),
+        )
+        .unwrap();
+        let pass = work.into_pass();
+        Trainer::new(
+            (Arc::clone(&backend), backend.new_queue().unwrap()),
+            (model, config),
+            if $mixed { vec![key(PRODUCT)] } else { vec![] },
+            (CrossEntropy, adam()),
+        )
+        .chunks(NonZeroUsize::new(3).unwrap())
+        .keeping(keep)
+        .with_passes(pass)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("training");
+    let base = Version {
+        name: "fixture".into(),
+        revision: "1".into(),
+    };
+    let examples = update();
+    let (local, peer) = (make_owner(0), make_owner(1));
+    let expected = thread::scope(|scope| {
+        let (client, server) = inproc::link();
+        let (serving, device) = (Arc::clone(&peer), Arc::clone(&backend));
+        let worker = scope.spawn(move || serve_updates(&server, &*device, &*serving));
+        let mut trainer = build((&local, &peer), client, true);
+        trainer.update(&examples).unwrap();
+
+        let mut run = Run::create(&path, "expert terms", &base).unwrap();
+        let version = trainer.passes().work().selected();
+        std::assert_matches!(
+            trainer.save(&mut run, "partial"),
+            Err(CheckpointError::Owners)
+        );
+        std::assert_matches!(
+            trainer.save_with_owners(&mut run, "partial", |run, g| {
+                Ok(vec![local.save(run, g, version)?])
+            }),
+            Err(CheckpointError::Owners)
+        );
+        assert_eq!(run.manifest().generation, 0);
+        trainer
+            .save_with_owners(&mut run, "after one", |run, g| {
+                Ok(vec![
+                    local.save(run, g, version)?,
+                    peer.save(run, g, version)?,
+                ])
+            })
+            .unwrap();
+        assert_eq!(run.manifest().owners.len(), 3);
+        assert_eq!(
+            run.read("trainer", "terms.safetensors").unwrap().tensors.is_empty(),
+            !$mixed,
+        );
+
+        // Another live owner with the same rank and stable layout cannot stand in.
+        let detached = make_owner(1);
+        detached.prepare_resume(&run).unwrap().restore();
+        let kept = run.manifest().generation;
+        std::assert_matches!(
+            trainer.save_with_owners(&mut run, "wrong peer", |run, g| {
+                Ok(vec![
+                    local.save(run, g, version)?,
+                    detached.save(run, g, version)?,
+                ])
+            }),
+            Err(CheckpointError::Owners)
+        );
+        assert_eq!(run.manifest().generation, kept);
+
+        let loss = trainer.update(&examples).unwrap().unwrap();
+        let selected = trainer.passes().work().selected();
+        let files = trainer.files(&run, kept, "continued").unwrap()
+            .map(|(_, file)| file.tensors);
+        trainer
+            .passes()
+            .provider()
+            .stop(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        worker.join().unwrap().unwrap();
+        (loss, records(&local, selected), records(&peer, selected), files)
+    });
+
+    let (routed, owned) = (make_owner(0), make_owner(1));
+    thread::scope(|scope| {
+        let run = Run::open(&path, &base).unwrap();
+        let (client, server) = inproc::link();
+        let mut trainer = build((&routed, &owned), client, false);
+        let before = records(&routed, OwnerVersion::default());
+        std::assert_matches!(trainer.go_on(&run), Err(CheckpointError::Owners));
+        std::assert_matches!(
+            trainer.go_on_with_owners(&run, routed.prepare_resume(&run).unwrap()),
+            Err(CheckpointError::Owners)
+        );
+        let wrong_scale = with_scale(0, SCALE * 2.0);
+        std::assert_matches!(
+            wrong_scale.prepare_resume(&run).map(drop),
+            Err(CheckpointError::Owners)
+        );
+        let detached = make_owner(1);
+        std::assert_matches!(
+            trainer.go_on_with_owners(
+                &run,
+                (
+                    routed.prepare_resume(&run).unwrap(),
+                    detached.prepare_resume(&run).unwrap()
+                )
+            ),
+            Err(CheckpointError::Owners)
+        );
+        assert_eq!(trainer.count(), 0);
+        assert_eq!(records(&routed, OwnerVersion::default()), before);
+        let stages = [&*routed, &*owned]
+            .into_iter()
+            .map(|owner| owner.prepare_resume(&run).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            trainer.go_on_with_owners(&run, stages).unwrap(),
+            "after one"
+        );
+        assert_eq!(trainer.count(), 1);
+
+        let (serving, device) = (Arc::clone(&owned), Arc::clone(&backend));
+        let worker = scope.spawn(move || serve_updates(&server, &*device, &*serving));
+        let actual = trainer.update(&examples).unwrap().unwrap();
+        let selected = trainer.passes().work().selected();
+        assert_eq!(actual.to_bits(), expected.0.to_bits());
+        assert_eq!(records(&routed, selected), expected.1);
+        assert_eq!(records(&owned, selected), expected.2);
+        let files = trainer.files(&run, run.manifest().generation, "continued").unwrap()
+            .map(|(_, file)| file.tensors);
+        assert_eq!(files, expected.3);
+        trainer
+            .passes()
+            .provider()
+            .stop(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        worker.join().unwrap().unwrap();
+    });
+    }};
+}
+
+/// Plain `NoTerm` routing and a peer without adapters both participate in a complete save.
+#[test]
+fn expert_adapter_checkpoint_cpu() {
+    checkpoint_case!(false);
+}
+
+/// Mixed routing and expert updates resume both Adam states, including the remote owner's.
+#[test]
+fn mixed_expert_adapter_checkpoint_cpu() {
+    checkpoint_case!(true);
+}
+
 /// An accepted, partially recorded backward cannot be prepared after execution fails.
 #[test]
 fn a_failed_expert_execution_invalidates_its_attempt_cpu() {

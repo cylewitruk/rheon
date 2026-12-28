@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_core::TensorFile;
-use rheon_layers::base::Version;
+use rheon_core::{TensorFile, pass::ParameterOwner};
+use rheon_layers::base::{Adapted, Version};
 use rheon_weights_safetensors::{
     Error as FileError, FileSum, Safetensors, Stage, Staging, nonce, parent_and_name, plain_name,
     replace, save_new, sha256, write_synced,
@@ -297,6 +297,17 @@ impl Run {
         &self.manifest
     }
 
+    /// The base and adapter identity of one checkpoint generation.
+    pub fn adapted(&self, generation: u64) -> Adapted {
+        Adapted {
+            base: self.manifest.base(),
+            terms: Version {
+                name: self.manifest.name.clone(),
+                revision: generation.to_string(),
+            },
+        }
+    }
+
     /// The run's folder.
     pub fn dir(&self) -> &Path {
         &self.dir
@@ -344,6 +355,7 @@ impl Run {
                 id: self.manifest.id.clone(),
                 attempt: self.attempt,
                 generation,
+                version: None,
                 owner: owner.to_owned(),
                 owned: Owned {
                     folder,
@@ -351,6 +363,18 @@ impl Run {
                 },
             },
         })
+    }
+
+    /// Stages one owner's part of the trainer's selected parameter version.
+    pub fn stage_parameters(
+        &self,
+        generation: u64,
+        owner: &ParameterOwner,
+        count: u32,
+    ) -> Result<Owning> {
+        let mut owning = self.stage(generation, &owner.name)?;
+        owning.receipt.version = Some((owner.instance, owner.version, count));
+        Ok(owning)
     }
 
     /// Makes version `generation`, of `count` updates, current: replaces the manifest with one naming every owner's folder that
@@ -475,8 +499,21 @@ pub struct Receipt {
     id: String,
     attempt: u64,
     generation: u64,
+    version: Option<(u64, u64, u32)>,
     owner: String,
     owned: Owned,
+}
+
+impl Receipt {
+    /// The owner named by this receipt.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The live instance, selected parameter version and count of a training owner.
+    pub const fn parameter_version(&self) -> Option<(u64, u64, u32)> {
+        self.version
+    }
 }
 
 impl Owning {

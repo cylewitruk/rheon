@@ -16,5 +16,6 @@ pub use optim::{Adam, AdamError, Optimizer, SavesState};
 pub use run::{MANIFEST, Manifest, Owned, Owning, Receipt, Run, RunError};
 pub use sums::{GradientError, Sums, add_partial};
 pub use trainer::{
-    CheckpointError, Gradients, OWNER, STATE, StateError, TERMS, Trainer, TrainerError,
+    CheckpointError, Gradients, OWNER, OwnerRestore, RestoresOwners, STATE, StateError, TERMS,
+    Trainer, TrainerError,
 };
