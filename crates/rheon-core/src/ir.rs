@@ -1040,7 +1040,7 @@ pub struct Early<B: Backend> {
 #[derive(Debug)]
 pub struct Bindings<B: Backend> {
     values: Vec<Option<Bound<B>>>,
-    /// The last stage that reads each value.
+    /// The last stage that reads each value. A value kept by the caller outlives every stage.
     last: Vec<Option<usize>>,
 }
 
@@ -1064,8 +1064,13 @@ impl<B: Backend> Bindings<B> {
     /// Keeps `value` after the last stage that reads it, to be looked at.
     pub fn keep(&mut self, value: ValueId) {
         if let Some(last) = self.last.get_mut(value.0 as usize) {
-            *last = None;
+            *last = Some(usize::MAX);
         }
+    }
+
+    /// Whether a stage reads `value` or the caller keeps it.
+    pub fn needs(&self, value: ValueId) -> bool {
+        self.last.get(value.0 as usize).is_some_and(Option::is_some)
     }
 
     /// Drops what `stage`, the plan's stage `at`, was the last to read.

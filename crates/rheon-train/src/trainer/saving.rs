@@ -146,7 +146,7 @@ const KEYS: &str = "rheon.keys";
 const DATA: &str = "rheon.data";
 const STATES: &str = "rheon.states";
 
-impl<B, A, Q, O, P> Trainer<B, A, Q, O, P>
+impl<B, A, Q, O, P, R> Trainer<B, A, Q, O, P, R>
 where
     B: Backend + ReadBack,
     A: Trains<B> + SavesTerms<B>,

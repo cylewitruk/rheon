@@ -13,6 +13,8 @@ use rheon_core::{
     Architecture, Backend, Completion as _, Error, ParamKey, Queue, ReadBack, Result,
     capability::Trains,
     ir::{Block, StepPlan, ValueId},
+    lower::Lower,
+    pass::{Takes, TrainsPass},
 };
 use rheon_layers::base::{AddGradient, CopyRows};
 
@@ -56,7 +58,7 @@ pub enum TrainerError {
 ///     let _ = trainer.update(&[]);
 /// }
 /// ```
-pub struct Trainer<B: Backend, A: Architecture<B>, Q, O, P: Optimizer<B>> {
+pub struct Trainer<B: Backend, A: Architecture<B>, Q, O, P: Optimizer<B>, R = ()> {
     backend: Arc<B>,
     queue: Q,
     model: A,
@@ -64,6 +66,7 @@ pub struct Trainer<B: Backend, A: Architecture<B>, Q, O, P: Optimizer<B>> {
     keys: Vec<ParamKey>,
     objective: O,
     optimizer: P,
+    passes: R,
     states: BTreeMap<ParamKey, P::State>,
     count: u32,
     captured: [AtomicUsize; 2],
@@ -93,11 +96,67 @@ where
             keys,
             objective,
             optimizer,
+            passes: (),
             states: BTreeMap::new(),
             count: 0,
             captured: [AtomicUsize::new(0), AtomicUsize::new(0)],
             kept: true,
             chunk: None,
+        }
+    }
+}
+
+impl<B, A, Q, O, P, R> Trainer<B, A, Q, O, P, R>
+where
+    B: Backend,
+    A: Architecture<B>,
+    Q: Queue<B>,
+    P: Optimizer<B>,
+{
+    /// Composes plan passes into the trainer's forward and backward steps.
+    ///
+    /// ```compile_fail,E0599
+    /// use rheon_backend_cpu::Backend;
+    /// use rheon_core::{Queue, capability::Trains, pass::Pass};
+    /// use rheon_train::{Adam, CrossEntropy, Trainer};
+    ///
+    /// fn update<A: Trains<Backend>, Q: Queue<Backend>, R: Pass<Backend>>(
+    ///     trainer: Trainer<Backend, A, Q, CrossEntropy, Adam>, pass: R,
+    /// ) {
+    ///     let _ = trainer.with_passes(pass).update(&[]);
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_passes<S>(self, passes: S) -> Trainer<B, A, Q, O, P, S> {
+        let Self {
+            backend,
+            queue,
+            model,
+            config,
+            keys,
+            objective,
+            optimizer,
+            passes: _,
+            states,
+            count,
+            captured,
+            kept,
+            chunk,
+        } = self;
+        Trainer {
+            backend,
+            queue,
+            model,
+            config,
+            keys,
+            objective,
+            optimizer,
+            passes,
+            states,
+            count,
+            captured,
+            kept,
+            chunk,
         }
     }
 
@@ -133,13 +192,16 @@ where
     }
 }
 
-impl<B, A, Q, O, P> Trainer<B, A, Q, O, P>
+impl<B, A, Q, O, P, R> Trainer<B, A, Q, O, P, R>
 where
     B: Backend + AddGradient + CopyRows + ReadBack,
     A: Trains<B>,
     Q: Queue<B>,
     O: Objective,
     P: Optimizer<B>,
+    R: TrainsPass<B> + 'static,
+    for<'a> R::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    for<'a> R::LowerBack<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
     /// Runs one update of `update`'s sequences, in order: [their gradients](Self::gradients), then the optimizer's step of every
     /// trained record, published together with its state, the count and a new version of the model. Gives the update's mean loss

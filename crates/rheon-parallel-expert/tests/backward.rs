@@ -7,8 +7,8 @@ use rheon_core::{
     Activations, DType, Dense, Error, Expert, Guesses, Need, Observing, ParamUse, RecordArithmetic,
     Result, Set,
     ir::{
-        Block, Effect, FragmentOutput, Lane, Observed, Seeds, Stage, StateUse, StepPlan, StepShape,
-        ValueId, ValueKind, backward, part_cuts,
+        Bindings, Block, Effect, FragmentOutput, Lane, Observed, Seeds, Stage, StateUse, StepPlan,
+        StepShape, ValueId, ValueKind, backward, part_cuts,
     },
     pass::Pass as _,
 };
@@ -196,6 +196,13 @@ fn a_split_layers_backward_is_its_passs_fragment() {
             backs.contains(&"moe-local") && backs.contains(&"dispatch"),
             "{backs:?}"
         );
+        let local = backs
+            .iter()
+            .position(|&block| block == "moe-local")
+            .unwrap();
+        let sent = backs.iter().position(|&block| block == "exchange").unwrap();
+        let gathered = backs.iter().position(|&block| block == "dispatch").unwrap();
+        assert!(local < sent && sent < gathered, "{backs:?}");
         // The combine, exchanges and local experts have no backward of their own beside the fragment's.
         assert!(!backs.contains(&"combine"), "{backs:?}");
         // Every fragment stage takes the replaced block's place; the parts, which run experts, add to their parameters, and the
@@ -327,13 +334,41 @@ fn a_plan_that_trains_nothing_gets_no_backward_from_the_pass() {
 #[test]
 fn a_plan_whose_experts_alone_train_or_that_trains_through_its_state_gets_the_fragment() {
     // Only the block of experts trains: it is taken out before the pass would see the plan train.
-    let (mut plan, _) = routed();
+    let (mut plan, stats) = routed();
     for stage in plan.stages_mut() {
         if !matches!(stage.block, Block::Moe { .. }) {
             stage.params.clear();
         }
     }
-    assert_eq!(split(plan, 2).fragments().len(), 1);
+    let plan = split(plan, 2);
+    assert_eq!(plan.fragments().len(), 1);
+    let mut derived = backward(
+        &plan,
+        &Seeds {
+            values: vec![stats],
+            ..Seeds::default()
+        },
+    )
+    .unwrap();
+    derived.plan.drop_unread();
+
+    // Each owner still has parameter work, but its cotangents need no buffers or reply payload.
+    let mut binds = Bindings::new(&derived.plan);
+    let parts: Vec<_> = derived
+        .plan
+        .stages()
+        .iter()
+        .filter(|s| s.params == [ParamUse::Experts(0)])
+        .collect();
+    assert_eq!(parts.len(), 2);
+    for part in &parts {
+        assert_eq!(part.outputs.len(), 2);
+        assert!(part.outputs.iter().all(|&value| !binds.needs(value)));
+    }
+    let value = parts[0].outputs[0];
+    binds.keep(value);
+    assert!(binds.needs(value));
+
     // Nothing trains here, but the plan is a training forward: its state's kept part lies below an earlier chunk's parameters.
     let (mut plan, _) = routed();
     for stage in plan.stages_mut() {
@@ -519,4 +554,48 @@ fn a_split_layers_stages_stay_in_its_parts_segment_forward_and_backward() {
             );
         }
     }
+}
+
+#[test]
+fn training_only_the_shared_term_needs_no_routed_backward() {
+    let (mut plan, stats) = routed();
+    let mut shared = plan.stages_mut().remove(4);
+    let mut routed = plan.stages_mut().remove(3);
+    let join = plan.stages_mut().remove(3);
+    shared.origin = 3;
+    routed.origin = 4;
+    routed.block = Block::Moe {
+        layer: 0,
+        arithmetic: RecordArithmetic::default(),
+        shared: true,
+    };
+    routed.grads = routed.block.grads();
+    routed.inputs.push(shared.outputs[0]);
+    routed.outputs = join.outputs;
+    plan.stages_mut().splice(3..3, [shared, routed]);
+
+    plan.stages_mut()[1].params.clear();
+    plan.stages_mut()[4].params.clear();
+    plan.train(3, [ParamUse::Part(1)]).unwrap();
+    let forward = split(plan, 3);
+    let mut backward = backward(
+        &forward,
+        &Seeds {
+            values: vec![stats],
+            ..Seeds::default()
+        },
+    )
+    .unwrap()
+    .plan;
+    let is_exchange = |stage: &Stage| matches!(&stage.block, Block::Back(back) if matches!(back.of, Block::MoeLocal { .. } | Block::Exchange { .. } | Block::Dispatch { .. }));
+    assert!(backward.stages().iter().any(is_exchange));
+
+    backward.drop_unread();
+    assert!(!backward.stages().iter().any(is_exchange));
+    assert!(
+        backward
+            .stages()
+            .iter()
+            .any(|stage| stage.params == [ParamUse::Part(1)])
+    );
 }

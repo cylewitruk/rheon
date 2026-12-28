@@ -15,7 +15,7 @@ use rheon::{
         ffn::{PickWeight, SwigluRounding, SwigluWeights},
         residual::Streams,
     },
-    states::{Recurrent, RecurrentParams},
+    states::{self, Recurrent, RecurrentParams},
 };
 
 use super::*;
