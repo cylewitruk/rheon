@@ -102,3 +102,24 @@ fn embeddings_equal_mlx() {
         assert_eq!(bits(&got), bits(&rounded), "{name}");
     });
 }
+
+#[test]
+#[should_panic(expected = "inputs prepared for another matrix")]
+fn inputs_prepared_for_a_narrower_matrix_are_refused() {
+    let params = AffineParams::new(4, 32).unwrap();
+    let matrix = |cols: usize| {
+        let (words, groups) = (vec![0; cols / 2], vec![0; cols / 32 * 2]);
+        let view = |dtype, width, bytes| {
+            TensorView::new(TensorDesc::new(dtype, [1, width]), bytes).unwrap()
+        };
+        let weight = view(DType::U32, cols / 8, &words);
+        let pairs = view(DType::BF16, cols / 32, &groups);
+        AffineWeight::new(&weight, &pairs, &pairs, params)
+            .unwrap()
+            .into_owned()
+    };
+
+    let x = [0.0; 32];
+    let inputs = matrix(32).inputs(&x).unwrap();
+    matrix(64).outputs(&inputs, 0..1);
+}

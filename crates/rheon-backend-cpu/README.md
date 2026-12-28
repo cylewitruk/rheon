@@ -76,7 +76,7 @@ queue.commit(batch).wait_host()?;
 - **A GPU matches it within per-op tolerances.** It fixes where a product rounds, but doesn't copy a GPU's order of sums or its
   `exp`, which aren't portable; equal bytes are claimed only on paths whose tests show them
   ([numbers](../../docs/design/numbers.md#promises)).
-- **Cores change nothing.** Rows (experts, their picks) are shared over the host's cores where the work pays for a thread; a row's
-  arithmetic stays on one thread.
+- **The number of cores doesn't affect results.** Large products are divided into tiles of outputs, which a pool of threads computes.
+  Attention and hyper-connections are divided by rows. One thread computes each output or row.
 - **Refused** when the command is encoded: `Rounded` weights, but for affine matrices with `bf16` scales and `bf16` rows.
 - Rows may start at any byte (`row_align` is 1). A paletted or escaped matrix is decoded to its plain layout when it is loaded.

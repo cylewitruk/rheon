@@ -11,7 +11,7 @@ use rheon_layers::moe::{
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command, Uses, base, cores, element::Element, math::dots, moe::Stored,
+    Backend, Batch, Buffer, Command, Uses, base, element::Element, math::dots, moe::Stored,
 };
 
 /// An expert record cannot supply a product operand.
@@ -106,10 +106,7 @@ impl Op {
                     let (own, after) = rest.split_at(rows * width);
                     rest = after;
                     let matrix = matrix.load(&record.lock())?;
-                    let rows: Vec<_> = own.chunks_exact(width).collect();
-                    values.extend(cores::flat_map(&rows, matrix.work(), |x| {
-                        matrix.product(t, arithmetic, x)
-                    }));
+                    values.extend(matrix.rows_products(arithmetic, own));
                 }
                 t.write(&out, &values)
             }

@@ -31,7 +31,8 @@ Matrices with 4 and 8 bits gain more because their values are now also unpacked 
 
 ## One layer's routed experts
 
-The `routed-experts` benchmark in `bench`, run with `engine cpu` on several threads. Each row picks 8 of 16 experts. The experts are
+The `routed-experts` benchmark in `bench`, run with `engine cpu`. At this revision a single row ran on one core, and eight rows on
+several. Each row picks 8 of 16 experts. The experts are
 4,096 × 2,048, 4-bit in groups of 64, and all loaded. The builds ran in six paired blocks, each with 12 timed calls after 3 warm-up
 calls. Times are milliseconds per call. The ratio is the new time divided by the previous one, with its interval over the blocks. The
 last column compares the previous build with itself, to show the noise.

@@ -274,39 +274,57 @@ impl Experts {
                 let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
                 [gate?, up?, down?]
             };
-            let matrices = [&gate, &up, &down];
             let weights = weights.iter().copied().chain(iter::repeat(1.0));
-            let picks: Vec<_> = picks.iter().zip(weights).collect();
-            let work = (matrices.iter()).fold(0, |sum: usize, m| sum.saturating_add(m.work()));
-            out.extend(cores::flat_map(&picks, work, |(pick, weight)| {
-                output(t, &self.params, a, matrices, rows[pick.row], weight)
-            }));
+            let picks: Vec<_> = (picks.iter().zip(weights))
+                .map(|(pick, weight)| (rows[pick.row], weight))
+                .collect();
+            out.extend(outputs(t, &self.params, a, [&gate, &up, &down], &picks));
         }
         t.write(&self.out, &out)
     }
 }
 
-/// An expert's output for a row: of its gate, up and down matrices, its pick's `weight` on the activation if `params` say so.
-fn output(
+/// An expert's outputs for `picks`, each a row and its weight, which applies to the activation if `params` say so. `matrices` are its
+/// gate, up and down.
+fn outputs(
     t: Element,
     params: &SwigluParams,
     arithmetic: SwigluWeights<WeightArithmetic>,
     [gate, up, down]: [&Matrix; 3],
-    x: &[f32],
-    weight: f32,
+    picks: &[(&[f32], f32)],
 ) -> Vec<f32> {
-    let weight = match params.arithmetic.weight {
-        PickWeight::Output => 1.0,
-        PickWeight::Activation => weight,
-    };
-    let rounding = params.arithmetic.rounding;
-    let gate = gate.product(t, arithmetic.gate, x).into_iter();
-    let both = gate.zip(up.product(t, arithmetic.up, x));
-    let act: Vec<f32> = both
-        .map(|(gate, up)| swiglu(t, gate, up, params.clamp, rounding, weight))
+    let both: Vec<_> = (picks.iter())
+        .flat_map(|&(x, _)| [(gate, arithmetic.gate, x), (up, arithmetic.up, x)])
         .collect();
-    down.product(t, arithmetic.down, &act)
+    let projected = base::products(&both);
+
+    // Each pick's gate, then its up.
+    let width = gate.rows();
+    let projected: Vec<_> = (projected.chunks_exact(2 * width).zip(picks)).collect();
+    let acts = cores::flat_map(&projected, width * ACTIVATION, |(both, &(_, weight))| {
+        let weight = match params.arithmetic.weight {
+            PickWeight::Output => 1.0,
+            PickWeight::Activation => weight,
+        };
+        let (gate, up) = both.split_at(width);
+        gate.iter().zip(up).map(move |(&gate, &up)| {
+            let (gate, up) = (t.round(gate), t.round(up));
+            swiglu(
+                t,
+                gate,
+                up,
+                params.clamp,
+                params.arithmetic.rounding,
+                weight,
+            )
+        })
+    });
+
+    down.rows_products(arithmetic.down, &acts)
 }
+
+/// The cost of a SwiGLU activation value in multiplications, for sharing work between cores.
+const ACTIVATION: usize = 32;
 
 /// Adds the outputs of a row's picks, `hidden` wide, in order: each product and each sum rounded.
 fn add_up<'a>(
@@ -358,17 +376,19 @@ impl Routed {
         let ([Some((_, matrices))], Some(Some(lease))) = (places, self.list.leases.get(id)) else {
             return Ok(None);
         };
-        let record = lease.buffer().lock();
-        let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
+        let [gate, up, down] = {
+            let record = lease.buffer().lock();
+            matrices.each_ref().map(|m| m.load(&record))
+        };
         let matrices = [&gate?, &up?, &down?];
-        Ok(Some(output(
+        let outputs = outputs(
             self.t,
             &table.params,
             self.arithmetic,
             matrices,
-            x,
-            weight,
-        )))
+            &[(x, weight)],
+        );
+        Ok(Some(outputs.into_iter().map(|v| self.t.round(v)).collect()))
     }
 
     fn run(self) -> Result<()> {
