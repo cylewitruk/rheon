@@ -13,7 +13,7 @@ use crate::{
     Backend, Batch, Buffer, Command, Uses,
     base::Matrix,
     element::Element,
-    math::{dot, inverse_rms, rms_norm, sigmoid, silu, softplus},
+    math::{delta_step, dot, inverse_rms, rms_norm, sigmoid, silu, softplus},
     ssm::{Rows, Sequence},
 };
 
@@ -121,23 +121,11 @@ impl Op {
             let decay = (-w.decay[h].exp() * replay(softplus(replay(inputs[h] + w.bias[h])))).exp();
             let beta = t.round(sigmoid(strengths[h]));
             let state = &mut state[h * p.value_dim * p.key_dim..][..p.value_dim * p.key_dim];
-            let y: Vec<f32> = state
-                .chunks_exact_mut(p.key_dim)
-                .zip(v)
-                .map(|(row, v)| {
-                    let mut stored = 0.0_f32;
-                    for (s, k) in row.iter_mut().zip(k) {
-                        *s *= decay;
-                        stored += *s * k;
-                    }
-                    let error = (v - stored) * beta;
-                    let mut y = 0.0_f32;
-                    for ((s, k), q) in row.iter_mut().zip(k).zip(q) {
-                        *s += k * error;
-                        y += *s * q;
-                    }
-                    t.round(y)
-                })
+            for s in &mut *state {
+                *s *= decay;
+            }
+            let y: Vec<f32> = (delta_step(state, [q, k, v], beta).into_iter())
+                .map(|y| t.round(y))
                 .collect();
             let normed = match a.profile {
                 Profile::Native => rms_norm(t, &y, &w.norm, p.norm_eps),

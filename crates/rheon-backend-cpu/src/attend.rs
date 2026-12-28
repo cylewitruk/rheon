@@ -20,7 +20,7 @@ use crate::{
     back::{Out, slope},
     cores,
     element::{Element, decode},
-    math::{self, dot, maximum, unary},
+    math::{self, dots, maximum, unary},
 };
 
 pub enum Op {
@@ -667,14 +667,13 @@ fn attended(
     };
     let mut out = Vec::with_capacity(p.heads * p.value);
     for (head, query) in row.chunks_exact(p.key).enumerate() {
-        let scores: Vec<f32> = places
-            .clone()
-            .map(|(at, key)| {
+        let read = places.clone().map(|(at, _)| &keys[of(p.key, at, head)]);
+        let scores: Vec<f32> = (dots(read, query).into_iter().zip(places.clone()))
+            .map(|(product, (_, key))| {
                 let distance = distance(place, key);
-                let score = p.scale * dot(query, &keys[of(p.key, at, head)]);
-                steps
-                    .iter()
-                    .fold(score, |score, step| step.of(score, head, distance))
+                steps.iter().fold(p.scale * product, |score, step| {
+                    step.of(score, head, distance)
+                })
             })
             .collect();
         let (weights, top, total) = softmax(&scores, sinks.as_ref().map(|sinks| sinks[head]));
@@ -719,13 +718,13 @@ fn blocked(
         let (mut largest, mut denominator) = (-1e30_f32, 0.0_f32);
         let mut sums = vec![0.0_f32; p.value];
         for picked in picks.chunk_by(|a, b| a.2 / block == b.2 / block) {
-            let scores: Vec<f32> = (picked.iter())
-                .map(|&(at, key, _)| {
-                    let score = p.scale * dot(query, &keys[of(p.key, at, head)]);
+            let read = picked.iter().map(|&(at, ..)| &keys[of(p.key, at, head)]);
+            let scores: Vec<f32> = (dots(read, query).into_iter().zip(picked))
+                .map(|(product, &(_, key, _))| {
                     let distance = distance(place, key);
-                    steps
-                        .iter()
-                        .fold(score, |score, step| step.of(score, head, distance))
+                    steps.iter().fold(p.scale * product, |score, step| {
+                        step.of(score, head, distance)
+                    })
                 })
                 .collect();
             let top = scores.iter().copied().fold(largest, maximum);
@@ -768,7 +767,8 @@ fn latent_head(
     };
     let scale = inner(scale);
     let q: Vec<f32> = query.iter().map(|q| inner(scale * q)).collect();
-    let scores: Vec<f32> = keys.iter().map(|key| inner(dot(&q, key))).collect();
+    let products = dots(keys.iter().copied(), &q);
+    let scores: Vec<f32> = products.into_iter().map(inner).collect();
     let weights: Vec<f32> = math::softmax(&scores).into_iter().map(inner).collect();
     let mut out = vec![0.0_f32; query.len()];
     for (weight, key) in weights.iter().zip(keys) {
@@ -819,13 +819,19 @@ fn attended_back(
     // The steps' slopes at a score, reused.
     let mut slopes = Vec::with_capacity(if scored { steps.len() } else { 0 });
     for (head, query) in row.chunks_exact(p.key).enumerate() {
+        // The dot product of the query with each key, in the order of `places`.
+        let products = dots(
+            places.clone().map(|(at, _)| &keys[of(p.key, at, head)]),
+            query,
+        );
+        let reads = || places.clone().zip(products.iter().copied());
         #[expect(clippy::cast_possible_truncation, reason = "an f32, kept wider")]
         let (top, total) = (norms[2 * head] as f32, norms[2 * head + 1]);
         let dy = &dy[head * p.value..][..p.value];
         // A read's weight, and each step's slope at the score it was given (none where it stops the gradient).
-        let made = |(at, key): (usize, usize), mut slopes: Option<&mut Vec<Option<f32>>>| {
+        let made = |(key, product): (usize, f32), mut slopes: Option<&mut Vec<Option<f32>>>| {
             let distance = distance(place, key);
-            let mut score = p.scale * dot(query, &keys[of(p.key, at, head)]);
+            let mut score = p.scale * product;
             if let Some(slopes) = slopes.as_deref_mut() {
                 slopes.clear();
             }
@@ -845,16 +851,15 @@ fn attended_back(
                 .sum()
         };
         let mean: f64 = if scored {
-            let weighed = places
-                .clone()
-                .map(|(at, key)| made((at, key), None) * dweight(at));
+            let weighed =
+                reads().map(|((at, key), product)| made((key, product), None) * dweight(at));
             weighed.sum()
         } else {
             0.0
         };
         let mut dhead = dquery.is_some().then(|| vec![0.0_f64; p.key]);
-        for (at, key) in places.clone() {
-            let weight = made((at, key), scored.then_some(&mut slopes));
+        for ((at, key), product) in reads() {
+            let weight = made((key, product), scored.then_some(&mut slopes));
             if let Some(dvalues) = dvalues.as_deref_mut() {
                 for (v, d) in dvalues[of(p.value, at, head)].iter_mut().zip(dy) {
                     *v += weight * f64::from(*d);

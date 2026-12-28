@@ -20,14 +20,18 @@ pub mod palette;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, iter, num::ParseIntError, ops::Range, slice};
+use std::{
+    array, borrow::Cow, collections::BTreeMap, fmt, iter, num::ParseIntError, ops::Range, slice,
+};
 
 use half::bf16;
 
 use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, Files,
     FromFiles, HostMatrix, Layout, Numbers, PLAIN, QuantFormat, Result, TensorDesc, TensorSource,
-    TensorView, escape, escaped, has_parts, part_of, unknown_encoding,
+    TensorView,
+    arithmetic::{TOGETHER, dot_each, dots_of},
+    escape, escaped, has_parts, part_of, unknown_encoding,
 };
 
 use crate::palette::Palette;
@@ -1778,10 +1782,8 @@ impl<'a> AffineWeight<'a> {
 
     /// The quantized values of row `row`, in order: read from its stream of bits a byte at a time, never past the row.
     fn quantized_row(&self, row: usize) -> impl Iterator<Item = f32> {
-        let row_bytes = self.cols * usize::from(self.params.bits) / 8;
-        let bytes = &self.packed[row * row_bytes..(row + 1) * row_bytes];
         Values {
-            bytes: bytes.iter(),
+            bytes: self.packed_row(row).iter(),
             pending: 0,
             held: 0,
             bits: u32::from(self.params.bits),
@@ -1792,6 +1794,24 @@ impl<'a> AffineWeight<'a> {
             let q = q as f32;
             q
         })
+    }
+
+    /// Appends the quantized values of row `row` to `out`.
+    fn unpack(&self, row: usize, out: &mut Vec<f32>) {
+        match self.params.bits {
+            // No value crosses a byte boundary, so the compiler can vectorize the unpacking.
+            4 => out.extend(
+                (self.packed_row(row).iter()).flat_map(|b| [b & 0xf, b >> 4].map(f32::from)),
+            ),
+            8 => out.extend(self.packed_row(row).iter().copied().map(f32::from)),
+            _ => out.extend(self.quantized_row(row)),
+        }
+    }
+
+    /// The packed bytes of row `row`.
+    fn packed_row(&self, row: usize) -> &[u8] {
+        let row_bytes = self.cols * usize::from(self.params.bits) / 8;
+        &self.packed[row * row_bytes..][..row_bytes]
     }
 
     /// The scale and bias of each group of row `row`, in order.
@@ -1880,18 +1900,45 @@ impl<'a> AffineWeight<'a> {
     /// Summation order within a group isn't MLX's, so results match the GPU within tolerance, not bitwise.
     pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
         self.check_inputs(x)?;
-        Ok((0..self.rows)
-            .map(|row| {
-                let mut q = self.quantized_row(row);
-                x.chunks_exact(self.params.group_size)
-                    .zip(self.groups(row))
-                    .map(|(xs, (scale, bias))| {
-                        let qx: f32 = xs.iter().zip(q.by_ref()).map(|(x, q)| q * x).sum();
-                        scale * qx + bias * xs.iter().sum::<f32>()
-                    })
-                    .sum()
-            })
-            .collect())
+        // Each group's inputs with their sum, which is multiplied by the bias in every row.
+        let inputs: Vec<(&[f32], f32)> = (x.chunks_exact(self.params.group_size))
+            .map(|xs| (xs, xs.iter().sum()))
+            .collect();
+
+        let whole = self.rows - self.rows % TOGETHER;
+        let (mut out, mut values) = (Vec::with_capacity(self.rows), Vec::new());
+        for first in (0..whole).step_by(TOGETHER) {
+            out.extend(self.products::<TOGETHER>(first, &inputs, &mut values));
+        }
+        for row in whole..self.rows {
+            out.extend(self.products::<1>(row, &inputs, &mut values));
+        }
+        Ok(out)
+    }
+
+    /// [`matvec`](Self::matvec) for `N` rows, starting at row `first`. `inputs` has each group's inputs and their sum. `values` is a
+    /// scratch buffer for the unpacked rows.
+    fn products<const N: usize>(
+        &self,
+        first: usize,
+        inputs: &[(&[f32], f32)],
+        values: &mut Vec<f32>,
+    ) -> [f32; N] {
+        values.clear();
+        for row in first..first + N {
+            self.unpack(row, values);
+        }
+
+        let mut sums = [-0.0_f32; N];
+        for (group, &(xs, total)) in inputs.iter().enumerate() {
+            let at = group * self.params.group_size;
+            let rows: [&[f32]; N] = array::from_fn(|r| &values[r * self.cols + at..][..xs.len()]);
+            for (r, (sum, product)) in sums.iter_mut().zip(dot_each(rows, xs)).enumerate() {
+                let pair = (first + r) * inputs.len() + group;
+                *sum += self.scales[pair] * product + self.biases[pair] * total;
+            }
+        }
+        sums
     }
 
     /// `W · x` for a row of `bf16` values, with each weight first rounded to `bf16`, as MLX's GPU kernels do when they
@@ -1903,12 +1950,8 @@ impl<'a> AffineWeight<'a> {
     pub fn matvec_rounded(&self, x: &[bf16]) -> Result<Vec<f32>> {
         self.check_inputs(x)?;
         self.check_rounded()?;
-        Ok((0..self.rows)
-            .map(|row| {
-                let weights = self.embedding(row);
-                weights.iter().zip(x).map(|(w, x)| w * x.to_f32()).sum()
-            })
-            .collect())
+        let x: Vec<f32> = x.iter().map(|x| x.to_f32()).collect();
+        Ok(dots_of(self.rows, |row| self.embedding(row), &x))
     }
 
     /// Whether the rounded products read this matrix: its scales are `bf16`.

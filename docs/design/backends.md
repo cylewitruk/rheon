@@ -105,6 +105,11 @@ the streams' mixes share their rows (experts, their picks) over the host's cores
 arithmetic stays on one thread, so its bytes are the same on any number of cores. Activations are `bf16` or `f32`, rows may
 start at any byte, and every family that a GPU backend has, it has too.
 
+- **The order of additions is fixed.** Each output adds its terms one after another. Kernels in other backends reproduce this order
+  where they promise the same bytes as the CPU, so a sum must not be split into partial sums to make it faster. To use vector
+  instructions anyway, a product computes eight outputs at a time (`rheon_core::arithmetic::dots`), and each output still adds its
+  own terms in order. The results are bitwise identical to computing one output at a time, except for NaN payloads, which Rust
+  doesn't specify ([measured](../benchmarks/backends/cpu-outputs-together.md)).
 - **Commands say what they use.** A command takes each buffer through its `Uses`, which aliases it for the command and records its
   use: `read_by` for an input, `written_by` for what the command writes or changes in place. Nothing else aliases a buffer. In debug
   builds, a command that reaches bytes its part doesn't hold, or writes what it holds to read, panics. A routed layer's

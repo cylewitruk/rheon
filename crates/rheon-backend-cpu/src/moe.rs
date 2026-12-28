@@ -25,7 +25,7 @@ use crate::{
     base::{self, Loader, Matrix},
     cores,
     element::Element,
-    math::{dot, sigmoid, swiglu},
+    math::{dots, sigmoid, swiglu},
 };
 
 /// CPU execution of an expert record or a routed group failed.
@@ -143,8 +143,10 @@ impl Route {
 }
 
 /// The fused router's unbiased scores for one row.
-fn sigmoid_scores<'a>(matrix: &'a [f32], hidden: usize, x: &'a [f32]) -> impl Iterator<Item = f32> {
-    matrix.chunks_exact(hidden).map(|row| sigmoid(dot(row, x)))
+fn sigmoid_scores(matrix: &[f32], hidden: usize, x: &[f32]) -> impl Iterator<Item = f32> {
+    dots(matrix.chunks_exact(hidden), x)
+        .into_iter()
+        .map(sigmoid)
 }
 
 /// An expert's record, its gate, up and down in it, the picks it serves and their weights.
