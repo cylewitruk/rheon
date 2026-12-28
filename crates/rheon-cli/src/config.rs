@@ -1,13 +1,17 @@
 //! A host's file, for `--config`: the host as it [describes itself](description::Host), and beside that what it does: [`Leads`] or [`Works`].
 
 use std::{
+    fmt,
     path::{Path, PathBuf},
     slice,
 };
 
 use rheon::cluster::{Host, RemoteDevice, description};
 use rheon_settings::{Layers, strictly};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::{Map, Value};
 
 use crate::{ConfigError, Failure, args::Model};
@@ -67,7 +71,52 @@ pub struct Runs {
 #[derive(Debug, Default, Deserialize)]
 pub struct Shares {
     /// The devices that share them. The model's alone, unless this says others.
-    pub over: Option<Vec<String>>,
+    pub over: Option<Vec<Shared>>,
+}
+
+/// A device that runs experts, as a file has it: its name, or `{ device, through }` for one of another host with the port that its requests leave
+/// through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shared {
+    /// The device.
+    pub device: String,
+    /// The port of this host.
+    pub through: Option<String>,
+}
+
+/// Read by what it is, not by trying each, so that a key that nothing reads is told of.
+impl<'de> Deserialize<'de> for Shared {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ReadsShared)
+    }
+}
+
+struct ReadsShared;
+
+impl<'de> Visitor<'de> for ReadsShared {
+    type Value = Shared;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a device's name or { device, through }")
+    }
+
+    fn visit_str<E: de::Error>(self, device: &str) -> Result<Shared, E> {
+        Ok(Shared {
+            device: device.to_owned(),
+            through: None,
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, keys: A) -> Result<Shared, A::Error> {
+        #[derive(Deserialize)]
+        struct Keys {
+            device: String,
+            through: Option<String>,
+        }
+
+        let Keys { device, through } = Keys::deserialize(MapAccessDeserializer::new(keys))?;
+        Ok(Shared { device, through })
+    }
 }
 
 /// It works for another.
@@ -325,8 +374,8 @@ mod tests {
         for file in [desk, tower] {
             let file = read::<Leads>(file).unwrap();
             file.device(&file.does.model.on).unwrap();
-            for name in file.does.experts.over.as_ref().unwrap() {
-                file.named(name).unwrap();
+            for shared in file.does.experts.over.as_ref().unwrap() {
+                file.named(&shared.device).unwrap();
             }
         }
     }

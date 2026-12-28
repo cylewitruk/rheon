@@ -349,6 +349,22 @@ impl Host<Local> {
         })
     }
 
+    /// Returns the port `name` that the host already has, such as one from a file. Fails if there is none. Where its cable leads may be known only to the
+    /// host at the other end.
+    pub fn described_port(&self, name: &str) -> Result<Port<Local, Led>> {
+        let of = self.said.lock();
+        let place = of.ports.iter().position(|(other, _)| other == name);
+        let place = place.ok_or_else(|| NameError::Unknown {
+            of: "port",
+            name: name.to_owned(),
+        })?;
+        Ok(Port {
+            said: self.said.clone(),
+            place,
+            is: PhantomData,
+        })
+    }
+
     /// The memory that may be used of it, for all its devices that work in it.
     #[must_use]
     pub fn memory_gib(self, size: u32) -> Self {
@@ -457,6 +473,7 @@ impl Host<Remote> {
         RemoteDevice {
             said: self.said.clone(),
             name: name.into(),
+            port: None,
         }
     }
 
@@ -486,6 +503,7 @@ impl Host<Remote> {
 pub struct RemoteDevice {
     said: Said,
     name: String,
+    port: Option<PortId>,
 }
 
 impl RemoteDevice {
@@ -497,6 +515,81 @@ impl RemoteDevice {
     /// What its host is called.
     pub fn host(&self) -> String {
         self.said.name()
+    }
+
+    /// Has requests to it leave this host through `port`. Devices whose requests leave through different ports have a link each. It is the same device,
+    /// and equal to it, whichever port was chosen.
+    ///
+    /// ```
+    /// use rheon_cluster::{Host, testing::Wire};
+    ///
+    /// let (desk, tower) = (Host::local("desk"), Host::remote("tower"));
+    /// let left = desk.port(Wire).named("left").leads_to(tower.port("left"));
+    ///
+    /// let card = tower.device("cuda0").through(&left);
+    /// assert_eq!(card, tower.device("cuda0"));
+    /// ```
+    ///
+    /// The port has to lead somewhere:
+    ///
+    /// ```compile_fail,E0308
+    /// # use rheon_cluster::{Host, testing::Wire};
+    /// let left = Host::local("desk").port(Wire);
+    /// Host::remote("tower").device("cuda0").through(&left);
+    /// ```
+    ///
+    /// It is a port of the host that sends the requests:
+    ///
+    /// ```compile_fail,E0308
+    /// # use rheon_cluster::Host;
+    /// # let tower = Host::remote("tower");
+    /// tower.device("cuda0").through(&tower.port("left"));
+    /// ```
+    pub fn through(self, port: &Port<Local, Led>) -> Self {
+        Self {
+            port: Some(PortId {
+                said: port.said.clone(),
+                place: port.place,
+            }),
+            ..self
+        }
+    }
+
+    /// The port that was chosen for requests to it, if one was.
+    pub const fn port(&self) -> Option<&PortId> {
+        self.port.as_ref()
+    }
+}
+
+/// Identifies a port of this host.
+#[derive(Clone)]
+pub struct PortId {
+    said: Said,
+    place: usize,
+}
+
+impl PortId {
+    /// What its host calls it.
+    pub fn name(&self) -> String {
+        self.said.port(self.place)
+    }
+
+    /// Whether it is a port of the host that has `device`, whatever hosts are called.
+    pub fn is_beside(&self, device: &DeviceId) -> bool {
+        self.said.is(&device.said)
+    }
+}
+
+/// By its host and itself: `desk.rdma_en5`.
+impl fmt::Display for PortId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.said.name(), self.name())
+    }
+}
+
+impl fmt::Debug for PortId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.said.write(f, "Port", |of| &of.ports[self.place].0)
     }
 }
 

@@ -27,6 +27,8 @@ pub struct Lane {
 /// From one host straight to another: lanes used at the same time, then a delay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hop {
+    /// The port of the sending host, if the network uses ports.
+    pub port: Option<String>,
     /// The lanes, by their places in the topology's.
     pub lanes: Vec<usize>,
     /// Nanoseconds, if that is known.
@@ -36,6 +38,9 @@ pub struct Hop {
 /// How a message goes from one host to another inside a network: over each stage's lanes in turn, then a delay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Path {
+    /// The port that messages leave the first host by, if the network uses ports. A kind that makes its own paths gives the port that its transport
+    /// uses.
+    pub port: Option<String>,
     /// Each stage's lanes, used at the same time, by their places in the topology's.
     pub stages: Vec<Vec<usize>>,
     /// Nanoseconds, if every hop's is known.
@@ -45,11 +50,13 @@ pub struct Path {
 impl Path {
     /// One hop after another.
     pub fn over<'a>(hops: impl IntoIterator<Item = &'a Hop>) -> Self {
+        let mut hops = hops.into_iter().peekable();
         let start = Self {
+            port: hops.peek().and_then(|first| first.port.clone()),
             stages: Vec::new(),
             delay: Some(0),
         };
-        hops.into_iter().fold(start, |mut path, hop| {
+        hops.fold(start, |mut path, hop| {
             path.stages.push(hop.lanes.clone());
             path.delay = (path.delay.zip(hop.delay)).map(|(so_far, hop)| so_far + u128::from(hop));
             path
@@ -350,6 +357,7 @@ pub fn connected<'a, K: Kinds>(
         let [a, b] = joint.hosts;
         for (at, [from, to]) in [[a, b], [b, a]].into_iter().enumerate() {
             let mut hop = way.as_ref().map_or_else(Hop::default, |way| Hop {
+                port: joint.ports.as_ref().map(|ports| ports[at].clone()),
                 lanes: way.lanes[at].clone(),
                 delay: way.delays[at],
             });

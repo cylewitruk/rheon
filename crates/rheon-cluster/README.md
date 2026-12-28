@@ -124,6 +124,8 @@ stops reading, one that is stopped, and an end at any point. Not tried between r
 - **Networks are found.** A link gets, for each interface that both its ports offer, the first of the leader's kinds that uses it and that
   both hosts can connect. A kind forms one network of each link, or of all that hang together (`Forms`). On one network two hosts are
   joined once: a second cable is for a second one.
+- **A device of another host can be reached through a chosen port:** `tower.device("cuda0").through(&left)`. This doesn't change which device it
+  is. `Host::described_port` returns a port of a host that was read from a file. A path (`Path::port`) has the port that it starts at.
 - **A port may say which network it is for:** `offers_for(&Network::new().named("fast"), …)`, `rdma = { …, network = "fast" }`; and its
   kind. The other end says the same.
 - **A network that isn't named is called by its kind and where it begins,** `jaccl-routed:desk.left`. A profile names it so.

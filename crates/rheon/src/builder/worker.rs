@@ -31,7 +31,7 @@
 //! worker.wait()?;
 //! ```
 //!
-//! A host may have several services, on devices of whatever kinds, given one after another. They share the host's link to whoever asks, and each
+//! A host may have several services, on devices of whatever kinds, given one after another. Those that are asked over one network share its link, and each
 //! that is asked serves on a thread of its own. What a session gives then is a list, of what each did ([`ServiceDid`]):
 //!
 //! ```ignore

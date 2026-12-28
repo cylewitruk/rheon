@@ -391,6 +391,64 @@ fn two_devices_of_a_worker_serve(backend: &str) {
 }
 
 #[test]
+fn a_file_says_which_port_a_device_is_reached_through() {
+    let cluster = Cluster::new();
+    let folder = at(&cluster.made.0);
+    let cables = |own: &str, other: &str| {
+        let cable = |port: &str| {
+            format!(
+                "ports.{port} = {{ to = {{ host = \"{other}\", port = \"{port}\" }}, \
+                 rdma = {{ device = \"{own}_{port}\" }} }}\n"
+            )
+        };
+        ["left", "right"].map(cable).concat()
+    };
+    let desk = |over: &str| {
+        let text = format!(
+            "{}devices.cores = {{ backend = \"cpu\", memory = \"host\" }}\n{over}\n\
+             [model]\nfolder = \"{folder}\"\non = \"cores\"\n[settings]\n{SETTINGS}",
+            cables("desk", "shelf")
+        );
+        cluster.file("desk", &[], &text)
+    };
+    let alone = desk("");
+    let (want, _) = cluster.run(&alone, &[]);
+    let (want_answer, _) = cluster.serve(&alone);
+
+    let leader = cluster.leader();
+    let text = format!(
+        "{}devices.one = {{ backend = \"cpu\", memory = \"host\" }}\n\
+         devices.two = {{ backend = \"cpu\", memory = \"host\" }}\nleader = \"{leader}\"\n\
+         serves = [{{ experts = \"{folder}\", on = [\"one\", \"two\"] }}]\n[settings]\n{SETTINGS}",
+        cables("shelf", "desk")
+    );
+    let shelf = cluster.worker(&cluster.file("shelf", &[], &text));
+    let shared = desk(
+        "listen = \"in the test\"\nexperts.over = [{ device = \"shelf.one\", through = \"right\" }, \
+         { device = \"shelf.two\", through = \"left\" }]",
+    );
+    let (got, of_run) = cluster.run(&shared, &[]);
+    assert_eq!(got, want);
+    let (answer, of_serve) = cluster.serve(&shared);
+    assert_eq!(answer, want_answer);
+
+    for report in [of_run, of_serve] {
+        for (device, port) in [("shelf.one", "right"), ("shelf.two", "left")] {
+            let exchanged = &report["link"]["exchanges"][device];
+            let network = exchanged["network"].as_str().unwrap();
+            assert!(network.ends_with(&format!("desk.{port}")), "{network}");
+            assert!(exchanged.get("link_shared_by").is_none(), "{exchanged}");
+        }
+    }
+    for session in shelf.sessions(2) {
+        for name in ["one", "two"] {
+            let did = &session["devices"][name];
+            assert!(did["served"].as_u64() > Some(0), "{session}");
+        }
+    }
+}
+
+#[test]
 fn a_file_names_several_devices_that_serve() {
     two_devices_of_a_worker_serve("cpu");
 }
@@ -584,6 +642,26 @@ fn what_a_file_says_wrong_is_refused_by_name() {
     assert!(
         error.contains("nothing names the model's folder"),
         "{error}"
+    );
+}
+
+/// A port that a device can't be reached through.
+#[test]
+fn a_wrong_port_for_a_device_is_refused_by_name() {
+    let cluster = Cluster::new();
+    let refused = |over: &str, says: &str| cluster.refuses(over, "", says);
+
+    refused(
+        "experts.over = [{ device = \"shelf.gpu\", through = \"attic\" }]",
+        "no port \"attic\"",
+    );
+    refused(
+        "experts.over = [{ device = \"spare\", through = \"left\" }]",
+        "experts.over reaches spare through a port",
+    );
+    refused(
+        "experts.over = [{ device = \"shelf.gpu\", trough = \"left\" }]",
+        "nothing reads experts.over",
     );
 }
 

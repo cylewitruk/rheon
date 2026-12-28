@@ -1,19 +1,19 @@
-//! Several services of one host, on devices of whatever kinds. Those that a session asks each serve on a thread of their own, over the one link
-//! that they share.
+//! Several services of one host, on devices of whatever kinds. Those that a session asks each serve on a thread of their own. Those that are asked over
+//! one network share its link; one that is asked alone over a network has the link to itself.
 
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    iter::Enumerate,
+    iter::{self, Enumerate},
     ops::ControlFlow,
     panic, slice,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread::{self, Scope, ScopedJoinHandle},
     vec,
 };
 
 use rheon_cluster::{DeviceId, DeviceRef, Host, Local, join::Start};
-use rheon_core::{Error, Result};
+use rheon_core::Error;
 use rheon_devices::{Devices, Hold as _, Opens, Purpose};
 use rheon_transport::Serves as Answers;
 use serde_json::Value;
@@ -21,7 +21,7 @@ use serde_json::Value;
 use super::{
     Beside, Fault, Held, Idle, Serves, Service, ServiceDevice, ServiceError, Tells, WorkerError,
     check_own,
-    joining::{Begun, Loss, over_one_link},
+    joining::{Begun, Loss},
     serve,
     sessions::{Ended, Sessions, Works, let_go, passed},
 };
@@ -30,7 +30,11 @@ use crate::{
         BuildError, BuildResult,
         joined::told::{self, Asked, Says},
         link::ServingLink,
-        network::{Connects, ConnectsOn, Control, Mine, NetworkWork, Shares},
+        network::{
+            Connects, ConnectsOn, Control, KindError, Linked, Mine, NetworkWork, Shares,
+            StartError, Stepwise, Wiring,
+        },
+        provider,
     },
     ranks::SHUTDOWN,
 };
@@ -113,9 +117,12 @@ pub fn says(listed: &[Listed]) -> Says {
 }
 
 /// The places among `listed` of the services that are `asked`, in this order. Fails for one that isn't there, and for one that is asked twice.
-pub fn places(listed: &[Listed], asked: &[Asked]) -> Result<Vec<usize>> {
+pub fn places(listed: &[Listed], asked: &[Asked]) -> rheon_core::Result<Vec<usize>> {
     for (at, own) in asked.iter().enumerate() {
-        if asked[..at].contains(own) {
+        // Over whichever networks.
+        let is_same =
+            |other: &Asked| (&other.device, &other.service) == (&own.device, &own.service);
+        if asked[..at].iter().any(is_same) {
             return Err(Error::request(WorkerError::Again {
                 device: own.device.clone(),
                 service: own.service.clone(),
@@ -275,12 +282,17 @@ pub trait ServeOver<K: Connects> {
     fn open(&self, purposes: &mut Purposes<'_>, devices: &mut Devices) -> BuildResult<()>;
 
     /// What `then` does with the one at `place`, counted down to it; `then` back if there are fewer.
-    fn with<T: WithService<K>>(&self, place: &mut usize, then: T) -> Found<T::Output, T>;
+    fn with<'scope, T: WithService<'scope, K>>(
+        &'scope self,
+        place: &mut usize,
+        then: T,
+    ) -> Found<T::Output, T>;
 
-    /// Has each that is asked begin and serve, on a thread of its own.
+    /// Starts a thread for each that has an end of `ends`, on which it is to serve over that.
     fn start<'scope, L, C>(
         &'scope self,
-        threads: &mut Threads<'scope, '_, L, C>,
+        ends: &mut Ends<'scope, L>,
+        threads: &mut Threads<'scope, '_, C>,
     ) -> BuildResult<()>
     where
         L: Answers + Sync + 'scope,
@@ -288,41 +300,45 @@ pub trait ServeOver<K: Connects> {
 }
 
 /// What came of something that was to be done with a service, or that back if there is none.
-type Found<O, T> = std::result::Result<O, T>;
+type Found<O, T> = Result<O, T>;
 
-/// Something that is done with one service, whatever its type and its backend's.
-pub trait WithService<K: Connects> {
+/// Something that is done with one service, whatever its type and its backend's. It may start threads of `'scope`.
+pub trait WithService<'scope, K: Connects> {
     /// What comes of it.
     type Output;
 
     /// Does it with `works`.
-    fn with<D, S>(self, works: &Works<D, S>) -> Self::Output
+    fn with<D, S>(self, works: &'scope Works<D, S>) -> Self::Output
     where
         D: Opens,
-        S: Service<D::Backend>,
+        S: Service<D::Backend, Ready: Sync>,
         K: ConnectsOn<D::Backend, Link: ServingLink<D::Backend> + Sync>;
 }
 
-/// The threads on which services serve, and what each has there.
-pub struct Threads<'scope, 'env, L: Answers, C: Control> {
+/// For each of a worker's services in order, its end of one link, if it is asked over that, and how it is listed.
+pub type Ends<'scope, L> =
+    iter::Zip<vec::IntoIter<Option<Mine<L>>>, Enumerate<slice::Iter<'scope, Listed>>>;
+
+/// The threads of a session, each of which waits until all networks are connected.
+pub struct Threads<'scope, 'env, C: Control> {
     scope: &'scope Scope<'scope, 'env>,
-    /// For each service in order, if it is asked, its end of the link.
-    ends: vec::IntoIter<Option<Mine<L>>>,
-    listed: Enumerate<slice::Iter<'scope, Listed>>,
     on: &'scope Beneath<'scope, C>,
     devices: &'scope Devices,
-    /// Each with its service's place.
-    started: Vec<(usize, ScopedJoinHandle<'scope, Outcome>)>,
+    /// Those on which services serve, each with its service's place.
+    serving: Vec<(usize, ScopedJoinHandle<'scope, Outcome>)>,
+    /// Those that take requests from links that several services share.
+    taking: Vec<ScopedJoinHandle<'scope, Result<(), Failed>>>,
 }
 
-/// What a service did, or that it failed.
-type Outcome = std::result::Result<ServiceDid, Failed>;
+/// What a service did, or that it failed; none if the session was given up before it could serve.
+type Outcome = Result<Option<ServiceDid>, Failed>;
 
 /// What services that serve at the same time have together.
 struct Beneath<'a, C: Control> {
     /// Rows of the longest step.
     rows: usize,
-    held: Held,
+    /// What the host's memory has for services, once all networks are connected; or none if they can't be, for which the session is given up.
+    held: OnceLock<Option<Held>>,
     loss: &'a Loss<'a, C>,
 }
 
@@ -333,60 +349,31 @@ struct Failed {
     error: BuildError,
 }
 
-impl<K: Connects> ServeOver<K> for Idle {
-    fn open(&self, _: &mut Purposes<'_>, _: &mut Devices) -> BuildResult<()> {
-        Ok(())
-    }
-
-    fn with<T: WithService<K>>(&self, _: &mut usize, then: T) -> Found<T::Output, T> {
-        Err(then)
-    }
-
-    fn start<'scope, L, C>(&'scope self, _: &mut Threads<'scope, '_, L, C>) -> BuildResult<()>
+impl<'scope, C: Control> Threads<'scope, '_, C> {
+    /// Starts the thread on which `works`, which is `listed` at `place`, serves over `link`.
+    fn serve<D, S, L>(
+        &mut self,
+        works: &'scope Works<D, S>,
+        (place, listed): (usize, &'scope Listed),
+        link: L,
+    ) -> BuildResult<()>
     where
-        L: Answers + Sync + 'scope,
-        C: Control,
+        D: Opens,
+        S: Service<D::Backend, Ready: Sync>,
+        L: ServingLink<D::Backend> + Send + 'scope,
     {
-        Ok(())
-    }
-}
-
-impl<D, S, K> ServeOver<K> for Works<D, S>
-where
-    D: Opens,
-    S: Service<D::Backend>,
-    S::Ready: Sync,
-    K: ConnectsOn<D::Backend, Link: ServingLink<D::Backend> + Sync>,
-{
-    fn open(&self, purposes: &mut Purposes<'_>, devices: &mut Devices) -> BuildResult<()> {
-        open_next::<D, S>(&self.device, purposes, devices)
-    }
-
-    fn with<T: WithService<K>>(&self, place: &mut usize, then: T) -> Found<T::Output, T> {
-        if *place == 0 {
-            return Ok(then.with(self));
-        }
-        *place -= 1;
-        Err(then)
-    }
-
-    fn start<'scope, L, C>(&'scope self, threads: &mut Threads<'scope, '_, L, C>) -> BuildResult<()>
-    where
-        L: Answers + Sync + 'scope,
-        C: Control,
-    {
-        let next = threads.listed.next().zip(threads.ends.next());
-        let Some(((place, listed), Some(end))) = next else {
-            return Ok(());
-        };
-        let backend = threads.devices.get(&self.device)?;
-        let Beneath { rows, held, loss } = threads.on;
+        let backend = self.devices.get(&works.device)?;
+        let Beneath { rows, held, loss } = self.on;
 
         let thread = thread::Builder::new().name(format!("rheon-{}", S::NAME));
-        let thread = thread.spawn_scoped(threads.scope, move || {
+        let thread = thread.spawn_scoped(self.scope, move || {
+            // If the session is given up, the link goes before its network is closed.
+            let Some(held) = held.wait() else {
+                return Ok(None);
+            };
             let on = ServiceDevice {
                 backend: &backend,
-                id: self.device.id(),
+                id: works.device.id(),
                 rows: Some(*rows),
                 held,
             };
@@ -401,8 +388,8 @@ where
                 first.set(first.get() | loss.tell(&why, of_link));
             });
 
-            match serve::<D::Backend, S, _>(&self.ready, &on, end, &mut tells.0) {
-                Ok(did) => Ok(listed.did(S::report(&did))),
+            match serve::<D::Backend, S, _>(&works.ready, &on, link, &mut tells.0) {
+                Ok(did) => Ok(Some(listed.did(S::report(&did)))),
                 Err(error) => {
                     // It may have failed only once its link had closed.
                     (tells.0)(Fault::Failed(&error));
@@ -412,8 +399,132 @@ where
             }
         });
         let thread = thread.map_err(|error| listed.named(Error::from(error).into()))?;
-        threads.started.push((place, thread));
+        self.serving.push((place, thread));
         Ok(())
+    }
+
+    /// Starts the thread that takes the requests of `shares`, and closes that once its services have let go of it.
+    fn take<L: Answers + Sync + 'scope>(&mut self, mut shares: Shares<L>) -> BuildResult<()> {
+        let Beneath { held, loss, .. } = self.on;
+        let thread = thread::Builder::new().name("rheon-requests".into());
+        let thread = thread.spawn_scoped(self.scope, move || {
+            if held.wait().is_none() {
+                return Ok(());
+            }
+            // If taking panics, that is told first; then the queues go, so that nobody waits for more.
+            let _tells = Tells(|_: Fault<'_>| {
+                loss.tell("taking requests from a link panicked", false);
+            });
+            let taken = shares.take().map_err(|error| {
+                let why = error.to_string();
+                let first = loss.tell(&why, error.is_lost());
+                shares.abort(&why);
+                Failed {
+                    first,
+                    error: error.into(),
+                }
+            });
+            // Services on other links would go on waiting if nobody heard of it.
+            let closed = shares.close(SHUTDOWN).map_err(|error| Failed {
+                first: loss.tell(&error.to_string(), error.is_lost()),
+                error: error.into(),
+            });
+            taken.and(closed)
+        });
+        self.taking.push(thread.map_err(Error::from)?);
+        Ok(())
+    }
+
+    /// Waits for all of them. What each service did, by its place, unless anything failed: then what failed first, as all else is what became of that.
+    fn joined(self, connected: Option<Failed>) -> BuildResult<BTreeMap<usize, ServiceDid>> {
+        let (mut did, mut failed) = (BTreeMap::new(), Vec::from_iter(connected));
+        // Every thread is waited for before a panic goes on.
+        let serving = self.serving.into_iter();
+        let serving: Vec<_> = serving.map(|(place, own)| (place, own.join())).collect();
+        let taking = self.taking.into_iter();
+        let taking: Vec<_> = taking.map(ScopedJoinHandle::join).collect();
+
+        for (place, ended) in serving {
+            match ended {
+                Ok(Ok(of_one)) => did.extend(of_one.map(|of_one| (place, of_one))),
+                Ok(Err(error)) => failed.push(error),
+                Err(panicked) => panic::resume_unwind(panicked),
+            }
+        }
+        for ended in taking {
+            match ended {
+                Ok(taken) => failed.extend(taken.err()),
+                Err(panicked) => panic::resume_unwind(panicked),
+            }
+        }
+        match failed.into_iter().max_by_key(|failed| failed.first) {
+            Some(failed) => Err(failed.error),
+            None => Ok(did),
+        }
+    }
+}
+
+impl<K: Connects> ServeOver<K> for Idle {
+    fn open(&self, _: &mut Purposes<'_>, _: &mut Devices) -> BuildResult<()> {
+        Ok(())
+    }
+
+    fn with<'scope, T: WithService<'scope, K>>(
+        &'scope self,
+        _: &mut usize,
+        then: T,
+    ) -> Found<T::Output, T> {
+        Err(then)
+    }
+
+    fn start<'scope, L, C>(
+        &'scope self,
+        _: &mut Ends<'scope, L>,
+        _: &mut Threads<'scope, '_, C>,
+    ) -> BuildResult<()>
+    where
+        L: Answers + Sync + 'scope,
+        C: Control,
+    {
+        Ok(())
+    }
+}
+
+impl<D, S, K> ServeOver<K> for Works<D, S>
+where
+    D: Opens,
+    S: Service<D::Backend, Ready: Sync>,
+    K: ConnectsOn<D::Backend, Link: ServingLink<D::Backend> + Sync>,
+{
+    fn open(&self, purposes: &mut Purposes<'_>, devices: &mut Devices) -> BuildResult<()> {
+        open_next::<D, S>(&self.device, purposes, devices)
+    }
+
+    fn with<'scope, T: WithService<'scope, K>>(
+        &'scope self,
+        place: &mut usize,
+        then: T,
+    ) -> Found<T::Output, T> {
+        if *place == 0 {
+            return Ok(then.with(self));
+        }
+        *place -= 1;
+        Err(then)
+    }
+
+    fn start<'scope, L, C>(
+        &'scope self,
+        ends: &mut Ends<'scope, L>,
+        threads: &mut Threads<'scope, '_, C>,
+    ) -> BuildResult<()>
+    where
+        L: Answers + Sync + 'scope,
+        C: Control,
+    {
+        match ends.next() {
+            Some((Some(end), listed)) => threads.serve(self, listed, end),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -423,7 +534,11 @@ impl<S: ServeOver<K>, K: Connects> ServeOver<K> for Vec<S> {
         services.try_for_each(|service| service.open(purposes, devices))
     }
 
-    fn with<T: WithService<K>>(&self, place: &mut usize, then: T) -> Found<T::Output, T> {
+    fn with<'scope, T: WithService<'scope, K>>(
+        &'scope self,
+        place: &mut usize,
+        then: T,
+    ) -> Found<T::Output, T> {
         let mut services = self.iter();
         let found = services.try_fold(then, |then, service| match service.with(place, then) {
             Ok(output) => ControlFlow::Break(output),
@@ -435,13 +550,17 @@ impl<S: ServeOver<K>, K: Connects> ServeOver<K> for Vec<S> {
         }
     }
 
-    fn start<'scope, L, C>(&'scope self, threads: &mut Threads<'scope, '_, L, C>) -> BuildResult<()>
+    fn start<'scope, L, C>(
+        &'scope self,
+        ends: &mut Ends<'scope, L>,
+        threads: &mut Threads<'scope, '_, C>,
+    ) -> BuildResult<()>
     where
         L: Answers + Sync + 'scope,
         C: Control,
     {
         let mut services = self.iter();
-        services.try_for_each(|service| service.start(threads))
+        services.try_for_each(|service| service.start(ends, threads))
     }
 }
 
@@ -451,7 +570,11 @@ impl<A: ServeOver<K>, B: ServeOver<K>, K: Connects> ServeOver<K> for Beside<A, B
         self.1.open(purposes, devices)
     }
 
-    fn with<T: WithService<K>>(&self, place: &mut usize, then: T) -> Found<T::Output, T> {
+    fn with<'scope, T: WithService<'scope, K>>(
+        &'scope self,
+        place: &mut usize,
+        then: T,
+    ) -> Found<T::Output, T> {
         let then = match self.0.with(place, then) {
             Ok(output) => return Ok(output),
             Err(then) => then,
@@ -459,13 +582,17 @@ impl<A: ServeOver<K>, B: ServeOver<K>, K: Connects> ServeOver<K> for Beside<A, B
         self.1.with(place, then)
     }
 
-    fn start<'scope, L, C>(&'scope self, threads: &mut Threads<'scope, '_, L, C>) -> BuildResult<()>
+    fn start<'scope, L, C>(
+        &'scope self,
+        ends: &mut Ends<'scope, L>,
+        threads: &mut Threads<'scope, '_, C>,
+    ) -> BuildResult<()>
     where
         L: Answers + Sync + 'scope,
         C: Control,
     {
-        self.0.start(threads)?;
-        self.1.start(threads)
+        self.0.start(ends, threads)?;
+        self.1.start(ends, threads)
     }
 }
 
@@ -531,50 +658,61 @@ impl<W: ServeOver<K>, K: Connects> Sessions<K> for Several<W> {
     }
 }
 
-/// The part of `several` in the start that has `begun`, of which the services at the places `asked` are, whose devices are among `devices`.
-struct Over<'a, W, K: Connects> {
-    several: &'a Several<W>,
-    begun: Begun<K>,
-    asked: &'a [usize],
-    devices: &'a Devices,
-    work: Arc<NetworkWork>,
+/// A network that is to be connected, over which the services at the places `asked` of `several` are asked, in the order of their numbers.
+struct OverNetwork<'a, 'scope, 'env, W, K: Connects> {
+    several: &'scope Several<W>,
+    steps: &'a Stepwise<'a, K>,
+    wiring: Wiring,
+    asked: Vec<usize>,
+    threads: &'a mut Threads<'scope, 'env, K::Control>,
 }
 
-impl<W: ServeOver<K>, K: Connects> WithService<K> for Over<'_, W, K> {
-    type Output = BuildResult<(Start, EachDid)>;
+impl<'scope, W: ServeOver<K>, K: Connects> WithService<'scope, K>
+    for OverNetwork<'_, 'scope, '_, W, K>
+{
+    type Output = BuildResult<()>;
 
-    /// Connects its networks for the device of `first`, the first that is asked, and has each serve over the link.
-    fn with<D, S>(self, first: &Works<D, S>) -> BuildResult<(Start, EachDid)>
+    /// Connects the network for the device of `first`, the first that is asked over it, and starts the threads of all that are.
+    fn with<D, S>(self, first: &'scope Works<D, S>) -> BuildResult<()>
     where
         D: Opens,
-        S: Service<D::Backend>,
+        S: Service<D::Backend, Ready: Sync>,
         K: ConnectsOn<D::Backend, Link: ServingLink<D::Backend> + Sync>,
     {
         let Self {
             several,
-            begun,
+            steps,
+            wiring,
             asked,
-            devices,
-            work,
+            threads,
         } = self;
-        let backend = match devices.get(&first.device) {
-            Ok(backend) => backend,
-            Err(error) => return Err(begun.fail(error.into())),
+        // A link's memory is of one backend, which then also closes it.
+        let backend = threads.devices.get(&first.device)?;
+        let links = steps.connect(wiring, &backend).map_err(StartError::of)?;
+        drop(backend);
+        let Ok(
+            [
+                Linked {
+                    link, asks: false, ..
+                },
+            ],
+        ) = <[Linked<K::Link>; 1]>::try_from(links)
+        else {
+            return Err(Error::contract(KindError::Talks).into());
         };
-        if let &[alone] = asked {
-            let (start, did) = first.served(begun, &backend, work)?;
-            let did = several.listed[alone].did(S::report(&did));
-            return Ok((start, vec![(alone, did)]));
+
+        if let &[alone] = &asked[..] {
+            return threads.serve(first, (alone, &several.listed[alone]), link);
         }
 
-        let rows = begun.rows;
-        let connected = begun.connect(&backend, work)?;
-        let held = Held::beside(connected.networks.keeps());
-        over_one_link(connected, |link, loss| {
-            let on = Beneath { rows, held, loss };
-            let shares = Shares::over::<D::Backend>(link);
-            several.serve(shares, asked, &on, devices)
-        })
+        let mut shares = Shares::over::<D::Backend>(link);
+        let mut ends: Vec<_> = several.listed.iter().map(|_| None).collect();
+        for place in asked {
+            ends[place] = Some(shares.service(several.listed[place].called()));
+        }
+        let mut ends = ends.into_iter().zip(several.listed.iter().enumerate());
+        several.services.start(&mut ends, threads)?;
+        threads.take(shares)
     }
 }
 
@@ -583,7 +721,7 @@ impl<W> Several<W> {
     /// among `devices`, which are to be ended also if this fails.
     fn served<K>(
         &self,
-        begun: Begun<K>,
+        mut begun: Begun<K>,
         asked: &[usize],
         devices: &mut Devices,
     ) -> BuildResult<(Start, EachDid)>
@@ -595,94 +733,100 @@ impl<W> Several<W> {
         if let Err(error) = self.services.open(&mut purposes.iter(), devices) {
             return Err(begun.fail(error));
         }
+        // Whatever works on any device ends before all of them.
         let work = Arc::<NetworkWork>::default();
         devices.ends(&self.listed[asked[0]].device, Arc::clone(&work));
 
-        // A link's memory is of one backend, whose device then also closes it: that of the first that is asked.
-        let over = Over {
-            several: self,
-            begun,
-            asked,
-            devices,
-            work,
-        };
-        let mut first = asked[0];
-        let Ok(served) = self.services.with(&mut first, over) else {
-            unreachable!("they are listed as they are");
-        };
-        served
+        // The services over each network, in the order in which they are asked, which gives them their numbers.
+        let rows = begun.rows;
+        let own = begun.own().clone();
+        let over: Vec<_> = begun.asked.iter().map(|own| own.network.clone()).collect();
+        let over: Vec<_> = over.into_iter().zip(asked.iter().copied()).collect();
+        let networks = begun.take_networks().into_iter().map(|wiring| {
+            let on_it = over.iter().filter(|(network, _)| *network == wiring.name);
+            let on_it: Vec<_> = on_it.map(|(_, place)| *place).collect();
+            (wiring, on_it)
+        });
+        let networks: Vec<_> = networks.collect();
+        let devices = &*devices;
+
+        begun.over_steps(work, |steps, loss| {
+            let on = Beneath {
+                rows,
+                held: OnceLock::new(),
+                loss,
+            };
+            let mut did = thread::scope(|scope| {
+                let mut threads = Threads {
+                    scope,
+                    on: &on,
+                    devices,
+                    serving: Vec::new(),
+                    taking: Vec::new(),
+                };
+                // The scope waits for its threads before a panic goes on, so they are let go once that is told.
+                let tells = Tells(|_: Fault<'_>| {
+                    loss.abort("connecting networks panicked");
+                    on.held.get_or_init(|| None);
+                });
+                let connected = self.connect(&steps, networks, asked.len(), &mut threads);
+                let connected = connected.and_then(|()| {
+                    let keeps = steps.connected().map_err(StartError::of)?;
+                    provider::fit_networks(&own, keeps)?;
+                    Ok(Held::beside(keeps))
+                });
+                let (held, failed) = match connected {
+                    Ok(held) => (Some(held), None),
+                    Err(error) => {
+                        let first = loss.abort(&error.to_string());
+                        (None, Some(Failed { first, error }))
+                    }
+                };
+                on.held.get_or_init(|| held);
+                // A service's own panic goes on from here as that.
+                drop(tells);
+                threads.joined(failed)
+            })?;
+            Ok((asked.iter())
+                .filter_map(|place| did.remove_entry(place))
+                .collect())
+        })
     }
 
-    /// What the services at the places `asked` did, each on a thread of its own over its end of what `shares` takes, which this thread does.
-    fn serve<K, L, C>(
-        &self,
-        mut shares: Shares<L>,
-        asked: &[usize],
-        on: &Beneath<'_, C>,
-        devices: &Devices,
-    ) -> BuildResult<EachDid>
+    /// Connects each of `networks`, in this order, and starts the threads of the services at the places that go with it, of `services` in all. Over one
+    /// without any this host only passes on what others say.
+    fn connect<'scope, K>(
+        &'scope self,
+        steps: &Stepwise<'_, K>,
+        networks: Vec<(Wiring, Vec<usize>)>,
+        services: usize,
+        threads: &mut Threads<'scope, '_, K::Control>,
+    ) -> BuildResult<()>
     where
         W: ServeOver<K>,
         K: Connects,
-        L: Answers + Sync,
-        C: Control,
     {
-        // By their numbers, which is how they were asked.
-        let mut ends: Vec<_> = self.listed.iter().map(|_| None).collect();
-        for &place in asked {
-            ends[place] = Some(shares.service(self.listed[place].called()));
-        }
-
-        let (ended, taken, closed) = thread::scope(|scope| {
-            // If taking panics, that is told first; then its queues go with it, so that nobody waits for more.
-            let mut shares = shares;
-            let _tells = Tells(|_: Fault<'_>| {
-                on.loss.tell("taking requests from a link panicked", false);
-            });
-            let mut threads = Threads {
-                scope,
-                ends: ends.into_iter(),
-                listed: self.listed.iter().enumerate(),
-                on,
-                devices,
-                started: Vec::new(),
+        for (wiring, asked) in networks {
+            let Some(&first) = asked.first() else {
+                steps.forward(wiring).map_err(StartError::of)?;
+                continue;
             };
-            let started = self.services.start(&mut threads);
-            let Threads {
-                ends,
-                started: threads,
-                ..
-            } = threads;
-            drop(ends);
-
-            let taken = started.and_then(|()| Ok(shares.take()?));
-            let taken = taken.map_err(|error| {
-                let why = error.to_string();
-                let first = on.loss.tell(&why, error.is_lost());
-                shares.abort(&why);
-                Failed { first, error }
-            });
-            let closed = shares.close(SHUTDOWN);
-            let ended = threads.into_iter();
-            let ended: Vec<_> = ended.map(|(place, own)| (place, own.join())).collect();
-            (ended, taken, closed)
-        });
-
-        let (mut did, mut failed) = (BTreeMap::new(), Vec::from_iter(taken.err()));
-        for (place, ended) in ended {
-            match ended {
-                Ok(Ok(of_one)) => drop(did.insert(place, of_one)),
-                Ok(Err(error)) => failed.push(error),
-                Err(panicked) => panic::resume_unwind(panicked),
-            }
+            let over = OverNetwork {
+                several: self,
+                steps,
+                wiring,
+                asked,
+                threads,
+            };
+            let Ok(connected) = self.services.with(&mut { first }, over) else {
+                unreachable!("they are listed as they are");
+            };
+            connected?;
         }
-        // All others are what became of the first.
-        if let Some(failed) = failed.into_iter().max_by_key(|failed| failed.first) {
-            return Err(failed.error);
+        // Each is asked over a network that this host is in.
+        if threads.serving.len() < services {
+            return Err(Error::contract(KindError::Talks).into());
         }
-        closed?;
-        Ok((asked.iter())
-            .filter_map(|place| did.remove_entry(place))
-            .collect())
+        Ok(())
     }
 }

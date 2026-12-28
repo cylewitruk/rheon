@@ -9,9 +9,9 @@ use std::{
 use rheon_cluster::{
     Driver, Forms, Host, Kinds, Known, Local, Map, Network, NetworkInterface, NetworkKind, Paths,
     Profile, Remote, Result, SharedLane, Switch, Topology, Value, Wires,
-    description::To,
+    description::{self, To},
     json,
-    testing::{Apart, Direct, MadeUp, Socket, Wire},
+    testing::{Apart, Direct, FewestHops, Inside, MadeUp, Socket, Wire},
 };
 
 /// `result`'s failure, in words.
@@ -294,6 +294,75 @@ fn hardware_has_names_of_its_own() {
     });
     let file: rheon_cluster::description::Host = serde_json::from_value(file).unwrap();
     assert_eq!(desk.description().unwrap(), file);
+}
+
+/// The port that requests to a device leave through isn't part of which device it is. A port of a file is had by its name there.
+#[test]
+fn a_device_is_reached_through_a_port() {
+    let (desk, tower) = (Host::local("desk"), Host::remote("tower"));
+    desk.device(MadeUp(0)).host_memory();
+    let left = desk.port(Wire).named("left").leads_to(&tower);
+    let card = tower.device("card");
+    assert!(card.port().is_none());
+    let reached = card.clone().through(&left);
+    assert_eq!(reached, card);
+    assert_eq!(reached.port().unwrap().to_string(), "desk.left");
+
+    let read = Host::described(desk.description().unwrap());
+    let same = card.through(&read.described_port("left").unwrap());
+    let port = same.port().unwrap();
+    assert_eq!(port.name(), "left");
+    let gpu = |host: &Host<Local>| host.driven("made-up0", MadeUp(0)).unwrap().id();
+    assert!(port.is_beside(&gpu(&read)) && !port.is_beside(&gpu(&desk)));
+    assert_eq!(why(read.described_port("right")), "no port \"right\"");
+}
+
+/// A path starts at the sending host's port, also into a switch and through other hosts. Without ports it starts at none.
+#[test]
+fn a_path_has_the_port_that_it_starts_at() {
+    let lan = Switch::new("lan");
+    let [desk, tower, shelf] = ["desk", "tower", "shelf"].map(Host::local);
+    desk.port(Wire).named("up").leads_to(&lan);
+    tower.port(Wire).named("in").leads_to(&lan);
+    tower
+        .port(Wire)
+        .named("on")
+        .leads_to(&Host::remote("shelf"));
+    shelf
+        .port(Wire)
+        .named("back")
+        .leads_to(&Host::remote("tower"));
+    let hosts = [desk, tower, shelf].map(|host| host.description().unwrap());
+
+    let starts = |hosts: [description::Host; 3]| {
+        let topology = Topology {
+            hosts: hosts.into(),
+        };
+        let resolved = topology.resolve::<(FewestHops, Inside)>(&Profile::default());
+        let resolved = resolved.unwrap();
+        let pairs = resolved.pairs().iter();
+        let ports = pairs.map(|pair| (pair.hosts, pair.paths.clone().map(|path| path.port)));
+        ports.collect::<Vec<_>>()
+    };
+    let port = |name: &str| Some(name.to_owned());
+    let forwards = hosts
+        .clone()
+        .map(|host| host.connecting::<FewestHops>().unwrap());
+    assert_eq!(
+        starts(forwards),
+        [
+            ([0, 1], [port("up"), port("in")]),
+            ([0, 2], [port("up"), port("back")]),
+            ([1, 2], [port("on"), port("back")]),
+        ]
+    );
+    let inside = hosts.map(|mut host| {
+        host.ports.clear();
+        host.connecting::<Inside>().unwrap()
+    });
+    let inside = starts(inside);
+    assert_eq!(inside.len(), 3);
+    assert!(inside.iter().all(|(_, ports)| *ports == [None, None]));
 }
 
 /// One thing that is said twice has one name twice, unless it is given another.

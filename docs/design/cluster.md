@@ -469,8 +469,9 @@ let mut ready = Engine::for_model::<M>()
 - **The provider that was chosen is wrapped in one that owns the start** (`Leads`), so there is one way to build an engine.
 - **A device goes by its host's name and its own,** `shelf.gpu`, in the engine's report, which also says its network and the experts that it
   runs, and in what fails.
-- **Each host is asked over one network,** the first that has both hosts and carries the longest step. A host between two others in a
-  routed set passes on what they say. Several devices of one host [share its link](#a-link-that-several-share).
+- **A device is asked over one network,** the first that has both hosts and can carry the longest step. If several cables connect the two hosts, the
+  leader can [choose the port](#choosing-a-port) for each device. Devices of one host on the same network [share a link](#a-link-that-several-share).
+  A host between two others in a routed set passes on what they say.
 - **A host's memory has to have room** for its stores, the longest step's rows, their copies on the way and what its networks keep, on the
   leader and on each worker. What networks keep is known once they are connected.
 - **Workers load at the same time,** and one that fails lets the others go.
@@ -558,7 +559,7 @@ To the leader they are devices like any other: `ExpertPool::over(OwnDevice).and(
 gives a list (`serving_each`).
 
 - **Those that a session asks run at the same time,** each on a thread of its own with its device's backend, queue, store and guesser. The
-  others' devices stay closed. One that alone is asked has the link to itself, as a worker's only service has.
+  others' devices stay closed. One that is asked alone over a network has the link to itself, as a worker's only service has.
 - **A device may give several services,** of different names. It is opened once.
 - **What a session gives is a list,** of what each did (`ServiceDid`), in the order in which they were given. A worker's only service gives what
   its own type says.
@@ -566,11 +567,36 @@ gives a list (`serving_each`).
   what the others have said. That has room for one request under way for each service. A step that failed half-way can leave another.
 - **One that fails, or panics, ends the session for all,** and so the leader's engine. The worker says which it was, by its device and its name.
   The leader hears that too, or that a request was dropped, if that comes first.
-- **Each service's backend has to connect the worker's networks,** as any may be asked alone. A link's memory is of the first one's that is asked.
+- **Each service's backend has to connect the worker's networks,** as any may be asked alone. A link's memory is of the first one's that is asked over it.
+
+### Choosing a port
+
+If several cables connect the leader's host with another, each cable is a network of its own. `through` chooses the port that requests to a device
+leave the leader's host by, so that two devices can have a link each:
+
+```rust
+let left = desk.port(Rdma::device("rdma_en5")).leads_to(tower.port("tbuc-0-1_1"));
+let right = desk.port(Rdma::device("rdma_en6")).leads_to(tower.port("tbuc-0-3_1"));
+
+let nvidia = tower.device("cuda0").through(&left);
+let arc = tower.device("vulkan0").through(&right);
+```
+
+- **A device with a port** uses the first network that starts at that port, reaches its host and can carry the longest step. If there is none, the
+  build fails and names the ports that lead to the device, or the size that the network can carry. The transport chooses the path inside a network: a routed set takes the fewest cables.
+- **A device without a port** prefers networks that weren't chosen by port for another device of its host. All such devices use the same one.
+- **A port isn't reserved.** Devices on the same network share a link, whether or not a port was chosen. The report shows this (`link_shared_by`).
+- **The worker needs no setting.** The leader tells every host over which network each service is asked. Services are numbered on each link in that
+  order.
+- **A worker connects each network for the backend of the first service on it.** Links for different backends have different types, so the threads
+  that use a link own it. They start as soon as its network is connected, and wait until all networks are connected and fit the host's memory
+  together.
+- **If one network fails, the others are let go of in order:** the cause is recorded, every network is aborted, the waiting threads drop their links,
+  and only then are the networks closed. The worker can then start another session.
 
 ### A link that several share
 
-- **Whom a request is for is in its tag:** the upper 16 bits are its number on the link, in the order in which the leader asks that host, which it
+- **Whom a request is for is in its tag:** the upper 16 bits are its number on the link, in the order in which the leader asks over it, which it
   tells every host before networks connect. The other 48 are the request's own. So no message grows, a reply lands where it would, and a link
   that one service has alone, whose number is 0, carries what it would if nothing could be shared.
 - **At the leader** each device has its own end (`Among`). The link is stopped once all of these have, closed by the last, and lost for all.
@@ -586,9 +612,8 @@ gives a list (`serving_each`).
 
 Constraints the design leaves room for, not current behaviour:
 
-- **A link of its own for one of a host's devices,** over a cable that it names ([#512](https://github.com/cylewitruk/rheon/issues/512)).
 - **Placement over a cluster by simulated time,** and routes over several networks
-  ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then a rule assigns experts, and a host is asked over one network.
+  ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then a rule assigns experts, and each device is asked over the first network that fits, or the one that starts at the port chosen for it.
 - **A worker that keeps what it loaded** from one session to the next, for a leader that has it run the same experts.
 - **One failure domain per group.** A link fault or an expired deadline aborts every rank's jobs; a local error lets
   in-flight exchanges finish; buffers are freed only once nothing can still write them; recovery is a coordinated restart.

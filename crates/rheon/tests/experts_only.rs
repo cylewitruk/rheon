@@ -431,7 +431,7 @@ impl Opens for Narrow {
 }
 
 /// Another host's cores, and a device of another backend type there, share its link, whichever is asked first: that one's backend has the link's
-/// memory.
+/// memory. Or each is reached through a port of its own, and has a link for its own backend.
 #[test]
 fn a_worker_serves_from_devices_of_unlike_backends() {
     let made = MadeUpRouted::folder();
@@ -440,13 +440,17 @@ fn a_worker_serves_from_devices_of_unlike_backends() {
     let tensors = Checkpoint::read(dir).unwrap();
     let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
 
-    for names in [["cores", "only"], ["only", "cores"]] {
+    let ways = [["cores", "only"], ["only", "cores"]];
+    let ways = ways.map(|names| [false, true].map(|apart| (names, apart)));
+    for (names, apart) in ways.concat() {
         let fabric = Arc::new(Fabric::default());
         let kinds = || Over::new(JacclRouted::new(), OnFabric(Arc::clone(&fabric)));
         let [desk, tower] = ["desk", "tower"].map(Host::local);
         for (host, other) in [(&desk, "tower"), (&tower, "desk")] {
-            let rdma = Rdma::device(format!("rdma_{other}"));
-            host.port(rdma).leads_to(&Host::remote(other));
+            for cable in ["a", "b"] {
+                let port = host.port(Rdma::device(format!("{}_{cable}", host.name())));
+                port.leads_to(Host::remote(other).port(format!("{other}_{cable}")));
+            }
         }
         let gpu = desk.device(Cpu).named("gpu").host_memory();
         let cores = tower.device(Cpu).named("cores").host_memory();
@@ -456,7 +460,13 @@ fn a_worker_serves_from_devices_of_unlike_backends() {
         let join = Join::to(listener.local_addr().unwrap().to_string());
         let experts =
             || ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).cached_in(slots(EVERY));
-        let there = names.map(|name| Host::remote("tower").device(name));
+        let ports = ["desk_a", "desk_b"].map(|name| desk.described_port(name).unwrap());
+        let [first, second] = names.map(|name| Host::remote("tower").device(name));
+        let there = if apart {
+            [first.through(&ports[0]), second.through(&ports[1])]
+        } else {
+            [first, second]
+        };
         let (got, did) = thread::scope(|scope| {
             let worker = Worker::on(&tower)
                 .connecting(kinds())

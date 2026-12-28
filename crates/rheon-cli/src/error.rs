@@ -222,6 +222,9 @@ pub enum ConfigError {
     /// Nothing is to run the experts.
     #[error("experts.over names no device")]
     Nobody,
+    /// A device of the host itself needs no port.
+    #[error("experts.over reaches {0} through a port, and it is a device of this host")]
+    Through(String),
     /// Nobody could join.
     #[error("experts.over names {0}, a device of another host: `listen` says where that joins")]
     Listen(String),

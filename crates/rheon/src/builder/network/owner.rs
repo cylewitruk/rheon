@@ -173,11 +173,12 @@ pub struct Networks<C: Control> {
     owned: Arc<Owned<C>>,
     /// Watches for a loss until the end.
     watcher: Option<JoinHandle<()>>,
-    keeps: u64,
 }
 
 struct Owned<C> {
     start: Start,
+    /// Bytes of this host's memory that the networks keep, once all are connected.
+    keeps: OnceLock<u64>,
     work: Arc<NetworkWork>,
     /// What the start was lost for, if that was this host's own failure, which it knows more of than it told.
     first: Mutex<Option<FirstFailure>>,
@@ -266,17 +267,7 @@ impl<K: Connects> Connecting<K> {
     {
         let backend = Arc::clone(backend);
         self.each(own, wirings, until, move |kinds, member, control| {
-            let partners = member.partners().len();
-            if partners == 0 {
-                kinds.forward(member, control)?;
-                return Ok(Vec::new());
-            }
-            let connected = kinds.connect(member, control, &backend)?;
-            let links = connected.len();
-            if links != partners {
-                return Err(Error::contract(KindError::Links { links, partners }));
-            }
-            Ok(connected)
+            links_for(kinds, member, control, &backend)
         })
     }
 
@@ -287,14 +278,26 @@ impl<K: Connects> Connecting<K> {
         wirings: impl IntoIterator<Item = Wiring>,
         until: Instant,
     ) -> Result<Networks<K::Control>, StartError> {
-        let connected = self.each(own, wirings, until, |kinds, member, control| {
-            if !member.partners().is_empty() {
-                return Err(Error::request(KindError::Talks));
-            }
-            kinds.forward(member, control)?;
-            Ok(Vec::<Never>::new())
-        })?;
+        let connected = self.each(own, wirings, until, forwards)?;
         Ok(connected.networks)
+    }
+
+    /// Has `over` connect the networks one at a time, by `until`, so that each may have links for another device: the networks, and what it gives.
+    /// Every host connects them in one order.
+    pub fn stepwise<T>(
+        self,
+        own: &Host,
+        until: Instant,
+        over: impl FnOnce(Stepwise<'_, K>) -> T,
+    ) -> Result<(Networks<K::Control>, T), StartError> {
+        let networks = Networks::watching(self.start, self.work)?;
+        let given = over(Stepwise {
+            networks: &networks,
+            kinds: self.kinds,
+            own: Arc::new(own.clone()),
+            until,
+        });
+        Ok((networks, given))
     }
 
     /// Connects each network with `connect`, on a thread of its own.
@@ -305,83 +308,182 @@ impl<K: Connects> Connecting<K> {
         until: Instant,
         connect: impl Fn(&K, &Member, &K::Control) -> rheon_core::Result<Vec<L>> + Send + Sync + 'static,
     ) -> Result<Connected<L, K::Control>, StartError> {
-        let (own, connect) = (Arc::new(own.clone()), Arc::new(connect));
-        let mut networks = Networks::watching(self.start, self.work)?;
+        let connect = Arc::new(connect);
         let mut links = Vec::new();
-        for wiring in wirings {
-            let Some(place) = wiring.hosts.iter().position(|host| *host == own.name) else {
-                continue;
-            };
-            let name = wiring.name.clone();
-            if K::known(&wiring.kind).is_none() {
-                let (network, kind) = (name, wiring.kind);
-                return Err(networks.give_up(FirstFailure::Kind { network, kind }, links));
+        let (networks, connected) = self.stepwise(own, until, |steps| {
+            for wiring in wirings {
+                let connect = Arc::clone(&connect);
+                links.extend(steps.step(wiring, move |kinds, member, control| {
+                    connect(kinds, member, control)
+                })?);
             }
-
-            let member = Member {
-                wiring: Arc::new(wiring),
-                own: Arc::clone(&own),
-                place,
-                meets: networks.start().meets(),
-                until,
-            };
-            // Nothing is begun that couldn't be done in time, or that nobody wants any more; the control may take a while itself.
-            let unwanted = || networks.owned.unwanted(&name, until);
-            if let Some(why) = unwanted() {
-                return Err(networks.give_up(why, links));
-            }
-            let control = contain(|| self.kinds.control(&member));
-            let control = match (control, unwanted()) {
-                (Some(control), None) => control,
-                (_, Some(why)) => return Err(networks.give_up(why, links)),
-                (None, None) => {
-                    return Err(networks.give_up(FirstFailure::Panicked(name), links));
-                }
-            };
-            let network = networks.owned.keep(name.clone(), control);
-            let connected = networks.owned.bounded(&network, until, {
-                let (kinds, connect) = (self.kinds.clone(), Arc::clone(&connect));
-                let member = member.clone();
-                let (network, owned) = (network.clone(), Arc::downgrade(&networks.owned));
-                move || {
-                    let connected = connect(&kinds, &member, &network.control);
-                    connected.map_err(|source| {
-                        // Told before anything else of it goes, so that this is what others hear of first.
-                        if let Some(owned) = owned.upgrade() {
-                            owned.lose(network.failed(source));
-                        }
-                    })
-                }
-            });
-            networks.owned.watch_for(&name);
-
-            let connected = match (connected, networks.owned.lost()) {
-                (Some(Ok(connected)), None) => connected,
-                (connected, lost) => {
-                    drop(connected);
-                    let why = lost.unwrap_or(FirstFailure::Panicked(name));
-                    return Err(networks.give_up(why, links));
-                }
-            };
-            let to = member.partners().into_iter().zip(connected);
-            let largest = member.wiring.largest;
-            links.extend(to.map(|(Partner { place, asked }, link)| Linked {
-                network: name.clone(),
-                host: member.wiring.hosts[place].clone(),
-                asks: asked,
-                link: Limited::new(link, &name, largest),
-            }));
+            steps.connected()
+        })?;
+        match connected {
+            Ok(_) => Ok(Connected { networks, links }),
+            Err(why) => Err(networks.give_up(why, links)),
         }
-        if let Err(why) = networks.ask_keeps() {
-            return Err(networks.give_up(why, links));
-        }
-        if let Some(why) = networks.owned.lost() {
-            return Err(networks.give_up(why, links));
+    }
+}
+
+/// Connects the networks of a start one after another. It borrows them, so they can't be closed before it is gone.
+///
+/// If a step fails, the start is lost and every network is aborted, but no network is closed, as that would wait for the links of earlier steps. Drop
+/// those links first, then [fail](Networks::fail) the networks.
+pub struct Stepwise<'a, K: Connects> {
+    networks: &'a Networks<K::Control>,
+    kinds: K,
+    own: Arc<Host>,
+    until: Instant,
+}
+
+impl<'a, K: Connects> Stepwise<'a, K> {
+    /// The networks so far.
+    pub const fn networks(&self) -> &'a Networks<K::Control> {
+        self.networks
+    }
+
+    /// Connects `wiring`, if this host is in it, with links for the device of `backend`.
+    pub fn connect<B: Backend>(
+        &self,
+        wiring: Wiring,
+        backend: &Arc<B>,
+    ) -> Result<Vec<Linked<K::Link>>, FirstFailure>
+    where
+        K: ConnectsOn<B>,
+    {
+        let backend = Arc::clone(backend);
+        self.step(wiring, move |kinds, member, control| {
+            links_for(kinds, member, control, &backend)
+        })
+    }
+
+    /// Connects `wiring`, if this host is in it, over which the host only passes on what others say.
+    pub fn forward(&self, wiring: Wiring) -> Result<(), FirstFailure> {
+        self.step(wiring, forwards).map(drop)
+    }
+
+    /// Ends the steps once every network is connected: the bytes of this host's memory that they keep. Fails if the start was lost meanwhile.
+    pub fn connected(self) -> Result<u64, FirstFailure> {
+        let owned = &self.networks.owned;
+        let keeps = owned.ask_keeps().map_err(|why| self.failed(why))?;
+        if let Some(why) = owned.lost() {
+            return Err(self.failed(why));
         }
         // Every host that was to meet this one has.
-        networks.start().meets().close();
-        Ok(Connected { networks, links })
+        owned.start.meets().close();
+        Ok(keeps)
     }
+
+    /// Loses the start for `why`, unless it was lost before, and aborts every network: what it was lost for.
+    fn failed(&self, why: FirstFailure) -> FirstFailure {
+        let owned = &self.networks.owned;
+        let why = owned.lose(why);
+        owned.abort(&why.to_string());
+        why
+    }
+
+    /// Connects `wiring` with `connect`, on a thread of its own: this host's links over it.
+    fn step<L: Send + 'static>(
+        &self,
+        wiring: Wiring,
+        connect: impl FnOnce(&K, &Member, &K::Control) -> rheon_core::Result<Vec<L>> + Send + 'static,
+    ) -> Result<Vec<Linked<L>>, FirstFailure> {
+        let Some(place) = wiring.hosts.iter().position(|host| *host == self.own.name) else {
+            return Ok(Vec::new());
+        };
+        let name = wiring.name.clone();
+        if K::known(&wiring.kind).is_none() {
+            let (network, kind) = (name, wiring.kind);
+            return Err(self.failed(FirstFailure::Kind { network, kind }));
+        }
+
+        let owned = &self.networks.owned;
+        let member = Member {
+            wiring: Arc::new(wiring),
+            own: Arc::clone(&self.own),
+            place,
+            meets: owned.start.meets(),
+            until: self.until,
+        };
+        // Nothing is begun that couldn't be done in time, or that nobody wants any more; the control may take a while itself.
+        let unwanted = || owned.unwanted(&name, self.until);
+        if let Some(why) = unwanted() {
+            return Err(self.failed(why));
+        }
+        let control = contain(|| self.kinds.control(&member));
+        let control = match (control, unwanted()) {
+            (Some(control), None) => control,
+            (_, Some(why)) => return Err(self.failed(why)),
+            (None, None) => return Err(self.failed(FirstFailure::Panicked(name))),
+        };
+
+        let network = owned.keep(name.clone(), control);
+        let connected = owned.bounded(&network, self.until, {
+            let (kinds, member) = (self.kinds.clone(), member.clone());
+            let (network, owned) = (network.clone(), Arc::downgrade(owned));
+            move || {
+                let connected = connect(&kinds, &member, &network.control);
+                connected.map_err(|source| {
+                    // Told before anything else of it goes, so that this is what others hear of first.
+                    if let Some(owned) = owned.upgrade() {
+                        owned.lose(network.failed(source));
+                    }
+                })
+            }
+        });
+        owned.watch_for(&name);
+
+        let connected = match (connected, owned.lost()) {
+            (Some(Ok(connected)), None) => connected,
+            (connected, lost) => {
+                drop(connected);
+                return Err(self.failed(lost.unwrap_or(FirstFailure::Panicked(name))));
+            }
+        };
+        let to = member.partners().into_iter().zip(connected);
+        let largest = member.wiring.largest;
+        let links = to.map(|(Partner { place, asked }, link)| Linked {
+            network: name.clone(),
+            host: member.wiring.hosts[place].clone(),
+            asks: asked,
+            link: Limited::new(link, &name, largest),
+        });
+        Ok(links.collect())
+    }
+}
+
+/// Connects `member` by `kinds`, with a link for the device of `backend` to each host that it talks to: none if it only passes on what others say.
+fn links_for<K: ConnectsOn<B>, B: Backend>(
+    kinds: &K,
+    member: &Member,
+    control: &K::Control,
+    backend: &Arc<B>,
+) -> rheon_core::Result<Vec<K::Link>> {
+    let partners = member.partners().len();
+    if partners == 0 {
+        kinds.forward(member, control)?;
+        return Ok(Vec::new());
+    }
+    let connected = kinds.connect(member, control, backend)?;
+    let links = connected.len();
+    if links != partners {
+        return Err(Error::contract(KindError::Links { links, partners }));
+    }
+    Ok(connected)
+}
+
+/// Connects `member` by `kinds`, which only passes on what others say, and needs no device for that.
+fn forwards<K: Connects>(
+    kinds: &K,
+    member: &Member,
+    control: &K::Control,
+) -> rheon_core::Result<Vec<Never>> {
+    if !member.partners().is_empty() {
+        return Err(Error::request(KindError::Talks));
+    }
+    kinds.forward(member, control)?;
+    Ok(Vec::new())
 }
 
 /// What there is none of.
@@ -392,6 +494,7 @@ impl<C: Control> Networks<C> {
     fn watching(start: Start, work: Arc<NetworkWork>) -> Result<Self, StartError> {
         let owned = Arc::new(Owned {
             start,
+            keeps: OnceLock::new(),
             work,
             first: Mutex::default(),
             failing: OnceLock::new(),
@@ -407,7 +510,6 @@ impl<C: Control> Networks<C> {
             Ok(watcher) => Ok(Self {
                 owned,
                 watcher: Some(watcher),
-                keeps: 0,
             }),
             Err(error) => {
                 let why = owned.lose(FirstFailure::Thread(error.to_string()));
@@ -428,19 +530,15 @@ impl<C: Control> Networks<C> {
     }
 
     /// Bytes of this host's memory that they keep, as their kinds said once all were connected.
-    pub const fn keeps(&self) -> u64 {
-        self.keeps
+    pub fn keeps(&self) -> u64 {
+        self.owned.keeps.get().copied().unwrap_or_default()
     }
 
-    /// Asks each network's kind what it keeps. Fails if one panics.
-    fn ask_keeps(&mut self) -> Result<(), FirstFailure> {
-        let networks = self.owned.lock().clone();
-        for network in networks {
-            let keeps = contain(|| network.control.keeps());
-            let keeps = keeps.ok_or(FirstFailure::Panicked(network.name))?;
-            self.keeps = self.keeps.saturating_add(keeps);
-        }
-        Ok(())
+    /// [Loses](Self::lose) the start for `why`, and aborts every network, so that nobody waits for one. They are still to be let go of.
+    pub fn abort(&self, why: &str) -> bool {
+        let is_own = self.lose(why, false);
+        self.owned.abort(why);
+        is_own
     }
 
     /// Loses the start for `why`, on every host, unless it was lost before, and says whether this is what it was lost for. Asked before this host
@@ -551,6 +649,17 @@ impl<C: Control> Drop for Networks<C> {
 }
 
 impl<C: Control> Owned<C> {
+    /// Asks each network's kind what it keeps, and gives that of all. Fails if one panics.
+    fn ask_keeps(&self) -> Result<u64, FirstFailure> {
+        let networks = self.lock().clone();
+        let mut all = 0_u64;
+        for network in networks {
+            let keeps = contain(|| network.control.keeps());
+            all = all.saturating_add(keeps.ok_or(FirstFailure::Panicked(network.name))?);
+        }
+        Ok(*self.keeps.get_or_init(|| all))
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<Kept<C>>> {
         self.networks.lock().unwrap_or_else(PoisonError::into_inner)
     }
