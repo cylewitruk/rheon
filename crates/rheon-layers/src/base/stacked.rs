@@ -214,6 +214,10 @@ impl<B: Backend, T: StacksTerms<B> + TermFile<B>> TermFile<B> for Stacked<T> {
     const KIND: &'static str = T::KIND;
     const FIELDS: &'static [&'static str] = T::FIELDS;
 
+    fn configuration(record: &T::Record) -> BTreeMap<&'static str, String> {
+        T::configuration(record)
+    }
+
     fn write(backend: &B, record: &T::Record) -> Result<Written>
     where
         B: ReadBack,

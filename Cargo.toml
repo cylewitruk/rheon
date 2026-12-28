@@ -21,6 +21,7 @@ rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }
 rheon-sample = { path = "crates/rheon-sample" }
 rheon-train = { path = "crates/rheon-train" }
+rheon-train-experts = { path = "crates/rheon-train-experts" }
 rheon-testing = { path = "crates/rheon-testing" }
 rheon-tokens = { path = "crates/rheon-tokens" }
 rheon-chat = { path = "crates/rheon-chat" }

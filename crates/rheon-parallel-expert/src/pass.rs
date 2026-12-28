@@ -22,17 +22,19 @@ use rheon_core::{
     observed_by,
     pass::{Pass, Takes},
 };
-use rheon_layers::moe::{MoeCombine, PickRows, RunsExperts, Sum};
+use rheon_layers::moe::{MoeCombine, PickRows, Sum};
 
 use crate::{
-    Acknowledged, Marks, Placement, of_rank,
+    Acknowledged, BackwardId, Marks, Placement, of_rank,
     provider::{Placed as _, Provides, Share, Underway as _},
     request::{counted, needed},
 };
 
 mod back;
+mod work;
 
 pub use back::BackwardLowerer;
+pub use work::{ExpertCall, ExpertForward, ExpertPlan, ExpertWork};
 
 /// A serving rank cannot observe the inputs its guesser requires.
 #[derive(Debug, thiserror::Error)]
@@ -206,11 +208,12 @@ pub enum ExchangeError {
 ///
 /// A layer's stages are lowered in the order that the pass puts them in: every share is sent, then this rank's own part runs, and with it
 /// what a provider has for this host, then the rows are combined.
-pub struct ExpertParallel<B: Backend, X: Experts, P: Provides<B>, S, G = ()> {
+pub struct ExpertParallel<B: Backend, X: Experts, P: Provides<B>, S, G = (), W = ()> {
     backend: Arc<B>,
     placement: Placement,
     provider: Arc<P>,
     store: S,
+    work: W,
     marks: Arc<Marks>,
     /// Steps lowered so far.
     steps: AtomicU64,
@@ -238,6 +241,7 @@ impl<B: Backend, X: Experts, P: Provides<B>, S> ExpertParallel<B, X, P, S> {
             placement,
             provider,
             store,
+            work: (),
             marks: Arc::default(),
             steps: AtomicU64::new(0),
             guesses: (),
@@ -247,19 +251,49 @@ impl<B: Backend, X: Experts, P: Provides<B>, S> ExpertParallel<B, X, P, S> {
     }
 }
 
-impl<B: Backend, X: Experts, P: Provides<B>, S, G> ExpertParallel<B, X, P, S, G> {
+impl<B: Backend, X: Experts, P: Provides<B>, S, G, W> ExpertParallel<B, X, P, S, G, W> {
     /// The same, telling `guesses` what each layer asked for and what its router saw: every layer is split, so that each is told.
-    pub fn guessing<H: Guesses>(self, guesses: H) -> ExpertParallel<B, X, P, S, H> {
+    pub fn guessing<H: Guesses>(self, guesses: H) -> ExpertParallel<B, X, P, S, H, W> {
         ExpertParallel {
             backend: self.backend,
             placement: self.placement,
             provider: self.provider,
             store: self.store,
+            work: self.work,
             marks: self.marks,
             steps: self.steps,
             guesses,
             peers: self.peers,
             experts: PhantomData,
+        }
+    }
+
+    /// Installs the routing rank's expert execution and its owner's attempt policy.
+    #[must_use]
+    pub fn working<F>(self, work: F) -> ExpertParallel<B, X, P, S, G, F> {
+        let Self {
+            backend,
+            placement,
+            provider,
+            store,
+            marks,
+            steps,
+            guesses,
+            peers,
+            experts,
+            work: _,
+        } = self;
+        ExpertParallel {
+            backend,
+            placement,
+            provider,
+            store,
+            work,
+            marks,
+            steps,
+            guesses,
+            peers,
+            experts,
         }
     }
 
@@ -280,15 +314,16 @@ impl<B: Backend, X: Experts, P: Provides<B>, S, G> ExpertParallel<B, X, P, S, G>
     }
 }
 
-impl<B, X, P, S, G> Pass<B> for ExpertParallel<B, X, P, S, G>
+impl<B, X, P, S, G, W> Pass<B> for ExpertParallel<B, X, P, S, G, W>
 where
     B: Backend,
     X: Experts,
     P: Provides<B>,
     G: Guesses,
+    W: ExpertPlan,
 {
     type Lower<'a, Y: Experts>
-        = Lowerer<'a, B, X, Y, P, S, G>
+        = Lowerer<'a, B, X, Y, P, S, G, W>
     where
         Self: 'a;
 
@@ -308,13 +343,17 @@ where
             };
             let peers = self.placement.peers(layer);
             // A layer whose experts are all here stays one block, unless a guesser is to be told of it.
-            if peers.is_empty() && !self.guesses.on() {
+            let owner_trains = self.work.trains(layer);
+            if peers.is_empty() && !self.guesses.on() && !owner_trains {
                 at += 1;
                 continue;
             }
             let (x, route, term) = operands(&plan.stages()[at], in_sum, trains)?;
             let (observed, apart) = self.observed(plan, (at, layer), (x, route))?;
-            let moe = plan.stages_mut().remove(at);
+            let mut moe = plan.stages_mut().remove(at);
+            if trains && owner_trains && !moe.params.contains(&ParamUse::Experts(layer)) {
+                moe.params.push(ParamUse::Experts(layer));
+            }
             let parts = 1 + peers.len();
             let picks: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Picks)).collect();
             let outs: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Partial)).collect();
@@ -395,7 +434,7 @@ where
     fn lowerer<'a, Y: Experts>(
         &'a self,
         experts: Option<&'a ExpertCatalog<Y>>,
-    ) -> Lowerer<'a, B, X, Y, P, S, G> {
+    ) -> Lowerer<'a, B, X, Y, P, S, G, W> {
         Lowerer {
             pass: self,
             step: 1 + self.steps.fetch_add(1, Ordering::Relaxed),
@@ -405,13 +444,18 @@ where
     }
 }
 
-impl<B, X, P, S, G> ExpertParallel<B, X, P, S, G>
+impl<B, X, P, S, G, W> ExpertParallel<B, X, P, S, G, W>
 where
     B: Backend,
     X: Experts,
     P: Provides<B>,
     G: Guesses,
 {
+    /// The local execution policy of this pass.
+    pub fn work(&self) -> &W {
+        &self.work
+    }
+
     /// What this rank's experts of `layer`, the block at `at` in `plan`, which read `x` and are routed by `route`, show its guesser of
     /// the router's rows, and those rows where they aren't `x`; failing unless every guesser that is to be shown them can be, and can
     /// score them. Of each guesser, whether it can be shown them is checked first, then whether its gates fit them; of the other
@@ -704,6 +748,20 @@ fn fragment(
     })
 }
 
+/// The fixed forward identity carried by a training share and its backward.
+fn work_id<B: Backend, T: SequenceState>(
+    cx: &LowerCx<'_, B, T>,
+    layer: u16,
+    origin: u32,
+) -> Option<BackwardId> {
+    let (forward, _) = cx.captures.as_ref()?.forward()?;
+    Some(BackwardId {
+        step: forward.get(),
+        occurrence: origin,
+        layer,
+    })
+}
+
 /// A target's share of a layer that was sent, from its exchange to the combine. Its rows are the exchange's output.
 struct Flying<U> {
     layer: u16,
@@ -743,17 +801,20 @@ impl<B: Backend, P: Provides<B>> Default for Flights<'_, B, P> {
 }
 
 /// Lowers the blocks that [`ExpertParallel`] puts in a plan, for a model's experts `Y`, which have to be `X`.
-pub struct Lowerer<'a, B: Backend, X: Experts, Y: Experts, P: Provides<B>, S, G = ()> {
-    pass: &'a ExpertParallel<B, X, P, S, G>,
+pub struct Lowerer<'a, B: Backend, X: Experts, Y: Experts, P: Provides<B>, S, G = (), W = ()> {
+    pass: &'a ExpertParallel<B, X, P, S, G, W>,
     /// Which step it lowers, for its marks.
     step: u64,
     experts: Option<&'a ExpertCatalog<Y>>,
     flights: Mutex<Flights<'a, B, P>>,
 }
 
-impl<B: Backend, E: Experts, P: Provides<B>, S, G> Takes<E> for Lowerer<'_, B, E, E, P, S, G> {}
+impl<B: Backend, E: Experts, P: Provides<B>, S, G, W> Takes<E>
+    for Lowerer<'_, B, E, E, P, S, G, W>
+{
+}
 
-impl<'a, B, X, Y, P, S, G> Lowerer<'a, B, X, Y, P, S, G>
+impl<'a, B, X, Y, P, S, G, W> Lowerer<'a, B, X, Y, P, S, G, W>
 where
     B: MoeCombine + ReadBack,
     X: Experts,
@@ -761,7 +822,7 @@ where
     P: Provides<B>,
     S: ExpertStore<B>,
     G: Guesses,
-    Y::By: RunsExperts<B, Y>,
+    W: ExpertForward<B, Y>,
 {
     fn flights(&self) -> MutexGuard<'_, Flights<'a, B, P>> {
         self.flights.lock().unwrap_or_else(PoisonError::into_inner)
@@ -875,14 +936,17 @@ where
             }
         }
         if let Some(experts) = asked {
-            Y::By::experts(
-                &*self.pass.backend,
+            let id = work_id(cx, layer, stage.origin);
+            self.pass.work.forward(
+                &self.pass.backend,
                 cx.batch,
-                params,
-                records,
-                arithmetic,
+                ExpertCall {
+                    id,
+                    records,
+                    arithmetic,
+                    experts,
+                },
                 x,
-                experts,
                 &mut rows,
             )?;
         }
@@ -896,11 +960,12 @@ where
         (layer, target): (u16, u16),
         arithmetic: &'s RecordArithmetic,
         (picks, x): (&'s Picks, &'s B::Buffer),
-        begun: Instant,
+        (begun, id): (Instant, Option<BackwardId>),
     ) -> Result<Share<'s, B>> {
         Ok(Share {
             backend: &self.pass.backend,
             step: self.step,
+            id,
             layer,
             target,
             placed: target,
@@ -937,7 +1002,12 @@ where
         }
 
         // The route is on the host, so the rows it was made from are done.
-        let share = self.share((layer, target), arithmetic, (picks, x), Instant::now())?;
+        let share = self.share(
+            (layer, target),
+            arithmetic,
+            (picks, x),
+            (Instant::now(), work_id(cx, layer, stage.origin)),
+        )?;
         let provider = &self.pass.provider;
         let failed = |error| of_rank(usize::from(target), "send its experts' share", error);
 
@@ -985,7 +1055,7 @@ where
             let target = flying.target;
             let mut rows = cx.values.take_buffer(out)?;
             let given = (cx.values.picks(flying.picks)?, cx.values.buffer(x)?);
-            let share = self.share((layer, target), arithmetic, given, flying.begun)?;
+            let share = self.share((layer, target), arithmetic, given, (flying.begun, None))?;
             (flying.underway.run_here(&share, cx.batch, &mut rows)).map_err(|error| {
                 of_rank(usize::from(target), "run its experts' share here", error)
             })?;
@@ -1107,7 +1177,7 @@ where
     }
 }
 
-impl<B, X, Y, P, S, G, T> Lower<B, T> for Lowerer<'_, B, X, Y, P, S, G>
+impl<B, X, Y, P, S, G, W, T> Lower<B, T> for Lowerer<'_, B, X, Y, P, S, G, W>
 where
     B: MoeCombine + ReadBack,
     X: Experts,
@@ -1115,7 +1185,7 @@ where
     P: Provides<B>,
     S: ExpertStore<B>,
     G: Guesses,
-    Y::By: RunsExperts<B, Y>,
+    W: ExpertForward<B, Y>,
     T: SequenceState,
 {
     fn owns(&self, block: &Block) -> bool {

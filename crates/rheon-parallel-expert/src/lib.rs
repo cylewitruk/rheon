@@ -19,6 +19,7 @@ mod request;
 mod serve;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod update;
 
 pub use back_request::{AskedBackward, BACKWARD_TAG, BackwardId, BackwardShare, PickGradients};
 pub use hello::{
@@ -31,14 +32,17 @@ pub use linked::Linked;
 pub use marks::{Answered, LastAnswers, Mark, Marks, Sent};
 pub use offer::{CannotRun, Offer, can_run};
 pub use pass::{
-    BackwardLowerer, ExchangeError, ExpertParallel, Lowerer, ObservationError, Peers, SplitError,
+    BackwardLowerer, ExchangeError, ExpertCall, ExpertForward, ExpertParallel, ExpertPlan,
+    ExpertWork, Lowerer, ObservationError, Peers, SplitError,
 };
 pub use placement::Placement;
 pub use provider::{
     Placed, Provides, ProvidesBackward, Share, StillUsed, Underway, finish_when_free, give_up,
 };
-pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
+pub use request::{Asked, experts, needed, pack, pack_into, packed_len, unpack};
 pub use serve::{
     ServeError, serve, serve_by, serve_in_place, serve_requests, serve_training, serve_training_by,
     serve_with,
 };
+
+pub use update::{OwnerVersion, Update, UpdateError};

@@ -1,0 +1,19 @@
+[package]
+name = "rheon-train-experts"
+description = "Owner-local training of projection terms on resident expert records."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers.workspace = true
+rheon-parallel-expert.workspace = true
+rheon-train.workspace = true
+rheon-weights-safetensors.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

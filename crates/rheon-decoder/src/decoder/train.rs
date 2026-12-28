@@ -454,6 +454,15 @@ where
     }
 
     fn uses(&self, keys: &[ParamKey], rows: usize) -> Result<Training> {
+        self.uses_alongside(keys, rows, &[])
+    }
+
+    fn uses_alongside(
+        &self,
+        keys: &[ParamKey],
+        rows: usize,
+        other: &[ParamUse],
+    ) -> Result<Training> {
         let records = self.term_records()?;
         let mut uses = BTreeSet::new();
         for key in keys {
@@ -474,7 +483,13 @@ where
         let asked = Asked {
             dx: uses
                 .iter()
-                .any(|used| matches!(used, ParamUse::Part(_) | ParamUse::Declared(_)))
+                .chain(other)
+                .any(|used| {
+                    matches!(
+                        used,
+                        ParamUse::Part(_) | ParamUse::Declared(_) | ParamUse::Experts(_)
+                    )
+                })
                 .then_some(false),
             head: false,
             terms: uses.contains(&ParamUse::Ends),

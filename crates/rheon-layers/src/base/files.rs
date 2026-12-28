@@ -145,6 +145,11 @@ pub trait TermFile<B: Backend>: Term<B> {
     /// The names of a record's fields, each a tensor.
     const FIELDS: &'static [&'static str];
 
+    /// The record's shape and arithmetic settings, without reading its parameter buffers.
+    fn configuration(_: &Self::Record) -> BTreeMap<&'static str, String> {
+        BTreeMap::new()
+    }
+
     /// The fields of `record`, by name, read back from the device, and what it adds to the record's metadata.
     fn write(backend: &B, record: &Self::Record) -> Result<Written>
     where
@@ -496,6 +501,13 @@ impl<B: LowRankProduct + AddTerm> TermFile<B> for LowRank {
     const KIND: &'static str = "low_rank";
     const FIELDS: &'static [&'static str] = &["a", "b"];
 
+    fn configuration(record: &LowRankRecord<B>) -> BTreeMap<&'static str, String> {
+        BTreeMap::from([
+            ("rank", record.rank.to_string()),
+            ("scale", format!("{:08x}", record.scale.to_bits())),
+        ])
+    }
+
     /// `a` and `b`, `f32`; its rank, and its scale by its bits.
     fn write(backend: &B, record: &LowRankRecord<B>) -> Result<Written>
     where
@@ -513,10 +525,7 @@ impl<B: LowRankProduct + AddTerm> TermFile<B> for LowRank {
         let mut written = Written::default();
         written.fields.insert("a", factor(&record.a, true)?);
         written.fields.insert("b", factor(&record.b, false)?);
-        written.metadata.insert("rank", rank.to_string());
-        written
-            .metadata
-            .insert("scale", format!("{:08x}", record.scale.to_bits()));
+        written.metadata = Self::configuration(record);
         Ok(written)
     }
 

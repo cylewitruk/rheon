@@ -2,36 +2,61 @@
 
 use rheon_core::{
     Activations, Backend, Batch as _, BatchId, CacheRows, Cut, DType, DeviceBuffer as _, Error,
-    Expert as _, ExpertCatalog, Experts, Guesses, LayerExperts, ReadBack, RecordArithmetic, Result,
-    SequenceState, TensorDesc,
+    Expert as _, ExpertCatalog, Experts, Guesses, LayerExperts, ParamUse, ReadBack,
+    RecordArithmetic, Result, SequenceState, TensorDesc,
     capability::ResidentStore,
     ir::{Back, Bindings, Block, Bound, Operands, Signature, Stage, StepPlan, ValueId, ValueKind},
     lower::{Lower, LowerCx},
-    pass::{Takes, TrainsPass},
+    pass::{ParameterOwner, Takes, TrainAttempt, TrainsPass},
 };
 use rheon_layers::{
     base::{CopyRows, copy_gradient},
-    moe::{ExpertBackward, MoeCombine, PickRows, RunsExpertsBack, Sum},
+    moe::{ExpertBackward, MoeCombine, PickRows, Sum},
 };
 use std::sync::{Mutex, PoisonError};
 
-use super::{ExpertParallel, SplitError};
+use super::{ExpertCall, ExpertParallel, ExpertPlan, ExpertWork, SplitError, work_id};
 use crate::{
     BackwardId, BackwardShare, PickGradients, Provides, ProvidesBackward, of_rank, request::experts,
 };
 
-impl<B, X, P, S, G> TrainsPass<B> for ExpertParallel<B, X, P, S, G>
+impl<B, X, P, S, G, W> TrainsPass<B> for ExpertParallel<B, X, P, S, G, W>
 where
     B: Backend,
     X: Experts,
     P: ProvidesBackward<B>,
     S: ResidentStore<B>,
     G: Guesses,
+    W: ExpertPlan,
 {
     type LowerBack<'a, Y: Experts>
-        = BackwardLowerer<'a, B, X, Y, P, S, G>
+        = BackwardLowerer<'a, B, X, Y, P, S, G, W>
     where
         Self: 'a;
+
+    fn training_uses(&self, uses: &mut Vec<ParamUse>) {
+        self.work.training_uses(uses);
+    }
+
+    fn parameter_owners(&self, names: &mut Vec<ParameterOwner>) {
+        self.work.parameter_owners(names);
+    }
+    fn resume_owners(&self, versions: &[(String, u64)], count: u32) {
+        self.work.resume(versions, count);
+    }
+
+    fn begin_attempt(&self, attempt: TrainAttempt) -> Result<()> {
+        self.work.begin(attempt)
+    }
+    fn prepare_attempt(&self, attempt: TrainAttempt) -> Result<()> {
+        self.work.prepare(attempt)
+    }
+    fn publish_attempt(&self, attempt: TrainAttempt) {
+        self.work.publish(attempt);
+    }
+    fn discard_attempt(&self, attempt: TrainAttempt) {
+        self.work.discard(attempt);
+    }
 
     fn backward_cuts(&self, plan: &StepPlan<B>, cuts: &mut Vec<Cut>) {
         distributed_cuts(plan, cuts);
@@ -75,8 +100,8 @@ fn distributed_cuts<B: Backend>(plan: &StepPlan<B>, cuts: &mut Vec<Cut>) {
 }
 
 /// Lowers a pass's backward fragment for a chunk, keeping at most one pair of operands on the host.
-pub struct BackwardLowerer<'a, B: Backend, X: Experts, Y: Experts, P: Provides<B>, S, G> {
-    pass: &'a ExpertParallel<B, X, P, S, G>,
+pub struct BackwardLowerer<'a, B: Backend, X: Experts, Y: Experts, P: Provides<B>, S, G, W = ()> {
+    pass: &'a ExpertParallel<B, X, P, S, G, W>,
     catalog: Option<&'a ExpertCatalog<Y>>,
     host: Mutex<Option<HostRows>>,
 }
@@ -115,20 +140,20 @@ impl HostRows {
     }
 }
 
-impl<B: Backend, E: Experts, P: Provides<B>, S, G> Takes<E>
-    for BackwardLowerer<'_, B, E, E, P, S, G>
+impl<B: Backend, E: Experts, P: Provides<B>, S, G, W> Takes<E>
+    for BackwardLowerer<'_, B, E, E, P, S, G, W>
 {
 }
 
 /// The two outputs as private step bindings until their producer is ready.
 type Outputs<B> = PickGradients<(ValueId, <B as Backend>::Buffer)>;
 
-impl<B, X, Y, P, S, G> BackwardLowerer<'_, B, X, Y, P, S, G>
+impl<B, X, Y, P, S, G, W> BackwardLowerer<'_, B, X, Y, P, S, G, W>
 where
     B: MoeCombine + CopyRows + ReadBack,
     X: Experts,
     Y: Experts,
-    Y::By: RunsExpertsBack<B, Y>,
+    W: ExpertWork<B, Y>,
     P: ProvidesBackward<B>,
     S: ResidentStore<B>,
 {
@@ -177,6 +202,7 @@ where
         let [dy, x, _, picks] = stage.inputs[..] else {
             return Err(Error::contract(SplitError::Backward));
         };
+        let id = work_id(cx, layer, stage.origin);
         let values = &mut *cx.values;
         let picks = values.picks(picks)?;
         let records = self.layer(layer)?;
@@ -242,13 +268,15 @@ where
                 cx.batch.wait(&done);
             } else {
                 let leases = experts(&self.pass.store, layer, picks)?;
-                Y::By::experts_back(
+                self.pass.work.backward(
                     backend,
                     cx.batch,
-                    params,
-                    records,
-                    arithmetic,
-                    leases,
+                    ExpertCall {
+                        id,
+                        records,
+                        arithmetic,
+                        experts: leases,
+                    },
                     ExpertBackward {
                         listed: None,
                         x: src,
@@ -376,12 +404,12 @@ where
     }
 }
 
-impl<B, X, Y, P, S, G, T> Lower<B, T> for BackwardLowerer<'_, B, X, Y, P, S, G>
+impl<B, X, Y, P, S, G, W, T> Lower<B, T> for BackwardLowerer<'_, B, X, Y, P, S, G, W>
 where
     B: MoeCombine + CopyRows + ReadBack,
     X: Experts,
     Y: Experts,
-    Y::By: RunsExpertsBack<B, Y>,
+    W: ExpertWork<B, Y>,
     P: ProvidesBackward<B>,
     S: ResidentStore<B>,
     T: SequenceState,
@@ -400,12 +428,15 @@ where
     }
 
     fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
-        if plan
-            .stages()
-            .iter()
-            .any(|stage| Lower::<B, T>::owns(self, &stage.block) && !stage.params.is_empty())
-        {
-            return Err(Error::capability(SplitError::Trainable));
+        for stage in plan.stages() {
+            if Lower::<B, T>::owns(self, &stage.block)
+                && stage.params.iter().any(|used| {
+                    !matches!(used,
+                    rheon_core::ParamUse::Experts(layer) if self.pass.work.trains(*layer))
+                })
+            {
+                return Err(Error::capability(SplitError::Trainable));
+            }
         }
         Ok(())
     }

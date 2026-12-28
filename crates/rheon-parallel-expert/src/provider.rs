@@ -13,7 +13,9 @@ use rheon_core::{
 use rheon_layers::moe::{PickRows, Sum};
 use rheon_transport::{TransportError, once_free};
 
-use crate::{Acknowledged, BackwardShare, Marks, Never, PickGradients, Placement, SplitError};
+use crate::{
+    Acknowledged, BackwardId, BackwardShare, Marks, Never, PickGradients, Placement, SplitError,
+};
 
 /// What one target is to run of one layer in one step.
 pub struct Share<'a, B: Backend> {
@@ -21,6 +23,8 @@ pub struct Share<'a, B: Backend> {
     pub backend: &'a B,
     /// The step, counted from 1.
     pub step: u64,
+    /// The captured chunk and original block when a training step sends this share.
+    pub id: Option<BackwardId>,
     /// The layer.
     pub layer: u16,
     /// The target, by the number that the provider which has it gives it: the placement's, but within a provider made of others.

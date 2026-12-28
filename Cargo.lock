@@ -1782,6 +1782,8 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
+ "rheon-train",
+ "rheon-train-experts",
  "rheon-transport",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
@@ -1875,6 +1877,7 @@ dependencies = [
  "rheon-states",
  "rheon-testing",
  "rheon-train",
+ "rheon-train-experts",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2399,6 +2402,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rheon-train-experts"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers",
+ "rheon-parallel-expert",
+ "rheon-train",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
