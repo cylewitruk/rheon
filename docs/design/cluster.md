@@ -448,9 +448,9 @@ let mut ready = Engine::for_model::<M>()
 
 | | The leader | A worker |
 | ---- | ---- | ---- |
-| 1 | Opens its devices, and reads its model's files | Sees that its device opens, and reads what its service keeps |
-| 2 | Waits for the hosts that its ports lead to and that are asked for something | Joins, and says which service it gives on which device |
-| 3 | Finds the networks, holds each host to what is asked of it, and tells every host which networks it connects and how long a step can be | Hears it, and opens its device if anything is asked of it |
+| 1 | Opens its devices, and reads its model's files | Sees that its devices open, and reads what its services keep |
+| 2 | Waits for the hosts that its ports lead to and that are asked for something | Joins, and says which services it gives on which devices |
+| 3 | Finds the networks, holds each host to what is asked of it, and tells every host which networks it connects, what is asked of whom and how long a step can be | Hears it, and opens the devices that something is asked of |
 | 4 | Connects its networks | The same |
 | 5 | Agrees with each worker on the model, and hears what it could run | Answers |
 | 6 | Assigns the experts, and holds the assignment to what each target can run, its networks carry and its memory has room for | – |
@@ -463,7 +463,7 @@ let mut ready = Engine::for_model::<M>()
 - **A device goes by its host's name and its own,** `shelf.gpu`, in the engine's report, which also says its network and the experts that it
   runs, and in what fails.
 - **Each host is asked over one network,** the first that has both hosts and carries the longest step. A host between two others in a
-  routed set passes on what they say.
+  routed set passes on what they say. Several devices of one host [share its link](#a-link-that-several-share).
 - **A host's memory has to have room** for its stores, the longest step's rows, their copies on the way and what its networks keep, on the
   leader and on each worker. What networks keep is known once they are connected.
 - **Workers load at the same time,** and one that fails lets the others go.
@@ -471,16 +471,17 @@ let mut ready = Engine::for_model::<M>()
   what its store recorded and ends its device before it says that it is done, so the leader's `finish` fails if that did. A failure anywhere
   ends the start on every host, and each says the first that it saw.
 - **The leader's report has its workers'.** Once its device has ended, a worker that was asked says what its service did (`Service::report`), then
-  that it is done. The engine's report has it as `served`, beside what the leader counted of that device. The leader waits for it as for the
+  that it is done. The engine's report has it as `served`, beside what the leader counted of that device. What was counted of a link that devices
+  share is of all that went over it, and each of them says so (`link_shared_by`). The leader waits for a worker's report as for the
   end: a host that goes, or is done, without saying it fails `finish`, which names that host.
 - **How long it waits:** 5 minutes for hosts to join (`with_join_limit`), and as long for networks (`with_connect_limit`, on a worker too). A worker waits for a leader for as
   long as it takes.
-- **A host gives one service on one device,** and takes part in one start at a time.
+- **A host takes part in one start at a time.**
 - **In the program** each host has a [file](../../crates/rheon-cli/README.md#several-devices-and-hosts) that says what it is and does.
 
 ## Workers
 
-A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices. Its part in one start of a leader's
+A host that works for another is a `Worker` (`rheon::builder::worker`), with a `Service` on one of its devices, or [several](#several-services). Its part in one start of a leader's
 engine is a **session**, from when that engine is built until it finishes or fails, whatever number of prompts it answers. A worker that is
 started goes from one session to the next, so whoever leads can be started again without it:
 
@@ -529,10 +530,56 @@ let served = Worker::on(&shelf)
 - **The device is one of the worker's own host,** not of another by the same name.
 - **A service of one's own** implements `Service<B>` for the backends that it runs on, and `report` if its leader's report is to have what it did.
 
+### Several services
+
+A host with two GPUs, of whatever backends, serves from both. `serving` is said for each:
+
+```rust
+let worker = Worker::on(&tower)
+    .connecting(JacclRouted::new())
+    .serving(&nvidia, experts(6))
+    .serving(&arc, experts(16))
+    .on_session_ended(|ended| {
+        if let SessionEnded::Served(did) = ended {
+            did.iter().for_each(|did| println!("{}: {}", did.name, did.report));
+        }
+    })
+    .start(Join::to("192.168.1.10:7000"))?;
+```
+
+To the leader they are devices like any other: `ExpertPool::over(OwnDevice).and(&nvidia).and(&arc)`. A program that learns as it runs how many there are
+gives a list (`serving_each`).
+
+- **Those that a session asks run at the same time,** each on a thread of its own with its device's backend, queue, store and guesser. The
+  others' devices stay closed. One that alone is asked has the link to itself, as a worker's only service has.
+- **A device may give several services,** of different names. It is opened once.
+- **What a session gives is a list,** of what each did (`ServiceDid`), in the order in which they were given. A worker's only service gives what
+  its own type says.
+- **They are held to the host's memory together:** a service says what it is about to take (`ServiceDevice::holds`), which is added to
+  what the others have said. That has room for one request under way for each service. A step that failed half-way can leave another.
+- **One that fails, or panics, ends the session for all,** and so the leader's engine. The worker says which it was, by its device and its name.
+  The leader hears that too, or that a request was dropped, if that comes first.
+- **Each service's backend has to connect the worker's networks,** as any may be asked alone. A link's memory is of the first one's that is asked.
+
+### A link that several share
+
+- **Whom a request is for is in its tag:** the upper 16 bits are its number on the link, in the order in which the leader asks that host, which it
+  tells every host before networks connect. The other 48 are the request's own. So no message grows, a reply lands where it would, and a link
+  that one service has alone, whose number is 0, carries what it would if nothing could be shared.
+- **At the leader** each device has its own end (`Among`). The link is stopped once all of these have, closed by the last, and lost for all.
+- **At the worker** one thread takes requests and hands each to its service's queue (`Shares`). The service copies its rows from where they landed
+  and replies over the link itself (`Mine`). Queues have no bound: they hold what the link lets be under way. So a slow service holds up another
+  only once it has all the link's room.
+- **Nothing waits in a ring.** Whoever sends may wait for room, which comes back as a reply is claimed. Each device's replies are claimed by a
+  thread of its own, whatever others wait for, so sending waits only for a service to answer.
+- **What a link has to promise for that,** beside being `Sync`: of several threads that send, claim, take and reply at once, none keeps another from
+  going on. One that waits for room, or for the next request, holds nothing that claiming or replying needs.
+
 ## Not built
 
 Constraints the design leaves room for, not current behaviour:
 
+- **A link of its own for one of a host's devices,** over a cable that it names ([#512](https://github.com/cylewitruk/rheon/issues/512)).
 - **Placement over a cluster by simulated time,** and routes over several networks
   ([#484](https://github.com/cylewitruk/rheon/issues/484)). Until then a rule assigns experts, and a host is asked over one network.
 - **A worker that keeps what it loaded** from one session to the next, for a leader that has it run the same experts.

@@ -69,14 +69,14 @@
 pub mod told;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     error::Error as _,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use rheon_cluster::{
-    DeviceId, Profile, Resolved, Topology,
+    DeviceId, Profile, RemoteDevice, Resolved, Topology,
     description::Host,
     join::{JoinError, Leading, Listen, Start as Begun},
 };
@@ -84,13 +84,13 @@ use rheon_core::{Backend, Error, ExpertCatalog, ExpertKey, Result};
 use rheon_parallel_expert::{Acknowledged, Offer, PIECE, Placement, Provides, Share};
 use serde_json::{Map, Value, json};
 
-use self::told::{Begins, Did, Ends, Says};
+use self::told::{Asked, Begins, Did, Ends, Says};
 use super::{
     BuildError, BuildResult,
     ending::{behind, within_memory},
     link::Requesting,
     network::{
-        Connected, Connecting, Connects, ConnectsOn, Control, Limited, Linked, NetworkWork,
+        Among, Connected, Connecting, Connects, ConnectsOn, Control, Limited, Linked, NetworkWork,
         Networks, StartError, Wiring,
     },
     placement::Owners,
@@ -173,7 +173,7 @@ pub fn end_of(limit: Duration) -> Instant {
 }
 
 impl<B: Backend, K: ConnectsOn<B, Link: Requesting<B>>> Reaches<B> for Joined<K> {
-    type Links = LinksTo<K::Link>;
+    type Links = LinksTo<Among<K::Link>>;
     type Provider<P> = Leads<K, P>;
 
     fn around<P>(self, provider: P) -> Leads<K, P> {
@@ -185,7 +185,10 @@ impl<B: Backend, K: ConnectsOn<B, Link: Requesting<B>>> Reaches<B> for Joined<K>
 }
 
 /// Links to the devices of other hosts, by what is asked there, once these have joined.
-pub struct LinksTo<L>(Mutex<Vec<(Asks, Limited<L>)>>);
+pub struct LinksTo<L>(Mutex<LinkToEach<L>>);
+
+/// A link to each of those that are asked.
+type LinkToEach<L> = Vec<(Asks, Limited<L>)>;
 
 impl<L> Default for LinksTo<L> {
     fn default() -> Self {
@@ -195,7 +198,7 @@ impl<L> Default for LinksTo<L> {
 
 impl<L> LinksTo<L> {
     /// Has `links` from now on.
-    pub fn fill(&self, links: Vec<(Asks, Limited<L>)>) {
+    pub fn fill(&self, links: LinkToEach<L>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = links;
     }
 
@@ -221,9 +224,14 @@ pub enum JoinedError {
     /// A device of the engine's own host is asked as another's.
     #[error("device {0} is asked as another host's, and this is that host: give the device itself")]
     Own(String),
-    /// A host is asked for more than one thing.
-    #[error("host {0} is asked for more than one device or service, and a worker gives one")]
-    Several(String),
+    /// A device is asked for one service more than once.
+    #[error("device {device} is asked for {service} twice")]
+    Twice {
+        /// The device.
+        device: String,
+        /// The service.
+        service: String,
+    },
     /// A host has no such device.
     #[error("host {host} has no device {device}, but {}", listed(.has))]
     Device {
@@ -322,19 +330,45 @@ fn is_unlinked(error: &Error) -> bool {
     asked.is_some_and(|asked: &AskedError| asked.source.is_lost())
 }
 
-/// Fails unless each of `asks` is of another host than `own`, and of a host of its own.
+/// Fails unless each of `asks` is of another host than `own`, once. Hosts are told apart by their names, as they do so themselves.
 fn check_asked(asks: &[Asks], own: &Host) -> Result<()> {
-    let mut hosts = BTreeSet::new();
-    for asked in asks {
-        let host = asked.device.host();
-        if host == own.name {
+    let told = as_told(asks);
+    for (at, asked) in asks.iter().enumerate() {
+        if asked.device.host() == own.name {
             return Err(Error::request(JoinedError::Own(asked.device.to_string())));
         }
-        if !hosts.insert(host.clone()) {
-            return Err(Error::request(JoinedError::Several(host)));
+        if told[..at].contains(&told[at]) {
+            return Err(Error::request(JoinedError::Twice {
+                device: asked.device.to_string(),
+                service: asked.service.to_owned(),
+            }));
         }
     }
     Ok(())
+}
+
+/// Those of `asks` that are of each host, the hosts in the order in which they are first asked. A host's have their numbers on the link to it by
+/// this.
+fn by_host(asks: &[Asks]) -> Vec<(String, Vec<&Asks>)> {
+    let mut hosts = Vec::<(String, Vec<_>)>::new();
+    for asked in asks {
+        let host = asked.device.host();
+        match hosts.iter_mut().find(|(own, _)| *own == host) {
+            Some((_, of_host)) => of_host.push(asked),
+            None => hosts.push((host, vec![asked])),
+        }
+    }
+    hosts
+}
+
+/// `asks`, as every host is told them.
+fn as_told(asks: &[Asks]) -> Vec<Asked> {
+    let asked = |Asks { device, service }: &Asks| Asked {
+        host: device.host(),
+        device: device.name().to_owned(),
+        service: (*service).to_owned(),
+    };
+    asks.iter().map(asked).collect()
 }
 
 /// Fails unless the host of `asked` has the device, and gives the service on it, by its description in `topology` and what it `says`.
@@ -427,14 +461,16 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
     }
 
     /// Waits for the other hosts, says which networks they connect, and connects this host's: its links, each with what is asked over it.
-    fn joins(&mut self, needs: usize) -> BuildResult<Vec<(Asks, Limited<K::Link>)>>
+    fn joins(&mut self, needs: usize) -> BuildResult<LinkToEach<Among<K::Link>>>
     where
         B: Backend,
         K: ConnectsOn<B>,
     {
         let joined = self.joined.take();
         let joined = joined.ok_or_else(|| Error::contract(RankError::Repeated))?;
-        let hosts: Vec<_> = self.asks.iter().map(|asked| asked.device.host()).collect();
+        let hosts: Vec<_> = (by_host(&self.asks).into_iter())
+            .map(|(host, _)| host)
+            .collect();
         let until = end_of(joined.waits.join);
         let gathered = joined.listen.gather(self.own.clone(), hosts, until);
         let Leading {
@@ -449,6 +485,7 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
             let begins = Begins {
                 networks,
                 rows: self.rows,
+                asks: as_told(&self.asks),
             };
             told::tell(&start, &begins).map_err(StartError::of)?;
             Ok(begins.networks)
@@ -464,11 +501,15 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         let Connected { networks, links } = within_memory(&self.own, connected)?;
         self.networks = Some(networks);
 
-        let asked = |host: &str| self.asks.iter().find(|asked| asked.device.host() == host);
-        let links = links.into_iter();
-        let links =
-            links.filter_map(|Linked { host, link, .. }| Some((asked(&host)?.clone(), link)));
-        Ok(links.collect())
+        // Whoever is asked on one host shares the link to it.
+        let mut asked = BTreeMap::from_iter(by_host(&self.asks));
+        let mut to_each = Vec::new();
+        for Linked { host, link, .. } in links {
+            let asked = asked.remove(&host).unwrap_or_default();
+            let links = link.shared_by(asked.len())?;
+            to_each.extend(asked.into_iter().cloned().zip(links));
+        }
+        Ok(to_each)
     }
 }
 
@@ -481,11 +522,12 @@ fn planned<K: Connects>(
 ) -> BuildResult<Vec<Wiring>> {
     let resolved = topology.resolve::<K>(&Profile::default());
     let resolved = resolved.map_err(Error::request)?;
-    for asked in asks {
-        let host = asked.device.host();
+    for (host, asked) in by_host(asks) {
         let said = says.remove(&host).unwrap_or_default();
         let said = told::read(said, &host).map_err(StartError::of)?;
-        check_gives(asked, resolved.topology(), &said)?;
+        for asked in asked {
+            check_gives(asked, resolved.topology(), &said)?;
+        }
     }
     Ok(wired(&resolved, asks, sizes)?)
 }
@@ -493,7 +535,7 @@ fn planned<K: Connects>(
 impl<B, E, K, P> ExpertProvider<B, E> for Leads<K, P>
 where
     B: Backend,
-    E: SharedExperts + StoredExperts + HasLinks<K::Link>,
+    E: SharedExperts + StoredExperts + HasLinks<Among<K::Link>>,
     K: ConnectsOn<B, Link: Requesting<B>>,
     P: ExpertProvider<B, E>,
 {
@@ -625,8 +667,8 @@ pub struct Led<R, C: Control> {
     served: Arc<OnceLock<Reported>>,
 }
 
-/// What each device that was asked reports that it did, by its name.
-type Reported = Vec<(String, Value)>;
+/// What each service that was asked reports that it did.
+type Reported = Vec<(Asks, Value)>;
 
 impl<R, C: Control> Led<R, C> {
     /// Fails if the start is lost.
@@ -702,18 +744,22 @@ impl<B: Backend, R: Provides<B>, C: Control> Provides<B> for Led<R, C> {
     }
 }
 
-/// Ends `start` by `until`, once each host that `asks` names has said what its service did: that.
+/// Ends `start` by `until`, once each host that `asks` names has said what its services did: that.
 fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, StartError> {
-    let reported = asks.iter().map(|Asks { device, .. }| {
-        let Did { report } = told::heard_from(&start, &device.host(), Some(until))?;
-        Ok((device.to_string(), report))
-    });
-    let reported = reported.collect::<Result<_, JoinError>>();
-    let reported = reported.map_err(|error| {
-        // Every other host hears why too.
-        start.abort(&error.to_string());
-        StartError::of(error)
-    })?;
+    let mut reported = Reported::new();
+    for (host, asked) in by_host(asks) {
+        let did = told::heard_from(&start, &host, Some(until)).and_then(|Did { reports }| {
+            // It doesn't say what it was asked to.
+            let whole = reports.len() == asked.len();
+            whole.then_some(reports).ok_or(JoinError::Foreign(host))
+        });
+        let did = did.map_err(|error| {
+            // Every other host hears why too.
+            start.abort(&error.to_string());
+            StartError::of(error)
+        })?;
+        reported.extend(asked.into_iter().cloned().zip(did));
+    }
 
     start.finish(until).map_err(StartError::of)?;
     Ok(reported)
@@ -722,31 +768,81 @@ fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, Sta
 /// What a provider counted that other hosts were asked for, `C`, and what these report once the start has ended in order.
 pub struct LedCounts<C> {
     provider: C,
+    asks: Vec<Asks>,
     served: Arc<OnceLock<Reported>>,
 }
 
-/// As its provider does; what a device's own host reports of it is `served` there, under the device's name.
+/// As its provider does, by the devices' names. What a device's own host reports of it is `served` there: the service's own report, or each
+/// service's by its name if the device is asked for more than one. Devices that share a link, whose counts are of all that went over it, say so, by
+/// whom it is `link_shared_by`.
 impl<B: Backend, R: Reports<B>, C: Control> Reports<B> for Led<R, C> {
     type Counts = LedCounts<R::Counts>;
 
     fn counts(&self) -> Self::Counts {
         LedCounts {
             provider: self.provider.counts(),
+            asks: self.asks.clone(),
             served: Arc::clone(&self.served),
         }
     }
 
     fn report(counts: &Self::Counts) -> Map<String, Value> {
-        let mut report = R::report(&counts.provider);
-        let served = counts.served.get().into_iter().flatten();
-        for (device, served) in served.filter(|(_, served)| !served.is_null()) {
-            let of_device = report.entry(device).or_insert_with(|| json!({}));
-            if let Some(of_device) = of_device.as_object_mut() {
-                of_device.insert("served".into(), served.clone());
+        let served = counts.served.get().map_or(&[][..], Vec::as_slice);
+        with_served(R::report(&counts.provider), &counts.asks, served)
+    }
+}
+
+/// `report`, of what was counted of the devices that `asks` names, with who shares a link, and what each service says that it did, `served`.
+fn with_served(
+    mut report: Map<String, Value>,
+    asks: &[Asks],
+    served: &[(Asks, Value)],
+) -> Map<String, Value> {
+    let mut say = |device: &str, name: &str, value: Value| {
+        let of_device = report.entry(device).or_insert_with(|| json!({}));
+        if let Some(of_device) = of_device.as_object_mut() {
+            of_device.insert(name.to_owned(), value);
+        }
+    };
+
+    for (_, asked) in by_host(asks) {
+        // Each with the services that it is asked for, and what these did that say so.
+        let mut devices = Vec::<(&RemoteDevice, usize, Map<_, _>)>::new();
+        for Asks { device, service } in asked {
+            let known = devices
+                .iter()
+                .position(|(own, ..)| own.name() == device.name());
+            let at = known.unwrap_or_else(|| {
+                devices.push((device, 0, Map::new()));
+                devices.len() - 1
+            });
+            let (_, services, did) = &mut devices[at];
+            *services += 1;
+            let mut of_it = served.iter().filter(|(own, did)| {
+                own.device == *device && own.service == *service && !did.is_null()
+            });
+            did.extend(
+                of_it
+                    .next()
+                    .map(|(_, did)| ((*service).to_owned(), did.clone())),
+            );
+        }
+
+        let names: Vec<_> = (devices.iter())
+            .map(|(device, ..)| device.to_string())
+            .collect();
+        for ((_, services, did), device) in devices.into_iter().zip(&names) {
+            if names.len() > 1 {
+                say(device, "link_shared_by", json!(names));
+            }
+            if services > 1 && !did.is_empty() {
+                say(device, "served", Value::Object(did));
+            } else if let Some((_, did)) = did.into_iter().next() {
+                say(device, "served", did);
             }
         }
-        report
     }
+    report
 }
 
 #[cfg(test)]
@@ -803,18 +899,31 @@ mod tests {
     fn a_host_that_was_asked_says_what_it_did_before_it_is_done() {
         let did = json!({"served": 3});
         let says = |start: Begun| {
-            let report = did.clone();
-            told::tell_leader(&start, &Did { report })?;
+            let reports = vec![did.clone()];
+            told::tell_leader(&start, &Did { reports })?;
             start.finish(soon())
         };
         let (ended, others) = ends([("tower", &says), ("shelf", &says)]);
+        let reported = ended.unwrap().into_iter();
+        let reported: Vec<_> = reported
+            .map(|(asked, did)| (asked.device.to_string(), did))
+            .collect();
         let want = ["tower.gpu", "shelf.gpu"].map(|device| (device.to_owned(), did.clone()));
-        assert_eq!(ended.unwrap(), want);
+        assert_eq!(reported, want);
         assert!(others.iter().all(Result::is_ok), "{others:?}");
 
         // It is done without a word of that, which it hears was wrong.
         let (ended, [tower]) = ends([("tower", &|start| start.finish(soon()))]);
         assert_matches!(ended, Err(FirstFailure::Start(JoinError::Done(host))) if host == "tower");
+        assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "desk");
+
+        // It says what two services did, and was asked for one.
+        let (ended, [tower]) = ends([("tower", &|start| {
+            let reports = vec![did.clone(); 2];
+            told::tell_leader(&start, &Did { reports })?;
+            start.finish(soon())
+        })]);
+        assert_matches!(ended, Err(FirstFailure::Start(JoinError::Foreign(host))) if host == "tower");
         assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "desk");
 
         // It says something else.
@@ -835,6 +944,48 @@ mod tests {
         ]);
         assert_matches!(ended, Err(FirstFailure::Start(JoinError::Failed { host, .. })) if host == "shelf");
         assert_matches!(tower, Err(JoinError::Failed { host, .. }) if host == "shelf");
+    }
+
+    /// By its device's name, and by its own where that is asked for two; and whose link it is.
+    #[test]
+    fn a_report_has_what_each_service_did() {
+        let [tower, shelf] = ["tower", "shelf"].map(Host::remote);
+        let (gpu, cores, other) = (
+            tower.device("gpu"),
+            tower.device("cores"),
+            shelf.device("gpu"),
+        );
+        let asked = |device: &RemoteDevice, service| Asks {
+            device: device.clone(),
+            service,
+        };
+        let asks = [
+            asked(&gpu, "experts"),
+            asked(&other, "experts"),
+            asked(&cores, "experts"),
+            asked(&gpu, "drafts"),
+        ];
+        let did = [json!(1), json!(2), Value::Null, json!(4)];
+        let served: Vec<_> = asks.iter().cloned().zip(did).collect();
+
+        let counted = Map::from_iter([("tower.gpu".to_owned(), json!({"requests": 7}))]);
+        let shared = json!(["tower.gpu", "tower.cores"]);
+        let want = json!({
+            "tower.gpu": {
+                "requests": 7, "link_shared_by": shared, "served": {"experts": 1, "drafts": 4},
+            },
+            "tower.cores": {"link_shared_by": shared},
+            "shelf.gpu": {"served": 2},
+        });
+        assert_eq!(Value::Object(with_served(counted, &asks, &served)), want);
+        // Until all have ended there is nothing to say.
+        let report = with_served(Map::new(), &asks, &[]);
+        assert_eq!(report["tower.gpu"], json!({"link_shared_by": shared}));
+        assert!(!report.contains_key("shelf.gpu"));
+        // One that has nothing to say doesn't hide whose the other's is.
+        let served = [(asks[0].clone(), Value::Null), (asks[3].clone(), json!(4))];
+        let report = with_served(Map::new(), &asks, &served);
+        assert_eq!(report["tower.gpu"]["served"], json!({"drafts": 4}));
     }
 
     #[test]

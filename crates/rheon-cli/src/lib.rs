@@ -27,9 +27,13 @@ use rheon::{
         provider::{LinkedTo, OwnDevice},
         tensors::{Forms, VisitForm, find_form},
         text::HasText,
+        worker::{Idle, ServiceDid, SessionEnded, WorkerHandle},
     },
     chat::{Defaults, Format as _},
-    cluster::{Device, InMemory, RemoteDevice, join::Listen},
+    cluster::{
+        Device, InMemory, RemoteDevice,
+        join::{Join, Listen},
+    },
     cpu,
     family::{
         self, ExpertSource, Family, LoadDense, LoadRouted, Migrate as MigrateExperts, Model as _,
@@ -70,8 +74,8 @@ mod worker;
 
 use args::{Command, Migrate, Model, Overrides, Role, Run, Serve};
 use config::{File, Leads, Works, or};
-use hosts::{Adapter, Part, Plan, Pool, Setup, backend};
-use platform::Platform;
+use hosts::{Adapter, Others, Part, Plan, Pool, Setup, backend, provided};
+use platform::{Copied, Platform};
 use run::TextPath;
 use settings::{
     Layers, Settings, agreement, engine, glm5, guesses, link, migrate, placement, qwen4,
@@ -79,6 +83,7 @@ use settings::{
     store::{self, AnyCache},
     tables,
 };
+use worker::{Kept, ServesEach, served};
 
 /// Which operation to apply to the experts in a migration.
 #[derive(Debug, Clone, Copy)]
@@ -579,7 +584,8 @@ fn work<K: Linking>(
             runs(&command, Some(Hosted::Works(file, said)), io)
         }};
     }
-    match file.device(&serves.on)?.backend.as_str() {
+    let (first, _) = serves.devices().map_err(|error| file.wrong(error))?;
+    match file.device(first)?.backend.as_str() {
         of if of == backend::<cpu::Backend>() => on!(cpu::Backend),
         #[cfg(target_os = "macos")]
         of if of == backend::<rheon::metal::Backend>() => on!(rheon::metal::Backend),
@@ -587,7 +593,7 @@ fn work<K: Linking>(
         of if of == backend::<rheon::cuda::Backend>() => on!(rheon::cuda::Backend),
         #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
         of if of == backend::<rheon::vulkan::Backend>() => on!(rheon::vulkan::Backend),
-        of => Err(file.without(&serves.on, of)),
+        of => Err(file.without(first, of)),
     }
 }
 
@@ -606,7 +612,7 @@ macro_rules! working {
     ($backend:ty: $($form:ident),+) => {$(
         impl<K: Linking, M> VisitForm<$form> for Working<$backend, K, M>
         where
-            M: Configured<Tuning = RoutedTuning> + family::Told<$form> + Routers<$form>,
+            M: Configured<Tuning = RoutedTuning> + ServesEach<$form> + Routers<$form>,
             M::Kind: HasExperts,
             $backend: ExpertBackend<M::Experts>,
             <M::Experts as Experts>::By: RunsExperts<$backend, M::Experts>,
@@ -984,7 +990,7 @@ macro_rules! shared {
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                shared!(@check $form, pool);
+                shared!(@check $form, pool.others);
                 let Told { options, tuning } = told;
                 let (cache, guesser, placement) = tuning.experts.chosen();
                 let placed = pool.placed(placement, head.plan.clone())?;
@@ -1019,7 +1025,7 @@ macro_rules! shared {
                 head: &Head,
                 io: &mut Io<'_>,
             ) -> Result<(), Failure> {
-                shared!(@check $form, pool);
+                shared!(@check $form, pool.others);
                 let Told { options, tuning } = told;
                 let (cache, guesser, placement) = tuning.experts.chosen();
                 let placed = pool.placed(placement, head.plan.clone())?;
@@ -1063,25 +1069,58 @@ macro_rules! shared {
     };
     // Those of the host, by their backends, which have to run experts of the format.
     (@pool $form:ident, $own:ident, $others:ident) => {{
-        let pool = ExpertPool::over($own).and($others.cpu);
+        let pool = ExpertPool::over($own).and(provided($others.cpu));
         #[cfg(target_os = "macos")]
-        let pool = pool.and($others.metal);
+        let pool = pool.and(provided($others.metal));
         #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-        let pool = pool.and($others.cuda);
+        let pool = pool.and(provided($others.cuda));
         shared!(@affine $form, pool, $others)
     }};
     (@affine Affine, $pool:ident, $others:ident) => {{
         #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
-        let $pool = $pool.and($others.vulkan);
+        let $pool = $pool.and(provided($others.vulkan));
         $pool
     }};
     (@affine Dense, $pool:ident, $others:ident) => { $pool };
-    (@check Affine, $pool:ident) => {};
-    (@check Dense, $pool:ident) => {
-        if let Some((device, backend)) = $pool.others.affine_only {
+    (@check Affine, $others:expr) => {};
+    (@check Dense, $others:expr) => {
+        if let Some((device, backend)) = $others.affine_only {
             return Err(ConfigError::ExpertFormat { device, backend }.into());
         }
     };
+}
+
+/// Workers that serve the experts of the model `$model`, stored in the formats `$form`, from several devices.
+macro_rules! serves_each {
+    ($model:ty: $($form:ident),+) => {
+        $(serves_each!(@in $model, $form);)+
+    };
+    (@in $model:ty, $form:ident) => {
+        impl ServesEach<$form> for $model {
+            fn start_each<O: OpensRdma>(
+                worker: Worker<Idle, Copied<O>>,
+                on: Others,
+                experts: impl Fn(AnyCache, Lookahead) -> Kept<Self, $form>,
+                ended: impl FnMut(SessionEnded<Vec<ServiceDid>>) + Send + 'static,
+                join: Join,
+            ) -> Result<WorkerHandle, Failure> {
+                shared!(@check $form, on);
+                let worker = worker.serving_each(served(on.cpu, &experts));
+                #[cfg(target_os = "macos")]
+                let worker = worker.serving_each(served(on.metal, &experts));
+                #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+                let worker = worker.serving_each(served(on.cuda, &experts));
+                let worker = serves_each!(@affine $form, worker, on, experts);
+                Ok(worker.on_session_ended(ended).start(join)?)
+            }
+        }
+    };
+    (@affine Affine, $worker:ident, $on:ident, $experts:ident) => {{
+        #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+        let $worker = $worker.serving_each(served($on.vulkan, &$experts));
+        $worker
+    }};
+    (@affine Dense, $worker:ident, $on:ident, $experts:ident) => { $worker };
 }
 
 /// A model with routed experts, a chat format and a migration, on any backend the builder builds it on: alone, and, where the
@@ -1112,6 +1151,7 @@ macro_rules! routed {
             }
         }
 
+        serves_each!($model: Dense, Affine);
         shared!($model, cpu::Backend: Dense, Affine; [$($tables)?]);
         #[cfg(target_os = "macos")]
         shared!($model, rheon::metal::Backend: Dense, Affine; [$($tables)?]);

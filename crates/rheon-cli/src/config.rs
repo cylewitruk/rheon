@@ -1,6 +1,9 @@
 //! A host's file, for `--config`: the host as it [describes itself](description::Host), and beside that what it does: [`Leads`] or [`Works`].
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    slice,
+};
 
 use rheon::cluster::{Host, RemoteDevice, description};
 use rheon_settings::{Layers, strictly};
@@ -82,14 +85,34 @@ pub struct Works {
 pub struct Serves {
     /// The model's folder.
     pub experts: PathBuf,
-    /// The device.
-    pub on: String,
+    /// The device, or each of several.
+    pub on: OneOrMore,
     /// As `--family` has it.
     pub family: Option<String>,
     /// As `--stored-as` has it.
     pub stored_as: Option<String>,
     /// As `--experts` has it.
     pub experts_from: Option<PathBuf>,
+}
+
+/// A name, or a list of them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrMore {
+    /// One.
+    One(String),
+    /// As many as there are.
+    More(Vec<String>),
+}
+
+impl OneOrMore {
+    /// They, in order.
+    pub fn names(&self) -> &[String] {
+        match self {
+            Self::One(name) => slice::from_ref(name),
+            Self::More(names) => names,
+        }
+    }
 }
 
 impl Does for Leads {
@@ -188,6 +211,11 @@ impl Runs {
 }
 
 impl Serves {
+    /// The device that is named first, and the others.
+    pub fn devices(&self) -> Result<(&String, &[String]), ConfigError> {
+        self.on.names().split_first().ok_or(ConfigError::Nowhere)
+    }
+
     /// The model whose experts it serves.
     pub fn model(&self) -> Model {
         let Self {
@@ -291,7 +319,9 @@ mod tests {
 
         let shelf = read::<Works>(shelf).unwrap();
         assert_eq!(shelf.does.serves[0].model().dir, Path::new("/models/glm"));
-        shelf.device(&shelf.does.serves[0].on).unwrap();
+        let (first, others) = shelf.does.serves[0].devices().unwrap();
+        shelf.device(first).unwrap();
+        assert_eq!(others, [""; 0]);
         for file in [desk, tower] {
             let file = read::<Leads>(file).unwrap();
             file.device(&file.does.model.on).unwrap();

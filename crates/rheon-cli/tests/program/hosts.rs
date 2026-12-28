@@ -171,6 +171,27 @@ impl Cluster {
         (tok::read(&ids).unwrap(), report(&reported))
     }
 
+    /// `rheon serve` of the file `config`: what it answers to one request, and its report.
+    fn serve(&self, config: &Path) -> (Value, Value) {
+        let (stop, stopped) = oneshot::channel();
+        let (listening, address) = mpsc::channel();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let args = ["serve", "--config", at(config), "--id", "made"];
+                let args = [&args[..], &["--address", "127.0.0.1:0"]].concat();
+                let io = (Some(stopped), Some(listening));
+                ran(&self.on, &self.listener, &args, io, Shown::default())
+            });
+            let answer = completed(address.recv_timeout(SOON).unwrap());
+            stop.send(()).unwrap();
+            let ran = server.join().unwrap();
+            ran.outcome.unwrap();
+            // Its report is the last that it writes.
+            let report = ran.stderr.lines().last().unwrap();
+            (answer, serde_json::from_str(report).unwrap())
+        })
+    }
+
     /// Why `args` are refused.
     fn refused(&self, args: &[&str]) -> String {
         self.program(args, None).outcome.unwrap_err().to_string()
@@ -270,23 +291,8 @@ fn hosts_from_files_give_one_hosts_ids() {
     };
     let of_shelf = |report: &Value| report["link"]["exchanges"]["shelf.cores"]["served"].clone();
     let serve = |config: &Path| {
-        let (stop, stopped) = oneshot::channel();
-        let (listening, address) = mpsc::channel();
-        thread::scope(|scope| {
-            let server = scope.spawn(|| {
-                let args = ["serve", "--config", at(config), "--id", "made"];
-                let args = [&args[..], &["--address", "127.0.0.1:0"]].concat();
-                let io = (Some(stopped), Some(listening));
-                ran(&cluster.on, &cluster.listener, &args, io, Shown::default())
-            });
-            let answer = completed(address.recv_timeout(SOON).unwrap());
-            stop.send(()).unwrap();
-            let ran = server.join().unwrap();
-            ran.outcome.unwrap();
-            // Its report is the last that it writes.
-            let report = ran.stderr.lines().last().unwrap();
-            (answer, of_shelf(&serde_json::from_str(report).unwrap()))
-        })
+        let (answer, report) = cluster.serve(config);
+        (answer, of_shelf(&report))
     };
     let alone = desk("");
     let (want, _) = cluster.run(&alone, &[]);
@@ -323,12 +329,77 @@ fn hosts_from_files_give_one_hosts_ids() {
     let sessions = shelf.sessions(3);
     assert_eq!(served(&sessions), 3, "{sessions:?}");
     for session in &sessions {
-        assert!(session["rank"]["served"].as_u64() > Some(0), "{session}");
+        let did = &session["devices"]["cores"];
+        assert!(did["served"].as_u64() > Some(0), "{session}");
     }
     // The leader has what the worker printed.
-    let printed = sessions.iter().map(|session| session["rank"].clone());
+    let printed = sessions
+        .iter()
+        .map(|session| session["devices"]["cores"].clone());
     assert_eq!(reported, printed.collect::<Vec<_>>());
     assert_eq!(relay.sessions(3).len(), 3);
+}
+
+/// A worker with two devices, `one`, of the backend `backend`, and the cores as `two`, each with a store of its own: a leader has each run half
+/// of the experts, and says what a host says alone.
+fn two_devices_of_a_worker_serve(backend: &str) {
+    let cluster = Cluster::new();
+    let folder = at(&cluster.made.0);
+    let desk = |over: &str| {
+        let text = format!(
+            "devices.cores = {{ backend = \"cpu\", memory = \"host\" }}\n{over}\n\
+             [model]\nfolder = \"{folder}\"\non = \"cores\"\n[settings]\n{SETTINGS}"
+        );
+        cluster.file("desk", &["shelf"], &text)
+    };
+    let alone = desk("");
+    let (want, _) = cluster.run(&alone, &[]);
+    let (want_answer, _) = cluster.serve(&alone);
+
+    let leader = cluster.leader();
+    let text = format!(
+        "devices.one = {{ backend = \"{backend}\", memory = \"host\" }}\n\
+         devices.two = {{ backend = \"cpu\", memory = \"host\" }}\nleader = \"{leader}\"\n\
+         serves = [{{ experts = \"{folder}\", on = [\"one\", \"two\"] }}]\n[settings]\n{SETTINGS}\
+         devices.two.store.slots = 14\n"
+    );
+    let shelf = cluster.worker(&cluster.file("shelf", &["desk"], &text));
+    let shared = desk("listen = \"in the test\"\nexperts.over = [\"shelf.one\", \"shelf.two\"]");
+    let mut reports = Vec::new();
+    for _ in 0..2 {
+        let (got, report) = cluster.run(&shared, &[]);
+        assert_eq!(got, want);
+        reports.push(report);
+    }
+    let (answer, report) = cluster.serve(&shared);
+    assert_eq!(answer, want_answer);
+    reports.push(report);
+
+    let sessions = shelf.sessions(3);
+    for (session, report) in sessions.iter().zip(reports) {
+        assert_eq!(session["session"], "served", "{session}");
+        for name in ["one", "two"] {
+            let did = &session["devices"][name];
+            assert!(did["served"].as_u64() > Some(0), "{session}");
+            let exchanged = &report["link"]["exchanges"][format!("shelf.{name}")];
+            assert_eq!(&exchanged["served"], did);
+            let shared = json!(["shelf.one", "shelf.two"]);
+            assert_eq!(exchanged["link_shared_by"], shared);
+        }
+        assert_eq!(session["devices"]["two"]["room"][0], 14, "{session}");
+    }
+}
+
+#[test]
+fn a_file_names_several_devices_that_serve() {
+    two_devices_of_a_worker_serve("cpu");
+}
+
+/// Apple's GPU, and the cores.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_names_devices_of_unlike_backends_that_serve() {
+    two_devices_of_a_worker_serve("metal");
 }
 
 /// Of the kinds that a leader names, the first that both hosts have connects them.
@@ -675,6 +746,17 @@ fn a_worker_is_refused_for_what_is_its_own() {
         &serves,
         &format!("{serves}, {serves}"),
         "[[serves]] is there 2 times",
+    );
+    refused("on = \"cores\"", "on = []", "names no device");
+    refused(
+        "on = \"cores\"",
+        "on = [\"cores\", \"gpu\"]",
+        "the host has no device \"gpu\"",
+    );
+    refused(
+        "on = \"cores\"",
+        "on = [\"cores\", \"cores\"]",
+        "device shelf.cores is given experts to serve twice",
     );
     let dense = qwen4_folder_of("dense", |_| false);
     refused(folder, at(&dense.0), "it has no experts for a helper rank");

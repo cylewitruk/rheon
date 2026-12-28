@@ -350,18 +350,18 @@ where
             let owned: Vec<ExpertKey> = told.placement.keys_of(told.rank).collect();
             let size = S::size(&opened, &owned)?;
             let room = Room::of_store(on.id, size, S::records(&opened));
-            match on.rows {
+            let room = match on.rows {
                 Some(rows) => {
                     let most = provider::exchanged(files, catalog, owned, rows)?;
-                    let room = Room {
+                    Room {
                         rows: most.rows,
                         copies: most.both,
                         ..room
-                    };
-                    provider::fit(&[room], on.networks)?;
+                    }
                 }
-                None => provider::fit_own(&[room])?,
-            }
+                None => room,
+            };
+            on.holds(room)?;
 
             let made = files
                 .store::<B, S>((on.backend, catalog), opened, runs)

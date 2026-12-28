@@ -1,7 +1,7 @@
 //! A worker's part in a start: joining the leader, connecting the networks that it says, and closing them.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -18,11 +18,11 @@ use crate::{
         ending::{failed, within_memory},
         joined::{
             end_of,
-            told::{self, Begins, Ends, Says},
+            told::{self, Asked, Begins, Ends, Says},
         },
         network::{
-            Connected, Connecting, Connects, ConnectsOn, Control, Linked, NetworkWork, Networks,
-            StartError, Wiring,
+            Connected, Connecting, Connects, ConnectsOn, Control, KindError, Limited, Linked,
+            NetworkWork, Networks, StartError, Wiring,
         },
     },
     ranks::SHUTDOWN,
@@ -43,6 +43,8 @@ pub struct Begun<K: Connects> {
     own: Described,
     networks: Vec<Wiring>,
     until: Instant,
+    /// What is asked of this host, each by its number on the link to whoever asks.
+    pub asked: Vec<Asked>,
     /// Rows of the longest step.
     pub rows: usize,
 }
@@ -71,16 +73,23 @@ impl<K: Connects> Part<K> {
     /// Its part in `start`, once it is told that.
     pub fn begun(&self, start: Start) -> Result<Begun<K>, StartError> {
         let until = end_of(self.connect);
-        let Begins { networks, rows } = told::heard(&start, Some(until)).map_err(|error| {
+        let told = told::heard(&start, Some(until)).map_err(|error| {
             start.abort(&error.to_string());
             StartError::of(error)
         })?;
+        let Begins {
+            networks,
+            rows,
+            mut asks,
+        } = told;
+        asks.retain(|asked| asked.host == self.own.name);
         Ok(Begun {
             start,
             kinds: self.kinds.clone(),
             own: self.own.clone(),
             networks,
             until,
+            asked: asks,
             rows,
         })
     }
@@ -108,16 +117,7 @@ impl<K: Connects> Begun<K> {
         within_memory(&self.own, connected)
     }
 
-    /// Whether anything is asked of this host.
-    pub fn is_asked(&self) -> bool {
-        self.networks.iter().any(|network| {
-            let place = network.hosts.iter().position(|host| *host == self.own.name);
-            let mut talks = network.talks.iter();
-            talks.any(|talk| Some(talk.serves) == place)
-        })
-    }
-
-    /// The same, for a host that only passes on what others say.
+    /// The same, for a host that only passes on what others say, and needs no device.
     pub fn forward(self) -> BuildResult<Networks<K::Control>> {
         let connecting = Connecting::of(self.start, self.kinds);
         let networks = connecting.forward(&self.own, self.networks, self.until)?;
@@ -143,4 +143,59 @@ pub fn closed<C: Control>(networks: Networks<C>, until: Option<Instant>) -> Buil
         Err(error) => return Err(failed(networks, false, StartError::of(error).into())),
     };
     Ok(networks.close(Instant::now() + SHUTDOWN)?)
+}
+
+/// What a session is lost for on this host: the first failure that is told, which every other host hears before this one lets go of anything.
+pub struct Loss<'a, C: Control> {
+    networks: &'a Networks<C>,
+    /// Whether the start was lost for that, once anything was told.
+    own: OnceLock<bool>,
+}
+
+impl<C: Control> Loss<'_, C> {
+    /// Loses the start for `why`, which is that of a link that was lost if `of_link`, unless something was told before; and whether nothing was.
+    pub fn tell(&self, why: &str, of_link: bool) -> bool {
+        let mut first = false;
+        self.own.get_or_init(|| {
+            first = true;
+            self.networks.lose(why, of_link)
+        });
+        first
+    }
+}
+
+/// What `over` gives of the one link that is `connected`, over which the leader alone asks this host, and the start, whose networks are
+/// closed.
+pub fn over_one_link<L, C: Control, T>(
+    connected: Connected<L, C>,
+    over: impl FnOnce(Limited<L>, &Loss<'_, C>) -> BuildResult<T>,
+) -> BuildResult<(Start, T)> {
+    let Connected {
+        networks,
+        mut links,
+    } = connected;
+    let loss = Loss {
+        networks: &networks,
+        own: OnceLock::new(),
+    };
+    let served = match (links.pop(), links.is_empty()) {
+        (
+            Some(Linked {
+                link, asks: false, ..
+            }),
+            true,
+        ) => over(link, &loss),
+        (link, _) => {
+            drop((link, links));
+            Err(Error::contract(KindError::Talks).into())
+        }
+    };
+    match served {
+        Ok(did) => Ok((closed(networks, Some(Instant::now() + SHUTDOWN))?, did)),
+        Err(error) => {
+            loss.tell(&error.to_string(), error.is_lost());
+            let own = loss.own.into_inner().unwrap_or_default();
+            Err(failed(networks, own, error))
+        }
+    }
 }

@@ -9,6 +9,7 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     fs, mem,
+    net::TcpListener,
     path::Path,
     sync::{
         Arc,
@@ -18,20 +19,24 @@ use std::{
     time::Duration,
 };
 
+use jaccl_rs::fake::Fabric;
 use rheon::{
     Activations, Backend, BatchId, DType, Dense, DenseLayout, Engine, Error, ExpertKey, Lease,
     QueueId, ReadBack, RecordArithmetic, Records, Result, Routing, Slot, TensorDesc, TensorView,
     backend::{Batch, Completion as _, Queue},
     builder::{
-        BuildError, BuildResult, ExpertPool, Hold, LinkedExperts, LocalExperts, Purpose, Ready,
-        Served, ServedExperts, Service, ServingLink,
+        BuildError, BuildResult, ExpertPool, Hold, LinkedExperts, LocalExperts, Opens, Purpose,
+        Ready, Served, ServedExperts, Service, ServingLink, Worker,
         parts::{ExpertError, trusting},
         placement::{CannotRun, HelperShare},
         provider::{OwnDevice, ProviderError},
         store::Disks,
         worker::ServiceDevice,
     },
-    cluster::Host,
+    cluster::{
+        Driver, Host,
+        join::{Join, Listen},
+    },
     cpu::{self, Cpu},
     experts_ssd::contiguous::{self, Writing},
     experts_store::Ways,
@@ -49,6 +54,8 @@ use rheon::{
     },
     transport::inproc,
 };
+use rheon_testing::{cause, values};
+use rheon_transport_jaccl::{JacclRouted, Over, Rdma, builder::OnFabric};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
@@ -56,8 +63,6 @@ const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
 const NEW: usize = 12;
 
 // ---- a backend with only the experts' ops ----
-
-use rheon_testing::{cause, values};
 
 /// Failure injected at the end of a hold.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -404,6 +409,82 @@ fn a_device_beside_needs_only_the_experts_ops() {
         match fails {
             None => ended.unwrap(),
             Some(_) => drop(cause::<LaunchFailed>(&ended.unwrap_err()).to_string()),
+        }
+    }
+}
+
+/// Opens a backend of the experts' ops alone, as often as it is asked.
+#[derive(Clone)]
+struct Narrow;
+
+impl Driver for Narrow {
+    const NAME: &'static str = "narrow";
+}
+
+impl Opens for Narrow {
+    type Backend = ExpertsOnly;
+    type Hold = ();
+
+    fn open(&self, _: Purpose) -> Result<(Arc<ExpertsOnly>, ())> {
+        Ok((Arc::new(ExpertsOnly::default()), ()))
+    }
+}
+
+/// Another host's cores, and a device of another backend type there, share its link, whichever is asked first: that one's backend has the link's
+/// memory.
+#[test]
+fn a_worker_serves_from_devices_of_unlike_backends() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let want = alone(dir);
+    let tensors = Checkpoint::read(dir).unwrap();
+    let tensors = Tensors::new(dir, &tensors).stored_as::<Dense>();
+
+    for names in [["cores", "only"], ["only", "cores"]] {
+        let fabric = Arc::new(Fabric::default());
+        let kinds = || Over::new(JacclRouted::new(), OnFabric(Arc::clone(&fabric)));
+        let [desk, tower] = ["desk", "tower"].map(Host::local);
+        for (host, other) in [(&desk, "tower"), (&tower, "desk")] {
+            let rdma = Rdma::device(format!("rdma_{other}"));
+            host.port("cable")
+                .offers(rdma)
+                .leads_to(&Host::remote(other));
+        }
+        let gpu = desk.device("gpu").driven_by(Cpu).host_memory();
+        let cores = tower.device("cores").driven_by(Cpu).host_memory();
+        let only = tower.device("only").driven_by(Narrow).own_memory();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let join = Join::to(listener.local_addr().unwrap().to_string());
+        let experts =
+            || ServedExperts::of_model::<MadeUpRouted>(tensors.clone()).cached_in(slots(EVERY));
+        let there = names.map(|name| Host::remote("tower").device(name));
+        let (got, did) = thread::scope(|scope| {
+            let worker = Worker::on(&tower)
+                .connecting(kinds())
+                .serving(&cores, experts())
+                .serving(&only, experts());
+            let serving = scope.spawn(|| worker.run_once(join));
+
+            let pool = ExpertPool::over(OwnDevice).and(&there[0]).and(&there[1]);
+            let pool = pool.placed_by(HelperShare::of(1.0));
+            let mut ready = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(tensors.clone())
+                .on(&gpu)
+                .with_experts(|experts| experts.cached_in(slots(EVERY)).provided_by(pool))
+                .connecting(kinds())
+                .joined_at(Listen::on(listener))
+                .build()
+                .unwrap();
+            let got = picks(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(())).unwrap();
+            (got, serving.join().unwrap())
+        });
+        assert_eq!(got, want);
+        let did = did.unwrap().expect("they were asked");
+        assert!(did.iter().map(|did| &did.name).eq(["cores", "only"]));
+        for did in did {
+            assert!(did.report["served"].as_u64() > Some(0), "{did:?}");
         }
     }
 }

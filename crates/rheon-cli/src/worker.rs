@@ -1,5 +1,5 @@
-//! `worker`: a host that works for a leader on another, from one session to the next: it serves experts from a device, or passes on what others
-//! say. What each session came to is a line of JSON on standard output.
+//! `worker`: a host that works for a leader on another, from one session to the next: it serves experts from its devices, or passes on what
+//! others say. What each session came to is a line of JSON on standard output.
 
 use std::{fmt::Display, io, path::PathBuf, sync::mpsc};
 
@@ -7,16 +7,19 @@ use rheon::{
     Blocks, Experts, FromFiles,
     builder::{
         ExpertBackend, HasExperts, ServedExperts, Worker,
-        guesser::Routers,
-        worker::{SessionEnded, WorkerHandle},
+        guesser::{Lookahead, Routers},
+        worker::{Idle, ModelFiles, Serves, ServiceDid, SessionEnded, WorkerHandle},
     },
     cluster::{
         Host,
         join::{Join, Stopper},
     },
-    cpu, family,
+    cpu,
+    family::{self, StoredAs},
     layers::moe::RunsExperts,
+    safetensors::{Checkpoint, Mmap},
 };
+use rheon_transport_jaccl::builder::OpensRdma;
 use serde_json::{Value, json};
 use tokio::{runtime::Runtime, sync::oneshot};
 
@@ -24,15 +27,15 @@ use crate::{
     Command, CommandError, Configured, Failure, Head, Io, Linking, Mapped, RoutedTuning, Target,
     Told,
     config::{File, Works},
-    hosts::{Part, check_ports, unread},
+    hosts::{Beside, Joins, Others, Part, check_ports, unread},
     kept_for_router,
-    platform::Platform,
+    platform::{Copied, Platform, copied},
     run::open_outputs,
     serve::Stop,
-    settings::{Layers, cluster, link, said::Said},
+    settings::{Layers, cluster, link, said::Said, store::AnyCache},
 };
 
-/// Serves the experts of `M`, stored in format `Q`, from `device`, as `told`.
+/// Serves the experts of `M`, stored in format `Q`, from `device`, as `told`, and from those beside it that `part` has.
 #[expect(clippy::needless_pass_by_value, reason = "as every command has it")]
 pub fn serves<B, M, Q, K>(
     command: &Command,
@@ -45,7 +48,7 @@ pub fn serves<B, M, Q, K>(
 ) -> Result<(), Failure>
 where
     B: Platform + Blocks + ExpertBackend<M::Experts>,
-    M: Configured<Tuning = RoutedTuning> + family::Told<Q> + Routers<Q>,
+    M: Configured<Tuning = RoutedTuning> + ServesEach<Q> + Routers<Q>,
     M::Kind: HasExperts,
     Q: FromFiles,
     K: Linking,
@@ -54,6 +57,11 @@ where
     let Part::Works(joins) = part else {
         return Err(CommandError::Worker.into());
     };
+    let Joins {
+        leader,
+        connect,
+        mut others,
+    } = *joins;
     let model = command.model()?;
     let folders = [Some(&model.dir), model.experts.as_ref()].into_iter();
     let reads = folders.flatten().chain(head.files.read_by(head.role));
@@ -61,22 +69,51 @@ where
     drop(open_outputs(&[], &reads, &head.files.kept())?);
 
     let Told { options, tuning } = told;
+    let agreement = tuning.agreement;
     let (cache, guesser, _) = tuning.experts.chosen();
-    let experts = ServedExperts::of_model::<M>(tensors.stored_as::<Q>())
-        .with_options(|_| options)
-        .cached_in(cache)
-        .guessed_by(guesser);
-    let worker = Worker::on(&device.host())
-        .connecting(B::kinds(&head.link, K::opens()))
-        .with_connect_limit(joins.connect)
-        .serving(&device, tuning.agreement.tune_served(experts));
+    let experts = |cache, guesser| {
+        let experts = ServedExperts::of_model::<M>(tensors.clone().stored_as::<Q>())
+            .with_options(|_| options.clone())
+            .cached_in(cache)
+            .guessed_by(guesser);
+        agreement.tune_served(experts)
+    };
+    let worker = Worker::on(&device.host());
 
     let stops = Stops::by(io.stop.take())?;
     let (ended, sessions) = mpsc::channel();
-    let handle = worker
-        .on_session_ended(move |session| drop(ended.send(line(session, |served| served.report()))))
-        .start(Join::to(&joins.leader))?;
-    let mut started = json!({"works_for": joins.leader});
+    let join = Join::to(&leader);
+    let handle = if others.is_empty() {
+        let name = device.id().name();
+        worker
+            .connecting(B::kinds(&head.link, K::opens()))
+            .with_connect_limit(connect)
+            .serving(&device, experts(cache, guesser))
+            .on_session_ended(move |session| {
+                let line = line(session, |served| json!({&name: served.report()}));
+                drop(ended.send(line));
+            })
+            .start(join)?
+    } else {
+        let first = Beside {
+            device,
+            cache,
+            guesser,
+        };
+        B::among(&mut others).insert(0, first);
+        // On any backend, as each may be asked with others or alone. So one that is asked alone doesn't read in place either.
+        let worker = worker
+            .connecting(copied(&head.link, K::opens()))
+            .with_connect_limit(connect);
+        let ended = move |session| {
+            let line = line(session, |did: Vec<ServiceDid>| {
+                did.into_iter().map(|did| (did.name, did.report)).collect()
+            });
+            drop(ended.send(line));
+        };
+        M::start_each(worker, others, experts, ended, join)?
+    };
+    let mut started = json!({"works_for": leader});
     if let Some(adapter) = head.adapter.get() {
         started["device"] = adapter.clone();
     }
@@ -113,11 +150,36 @@ pub fn passes_on<K: Linking>(
     until_stopped(handle, stops, &sessions, io)
 }
 
-/// What a session came to, whose service did what `did` tells.
+/// The experts of `M`, stored in format `Q`, served as settings say.
+pub type Kept<M, Q> =
+    ServedExperts<ModelFiles<M, Checkpoint<Mmap>, StoredAs<Q>>, AnyCache, Lookahead>;
+
+/// A model whose experts, stored in format `Q`, a worker serves from several devices, on whichever backends this program has.
+pub trait ServesEach<Q: FromFiles>: family::Told<Q> + Sized {
+    /// Starts `worker`, by `join`, with what `experts` gives on each device that is `on` its host. `ended` hears how each session ended.
+    fn start_each<O: OpensRdma>(
+        worker: Worker<Idle, Copied<O>>,
+        on: Others,
+        experts: impl Fn(AnyCache, Lookahead) -> Kept<Self, Q>,
+        ended: impl FnMut(SessionEnded<Vec<ServiceDid>>) + Send + 'static,
+        join: Join,
+    ) -> Result<WorkerHandle, Failure>;
+}
+
+/// What `experts` gives, on each of `devices`.
+pub fn served<B: Platform, S>(
+    devices: Vec<Beside<B>>,
+    experts: impl Fn(AnyCache, Lookahead) -> S,
+) -> Vec<Serves<B::Driver, S>> {
+    let serves = |on: Beside<B>| Serves::on(&on.device, experts(on.cache, on.guesser));
+    devices.into_iter().map(serves).collect()
+}
+
+/// What a session came to, whose services did what `did` tells, by their devices' names.
 fn line<Did>(session: SessionEnded<Did>, did: impl FnOnce(Did) -> Value) -> Value {
     let lost = |how: &str, why: &dyn Display| json!({"session": how, "why": why.to_string()});
     match session {
-        SessionEnded::Served(served) => json!({"session": "served", "rank": did(served)}),
+        SessionEnded::Served(served) => json!({"session": "served", "devices": did(served)}),
         SessionEnded::Unasked => json!({"session": "unasked"}),
         SessionEnded::Refused(why) => lost("refused", &why),
         SessionEnded::Lost(why) => lost("lost", &why),

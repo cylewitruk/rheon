@@ -130,7 +130,8 @@ worker.wait()?;
 ```
 
 The worker goes on when that engine has ended, and serves the next one that is led there, until it is stopped
-([workers](../../docs/design/cluster.md#workers)).
+([workers](../../docs/design/cluster.md#workers)). A host with several devices serves from each: `.serving(&nvidia, …).serving(&arc, …)`, and
+they [share its link](../../docs/design/cluster.md#several-services).
 
 `with_text()` adds a model's chat format and `with_tokenizer()` raw text; without either the engine takes ids.
 

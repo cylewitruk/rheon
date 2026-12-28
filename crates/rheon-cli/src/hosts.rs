@@ -50,7 +50,7 @@ pub enum Part {
     /// Shares its model's experts over devices.
     Leads(Box<Pool>),
     /// Works for another host.
-    Works(Joins),
+    Works(Box<Joins>),
 }
 
 /// Where a host joins the one that leads.
@@ -59,6 +59,8 @@ pub struct Joins {
     pub leader: String,
     /// Within which its networks have to be connected.
     pub connect: Duration,
+    /// The devices that serve beside the command's.
+    pub others: Others,
 }
 
 /// Where a host's file says that others join it.
@@ -91,10 +93,29 @@ impl Pool {
     }
 }
 
-/// Experts that a device runs beside the model's, for a program whose user chooses how.
-pub type Beside<B> = LocalExperts<<B as Platform>::Driver, AnyCache, Lookahead>;
+/// A device that runs a model's experts beside the command's, and how its user chose that.
+pub struct Beside<B: Platform> {
+    /// The device.
+    pub device: Target<B>,
+    /// What keeps them.
+    pub cache: AnyCache,
+    /// What guesses them.
+    pub guesser: Lookahead,
+}
 
-/// Devices beside the model's, by their backends: every one that this program has.
+/// What provides experts from each of `devices` to the model of their host.
+pub fn provided<B: Platform>(
+    devices: Vec<Beside<B>>,
+) -> Vec<LocalExperts<B::Driver, AnyCache, Lookahead>> {
+    let provides = |on: Beside<B>| {
+        LocalExperts::on(&on.device)
+            .cached_in(on.cache)
+            .guessed_by(on.guesser)
+    };
+    devices.into_iter().map(provides).collect()
+}
+
+/// Devices beside the command's, by their backends: every one that this program has.
 #[derive(Default)]
 pub struct Others {
     /// The host's cores.
@@ -297,23 +318,30 @@ pub fn working<B: Platform>(
         return Err(file.wrong(ConfigError::Services(file.does.serves.len())));
     };
     check_ports(file)?;
-    let name = &serves.on;
+    let (name, beside) = serves.devices().map_err(|error| file.wrong(error))?;
     let mut settings =
         (said.over(with_preset::<B>(Layers::new(), offered), Some(name))?).settings()?;
 
     let host = Host::described(file.host.clone());
     let (device, adapter) = driven::<B, _>(file, &host, name, &mut settings)?;
     let connect = settings.section::<cluster::Joining>()?.connect();
+
+    let mut described = Described::of(said, name.clone(), file.path.clone());
+    let mut others = Others::default();
+    for name in beside {
+        others.add(file, &host, name.clone(), &mut described, offered)?;
+    }
     Ok(Setup {
         device,
         settings,
         adapter,
-        part: Part::Works(Joins {
+        part: Part::Works(Box::new(Joins {
             leader: file.does.leader.clone(),
             connect,
-        }),
+            others,
+        })),
         role: Role::Helper,
-        described: Some(Described::of(said, name.clone(), file.path.clone())),
+        described: Some(described),
     })
 }
 
@@ -442,7 +470,10 @@ pub fn leading<B: Platform, K: Linking>(
         who: own.then(|| Who::from(&device)).into_iter().collect(),
     };
     for name in beside {
-        pool.add(file, &host, name, &mut described, offered)?;
+        let who = pool
+            .others
+            .add(file, &host, name, &mut described, offered)?;
+        pool.who.push(who);
     }
     pool.who.extend(pool.remote.iter().map(Who::from));
 
@@ -463,55 +494,74 @@ pub fn leading<B: Platform, K: Linking>(
     })
 }
 
-impl Pool {
-    /// Adds the device `name` of `host`, beside the model's.
-    fn add(
+impl Others {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        let empty = self.cpu.is_empty();
+        #[cfg(target_os = "macos")]
+        let empty = empty && self.metal.is_empty();
+        #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
+        let empty = empty && self.cuda.is_empty();
+        #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
+        let empty = empty && self.vulkan.is_empty();
+        empty
+    }
+
+    /// Adds the device `name` of `host`, as its settings say, and gives who that is.
+    fn add<D: Does>(
         &mut self,
-        file: &File<Leads>,
+        file: &File<D>,
         host: &Host<Local>,
         name: String,
         described: &mut Described,
         offered: &Offered,
-    ) -> Result<(), Failure> {
-        macro_rules! beside {
-            ($backend:ty, $list:ident) => {{
-                let (experts, who) =
-                    self::beside::<$backend>(file, host, name, described, offered)?;
-                self.others.$list.push(experts);
-                self.who.push(who);
-                Ok(())
-            }};
-        }
-
+    ) -> Result<Who, Failure> {
         match file.device(&name)?.backend.as_str() {
-            of if of == backend::<cpu::Backend>() => beside!(cpu::Backend, cpu),
+            of if of == backend::<cpu::Backend>() => {
+                self.add_on::<cpu::Backend, _>(file, host, name, described, offered)
+            }
             #[cfg(target_os = "macos")]
             of if of == backend::<rheon::metal::Backend>() => {
-                beside!(rheon::metal::Backend, metal)
+                self.add_on::<rheon::metal::Backend, _>(file, host, name, described, offered)
             }
             #[cfg(all(target_os = "linux", feature = "backend-cuda"))]
-            of if of == backend::<rheon::cuda::Backend>() => beside!(rheon::cuda::Backend, cuda),
+            of if of == backend::<rheon::cuda::Backend>() => {
+                self.add_on::<rheon::cuda::Backend, _>(file, host, name, described, offered)
+            }
             #[cfg(all(target_os = "linux", feature = "backend-vulkan"))]
             of if of == backend::<rheon::vulkan::Backend>() => {
                 let vulkan = backend::<rheon::vulkan::Backend>();
-                self.others
-                    .affine_only
+                self.affine_only
                     .get_or_insert_with(|| (name.clone(), vulkan));
-                beside!(rheon::vulkan::Backend, vulkan)
+                self.add_on::<rheon::vulkan::Backend, _>(file, host, name, described, offered)
             }
             of => Err(file.without(&name, of)),
         }
     }
+
+    fn add_on<B: Platform, D: Does>(
+        &mut self,
+        file: &File<D>,
+        host: &Host<Local>,
+        name: String,
+        described: &mut Described,
+        offered: &Offered,
+    ) -> Result<Who, Failure> {
+        let beside = beside::<B, D>(file, host, name, described, offered)?;
+        let who = Who::from(&beside.device);
+        B::among(self).push(beside);
+        Ok(who)
+    }
 }
 
-/// The experts that the device `name` of `host` runs beside the model's, on `B`, as its settings say, and who that is.
-fn beside<B: Platform>(
-    file: &File<Leads>,
+/// The device `name` of `host`, driven by its backend `B`, and how it runs experts, as its settings say.
+fn beside<B: Platform, D: Does>(
+    file: &File<D>,
     host: &Host<Local>,
     name: String,
     described: &mut Described,
     offered: &Offered,
-) -> Result<(Beside<B>, Who), Failure> {
+) -> Result<Beside<B>, Failure> {
     let layers = described
         .said
         .over(with_preset::<B>(Layers::new(), offered), Some(&name))?;
@@ -539,8 +589,9 @@ fn beside<B: Platform>(
     described.adapters.push((name.clone(), adapter));
     described.others.push((name, settings));
 
-    let experts = LocalExperts::on(&device)
-        .cached_in(store.cache())
-        .guessed_by(guesses.guesser());
-    Ok((experts, Who::from(&device)))
+    Ok(Beside {
+        device,
+        cache: store.cache(),
+        guesser: guesses.guesser(),
+    })
 }

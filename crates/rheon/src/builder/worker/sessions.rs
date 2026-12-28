@@ -12,21 +12,21 @@ use rheon_cluster::{
     join::{Join, JoinError, Start, Stopper, Stopping},
 };
 use rheon_core::Error;
-use rheon_devices::{Hold as _, Opens};
+use rheon_devices::{Devices, Hold as _, Opens};
 use serde_json::Value;
 
 use super::{
-    Service, ServiceDevice, WorkerError,
-    joining::{Begun, Part, closed, lost_before},
+    Fault, Held, Service, ServiceDevice, WorkerError,
+    joining::{Begun, Part, closed, lost_before, over_one_link},
     serve,
+    several::{Listed, places, says},
 };
 use crate::{
     builder::{
         BuildError, BuildResult,
-        ending::{failed, lose},
         joined::told::{self, Did, Says},
         link::ServingLink,
-        network::{Connected, Connects, ConnectsOn, KindError, Linked, NetworkWork, StartError},
+        network::{Connects, ConnectsOn, NetworkWork, StartError},
         opened,
     },
     ranks::SHUTDOWN,
@@ -176,7 +176,7 @@ pub struct Ended<Did> {
 
 impl<Did> Ended<Did> {
     /// It was lost, for what `error` says, also of networks that are still held.
-    fn lost(error: BuildError) -> Self {
+    pub fn lost(error: BuildError) -> Self {
         let held = match &error {
             BuildError::Start(StartError { held, .. }) if !held.is_empty() => Some(held.clone()),
             _ => None,
@@ -184,6 +184,14 @@ impl<Did> Ended<Did> {
         Self {
             did: Err(error),
             held: held.map(|held| Error::request(WorkerError::Held(held)).into()),
+        }
+    }
+
+    /// The same, with what `of` makes of what was done.
+    pub fn map<T>(self, of: impl FnOnce(Did) -> T) -> Ended<T> {
+        Ended {
+            did: self.did.map(|did| did.map(of)),
+            held: self.held,
         }
     }
 }
@@ -265,7 +273,7 @@ impl<K: Connects> Sessions<K> for Passes {
 }
 
 /// How a session ended in which nothing is asked of this host: it passes on what others say, without a device.
-fn passed<K: Connects, Did>(begun: Begun<K>) -> Ended<Did> {
+pub fn passed<K: Connects, Did>(begun: Begun<K>) -> Ended<Did> {
     let passed = || {
         // The leader says when, however long that takes.
         let start = closed(begun.forward()?, None)?;
@@ -286,10 +294,43 @@ fn finish(start: Start) -> BuildResult<()> {
     Ok(ended.map_err(StartError::of)?)
 }
 
-/// Says what this host's service did, by its `report`, then that this host is done with `start`, all of which it let go of.
-fn reported(start: Start, report: Value) -> BuildResult<()> {
-    told::tell_leader(&start, &Did { report }).map_err(StartError::of)?;
+/// Says what each service that was asked did, by its report among `reports`, then that this host is done with `start`, all of which it let go of.
+fn reported(start: Start, reports: Vec<Value>) -> BuildResult<()> {
+    told::tell_leader(&start, &Did { reports }).map_err(StartError::of)?;
     finish(start)
+}
+
+/// How a session ended in which services did what is `served`, once `devices` have ended too, however serving went: nothing of it is to be there
+/// in the next. The leader hears what `reports` gives of what they did.
+pub fn let_go<Did>(
+    served: BuildResult<(Start, Did)>,
+    devices: Devices,
+    reports: impl FnOnce(&Did) -> Vec<Value>,
+) -> Ended<Did> {
+    match (served, devices.finish()) {
+        (Ok((start, did)), Ok(())) => match reported(start, reports(&did)) {
+            Ok(()) => Ended {
+                did: Ok(Some(did)),
+                held: None,
+            },
+            Err(error) => Ended::lost(error),
+        },
+        (Ok((start, did)), Err(error)) => {
+            // The others hear of it, unless the start was lost meanwhile.
+            let lost = lost_before(&start, &error.to_string());
+            Ended {
+                did: lost.map_or(Ok(Some(did)), |lost| Err(lost.into())),
+                held: Some(error.into()),
+            }
+        }
+        (Err(lost), devices) => {
+            let ended = Ended::lost(lost);
+            Ended {
+                held: ended.held.or_else(|| devices.err().map(Into::into)),
+                ..ended
+            }
+        }
+    }
 }
 
 /// A service on the device that `D` drives, with what it keeps.
@@ -307,17 +348,15 @@ where
     type Did = S::Did;
 
     fn says(&self) -> Says {
-        Says {
-            services: vec![told::Serves {
-                device: self.device.id().name(),
-                service: S::NAME.to_owned(),
-            }],
-        }
+        says(&[self.listed()])
     }
 
     fn session(&self, begun: Begun<K>) -> Ended<S::Did> {
-        if !begun.is_asked() {
+        if begun.asked.is_empty() {
             return passed(begun);
+        }
+        if let Err(error) = places(&[self.listed()], &begun.asked) {
+            return Ended::lost(begun.fail(error.into()));
         }
         let id = self.device.id();
         let (prepared, mut devices) = match opened(&self.device, S::PURPOSE) {
@@ -333,38 +372,19 @@ where
         let backend = prepared;
         let served = self.served(begun, &backend, work);
         drop(backend);
-        // However serving went: nothing of this session is to be there in the next.
-        let device = devices.finish();
-        match (served, device) {
-            (Ok((start, did)), Ok(())) => match reported(start, S::report(&did)) {
-                Ok(()) => Ended {
-                    did: Ok(Some(did)),
-                    held: None,
-                },
-                Err(error) => Ended::lost(error),
-            },
-            (Ok((start, did)), Err(error)) => {
-                // The others hear of it, unless the start was lost meanwhile.
-                let lost = lost_before(&start, &error.to_string());
-                Ended {
-                    did: lost.map_or(Ok(Some(did)), |lost| Err(lost.into())),
-                    held: Some(error.into()),
-                }
-            }
-            (Err(lost), device) => {
-                let ended = Ended::lost(lost);
-                Ended {
-                    held: ended.held.or_else(|| device.err().map(Into::into)),
-                    ..ended
-                }
-            }
-        }
+        let_go(served, devices, |did| vec![S::report(did)])
     }
 }
 
 impl<D: Opens, S: Service<D::Backend>> Works<D, S> {
-    /// What the service did on `backend` in the start that has `begun`, and that start, whose networks are closed. Threads at those hold `work`.
-    fn served<K>(
+    /// The service, by where it is and its name.
+    fn listed(&self) -> Listed {
+        Listed::of::<D, S>(&self.device)
+    }
+
+    /// What the service did on `backend` in the start that has `begun`, in which it alone is asked, and that start, whose networks are closed.
+    /// Threads at those hold `work`.
+    pub fn served<K>(
         &self,
         begun: Begun<K>,
         backend: &Arc<D::Backend>,
@@ -374,40 +394,23 @@ impl<D: Opens, S: Service<D::Backend>> Works<D, S> {
         K: ConnectsOn<D::Backend, Link: ServingLink<D::Backend>>,
     {
         let rows = begun.rows;
-        let Connected {
-            networks,
-            mut links,
-        } = begun.connect(backend, work)?;
+        let connected = begun.connect(backend, work)?;
+        let held = Held::beside(connected.networks.keeps());
         let on = ServiceDevice {
             backend,
             id: self.device.id(),
             rows: Some(rows),
-            networks: networks.keeps(),
+            held: &held,
         };
-
-        // It is asked by the leader alone, over one link. Every host hears of a failure before this one lets go of anything.
-        let mut own = None;
-        let served = match (links.pop(), links.is_empty()) {
-            (
-                Some(Linked {
-                    link, asks: false, ..
-                }),
-                true,
-            ) => {
-                let fails = |error: &BuildError| own = Some(lose(&networks, error));
-                serve::<_, S, _>(&self.ready, &on, link, fails)
-            }
-            (link, _) => {
-                drop((link, links));
-                Err(Error::contract(KindError::Talks).into())
-            }
-        };
-        match served {
-            Ok(did) => Ok((closed(networks, Some(Instant::now() + SHUTDOWN))?, did)),
-            Err(error) => {
-                let own = own.unwrap_or_else(|| lose(&networks, &error));
-                Err(failed(networks, own, error))
-            }
-        }
+        over_one_link(connected, |link, loss| {
+            let tells = |fault: Fault<'_>| {
+                let (why, of_link) = match fault {
+                    Fault::Failed(error) => (error.to_string(), error.is_lost()),
+                    Fault::Panicked => (self.listed().panicked(), false),
+                };
+                loss.tell(&why, of_link);
+            };
+            serve::<_, S, _>(&self.ready, &on, link, tells)
+        })
     }
 }

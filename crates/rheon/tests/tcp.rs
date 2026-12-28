@@ -21,7 +21,10 @@ use rheon::{
     Backend, Dense, Engine, Error, Result,
     builder::{
         BuildError, BuildResult, LinkedExperts, MakeRequesting, MakeServing, Requesting, Served,
-        ServedExperts, ServingLink, link::MakeLink, placement::HelperShare,
+        ServedExperts, ServingLink,
+        link::MakeLink,
+        network::{Among, Shares},
+        placement::HelperShare,
     },
     cpu,
     error::Cause,
@@ -242,6 +245,8 @@ struct Asks {
     connection: Arc<Connection>,
     waiting: Waiting,
     next: AtomicUsize,
+    /// Held by whoever sends, which may wait for the wire: whoever claims a reply doesn't need it.
+    sending: Mutex<()>,
     /// Set while nothing else sends.
     stopped: Arc<AtomicBool>,
 }
@@ -255,16 +260,20 @@ impl Requests for Asks {
     fn submit(&self, tag: u64, request: &[u8], _: usize, _: Option<Instant>) -> Result<Ticket> {
         let number = self.next.fetch_add(1, Ordering::Relaxed) as u64;
         let (answer, ticket) = mpsc::channel();
-        let mut waiting = lock(&self.waiting);
-        let waiting = waiting.as_mut().ok_or_else(|| self.connection.gone())?;
-        if self.stopped.load(Ordering::Relaxed) {
-            return Err(TransportError::Stopped.into());
+        let _sending = lock(&self.sending);
+        match lock(&self.waiting).as_mut() {
+            None => return Err(self.connection.gone()),
+            Some(_) if self.stopped.load(Ordering::Relaxed) => {
+                return Err(TransportError::Stopped.into());
+            }
+            Some(waiting) => drop(waiting.insert(number, answer)),
         }
-        waiting.insert(number, answer);
         let sent = [&tag.to_le_bytes(), request];
         if let Err(error) = self.connection.send(Kind::Request, number, &sent) {
             // Nobody waits for it.
-            waiting.remove(&number);
+            if let Some(waiting) = lock(&self.waiting).as_mut() {
+                waiting.remove(&number);
+            }
             return Err(error);
         }
         self.connection.used();
@@ -296,7 +305,7 @@ impl Requests for Asks {
     }
 
     fn stop(&self, _: Option<Instant>) -> Result<()> {
-        let _sending = lock(&self.waiting);
+        let _sending = lock(&self.sending);
         if !self.stopped.swap(true, Ordering::Relaxed) {
             // One that has gone has stopped.
             drop(self.connection.send(Kind::Stop, 0, &[]));
@@ -484,6 +493,7 @@ impl<B: Backend> MakeRequesting<B> for To {
             connection: Connection::new(stream, self.1, ended, took)?,
             waiting,
             next: AtomicUsize::new(0),
+            sending: Mutex::default(),
             stopped,
         })
     }
@@ -655,6 +665,62 @@ fn both_ends() -> (Asks, Answers) {
 fn a_link_ends_as_every_link_does() {
     testing::aborting_ends_both_ends(both_ends);
     testing::stopping_is_no_loss(both_ends);
+}
+
+/// Two that ask share a link and two services answer over it, with so much on its way in both directions that neither end can send more until
+/// the other takes some: whoever claims a reply doesn't wait for whoever sends.
+#[test]
+fn a_link_of_ones_own_can_be_shared() {
+    const LARGE: usize = 1 << 19;
+    const EACH: usize = 16;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let to = To(listener.local_addr().unwrap(), Tuned::default());
+    let at = At(listener, Tuned::default());
+    let backend = Arc::new(cpu::Backend::new());
+    let (asks, answers) = thread::scope(|scope| {
+        let answers = scope.spawn(|| MakeServing::<cpu::Backend>::serving(at, &backend));
+        let asks = MakeRequesting::<cpu::Backend>::requesting(to, &backend);
+        (asks.unwrap(), answers.join().unwrap().unwrap())
+    });
+
+    let mut shares = Shares::over::<cpu::Backend>(answers);
+    let services = [1, 2].map(|name: u8| (name, shares.service(name)));
+    let users = Among::each(asks, 2).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            shares.take().unwrap();
+            shares.close(SOON).unwrap();
+        });
+        for (name, service) in services {
+            scope.spawn(move || {
+                while let Some(request) = service.next(None).unwrap() {
+                    service.reply(request, &vec![name; LARGE]).unwrap();
+                }
+            });
+        }
+
+        let users = users.iter().zip([1, 2]).map(|(user, name)| {
+            let (tickets, claimed) = mpsc::channel();
+            scope.spawn(move || {
+                for ticket in claimed {
+                    let mut reply = vec![0; LARGE];
+                    let len = user.wait(ticket, &mut reply, Some(Instant::now() + SOON));
+                    assert_eq!(len.unwrap(), LARGE);
+                    assert!(reply.iter().all(|byte| *byte == name));
+                }
+                user.stop(None).unwrap();
+            });
+            (user, tickets)
+        });
+        let users: Vec<_> = users.collect();
+        let request = vec![0; LARGE];
+        for _ in 0..EACH {
+            for (user, tickets) in &users {
+                let ticket = user.submit(7, &request, LARGE, None).unwrap();
+                tickets.send(ticket).unwrap();
+            }
+        }
+    });
 }
 
 /// A link that was stopped takes no request, though its other end is there.
