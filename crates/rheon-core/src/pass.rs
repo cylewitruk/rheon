@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{Architecture, Backend, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower};
+use crate::{
+    Architecture, Backend, Cut, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower,
+};
 
 /// A rewrite of a step plan.
 pub trait Pass<B: Backend> {
@@ -142,6 +144,9 @@ pub trait TrainsPass<B: Backend>: Pass<B> {
     where
         Self: 'a;
 
+    /// Adds cuts at which the host needs already-completed operands of this pass's backward.
+    fn backward_cuts(&self, _: &StepPlan<B>, _: &mut Vec<Cut>) {}
+
     /// The lowerer of those backwards. Engines call [`back_lowerer`], which takes the experts from the architecture.
     fn back_lowerer<'a, X: Experts>(
         &'a self,
@@ -210,6 +215,12 @@ macro_rules! impl_trains_pass_tuple {
     ($($p:ident),+) => {
         impl<B: Backend, $($p: TrainsPass<B>),+> TrainsPass<B> for ($($p,)+) {
             type LowerBack<'a, X: Experts> = ($($p::LowerBack<'a, X>,)+) where Self: 'a;
+
+            #[allow(non_snake_case)]
+            fn backward_cuts(&self, plan: &StepPlan<B>, cuts: &mut Vec<Cut>) {
+                let ($($p,)+) = self;
+                $($p.backward_cuts(plan, cuts);)+
+            }
 
             #[allow(non_snake_case)]
             fn back_lowerer<'a, X: Experts>(

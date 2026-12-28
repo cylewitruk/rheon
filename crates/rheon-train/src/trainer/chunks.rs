@@ -12,7 +12,8 @@ use rheon_core::{
     Backend, Cut, Error, FrozenStep, ParamKey, ParamUse, Queue, ReadBack, Result, Sequence, Step,
     capability::Trains,
     ir::{self, Backward, Bindings, Bound, PlanCtx, Seeds, StepPlan, StepShape, ValueId},
-    lower::{Arch, ArchAgain, ArchBack, ArchStats, Captures},
+    lower::{Arch, ArchAgain, ArchBack, ArchStats, Captures, Lower},
+    pass::{self, Takes, TrainsPass},
 };
 use rheon_layers::base::{AddGradient, CopyRows, load};
 
@@ -38,8 +39,8 @@ struct Chunk<B: Backend, A: Trains<B>> {
 
 /// `example`'s chunks, with their `seeds`, by `trainer`: each one's forward in order, then each one's backward, last first, its
 /// partials added to `sums`; gives its statistics, in its rows' order.
-pub fn sequence<B, A, Q, O, P>(
-    trainer: &Trainer<B, A, Q, O, P>,
+pub fn sequence<B, A, Q, O, P, R>(
+    trainer: &Trainer<B, A, Q, O, P, R>,
     (example, seeds): (&Example, &[f32]),
     sums: &mut BTreeMap<ParamKey, Option<Vec<B::Buffer>>>,
 ) -> Result<Vec<f32>>
@@ -48,6 +49,9 @@ where
     A: Trains<B>,
     Q: Queue<B>,
     P: Optimizer<B>,
+    R: TrainsPass<B> + 'static,
+    for<'a> R::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    for<'a> R::LowerBack<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
     let rows = example.tokens.len();
     let chunk = trainer.chunk.map_or(rows, NonZeroUsize::get);
@@ -64,7 +68,10 @@ where
         let shape = StepShape::Prefill {
             tokens: range.len(),
         };
-        plans.push(A::plan(&this.config, shape, &mut ctx)?);
+        let mut plan = A::plan(&this.config, shape, &mut ctx)?;
+        this.passes.run(&mut plan)?;
+        plan.validate()?;
+        plans.push(plan);
     }
     let between = ir::between_chunks(&plans.iter().collect::<Vec<_>>())?;
 
@@ -105,8 +112,8 @@ where
 
 /// The forward of rows `range` of `example`, the next chunk of `sequence`, by `trainer`, of `plan`, published, with what its
 /// backward reads; the states `between` chunks, `after` an earlier chunk, and `last` or not.
-fn forward<B, A, Q, O, P>(
-    trainer: &Trainer<B, A, Q, O, P>,
+fn forward<B, A, Q, O, P, R>(
+    trainer: &Trainer<B, A, Q, O, P, R>,
     sequence: &mut Sequence<A::State, B>,
     (example, range): (&Example, Range<usize>),
     (plan, between): (&StepPlan<B>, &[u16]),
@@ -117,12 +124,17 @@ where
     A: Trains<B>,
     Q: Queue<B>,
     P: Optimizer<B>,
+    R: TrainsPass<B> + 'static,
+    for<'a> R::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    for<'a> R::LowerBack<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
     let (b, model, this) = (&*trainer.backend, &trainer.model, trainer);
     let rows = range.len();
     let (statistics, targets) = head_stats(plan)?;
     let seeds = Seeds::chunk(plan, vec![statistics], between, order);
-    let backward = ir::backward(plan, &seeds)?;
+    let mut backward = ir::backward(plan, &seeds)?;
+    // A pass can declare a contribution that this update never reads.
+    backward.plan.drop_unread();
 
     let kept: &[ParamKey] = if this.kept { &this.keys } else { &[] };
     let mut captures = Captures::new(&backward.plan, kept);
@@ -139,7 +151,12 @@ where
     let mut step = Step::new(&this.queue);
     step.run_ahead(SEGMENTS);
     step.stage(sequence, rows)?;
-    let forward = (plan, &(Arch(model), ArchStats(model)), &mut values);
+    let stages = (
+        pass::lowerer(&this.passes, model),
+        Arch(model),
+        ArchStats(model),
+    );
+    let forward = (plan, &stages, &mut values);
     let cuts = model.forward_cuts(plan);
     step.encode_kept_with(
         (&this.queue, &cuts),
@@ -153,7 +170,9 @@ where
     let frozen = (forwarded.into_sequences().pop())
         .ok_or_else(|| Error::contract(TrainerError::NoForward))?;
     let read = read_f32s(b, values.buffer(statistics)?)?;
-    let cuts = ir::part_cuts(plan, &backward.plan);
+    let mut cuts = ir::part_cuts(plan, &backward.plan);
+    this.passes.backward_cuts(&backward.plan, &mut cuts);
+    let cuts = Cut::ordered(cuts);
     Ok(Chunk {
         rows: range,
         backward,
@@ -167,8 +186,8 @@ where
 
 /// `chunk`'s backward from `seeds`, by `trainer`, over what its forward froze: its writers' places begun with what later chunks gave of
 /// its rows in `kept`, to which its readers of kept rows add; its partials added to `sums`.
-fn back<B, A, Q, O, P>(
-    trainer: &Trainer<B, A, Q, O, P>,
+fn back<B, A, Q, O, P, R>(
+    trainer: &Trainer<B, A, Q, O, P, R>,
     chunk: &mut Chunk<B, A>,
     seeds: &[f32],
     kept: &mut [Option<A::KeptGrad>],
@@ -179,6 +198,9 @@ where
     A: Trains<B>,
     Q: Queue<B>,
     P: Optimizer<B>,
+    R: TrainsPass<B> + 'static,
+    for<'a> R::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    for<'a> R::LowerBack<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
     let (b, model, this) = (&*trainer.backend, &trainer.model, trainer);
     let rows = chunk.rows.len();
@@ -225,7 +247,12 @@ where
     let mut step = Step::new(&this.queue);
     step.run_ahead(SEGMENTS);
     step.stage_frozen(&mut sequence, frozen)?;
-    let lowerers = (ArchBack(model, &folds), Sums(b), ArchAgain(model));
+    let lowerers = (
+        pass::back_lowerer(&this.passes, model),
+        ArchBack(model, &folds),
+        Sums(b),
+        ArchAgain(model),
+    );
     let encoded = step.encode_back(
         (&this.queue, &chunk.cuts),
         (plan, &lowerers, &mut values),

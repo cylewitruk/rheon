@@ -465,6 +465,13 @@ pub enum Cut {
 }
 
 impl Cut {
+    /// Orders and combines overlapping cuts, preserving a host landing at a shared boundary.
+    pub fn ordered(mut cuts: Vec<Self>) -> Vec<Self> {
+        cuts.sort_by_key(|cut| (cut.stage(), matches!(cut, Self::Submit(_))));
+        cuts.dedup_by_key(|cut| cut.stage());
+        cuts
+    }
+
     /// The stage that the next segment begins with.
     pub const fn stage(self) -> usize {
         match self {
@@ -744,7 +751,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             values,
             kept,
             cuts,
-            |_, _, _, _| Ok(()),
+            |_, at, _, _| at.wait(),
         )?;
         self.state = StepState::Encoded;
         self.writes = written(backward).next().is_some();
