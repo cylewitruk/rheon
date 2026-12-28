@@ -178,12 +178,15 @@ impl Op {
                 matrix,
                 dy,
                 dx,
-            } => dx.put(
-                read(&dy)
-                    .chunks_exact(matrix.rows())
-                    .flat_map(|dy| matrix.transposed_sums(arithmetic, dy))
-                    .collect(),
-            ),
+            } => {
+                let matrix = matrix.materialized()?;
+                dx.put(
+                    read(&dy)
+                        .chunks_exact(matrix.rows())
+                        .flat_map(|dy| matrix.transposed_sums(arithmetic, dy))
+                        .collect(),
+                )
+            }
             Self::LinearGrad {
                 t,
                 outputs,
@@ -512,7 +515,7 @@ macro_rules! linear_back {
                 TensorDesc::new(DType::F32, [rows, matrix.cols()]).check_bytes(dx.out.byte_len())?;
                 batch.run(Command::Back(Op::LinearBack {
                     arithmetic,
-                    matrix: matrix.clone(),
+                    matrix: matrix.read_by(&mut uses),
                     dy: dy.read_by(&mut uses),
                     dx: Out::new(&mut dx, &mut uses),
                 }), uses);

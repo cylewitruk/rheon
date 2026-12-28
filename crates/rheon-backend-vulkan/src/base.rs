@@ -604,29 +604,47 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let rows = TensorDesc::count_rows(params.dtype, params.intermediate, gate.byte_len())?;
-        params.inner(rows).check_bytes(up.byte_len())?;
-        params.inner(rows).check_bytes(out.byte_len())?;
-        dispatch(
-            self,
-            batch,
-            Kernel::Base,
-            rows * params.intermediate,
-            3,
-            &[
-                write(out),
-                read(gate),
-                read(up),
-                Some((&self.silu, Use::Read)),
-            ],
-            &[
-                activation(params.dtype)?,
-                u32::from(params.clamp.is_some()),
-                params.clamp.unwrap_or_default().to_bits(),
-                u32::from(params.arithmetic.rounding == SwigluRounding::Twice),
-            ],
-        )
+        swiglu(self, batch, params, [gate, up], None, out)
     }
+}
+
+/// Records one activation, optionally weighting each row before its final rounding.
+pub fn swiglu(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &SwigluParams,
+    [gate, up]: [&Buffer; 2],
+    weights: Option<&Buffer>,
+    out: &mut Buffer,
+) -> Result<()> {
+    let rows = TensorDesc::count_rows(params.dtype, params.intermediate, gate.byte_len())?;
+    params.inner(rows).check_bytes(up.byte_len())?;
+    params.inner(rows).check_bytes(out.byte_len())?;
+    if let Some(weights) = weights {
+        TensorDesc::new(DType::F32, [rows]).check_bytes(weights.byte_len())?;
+    }
+    let width = weights.map_or(Ok(0), |_| word(params.intermediate))?;
+    dispatch(
+        backend,
+        batch,
+        Kernel::Base,
+        rows * params.intermediate,
+        3,
+        &[
+            write(out),
+            read(gate),
+            read(up),
+            Some((&backend.silu, Use::Read)),
+            weights.and_then(read),
+        ],
+        &[
+            activation(params.dtype)?,
+            u32::from(params.clamp.is_some()),
+            params.clamp.unwrap_or_default().to_bits(),
+            u32::from(params.arithmetic.rounding == SwigluRounding::Twice),
+            width,
+        ],
+    )
 }
 impl RmsNorm for Backend {
     fn rms_norm(

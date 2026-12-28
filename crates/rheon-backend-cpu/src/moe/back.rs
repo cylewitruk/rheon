@@ -23,6 +23,7 @@ use crate::{
 /// A CPU command of a routed backward.
 pub enum Op {
     Experts(Experts),
+    Weight(Weight),
     Sigmoid {
         t: Element,
         hidden: usize,
@@ -69,6 +70,7 @@ impl Op {
     pub fn run(self) -> Result<()> {
         match self {
             Self::Experts(experts) => experts.run(),
+            Self::Weight(weight) => weight.run(),
             Self::Sigmoid {
                 t,
                 hidden,
@@ -366,6 +368,123 @@ impl FixedRouteBack for Backend {
         };
         batch.run(Command::Moe(Box::new(Moe::Back(op))), uses);
         Ok(())
+    }
+}
+
+/// A per-pick weight cotangent.
+pub struct Weight {
+    t: Element,
+    width: usize,
+    values: Buffer,
+    activation: Option<(Buffer, SwigluParams)>,
+    seed: Buffer,
+    out: Buffer,
+}
+
+impl Weight {
+    /// Writes each row's dot in its original order.
+    fn run(self) -> Result<()> {
+        let left = self.t.read(&self.values);
+        let seed = self.seed.f32s();
+        let rows = left
+            .chunks_exact(self.width)
+            .zip(seed.chunks_exact(self.width));
+        let result: Vec<_> = if let Some((up, p)) = self.activation {
+            let up = self.t.read(&up);
+            rows.zip(up.chunks_exact(self.width))
+                .map(|((gate, seed), up)| {
+                    gate.iter()
+                        .zip(up)
+                        .zip(seed)
+                        .map(|((&g, &u), &dy)| {
+                            let before = scalar::before_weight(
+                                |v| self.t.round(v),
+                                g,
+                                u,
+                                p.clamp,
+                                p.arithmetic.rounding,
+                            );
+                            dy * before
+                        })
+                        .sum()
+                })
+                .collect()
+        } else {
+            rows.map(|(y, dy)| dot(dy, y)).collect()
+        };
+        Element::F32.write(&self.out, &result)
+    }
+}
+
+/// Records a dot at the expert's weighting boundary.
+fn weight_back(
+    batch: &mut Batch,
+    p: &SwigluParams,
+    values: &Buffer,
+    up: Option<&Buffer>,
+    dy: &Buffer,
+    dw: &mut Buffer,
+) -> Result<()> {
+    let t = Element::new(p.dtype)?;
+    let width = if up.is_some() {
+        p.intermediate
+    } else {
+        p.hidden
+    };
+    let rows = t.rows(values, width)?;
+    TensorDesc::new(DType::F32, [rows, width]).check_bytes(dy.byte_len())?;
+    TensorDesc::new(DType::F32, [rows]).check_bytes(dw.byte_len())?;
+    let mut uses = Uses::default();
+    let activation = if let Some(up) = up {
+        p.inner(rows).check_bytes(up.byte_len())?;
+        Some((up.read_by(&mut uses), *p))
+    } else {
+        None
+    };
+    let op = Op::Weight(Weight {
+        t,
+        width,
+        activation,
+        values: values.read_by(&mut uses),
+        seed: dy.read_by(&mut uses),
+        out: dw.written_by(&mut uses),
+    });
+    batch.run(Command::Moe(Box::new(Moe::Back(op))), uses);
+    Ok(())
+}
+
+impl rheon_layers::moe::terms::PickedSwiglu for Backend {
+    fn picked_swiglu(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        gate_up: [&Buffer; 2],
+        weights: &[f32],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        crate::ffn::activation(batch, p, gate_up, Some(weights), out)
+    }
+
+    fn expert_output_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        out: &Buffer,
+        dy: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        weight_back(batch, p, out, None, dy, dw)
+    }
+
+    fn expert_activation_weight(
+        &self,
+        batch: &mut Batch,
+        p: &SwigluParams,
+        [gate, up]: [&Buffer; 2],
+        da: &Buffer,
+        dw: &mut Buffer,
+    ) -> Result<()> {
+        weight_back(batch, p, gate, Some(up), da, dw)
     }
 }
 

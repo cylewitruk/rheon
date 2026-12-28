@@ -150,6 +150,18 @@ at fixed chunk length. Mixed CPU–Metal and CPU–software Vulkan cases compare
 [loopback TCP test](../../crates/rheon/tests/tcp.rs) exercises framed expert requests with a native owner.
 Physical peer-fabric training, cross-device bitwise agreement, paging and trainable expert and router parameters remain open.
 
+### Trainable terms on resident expert owners
+
+Each trainable record belongs to the owner of its expert and names a projection on that expert. SwiGLU exposes gate, up
+and down slots. They take the existing `Term` and `TermBack` contracts, with LowRank as the first term and `AddAt::Rounded`
+as the shared arithmetic. Dense and quantized base records stay resident and are leased as before. Projection adapters use
+the native record products, transpose and row operations. CPU commands decode leased matrices on first use and share them
+for an expert's work. GPU commands read the record through native views. The term path is opt-in. Expert products without
+terms use the existing frozen expert operations.
+
+The [projection fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/adapters_numerical.rs) uses independent numerical
+derivatives for all three slots and both weighting points.
+
 ## Backward plans
 
 `ir::backward(&forward, &seeds)` derives the backward plan from the forward one, after every pass has rewritten it. A lowerer orders

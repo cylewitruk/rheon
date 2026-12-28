@@ -548,6 +548,7 @@ impl Pool {
             range,
             len,
             id: access::unique_id(),
+            parent: None,
         });
         if zero || slot.range.end > initialized {
             // SAFETY: the slot is exclusively ours and no uninitialized bytes may become visible to Rust.
@@ -584,6 +585,7 @@ impl Block {
             range: base + counted.start..base + counted.end,
             len: range.len(),
             id: access::unique_id(),
+            parent: None,
         })
     }
 }
@@ -595,6 +597,8 @@ pub struct Allocation {
     range: Range<usize>,
     pub len: usize,
     pub id: u64,
+    /// Holds the reservation when this is a view of its memory.
+    parent: Option<Arc<Allocation>>,
 }
 
 impl Allocation {
@@ -605,7 +609,26 @@ impl Allocation {
             range: 0..len,
             len,
             id: access::unique_id(),
+            parent: None,
         })
+    }
+
+    /// A read-only view for an internal matrix in a record.
+    pub fn view(self: &Arc<Self>, range: Range<usize>) -> Result<Arc<Self>> {
+        if range.start > range.end || range.end > self.len {
+            return Err(Error::mismatch(BufferError::Write {
+                offset: range.start,
+                len: range.len(),
+                held: self.len,
+            }));
+        }
+        Ok(Arc::new(Self {
+            page: Arc::clone(&self.page),
+            range: self.range.start + range.start..self.range.start + range.end,
+            len: range.len(),
+            id: access::unique_id(),
+            parent: Some(Arc::clone(self)),
+        }))
     }
 
     pub fn device(&self) -> &Arc<Device> {
@@ -669,7 +692,9 @@ impl Allocation {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.page.room.release(self.range.clone());
+        if self.parent.is_none() {
+            self.page.room.release(self.range.clone());
+        }
     }
 }
 

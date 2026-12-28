@@ -2,12 +2,16 @@
 
 #[cfg(feature = "quant-fp")]
 use std::array;
-use std::{ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use rheon_core::{
-    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, EscapedMatrix,
-    HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::DeviceBuffer as _,
+    BlockEncoding, CacheRows, Completion as _, DType, Dense, DenseLayout, DenseTensors, Error,
+    EscapedMatrix, HostMatrix as _, Layout, Lease, QuantFormat, Result, TensorDesc, TensorView,
+    WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers::base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, Elementwise,
@@ -30,6 +34,7 @@ use crate::{
     Backend, Batch, Buffer, Command, Uses, cores,
     element::{Element, decode},
     math::{dots, inverse_rms, layer_norm, rms_norm, unary},
+    moe::Stored as RecordPartMatrix,
 };
 
 /// The CPU cannot load or use a matrix with these dimensions.
@@ -204,6 +209,8 @@ pub struct Matrix {
 enum Values {
     /// `f32`, row-major.
     Dense(Arc<[f32]>),
+    /// Parts of a resident record, decoded at first use on the queue.
+    Resident(Arc<ResidentMatrix>),
     #[cfg(feature = "quant-mlx")]
     Affine(Arc<AffineWeight<'static>>),
     /// Small floats with block scales, apart from their scales; a product that rounds its input, as `inputs` says, follows
@@ -215,7 +222,58 @@ enum Values {
     },
 }
 
+/// Reads a leased matrix at execution, sharing its decoded values across that expert's commands.
+#[derive(Debug)]
+struct ResidentMatrix {
+    lease: Lease<Backend>,
+    stored: RecordPartMatrix,
+    rounds: Option<bool>,
+    ready: Mutex<Option<Matrix>>,
+}
+
 impl Matrix {
+    /// An expert matrix whose lease keeps the base record available up to its last command.
+    pub fn leased(stored: RecordPartMatrix, rounds: Option<bool>, lease: Lease<Backend>) -> Self {
+        let [rows, cols] = stored.shape();
+        Self {
+            values: Values::Resident(Arc::new(ResidentMatrix {
+                lease,
+                stored,
+                rounds,
+                ready: Mutex::new(None),
+            })),
+            rows,
+            cols,
+        }
+    }
+
+    /// Grants a command read access to the leased part before it materializes it.
+    pub(super) fn read_by(&self, uses: &mut Uses) -> Self {
+        if let Values::Resident(matrix) = &self.values {
+            drop(matrix.lease.buffer().read_by(uses));
+        }
+        self.clone()
+    }
+
+    /// The matrix a command reads. Ordinary matrices already hold their values.
+    pub fn materialized(&self) -> Result<Cow<'_, Self>> {
+        let Values::Resident(resident) = &self.values else {
+            return Ok(Cow::Borrowed(self));
+        };
+        let mut ready = resident
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(matrix) = ready.as_ref() {
+            return Ok(Cow::Owned(matrix.clone()));
+        }
+
+        resident.lease.loaded().wait_host()?;
+        let matrix = resident.stored.load(&resident.lease.buffer().lock())?;
+        *ready = Some(matrix.clone());
+        Ok(Cow::Owned(matrix))
+    }
+
     /// A matrix of `rows × cols` values, row-major.
     fn dense(values: Vec<f32>, [rows, cols]: [usize; 2]) -> Result<Self> {
         if rows == 0 || cols == 0 || Some(values.len()) != rows.checked_mul(cols) {
@@ -269,6 +327,7 @@ impl Matrix {
     pub fn check_arithmetic(&self, t: Element, arithmetic: WeightArithmetic) -> Result<()> {
         let rounds = match &self.values {
             Values::Dense(_) => None,
+            Values::Resident(resident) => resident.rounds,
             #[cfg(feature = "quant-mlx")]
             Values::Affine(weight) => Some(weight.rounds()),
             #[cfg(feature = "quant-fp")]
@@ -292,6 +351,10 @@ impl Matrix {
         assert_eq!(x.len(), self.cols, "checked when encoded");
         match (&self.values, arithmetic) {
             (Values::Dense(values), _) => dots(values.chunks_exact(self.cols), x),
+            (Values::Resident(_), _) => self
+                .materialized()
+                .expect("checked when materialized")
+                .sums(arithmetic, x),
             #[cfg(feature = "quant-fp")]
             (Values::Blocks { split, inputs }, arithmetic) => {
                 assert_ne!(
@@ -365,6 +428,10 @@ impl Matrix {
         assert_eq!(x.len(), self.rows, "checked when encoded");
         match (&self.values, arithmetic) {
             (Values::Dense(values), _) => transposed(values.chunks_exact(self.cols), self.cols, x),
+            (Values::Resident(_), _) => self
+                .materialized()
+                .expect("checked when materialized")
+                .transposed_sums(arithmetic, x),
             #[cfg(feature = "quant-fp")]
             (Values::Blocks { split, .. }, arithmetic) => {
                 assert_ne!(
@@ -400,6 +467,7 @@ impl Matrix {
         }
         Ok(match &self.values {
             Values::Dense(values) => values[row * self.cols..][..self.cols].to_vec(),
+            Values::Resident(_) => self.materialized()?.embedding(row)?,
             #[cfg(feature = "quant-fp")]
             Values::Blocks { split, .. } => split.row(row),
             #[cfg(feature = "quant-mlx")]
@@ -649,6 +717,7 @@ impl Op {
                 x,
                 out,
             } => {
+                let matrix = matrix.materialized()?;
                 let [width, _] = matrix.ends(transposed);
                 let x = t.read(&x);
                 let rows: Vec<_> = x.chunks_exact(width).collect();
@@ -665,12 +734,16 @@ impl Op {
                 x,
                 out,
             } => {
+                let matrices = matrices
+                    .iter()
+                    .map(Matrix::materialized)
+                    .collect::<Result<Vec<_>>>()?;
                 let width = matrices.first().map_or(1, |m| m.ends(transposed)[0]);
                 let x = t.read(&x);
                 let rows: Vec<_> = (x.chunks_exact(width))
                     .zip(matrices.iter().cycle())
                     .collect();
-                let work = matrices.first().map_or(0, Matrix::work);
+                let work = matrices.first().map_or(0, |matrix| matrix.work());
                 let values = cores::flat_map(&rows, work, |(x, matrix)| {
                     matrix.oriented_product(t, arithmetic, transposed, x)
                 });
@@ -684,6 +757,7 @@ impl Op {
                 x,
                 out,
             } => {
+                let matrix = matrix.materialized()?;
                 let bias = bias.f32s();
                 let x = t.read(&x);
                 let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
@@ -701,6 +775,7 @@ impl Op {
                 addend,
                 out,
             } => {
+                let matrix = matrix.materialized()?;
                 let addend = addend.f32s();
                 let rows = t.read(&x);
                 let rows: Vec<_> = (rows.chunks_exact(matrix.cols))
@@ -721,6 +796,7 @@ impl Op {
                 x,
                 out,
             } => {
+                let matrix = matrix.materialized()?;
                 let x = t.read(&x);
                 let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
                 let values = cores::flat_map(&rows, matrix.work(), |x| matrix.sums(arithmetic, x));
@@ -732,6 +808,7 @@ impl Op {
                 tokens,
                 out,
             } => {
+                let matrix = matrix.materialized()?;
                 let mut values = Vec::new();
                 for token in decode(&tokens.lock(), u32::from_le_bytes) {
                     values.extend(matrix.embedding(token as usize)?);
@@ -1234,7 +1311,7 @@ fn wide(
         Command::Base(Op::Wide {
             t,
             arithmetic,
-            matrix: matrix.clone(),
+            matrix: matrix.read_by(&mut uses),
             x: x.read_by(&mut uses),
             out: out.written_by(&mut uses),
         }),
@@ -1267,7 +1344,7 @@ fn product(
             t,
             arithmetic,
             transposed,
-            matrix: matrix.clone(),
+            matrix: matrix.read_by(&mut uses),
             x: x.read_by(&mut uses),
             out: out.written_by(&mut uses),
         }),
@@ -1309,7 +1386,10 @@ fn grouped(
             t,
             arithmetic,
             transposed,
-            matrices: matrices.to_vec(),
+            matrices: matrices
+                .iter()
+                .map(|matrix| matrix.read_by(&mut uses))
+                .collect(),
             x: x.read_by(&mut uses),
             out: out.written_by(&mut uses),
         }),
@@ -1336,7 +1416,7 @@ fn biased(
         Command::Base(Op::Biased {
             t,
             arithmetic,
-            matrix: matrix.clone(),
+            matrix: matrix.read_by(&mut uses),
             bias: bias.read_by(&mut uses),
             x: x.read_by(&mut uses),
             out: out.written_by(&mut uses),
@@ -1364,7 +1444,7 @@ fn plus(
         Command::Base(Op::Plus {
             t,
             arithmetic,
-            matrix: matrix.clone(),
+            matrix: matrix.read_by(&mut uses),
             x: x.read_by(&mut uses),
             addend: addend.read_by(&mut uses),
             out: out.written_by(&mut uses),
@@ -1388,7 +1468,7 @@ fn embed(
     batch.run(
         Command::Base(Op::Embed {
             t,
-            matrix: matrix.clone(),
+            matrix: matrix.read_by(&mut uses),
             tokens: tokens.read_by(&mut uses),
             out: out.written_by(&mut uses),
         }),

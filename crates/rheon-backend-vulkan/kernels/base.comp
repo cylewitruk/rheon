@@ -71,6 +71,7 @@ void swiglu(uint64_t i) {
     else s = g * (1.0 / (1.0 + portableExp(-g)));
     if (pc.arg[3] != 0) s = roundedValue(s);
     precise float result = s*u;
+    if (pc.arg[4] != 0) result *= loadValue(pc.ptr[4],i/pc.arg[4],0);
     outputValue(i,result);
 }
 

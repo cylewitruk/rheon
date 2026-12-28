@@ -26,6 +26,8 @@ pub struct Op {
     rounding: SwigluRounding,
     gate: Buffer,
     up: Buffer,
+    weights: Option<Vec<f32>>,
+    width: usize,
     out: Buffer,
 }
 
@@ -35,7 +37,11 @@ impl Op {
         let values: Vec<f32> = gate
             .iter()
             .zip(&up)
-            .map(|(&gate, &up)| swiglu(self.t, gate, up, self.clamp, self.rounding, 1.0))
+            .enumerate()
+            .map(|(i, (&gate, &up))| {
+                let weight = self.weights.as_ref().map_or(1.0, |w| w[i / self.width]);
+                swiglu(self.t, gate, up, self.clamp, self.rounding, weight)
+            })
             .collect();
         self.t.write(&self.out, &values)
     }
@@ -109,24 +115,42 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let mut uses = Uses::default();
-        let t = Element::new(params.dtype)?;
-        let inner = params.inner(t.rows(gate, params.intermediate)?);
-        inner.check_bytes(up.byte_len())?;
-        inner.check_bytes(out.byte_len())?;
-        batch.run(
-            Command::Ffn(Op {
-                t,
-                clamp: params.clamp,
-                rounding: params.arithmetic.rounding,
-                gate: gate.read_by(&mut uses),
-                up: up.read_by(&mut uses),
-                out: out.written_by(&mut uses),
-            }),
-            uses,
-        );
-        Ok(())
+        activation(batch, params, [gate, up], None, out)
     }
+}
+
+/// Records an activation with an optional multiplier before its final rounding.
+pub fn activation(
+    batch: &mut Batch,
+    params: &SwigluParams,
+    [gate, up]: [&Buffer; 2],
+    weights: Option<&[f32]>,
+    out: &mut Buffer,
+) -> Result<()> {
+    let mut uses = Uses::default();
+    let t = Element::new(params.dtype)?;
+    let rows = t.rows(gate, params.intermediate)?;
+    let inner = params.inner(rows);
+    inner.check_bytes(up.byte_len())?;
+    inner.check_bytes(out.byte_len())?;
+    if let Some(weights) = weights {
+        rheon_core::check_weights(rows, weights.len())?;
+        TensorDesc::new(DType::F32, [rows]).check_bytes(std::mem::size_of_val(weights))?;
+    }
+    batch.run(
+        Command::Ffn(Op {
+            t,
+            clamp: params.clamp,
+            rounding: params.arithmetic.rounding,
+            gate: gate.read_by(&mut uses),
+            up: up.read_by(&mut uses),
+            weights: weights.map(<[f32]>::to_vec),
+            width: params.intermediate,
+            out: out.written_by(&mut uses),
+        }),
+        uses,
+    );
+    Ok(())
 }
 
 /// Uses the default composition, keeping what its terms keep where asked.

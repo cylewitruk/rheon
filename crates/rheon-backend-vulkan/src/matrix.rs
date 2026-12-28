@@ -223,6 +223,37 @@ pub fn record<L: Stored>(buffer: &Buffer, m: &RecordMatrix<L>) -> Result<Descrip
     Ok(d)
 }
 
+/// A projection borrowing its original record's allocation.
+pub fn record_matrix<L: Stored>(buffer: &Buffer, m: &RecordMatrix<L>) -> Result<Matrix> {
+    let d = record(buffer, m)?;
+    let mut parts = m.parts.iter();
+    let mut take = || {
+        let part = parts.next().ok_or_else(|| mismatch("matrix part"))?;
+        Ok::<_, Error>((part.desc.dtype, Buffer(buffer.0.view(part.range.clone())?)))
+    };
+    let (plain, weight) = take()?;
+    let (dtype, packed) = if d[4] == 0 {
+        (plain, None)
+    } else {
+        let (dtype, scales) = take()?;
+        let (_, biases) = take()?;
+        (
+            dtype,
+            Some(Packed::Affine {
+                scales,
+                biases,
+                packing: [d[4], d[5], d[6], d[7]],
+            }),
+        )
+    };
+    Ok(Matrix {
+        shape: [m.rows, m.cols],
+        dtype,
+        weight,
+        packed,
+    })
+}
+
 /// Arithmetic selector for a checked projection.
 pub fn arithmetic_code(arithmetic: WeightArithmetic) -> u32 {
     match arithmetic {

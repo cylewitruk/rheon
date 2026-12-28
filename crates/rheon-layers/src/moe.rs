@@ -15,6 +15,7 @@ mod cuts;
 mod parts;
 mod route;
 mod routed;
+pub mod terms;
 
 pub use crate::base::{Binary, Elementwise, Unary};
 pub use back::{

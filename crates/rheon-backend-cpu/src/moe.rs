@@ -22,7 +22,7 @@ use rheon_layers::{
 
 use crate::{
     Backend, Batch, Buffer, Command, Pinning, Uses,
-    base::{self, Loader, Matrix},
+    base::{self, Loader, Matrix, Stored as _},
     cores,
     element::Element,
     math::{dots, sigmoid, swiglu},
@@ -203,6 +203,7 @@ pub struct Experts {
 }
 
 /// One matrix of a record.
+#[derive(Debug)]
 pub struct Stored {
     loader: Loader,
     shape: [usize; 2],
@@ -240,6 +241,24 @@ impl Stored {
             })
             .collect::<Result<Vec<_>>>()?;
         self.loader.matrix(self.shape, &parts)
+    }
+}
+
+impl<Q: QuantFormat<Layout: base::Stored>> rheon_layers::moe::terms::LeasedMatrices<Q> for Backend
+where
+    Self: rheon_layers::base::LinearBack<Q, Matrix = Matrix>,
+{
+    fn leased_matrix(
+        &self,
+        matrix: &RecordMatrix<Q::Layout>,
+        lease: &rheon_core::Lease<Self>,
+    ) -> Result<Matrix> {
+        matrix.layout.values()?;
+        Ok(Matrix::leased(
+            Stored::new(matrix),
+            matrix.layout.rounds(),
+            lease.clone(),
+        ))
     }
 }
 

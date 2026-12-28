@@ -593,7 +593,7 @@ pub fn trained<'a, R, G>(
 }
 
 /// A SwiGLU's products.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Projection {
     /// The gate.
     Gate,
