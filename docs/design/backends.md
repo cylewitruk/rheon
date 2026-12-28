@@ -100,11 +100,14 @@ A failed allocation records the requested byte count and the allocator error whe
 These failures leave the queue usable.
 
 `backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
-the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Products, attention's reads, experts and
-the streams' mixes share their rows (experts, their picks) over the host's cores where the work pays for the threads; a row's
-arithmetic stays on one thread, so its bytes are the same on any number of cores. Activations are `bf16` or `f32`, rows may
-start at any byte, and every family that a GPU backend has, it has too.
+the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Activations
+are `bf16` or `f32`, rows may start at any byte, and every family that a GPU backend has, it has too.
 
+- **Work is shared between cores.** All queues in a process share one pool of threads, which starts with the first command large enough
+  to need it. A product is divided into tiles of 64 outputs, so a single row also uses several cores. Experts use the same function
+  for their gate, up and down projections. Attention's reads, transposed products and the streams' mixes are divided by rows. One
+  thread computes each output or row, so the number of cores doesn't affect the results. A worker polls for 50 µs after it finishes,
+  so that the next command doesn't wait for it to wake up ([measured](../benchmarks/backends/cpu-one-row-on-several-cores.md)).
 - **The order of additions is fixed.** Each output adds its terms one after another. Kernels in other backends reproduce this order
   where they promise the same bytes as the CPU, so a sum must not be split into partial sums to make it faster. To use vector
   instructions anyway, a product computes eight outputs at a time (`rheon_core::arithmetic::dots`), and each output still adds its

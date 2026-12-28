@@ -1667,6 +1667,13 @@ pub struct Quantized {
     pub biases: Vec<bf16>,
 }
 
+/// A row of inputs, split into groups, each with its sum. Made by [`AffineWeight::inputs`].
+#[derive(Clone, Debug)]
+pub struct GroupedInputs<'a> {
+    groups: Vec<(&'a [f32], f32)>,
+    group_size: usize,
+}
+
 /// A quantized weight matrix borrowed from its tensors, with scales and biases decoded to `f32`.
 #[derive(Clone, Debug)]
 pub struct AffineWeight<'a> {
@@ -1899,21 +1906,42 @@ impl<'a> AffineWeight<'a> {
     /// `W · x`, factored per group as MLX's quantized matrix-vector kernel does: `scale × Σ q·x + bias × Σ x`.
     /// Summation order within a group isn't MLX's, so results match the GPU within tolerance, not bitwise.
     pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
-        self.check_inputs(x)?;
-        // Each group's inputs with their sum, which is multiplied by the bias in every row.
-        let inputs: Vec<(&[f32], f32)> = (x.chunks_exact(self.params.group_size))
-            .map(|xs| (xs, xs.iter().sum()))
-            .collect();
+        Ok(self.outputs(&self.inputs(x)?, 0..self.rows))
+    }
 
-        let whole = self.rows - self.rows % TOGETHER;
-        let (mut out, mut values) = (Vec::with_capacity(self.rows), Vec::new());
-        for first in (0..whole).step_by(TOGETHER) {
-            out.extend(self.products::<TOGETHER>(first, &inputs, &mut values));
+    /// Prepares `x` for [`outputs`](Self::outputs).
+    pub fn inputs<'x>(&self, x: &'x [f32]) -> Result<GroupedInputs<'x>> {
+        self.check_inputs(x)?;
+        let group_size = self.params.group_size;
+        let groups = x.chunks_exact(group_size);
+        Ok(GroupedInputs {
+            groups: groups.map(|xs| (xs, xs.iter().sum())).collect(),
+            group_size,
+        })
+    }
+
+    /// The outputs `rows` of [`matvec`](Self::matvec).
+    ///
+    /// # Panics
+    ///
+    /// If the matrix doesn't have those rows, or `inputs` were prepared for a matrix of another width or group size.
+    pub fn outputs(&self, inputs: &GroupedInputs<'_>, rows: Range<usize>) -> Vec<f32> {
+        let width = inputs.groups.len() * inputs.group_size;
+        assert_eq!(
+            (width, inputs.group_size),
+            (self.cols, self.params.group_size),
+            "inputs prepared for another matrix"
+        );
+
+        let (mut out, mut values) = (Vec::with_capacity(rows.len()), Vec::new());
+        let whole = rows.end - rows.len() % TOGETHER;
+        for first in (rows.start..whole).step_by(TOGETHER) {
+            out.extend(self.products::<TOGETHER>(first, &inputs.groups, &mut values));
         }
-        for row in whole..self.rows {
-            out.extend(self.products::<1>(row, &inputs, &mut values));
+        for row in whole..rows.end {
+            out.extend(self.products::<1>(row, &inputs.groups, &mut values));
         }
-        Ok(out)
+        out
     }
 
     /// [`matvec`](Self::matvec) for `N` rows, starting at row `first`. `inputs` has each group's inputs and their sum. `values` is a
@@ -1951,7 +1979,19 @@ impl<'a> AffineWeight<'a> {
         self.check_inputs(x)?;
         self.check_rounded()?;
         let x: Vec<f32> = x.iter().map(|x| x.to_f32()).collect();
-        Ok(dots_of(self.rows, |row| self.embedding(row), &x))
+        Ok(self.outputs_rounded(&x, 0..self.rows))
+    }
+
+    /// The outputs `rows` of [`matvec_rounded`](Self::matvec_rounded), for an `x` of `bf16` values and a matrix that
+    /// [`rounds`](Self::rounds).
+    ///
+    /// # Panics
+    ///
+    /// If the matrix doesn't have those rows, doesn't round, or has another width than `x`.
+    pub fn outputs_rounded(&self, x: &[f32], rows: Range<usize>) -> Vec<f32> {
+        assert!(self.rounds(), "a matrix whose scales are `bf16`");
+        assert_eq!(x.len(), self.cols, "a row as wide as the matrix");
+        dots_of(rows.len(), |row| self.embedding(rows.start + row), x)
     }
 
     /// Whether the rounded products read this matrix: its scales are `bf16`.

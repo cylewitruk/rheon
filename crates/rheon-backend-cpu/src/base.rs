@@ -27,7 +27,7 @@ use rheon_core::arithmetic::{TOGETHER, dot_each, dots_of};
 #[cfg(feature = "quant-fp")]
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, Split};
 #[cfg(feature = "quant-mlx")]
-use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight, GroupedInputs};
 use rheon_sample::{Chooser, Limit, choose_counted};
 
 use crate::{
@@ -336,45 +336,68 @@ impl Matrix {
         check_rounded(t, arithmetic, rounds)
     }
 
-    /// `T(x · matrixᵀ)` for one row.
+    /// `T(x · matrixᵀ)` for one row, shared between the cores if it is large enough.
     ///
     /// # Panics
     ///
     /// If `x` isn't as wide as the matrix, or the matrix can't use those weights.
     pub fn product(&self, t: Element, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
-        let out = self.sums(arithmetic, x);
-        out.into_iter().map(|v| t.round(v)).collect()
+        let sums = products(&[(self, arithmetic, x)]);
+        sums.into_iter().map(|v| t.round(v)).collect()
     }
 
-    /// The same, not rounded.
-    fn sums(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
+    /// Prepares `x` for [`outputs`](Self::outputs) with the same `arithmetic`.
+    fn input<'a>(&self, arithmetic: WeightArithmetic, x: &'a [f32]) -> Input<'a> {
         assert_eq!(x.len(), self.cols, "checked when encoded");
         match (&self.values, arithmetic) {
-            (Values::Dense(values), _) => dots(values.chunks_exact(self.cols), x),
-            (Values::Resident(_), _) => self
-                .materialized()
-                .expect("checked when materialized")
-                .sums(arithmetic, x),
             #[cfg(feature = "quant-fp")]
-            (Values::Blocks { split, inputs }, arithmetic) => {
+            (Values::Blocks { inputs, .. }, arithmetic) => {
                 assert_ne!(
                     arithmetic,
                     WeightArithmetic::Rounded,
                     "checked when encoded"
                 );
-                match inputs {
-                    Some(inputs) => blocks_product(split, inputs, x),
-                    None => dots_of(self.rows, |row| split.row(row), x),
-                }
+                inputs.map_or(Input::Plain(x), |inputs| Input::blocks(&inputs, x))
             }
             #[cfg(feature = "quant-mlx")]
             (Values::Affine(weight), WeightArithmetic::Stored | WeightArithmetic::Fused) => {
-                weight.matvec(x).expect("checked when encoded")
+                Input::Grouped(weight.inputs(x).expect("checked when encoded"))
             }
             #[cfg(feature = "quant-mlx")]
-            (Values::Affine(weight), WeightArithmetic::Rounded) => weight
-                .matvec_rounded(&narrow(x))
-                .expect("checked when encoded"),
+            (Values::Affine(weight), WeightArithmetic::Rounded) => {
+                assert!(weight.rounds(), "checked when encoded");
+                Input::Rounded(x.iter().map(|&v| bf16::from_f32(v).to_f32()).collect())
+            }
+            (Values::Dense(_), _) => Input::Plain(x),
+            (Values::Resident(_), _) => unreachable!("materialized by `products`"),
+        }
+    }
+
+    /// The outputs `rows` of the product with `input`, not rounded.
+    fn outputs(&self, input: &Input<'_>, rows: Range<usize>) -> Vec<f32> {
+        match (&self.values, input) {
+            (Values::Dense(values), Input::Plain(x)) => {
+                let values = &values[rows.start * self.cols..rows.end * self.cols];
+                dots(values.chunks_exact(self.cols), x)
+            }
+            #[cfg(feature = "quant-fp")]
+            (Values::Blocks { split, .. }, Input::Plain(x)) => {
+                dots_of(rows.len(), |row| split.row(rows.start + row), x)
+            }
+            #[cfg(feature = "quant-fp")]
+            (
+                Values::Blocks { split, .. },
+                Input::Blocks {
+                    block,
+                    elements,
+                    scales,
+                },
+            ) => blocks_product(split, (*block, elements, scales), rows),
+            #[cfg(feature = "quant-mlx")]
+            (Values::Affine(weight), Input::Grouped(inputs)) => weight.outputs(inputs, rows),
+            #[cfg(feature = "quant-mlx")]
+            (Values::Affine(weight), Input::Rounded(x)) => weight.outputs_rounded(x, rows),
+            _ => unreachable!("an input prepared for another matrix"),
         }
     }
 
@@ -393,19 +416,10 @@ impl Matrix {
         out.into_iter().map(|v| t.round(v)).collect()
     }
 
-    /// [`transposed_product`](Self::transposed_product) if `transposed`, else [`product`](Self::product).
-    pub fn oriented_product(
-        &self,
-        t: Element,
-        arithmetic: WeightArithmetic,
-        transposed: bool,
-        x: &[f32],
-    ) -> Vec<f32> {
-        if transposed {
-            self.transposed_product(t, arithmetic, x)
-        } else {
-            self.product(t, arithmetic, x)
-        }
+    /// The [`products`] of the matrix with each row of `x`.
+    pub fn rows_products(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
+        let rows = x.chunks_exact(self.cols);
+        products(&rows.map(|x| (self, arithmetic, x)).collect::<Vec<_>>())
     }
 
     /// The widths of a product's rows, `[inputs, outputs]`, or of a transposed one's.
@@ -498,25 +512,100 @@ impl Matrix {
     }
 }
 
-/// `split · x`, `x` rounded by `inputs`: as the reference's block-scaled products, for each run of a row's elements that share both
-/// the input's scale and the weights', ending at the nearer of their blocks' ends, the sum of the elements' products, times the
-/// input's scale, times the weights', added in order in `f32`.
-#[cfg(feature = "quant-fp")]
-fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> {
-    let (cols, block) = (split.cols, inputs.block());
-    let (mut elements, mut scales) = (vec![0.0; cols], vec![0.0; cols / block]);
-    inputs
-        .split(x, &mut elements, &mut scales)
-        .expect("checked when encoded");
+/// A row of inputs, prepared for products with one matrix.
+enum Input<'a> {
+    Plain(&'a [f32]),
+    #[cfg(feature = "quant-mlx")]
+    Grouped(GroupedInputs<'a>),
+    /// Rounded to `bf16`.
+    #[cfg(feature = "quant-mlx")]
+    Rounded(Vec<f32>),
+    /// Split into elements, and a scale per `block` of them.
+    #[cfg(feature = "quant-fp")]
+    Blocks {
+        block: usize,
+        elements: Vec<f32>,
+        scales: Vec<f32>,
+    },
+}
 
-    let input = (block, &elements[..], &scales[..]);
-    let rows = split.elements.len() / cols;
-    let whole = rows - rows % TOGETHER;
-    let mut sums = Vec::with_capacity(rows);
-    for first in (0..whole).step_by(TOGETHER) {
+#[cfg(feature = "quant-fp")]
+impl Input<'_> {
+    /// `x` rounded by `encoding`.
+    fn blocks(encoding: &BlockEncoding, x: &[f32]) -> Self {
+        let block = encoding.block();
+        let (mut elements, mut scales) = (vec![0.0; x.len()], vec![0.0; x.len() / block]);
+        encoding
+            .split(x, &mut elements, &mut scales)
+            .expect("checked when encoded");
+        Self::Blocks {
+            block,
+            elements,
+            scales,
+        }
+    }
+}
+
+/// The [`products`] of each matrix with its row, or its transposed products if `transposed`. Those are shared a row at a time.
+fn oriented_products(
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    rows: Vec<(&Matrix, &[f32])>,
+) -> Vec<f32> {
+    if transposed {
+        let work = rows.first().map_or(0, |(m, _)| m.work());
+        cores::flat_map(&rows, work, |(m, x)| m.transposed_sums(arithmetic, x))
+    } else {
+        products(
+            &rows
+                .into_iter()
+                .map(|(m, x)| (m, arithmetic, x))
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// The number of outputs that a thread computes at a time in [`products`]. A multiple of the rows that `dots` processes together.
+const TILE: usize = 64;
+
+/// The products of each matrix with its row, `x · matrixᵀ`, not rounded, one after another. The outputs of all products are shared
+/// between the cores in tiles, so a single row uses several cores too. Each output is computed by one thread.
+///
+/// # Panics
+///
+/// If a row isn't as wide as its matrix, or a matrix can't use those weights.
+pub fn products(work: &[(&Matrix, WeightArithmetic, &[f32])]) -> Vec<f32> {
+    // A resident matrix is decoded here, before its outputs are shared.
+    let matrices: Vec<_> = (work.iter())
+        .map(|(m, ..)| m.materialized().expect("checked when materialized"))
+        .collect();
+
+    let widest = matrices.iter().map(|m| m.cols).max().unwrap_or(0);
+    let rows: Vec<_> = (matrices.iter().zip(work))
+        .map(|(m, &(_, arithmetic, x))| (&**m, arithmetic, x))
+        .collect();
+    let inputs = cores::flat_map(&rows, widest, |(m, arithmetic, x)| [m.input(arithmetic, x)]);
+
+    let tiles: Vec<(usize, usize)> = (matrices.iter().enumerate())
+        .flat_map(|(at, m)| (0..m.rows).step_by(TILE).map(move |first| (at, first)))
+        .collect();
+    cores::flat_map(&tiles, TILE * widest, |(at, first)| {
+        let matrix = &*matrices[at];
+        matrix.outputs(&inputs[at], first..(first + TILE).min(matrix.rows))
+    })
+}
+
+/// The outputs `rows` of `split · x`, with `x` split into `elements` and a scale per `block`. Follows the reference's block-scaled
+/// products: a run of elements ends where a block of the input or of the weights ends. The products in a run are added first. The sum
+/// is multiplied by the input's scale, then by the weights' scale, and added to the output in `f32`.
+#[cfg(feature = "quant-fp")]
+fn blocks_product(split: &Split, input: (usize, &[f32], &[f32]), rows: Range<usize>) -> Vec<f32> {
+    let whole = rows.end - rows.len() % TOGETHER;
+    let mut sums = Vec::with_capacity(rows.len());
+    for first in (rows.start..whole).step_by(TOGETHER) {
         sums.extend(blocks_rows::<TOGETHER>(split, first, input));
     }
-    for row in whole..rows {
+    for row in whole..rows.end {
         sums.extend(blocks_rows::<1>(split, row, input));
     }
     sums
@@ -560,12 +649,6 @@ pub fn transposed<R: AsRef<[f32]>>(
         }
     }
     out
-}
-
-/// `x`, whose values are `bf16` ones.
-#[cfg(feature = "quant-mlx")]
-fn narrow(x: &[f32]) -> Vec<bf16> {
-    x.iter().map(|&v| bf16::from_f32(v)).collect()
 }
 
 /// Whether a matrix with these [`rounds`](Stored::rounds) can use the weights that `arithmetic` names.
@@ -720,11 +803,8 @@ impl Op {
                 let matrix = matrix.materialized()?;
                 let [width, _] = matrix.ends(transposed);
                 let x = t.read(&x);
-                let rows: Vec<_> = x.chunks_exact(width).collect();
-                let values = cores::flat_map(&rows, matrix.work(), |x| {
-                    matrix.oriented_product(t, arithmetic, transposed, x)
-                });
-                t.write(&out, &values)
+                let rows = x.chunks_exact(width).map(|x| (&*matrix, x)).collect();
+                t.write(&out, &oriented_products(arithmetic, transposed, rows))
             }
             Self::Grouped {
                 t,
@@ -740,14 +820,9 @@ impl Op {
                     .collect::<Result<Vec<_>>>()?;
                 let width = matrices.first().map_or(1, |m| m.ends(transposed)[0]);
                 let x = t.read(&x);
-                let rows: Vec<_> = (x.chunks_exact(width))
-                    .zip(matrices.iter().cycle())
-                    .collect();
-                let work = matrices.first().map_or(0, |matrix| matrix.work());
-                let values = cores::flat_map(&rows, work, |(x, matrix)| {
-                    matrix.oriented_product(t, arithmetic, transposed, x)
-                });
-                t.write(&out, &values)
+                let matrices = matrices.iter().map(|matrix| &**matrix).cycle();
+                let rows = matrices.zip(x.chunks_exact(width)).collect();
+                t.write(&out, &oriented_products(arithmetic, transposed, rows))
             }
             Self::Biased {
                 t,
@@ -760,11 +835,10 @@ impl Op {
                 let matrix = matrix.materialized()?;
                 let bias = bias.f32s();
                 let x = t.read(&x);
-                let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
-                let values = cores::flat_map(&rows, matrix.work(), |x| {
-                    let sums = matrix.sums(arithmetic, x);
-                    sums.into_iter().zip(&bias).map(|(v, b)| v + b)
-                });
+                let mut values = matrix.rows_products(arithmetic, &x);
+                for row in values.chunks_exact_mut(matrix.rows) {
+                    row.iter_mut().zip(&bias).for_each(|(v, b)| *v += b);
+                }
                 t.write(&out, &values)
             }
             Self::Plus {
@@ -777,16 +851,11 @@ impl Op {
             } => {
                 let matrix = matrix.materialized()?;
                 let addend = addend.f32s();
-                let rows = t.read(&x);
-                let rows: Vec<_> = (rows.chunks_exact(matrix.cols))
-                    .zip(addend.chunks_exact(matrix.rows))
-                    .collect();
-                let values = cores::flat_map(&rows, matrix.work(), |(x, addend)| {
-                    let sums = matrix.sums(arithmetic, x);
+                let mut values = matrix.rows_products(arithmetic, &t.read(&x));
+                for (v, &a) in values.iter_mut().zip(&addend) {
                     // A zero is added as `-0.0`, which leaves every sum's bits as they are.
-                    let pairs = sums.into_iter().zip(addend);
-                    pairs.map(|(v, &a)| v + if a == 0.0 { -0.0 } else { a })
-                });
+                    *v += if a == 0.0 { -0.0 } else { a };
+                }
                 t.write(&out, &values)
             }
             Self::Wide {
@@ -797,10 +866,7 @@ impl Op {
                 out,
             } => {
                 let matrix = matrix.materialized()?;
-                let x = t.read(&x);
-                let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
-                let values = cores::flat_map(&rows, matrix.work(), |x| matrix.sums(arithmetic, x));
-                Element::F32.write(&out, &values)
+                Element::F32.write(&out, &matrix.rows_products(arithmetic, &t.read(&x)))
             }
             Self::Embed {
                 t,
@@ -1959,5 +2025,114 @@ impl LayerNorm for Backend {
             uses,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wide enough that every tile is worth a thread.
+    const COLS: usize = 4096;
+
+    /// Values with different magnitudes and signs.
+    fn values(count: usize) -> Vec<f32> {
+        (0..count)
+            .map(|i| f32::from(u8::try_from(i * 37 % 251).unwrap()) / 73.0 - 1.6)
+            .collect()
+    }
+
+    /// Checks that `matrix`'s products of two rows have the same bits as each output computed alone.
+    fn check(matrix: &Matrix, arithmetic: WeightArithmetic) {
+        let x: Vec<f32> = (values(2 * COLS).into_iter())
+            .map(|v| Element::Bf16.round(v))
+            .collect();
+
+        let shared = matrix.rows_products(arithmetic, &x);
+
+        let alone: Vec<f32> = (x.as_chunks::<COLS>().0.iter())
+            .flat_map(|x| {
+                let input = matrix.input(arithmetic, x);
+                (0..matrix.rows)
+                    .flat_map(|row| matrix.outputs(&input, row..row + 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&shared), bits(&alone), "{} outputs", matrix.rows);
+    }
+
+    /// Numbers of outputs around the ends of tiles.
+    const OUTPUTS: [usize; 7] = [1, 63, 64, 65, 127, 128, 129];
+
+    #[test]
+    fn dense_products_are_the_same_in_tiles() {
+        for rows in OUTPUTS {
+            let matrix = Matrix::dense(values(rows * COLS), [rows, COLS]).unwrap();
+            check(&matrix, WeightArithmetic::Stored);
+        }
+    }
+
+    #[cfg(feature = "quant-mlx")]
+    #[test]
+    fn affine_products_are_the_same_in_tiles() {
+        use rheon_quant_mlx::AffineParams;
+
+        for (rows, bits) in OUTPUTS.into_iter().flat_map(|rows| [(rows, 4), (rows, 6)]) {
+            let words = COLS * usize::from(bits) / 32;
+            let packed: Vec<u8> = (0..rows * words * 4)
+                .map(|i| u8::try_from(i * 113 % 256).unwrap())
+                .collect();
+            let groups = TensorDesc::new(DType::BF16, [rows, COLS / 64]);
+            let scales: Vec<u8> = (values(rows * COLS / 64).iter())
+                .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+                .collect();
+            let view = |desc, bytes| TensorView::new(desc, bytes).unwrap();
+            let weight = AffineWeight::new(
+                &view(TensorDesc::new(DType::U32, [rows, words]), &packed),
+                &view(groups.clone(), &scales),
+                &view(groups, &scales),
+                AffineParams::new(bits, 64).unwrap(),
+            );
+            let matrix = Matrix::affine(weight.unwrap());
+
+            for arithmetic in [WeightArithmetic::Stored, WeightArithmetic::Rounded] {
+                check(&matrix, arithmetic);
+            }
+        }
+    }
+
+    #[cfg(feature = "quant-fp")]
+    #[test]
+    fn block_products_are_the_same_in_tiles() {
+        use rheon_core::{Minifloat, ScaleRule};
+
+        let inputs = BlockEncoding::new(
+            Minifloat::E4M3,
+            32,
+            Minifloat::E8M0,
+            1e-4,
+            ScaleRule::PowerUp,
+        )
+        .unwrap();
+        for (rows, inputs) in
+            (OUTPUTS.into_iter()).flat_map(|rows| [(rows, None), (rows, Some(inputs))])
+        {
+            let split = Split {
+                elements: values(rows * COLS),
+                scales: values(rows * COLS / 32),
+                block: 32,
+                cols: COLS,
+            };
+            let matrix = Matrix {
+                values: Values::Blocks {
+                    split: Arc::new(split),
+                    inputs,
+                },
+                rows,
+                cols: COLS,
+            };
+            check(&matrix, WeightArithmetic::Stored);
+        }
     }
 }
