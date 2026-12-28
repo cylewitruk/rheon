@@ -111,6 +111,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md) with it, and closes the
   plan step it finishes. What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), or for a model
   itself in its family's crate's `docs/`; status links it, as does the design that uses its conclusion.
+- Write docs, comments, issues and pull requests in ordinary technical English. Existing text isn't a style guide.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
 - Issues: a title that starts with its area (`experts: …`), and a label for each area it touches, by namespace (`arch:`,
   `backend:`, `attention:`, `experts:`, `quant:`, `area:`), `waits:` for what it waits on, and its kind (`bug`, `enhancement`,
