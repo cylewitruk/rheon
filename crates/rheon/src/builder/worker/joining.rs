@@ -1,6 +1,7 @@
 //! A worker's part in a start: joining the leader, connecting the networks that it says, and closing them.
 
 use std::{
+    mem,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -22,7 +23,7 @@ use crate::{
         },
         network::{
             Connected, Connecting, Connects, ConnectsOn, Control, KindError, Limited, Linked,
-            NetworkWork, Networks, StartError, Wiring,
+            NetworkWork, Networks, StartError, Stepwise, Wiring,
         },
     },
     ranks::SHUTDOWN,
@@ -43,7 +44,7 @@ pub struct Begun<K: Connects> {
     own: Described,
     networks: Vec<Wiring>,
     until: Instant,
-    /// What is asked of this host, each by its number on the link to whoever asks.
+    /// What is asked of this host, in the order in which the leader asks. Those over one network have their numbers on its link by this.
     pub asked: Vec<Asked>,
     /// Rows of the longest step.
     pub rows: usize,
@@ -96,6 +97,11 @@ impl<K: Connects> Part<K> {
 }
 
 impl<K: Connects> Begun<K> {
+    /// This host, as it describes itself.
+    pub const fn own(&self) -> &Described {
+        &self.own
+    }
+
     /// Loses the start for `error`, on every host, and gives what this one fails with: that, unless the start was lost before.
     pub fn fail(self, error: BuildError) -> BuildError {
         let lost = lost_before(&self.start, &error.to_string());
@@ -117,7 +123,32 @@ impl<K: Connects> Begun<K> {
         within_memory(&self.own, connected)
     }
 
-    /// The same, for a host that only passes on what others say, and needs no device.
+    /// Takes this host's networks, which are to be connected in this order, as every host does.
+    pub fn take_networks(&mut self) -> Vec<Wiring> {
+        let own = |wiring: &Wiring| wiring.hosts.contains(&self.own.name);
+        mem::take(&mut self.networks)
+            .into_iter()
+            .filter(own)
+            .collect()
+    }
+
+    /// What `over` gives of the networks that it connects one at a time, and the start, whose networks are closed. Threads at them hold `work`. `over`
+    /// has let go of every link once it returns.
+    pub fn over_steps<T>(
+        self,
+        work: Arc<NetworkWork>,
+        over: impl FnOnce(Stepwise<'_, K>, &Loss<'_, K::Control>) -> BuildResult<T>,
+    ) -> BuildResult<(Start, T)> {
+        let connecting = Connecting::of(self.start, self.kinds).as_work(work);
+        let (networks, (is_own, served)) = connecting.stepwise(&self.own, self.until, |steps| {
+            let loss = Loss::over(steps.networks());
+            let served = over(steps, &loss);
+            (loss.ended(&served), served)
+        })?;
+        settled(networks, is_own, served)
+    }
+
+    /// The same as [`connect`](Self::connect), for a host that only passes on what others say, and needs no device.
     pub fn forward(self) -> BuildResult<Networks<K::Control>> {
         let connecting = Connecting::of(self.start, self.kinds);
         let networks = connecting.forward(&self.own, self.networks, self.until)?;
@@ -152,7 +183,30 @@ pub struct Loss<'a, C: Control> {
     own: OnceLock<bool>,
 }
 
-impl<C: Control> Loss<'_, C> {
+impl<'a, C: Control> Loss<'a, C> {
+    /// Nothing yet, of a session over `networks`.
+    pub const fn over(networks: &'a Networks<C>) -> Self {
+        Self {
+            networks,
+            own: OnceLock::new(),
+        }
+    }
+
+    /// Tells what stops this host from connecting its networks, unless something was told before, and aborts them: then nobody waits for one.
+    pub fn abort(&self, why: &str) -> bool {
+        let first = self.tell(why, false);
+        self.networks.abort(why);
+        first
+    }
+
+    /// Tells what `served` failed with, if it did and nothing was told before, and gives whether the start was lost for what was told here.
+    fn ended<T>(self, served: &BuildResult<T>) -> bool {
+        if let Err(error) = served {
+            self.tell(&error.to_string(), error.is_lost());
+        }
+        self.own.into_inner().unwrap_or_default()
+    }
+
     /// Loses the start for `why`, which is that of a link that was lost if `of_link`, unless something was told before; and whether nothing was.
     pub fn tell(&self, why: &str, of_link: bool) -> bool {
         let mut first = false;
@@ -174,10 +228,7 @@ pub fn over_one_link<L, C: Control, T>(
         networks,
         mut links,
     } = connected;
-    let loss = Loss {
-        networks: &networks,
-        own: OnceLock::new(),
-    };
+    let loss = Loss::over(&networks);
     let served = match (links.pop(), links.is_empty()) {
         (
             Some(Linked {
@@ -190,12 +241,19 @@ pub fn over_one_link<L, C: Control, T>(
             Err(Error::contract(KindError::Talks).into())
         }
     };
+    let is_own = loss.ended(&served);
+    settled(networks, is_own, served)
+}
+
+/// `served` over `networks`, all of whose links are closed or dropped, and the start, once the networks are closed. If serving failed, that is the start's
+/// loss if it `is_own`.
+fn settled<C: Control, T>(
+    networks: Networks<C>,
+    is_own: bool,
+    served: BuildResult<T>,
+) -> BuildResult<(Start, T)> {
     match served {
         Ok(did) => Ok((closed(networks, Some(Instant::now() + SHUTDOWN))?, did)),
-        Err(error) => {
-            loss.tell(&error.to_string(), error.is_lost());
-            let own = loss.own.into_inner().unwrap_or_default();
-            Err(failed(networks, own, error))
-        }
+        Err(error) => Err(failed(networks, is_own, error)),
     }
 }

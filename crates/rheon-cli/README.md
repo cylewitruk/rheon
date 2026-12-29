@@ -142,7 +142,7 @@ device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which o
 | `listen` | A leader | Where others join. Needed if `over` names a device of another host, and refused if not |
 | `also_wait_for` | A leader | Hosts that no cable says, such as one that passes messages on behind a switch |
 | `[model]` `folder`, `on` | A leader | The model's folder, unless `--model` names one, and the device that it runs on. Also `family`, `stored_as`, `experts_from`, `text` |
-| `[experts]` `over` | A leader | The devices that share the experts: `"gpu"`, one of the host's own, or `"shelf.gpu"`, another's. The model's alone, if left out |
+| `[experts]` `over` | A leader | The devices that share the experts: `"gpu"`, one of the host's own, or `"shelf.gpu"`, another's. The model's alone, if left out. `{ device = "shelf.gpu", through = "left" }` chooses the port of this host that requests to another host's device leave through, for hosts that several cables connect |
 | `[settings]` | Both | [Settings](#to-know), over the preset and under `--settings` and `--set` |
 | `[settings]` `devices.NAME` | Both | Settings of one of the host's devices: its backend's section, `store`, `load` and `guesses`. In each layer they win over what that says for all |
 | `[settings]` `cluster.join_s`, `cluster.connect_s` | Both | How long hosts are waited for, and networks: 300 s each. A worker waits for its leader for as long as it takes, and has the second alone |

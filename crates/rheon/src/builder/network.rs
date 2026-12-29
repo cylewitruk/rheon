@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub use links::{AsItsKind, Limited, LinkError, WithinLimit};
 pub use owner::{
     Connected, Connecting, FirstFailure, KindError, Linked, NetworkWork, Networks, StartError,
+    Stepwise,
 };
 pub use shared::{Among, Mine, Numbered, Own, Shares};
 

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     CommandError, ConfigError, Failure, Files, Linking, Loads, Offered, Role, Target,
-    config::{Does, File, Leads, Named, Works},
+    config::{Does, File, Leads, Named, Shared, Works},
     platform::Platform,
     settings::{
         Layers, Settings, cluster, guesses, placement,
@@ -356,7 +356,8 @@ struct Sharers {
 }
 
 impl Sharers {
-    fn of(file: &File<Leads>) -> Result<Self, Failure> {
+    /// Those of `file`, which describes `host`.
+    fn of(file: &File<Leads>, host: &Host<Local>) -> Result<Self, Failure> {
         let mut sharers = Self {
             own: false,
             beside: Vec::new(),
@@ -370,8 +371,12 @@ impl Sharers {
                 return Ok(sharers);
             }
         };
-        for name in names {
-            match file.named(name)? {
+        for Shared { device, through } in names {
+            let which = file.named(device)?;
+            if let (Named::Own(_), Some(_)) = (&which, through) {
+                return Err(file.wrong(ConfigError::Through(device.clone())));
+            }
+            match which {
                 Named::Own(name) if name == file.does.model.on => {
                     // One that is there twice is refused with the pool, as any other is.
                     if sharers.own {
@@ -380,7 +385,14 @@ impl Sharers {
                     sharers.own = true;
                 }
                 Named::Own(name) => sharers.beside.push(name),
-                Named::There(device) => sharers.remote.push(device),
+                Named::There(device) => sharers.remote.push(match through {
+                    Some(port) => {
+                        let port = host.described_port(port);
+                        let port = port.map_err(|error| file.wrong(Error::request(error)))?;
+                        device.through(&port)
+                    }
+                    None => device,
+                }),
             }
         }
         Ok(sharers)
@@ -427,7 +439,7 @@ pub fn leading<B: Platform, K: Linking>(
         own,
         beside,
         remote,
-    } = Sharers::of(file)?;
+    } = Sharers::of(file, &host)?;
     let all = usize::from(own) + beside.len() + remote.len();
     let elsewhere = beside.len() + remote.len();
     if elsewhere > 0 && offered.loads == Loads::Dense {

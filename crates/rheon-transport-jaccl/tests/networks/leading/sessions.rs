@@ -205,7 +205,7 @@ fn a_worker_goes_on_after_each_way_that_a_leader_goes() {
         &Begins {
             networks,
             rows: 512,
-            asks: asks_the_tower(&[("gpu", "experts")]),
+            asks: asks_the_tower("left", &[("gpu", "experts")]),
         },
     )
     .unwrap();
@@ -286,12 +286,13 @@ impl Service<Backend> for Quiet {
     }
 }
 
-/// What the leader says that it asks of the tower: of each device, a service.
-fn asks_the_tower(asked: &[(&str, &str)]) -> Vec<Asked> {
+/// What the leader says that it asks of the tower over `network`: of each device, a service.
+fn asks_the_tower(network: &str, asked: &[(&str, &str)]) -> Vec<Asked> {
     let asked = asked.iter().map(|(device, service)| Asked {
         host: "tower".into(),
         device: (*device).into(),
         service: (*service).into(),
+        network: network.into(),
     });
     asked.collect()
 }
@@ -302,7 +303,7 @@ impl Cluster {
     fn connects(&self, name: &str, asked: &[(&str, &str)]) -> ByHand {
         let start = self.gathers();
         let networks = self.wired(name);
-        let asks = asks_the_tower(asked);
+        let asks = asks_the_tower(name, asked);
         let begins = Begins {
             networks,
             rows: 1,

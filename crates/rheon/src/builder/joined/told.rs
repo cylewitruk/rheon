@@ -31,7 +31,7 @@ pub struct Begins {
     pub networks: Vec<Wiring>,
     /// Rows of the longest step.
     pub rows: usize,
-    /// What the leader asks of the others. Those of one host share the link to it, on which each has its place among them as its number.
+    /// What the leader asks of the others. Those of one host over one network share a link, on which each has its place among them as its number.
     pub asks: Vec<Asked>,
 }
 
@@ -44,6 +44,8 @@ pub struct Asked {
     pub device: String,
     /// The service.
     pub service: String,
+    /// The network over which it is asked.
+    pub network: String,
 }
 
 /// What it tells them last, once nobody asks any more: that each closes its networks.

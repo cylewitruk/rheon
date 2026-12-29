@@ -76,7 +76,7 @@ use std::{
 };
 
 use rheon_cluster::{
-    DeviceId, Profile, RemoteDevice, Resolved, Topology,
+    DeviceId, Leg, Profile, RemoteDevice, Resolved, Topology,
     description::Host,
     join::{JoinError, Leading, Listen, Start as Begun},
 };
@@ -276,6 +276,27 @@ pub enum JoinedError {
         /// The rows.
         rows: usize,
     },
+    /// A device is to be reached through a port of another host than the engine's.
+    #[error("device {device} is to be reached through port {port}, which isn't one of this host's")]
+    NotOwnPort {
+        /// The device.
+        device: String,
+        /// The port.
+        port: String,
+    },
+    /// No network to a device starts at the port that was chosen for it.
+    #[error(
+        "no network leads from port {port} to device {device}; ports that do: {}",
+        listed(.others)
+    )]
+    Port {
+        /// The port.
+        port: String,
+        /// The device.
+        device: String,
+        /// The ports at which networks to it start.
+        others: Vec<String>,
+    },
     /// Nothing leads to a device that is asked, or its link was taken.
     #[error("no link to device {0}")]
     NoLink(String),
@@ -304,6 +325,8 @@ pub struct Leads<K, P> {
 pub struct LeadsStarted<B, K: Connects, S> {
     provider: S,
     asks: Vec<Asks>,
+    /// The same with their networks, once the others have joined.
+    routed: Vec<Routed>,
     /// Rows of the longest step.
     rows: usize,
     backend: Arc<B>,
@@ -330,45 +353,73 @@ fn is_unlinked(error: &Error) -> bool {
     asked.is_some_and(|asked: &AskedError| asked.source.is_lost())
 }
 
-/// Fails unless each of `asks` is of another host than `own`, once. Hosts are told apart by their names, as they do so themselves.
-fn check_asked(asks: &[Asks], own: &Host) -> Result<()> {
-    let told = as_told(asks);
+/// A service that is asked, and the network over which that goes.
+#[derive(Clone, Debug)]
+struct Routed {
+    asks: Asks,
+    network: String,
+}
+
+/// Fails unless each of `asks` is of another host than `own`, once, and is to be reached through a port of the host that has `model`, if through any.
+/// Hosts are told apart by their names, as they do so themselves.
+fn check_asked(asks: &[Asks], own: &Host, model: &DeviceId) -> Result<()> {
+    let is_same =
+        |a: &Asks, b: &Asks| (named(&a.device), a.service) == (named(&b.device), b.service);
     for (at, asked) in asks.iter().enumerate() {
+        let device = || asked.device.to_string();
         if asked.device.host() == own.name {
-            return Err(Error::request(JoinedError::Own(asked.device.to_string())));
+            return Err(Error::request(JoinedError::Own(device())));
         }
-        if told[..at].contains(&told[at]) {
+        if asks[..at].iter().any(|before| is_same(before, asked)) {
             return Err(Error::request(JoinedError::Twice {
-                device: asked.device.to_string(),
+                device: device(),
                 service: asked.service.to_owned(),
+            }));
+        }
+        if let Some(port) = asked.device.port().filter(|port| !port.is_beside(model)) {
+            return Err(Error::request(JoinedError::NotOwnPort {
+                device: device(),
+                port: port.to_string(),
             }));
         }
     }
     Ok(())
 }
 
-/// Those of `asks` that are of each host, the hosts in the order in which they are first asked. A host's have their numbers on the link to it by
-/// this.
-fn by_host(asks: &[Asks]) -> Vec<(String, Vec<&Asks>)> {
-    let mut hosts = Vec::<(String, Vec<_>)>::new();
-    for asked in asks {
-        let host = asked.device.host();
-        match hosts.iter_mut().find(|(own, _)| *own == host) {
-            Some((_, of_host)) => of_host.push(asked),
-            None => hosts.push((host, vec![asked])),
-        }
-    }
-    hosts
+/// The names of a device's host and of the device, which tell it from others between hosts.
+fn named(device: &RemoteDevice) -> (String, String) {
+    (device.host(), device.name().to_owned())
 }
 
-/// `asks`, as every host is told them.
-fn as_told(asks: &[Asks]) -> Vec<Asked> {
-    let asked = |Asks { device, service }: &Asks| Asked {
-        host: device.host(),
-        device: device.name().to_owned(),
-        service: (*service).to_owned(),
+/// `items` by the `key` of each, in the order in which keys and items first come.
+fn grouped<'a, T, K: PartialEq>(items: &'a [T], key: impl Fn(&'a T) -> K) -> Vec<(K, Vec<&'a T>)> {
+    let mut groups = Vec::<(K, Vec<_>)>::new();
+    for item in items {
+        let key = key(item);
+        match groups.iter_mut().find(|(own, _)| *own == key) {
+            Some((_, group)) => group.push(item),
+            None => groups.push((key, vec![item])),
+        }
+    }
+    groups
+}
+
+/// The services of `routed` on each link, which a host and a network identify. Their order on a link gives them their numbers.
+fn by_link(routed: &[Routed]) -> Vec<((String, &str), Vec<&Routed>)> {
+    grouped(routed, |routed| {
+        (routed.asks.device.host(), routed.network.as_str())
+    })
+}
+
+/// `routed`, as every host is told them.
+fn as_told(routed: &[Routed]) -> Vec<Asked> {
+    let asked = |Routed { asks, network }: &Routed| Asked {
+        host: asks.device.host(),
+        device: asks.device.name().to_owned(),
+        service: asks.service.to_owned(),
+        network: network.clone(),
     };
-    asks.iter().map(asked).collect()
+    routed.iter().map(asked).collect()
 }
 
 /// Fails unless the host of `asked` has the device, and gives the service on it, by its description in `topology` and what it `says`.
@@ -398,45 +449,84 @@ fn check_gives(asked: &Asks, topology: &Topology, says: &Says) -> Result<()> {
     Ok(())
 }
 
-/// The networks that `asks` need of those that `resolved` has, for messages of up to `needs` bytes, those of a step of `rows` rows. Each host is
-/// asked over one that has it and the leader, the first of those that carry so much.
-fn wired(resolved: &Resolved, asks: &[Asks], (needs, rows): (usize, usize)) -> Result<Vec<Wiring>> {
-    let names = |host: usize| resolved.topology().hosts[host].name.clone();
+/// The leg over which each of `asks` goes from the first host of `resolved`, for messages of up to `needs` bytes, those of a step of `rows` rows. It is
+/// the first that carries so much: of those that start at the device's port, if one was chosen, else first of those that no other device of its host
+/// is to be reached by.
+fn legs(resolved: &Resolved, asks: &[Asks], (needs, rows): (usize, usize)) -> Result<Vec<Leg>> {
     // What a leg is priced by is measured by nobody yet: they come by their networks' order.
     let ways = resolved.ways(0, 0);
-    let leg_to = |asked: &Asks| {
+    let from_here: Vec<_> = ways.legs().filter(|leg| leg.from == 0).collect();
+    let names = |host: usize| resolved.topology().hosts[host].name.clone();
+    let network = |leg: &Leg| &resolved.networks()[resolved.pairs()[leg.pair].network];
+    let port = |leg: &Leg| {
+        let paths = resolved.pairs()[leg.pair].from(0);
+        paths.and_then(|[there, _]| there.port.clone())
+    };
+    let largest = |leg: &Leg| resolved.pairs()[leg.pair].limits.largest;
+    let carries = |leg: &&Leg| largest(leg).is_none_or(|largest| largest >= needs as u64);
+
+    // Those to the host of `asked`, that start at its port if one was chosen.
+    let candidates = |asked: &Asks| -> Result<Vec<Leg>> {
         let host = asked.device.host();
         let to = resolved.host(&host);
-        let legs = ways
-            .legs()
-            .filter(|leg| leg.from == 0 && Some(leg.to) == to);
-        let largest = |pair: usize| resolved.pairs()[pair].limits.largest;
-
-        let mut most = None;
-        for leg in legs {
-            match largest(leg.pair) {
-                Some(largest) if largest < needs as u64 => {
-                    most = most.max(Some((largest, leg.pair)));
-                }
-                _ => return Ok(leg),
-            }
-        }
-        Err(Error::request(match most {
-            None => JoinedError::Apart {
+        let mut legs = from_here.clone();
+        legs.retain(|leg| Some(leg.to) == to);
+        if legs.is_empty() {
+            return Err(Error::request(JoinedError::Apart {
                 from: names(0),
                 to: host,
-            },
-            Some((largest, pair)) => JoinedError::Largest {
-                host,
-                network: (resolved.networks()[resolved.pairs()[pair].network].name).clone(),
-                largest,
-                needs,
-                rows,
-            },
-        }))
+            }));
+        }
+
+        let Some(chosen) = asked.device.port() else {
+            return Ok(legs);
+        };
+        let mut others: Vec<_> = legs.iter().filter_map(port).collect();
+        others.sort_unstable();
+        others.dedup();
+        legs.retain(|leg| port(leg) == Some(chosen.name()));
+        if legs.is_empty() {
+            let own = |port| format!("{}.{port}", names(0));
+            return Err(Error::request(JoinedError::Port {
+                port: chosen.to_string(),
+                device: asked.device.to_string(),
+                others: others.into_iter().map(own).collect(),
+            }));
+        }
+        Ok(legs)
     };
-    let legs = asks.iter().map(leg_to).collect::<Result<Vec<_>>>()?;
-    Ok(Wiring::of(resolved, legs))
+    let too_small = |legs: &[Leg]| {
+        let most = legs.iter().max_by_key(|leg| largest(leg));
+        let most = most.unwrap_or_else(|| unreachable!("there are some"));
+        Error::request(JoinedError::Largest {
+            host: names(most.to),
+            network: network(most).name.clone(),
+            largest: largest(most).unwrap_or_default(),
+            needs,
+            rows,
+        })
+    };
+
+    // Ports that were chosen come first, so that the order of devices makes no difference.
+    let mut chosen = Vec::with_capacity(asks.len());
+    for asked in asks {
+        let legs = candidates(asked)?;
+        let first = legs.iter().find(carries).copied();
+        let first = first.ok_or_else(|| too_small(&legs))?;
+        chosen.push(asked.device.port().map(|_| first));
+    }
+    let taken: Vec<_> = chosen.iter().flatten().map(|leg| leg.pair).collect();
+    let legs = asks.iter().zip(chosen).map(|(asked, chosen)| {
+        if let Some(chosen) = chosen {
+            return Ok(chosen);
+        }
+        let legs = candidates(asked)?;
+        let mut carry = legs.iter().filter(carries);
+        let free = carry.clone().find(|leg| !taken.contains(&leg.pair));
+        let any = free.or_else(|| carry.next()).copied();
+        any.ok_or_else(|| too_small(&legs))
+    });
+    legs.collect()
 }
 
 /// Bytes of the largest message of a start and of its steps of `rows` rows, as far as `own`, the model's files here, describe the experts: what
@@ -468,9 +558,8 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
     {
         let joined = self.joined.take();
         let joined = joined.ok_or_else(|| Error::contract(RankError::Repeated))?;
-        let hosts: Vec<_> = (by_host(&self.asks).into_iter())
-            .map(|(host, _)| host)
-            .collect();
+        let hosts = grouped(&self.asks, |asks| asks.device.host()).into_iter();
+        let hosts: Vec<_> = hosts.map(|(host, _)| host).collect();
         let until = end_of(joined.waits.join);
         let gathered = joined.listen.gather(self.own.clone(), hosts, until);
         let Leading {
@@ -481,13 +570,14 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
 
         // Whatever goes wrong here is told to every host as it is.
         let planned = planned::<K>(&topology, says, &self.asks, (needs, self.rows));
-        let planned = planned.and_then(|networks| {
+        let planned = planned.and_then(|(networks, routed)| {
             let begins = Begins {
                 networks,
                 rows: self.rows,
-                asks: as_told(&self.asks),
+                asks: as_told(&routed),
             };
             told::tell(&start, &begins).map_err(StartError::of)?;
+            self.routed = routed;
             Ok(begins.networks)
         });
         let wirings = planned.inspect_err(|error| {
@@ -501,35 +591,51 @@ impl<B, K: Connects, S> LeadsStarted<B, K, S> {
         let Connected { networks, links } = within_memory(&self.own, connected)?;
         self.networks = Some(networks);
 
-        // Whoever is asked on one host shares the link to it.
-        let mut asked = BTreeMap::from_iter(by_host(&self.asks));
+        // Whoever is asked on one host over one network shares the link.
+        let asked = by_link(&self.routed);
         let mut to_each = Vec::new();
-        for Linked { host, link, .. } in links {
-            let asked = asked.remove(&host).unwrap_or_default();
-            let links = link.shared_by(asked.len())?;
-            to_each.extend(asked.into_iter().cloned().zip(links));
+        for Linked {
+            host,
+            network,
+            link,
+            ..
+        } in links
+        {
+            let on_it = |((of, over), _): &&((String, &str), _)| (of, *over) == (&host, &network);
+            let on_it = asked.iter().find(on_it).map_or(&[][..], |(_, asked)| asked);
+            let links = link.shared_by(on_it.len())?;
+            to_each.extend(on_it.iter().map(|routed| routed.asks.clone()).zip(links));
         }
         Ok(to_each)
     }
 }
 
-/// The networks that `asks` need of the hosts of `topology`, each of which `says` what it gives; see [`wired`].
+/// The networks that `asks` need of the hosts of `topology`, each of which `says` what it gives, and over which of them each goes; see [`legs`].
 fn planned<K: Connects>(
     topology: &Topology,
     mut says: BTreeMap<String, Value>,
     asks: &[Asks],
     sizes: (usize, usize),
-) -> BuildResult<Vec<Wiring>> {
+) -> BuildResult<(Vec<Wiring>, Vec<Routed>)> {
     let resolved = topology.resolve::<K>(&Profile::default());
     let resolved = resolved.map_err(Error::request)?;
-    for (host, asked) in by_host(asks) {
+    for (host, asked) in grouped(asks, |asks| asks.device.host()) {
         let said = says.remove(&host).unwrap_or_default();
         let said = told::read(said, &host).map_err(StartError::of)?;
         for asked in asked {
             check_gives(asked, resolved.topology(), &said)?;
         }
     }
-    Ok(wired(&resolved, asks, sizes)?)
+    let legs = legs(&resolved, asks, sizes)?;
+    let routed = asks.iter().zip(&legs).map(|(asks, leg)| {
+        let network = resolved.pairs()[leg.pair].network;
+        Routed {
+            asks: asks.clone(),
+            network: resolved.networks()[network].name.clone(),
+        }
+    });
+    let routed = routed.collect();
+    Ok((Wiring::of(&resolved, legs), routed))
 }
 
 impl<B, E, K, P> ExpertProvider<B, E> for Leads<K, P>
@@ -554,13 +660,14 @@ where
         let asks = self.provider.asks();
         let own = on.device.described().map_err(Error::request)?;
         let own = own.connecting::<K>().map_err(Error::request)?;
-        check_asked(&asks, &own)?;
+        check_asked(&asks, &own, on.device)?;
 
         let work = Arc::<NetworkWork>::default();
         on.devices.ends(on.device, Arc::clone(&work));
         Ok(LeadsStarted {
             provider: self.provider.start(on)?,
             asks,
+            routed: Vec::new(),
             rows: on.rows,
             backend: Arc::clone(on.backend),
             own,
@@ -637,7 +744,7 @@ where
             Ok(provider) => Ok(Led {
                 provider,
                 networks,
-                asks: started.asks,
+                asks: started.routed,
                 served: Arc::default(),
             }),
             Err(error) => {
@@ -663,7 +770,7 @@ where
 pub struct Led<R, C: Control> {
     provider: R,
     networks: Networks<C>,
-    asks: Vec<Asks>,
+    asks: Vec<Routed>,
     served: Arc<OnceLock<Reported>>,
 }
 
@@ -745,9 +852,9 @@ impl<B: Backend, R: Provides<B>, C: Control> Provides<B> for Led<R, C> {
 }
 
 /// Ends `start` by `until`, once each host that `asks` names has said what its services did: that.
-fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, StartError> {
+fn finished(start: Begun, asks: &[Routed], until: Instant) -> Result<Reported, StartError> {
     let mut reported = Reported::new();
-    for (host, asked) in by_host(asks) {
+    for (host, asked) in grouped(asks, |routed| routed.asks.device.host()) {
         let did = told::heard_from(&start, &host, Some(until)).and_then(|Did { reports }| {
             // It doesn't say what it was asked to.
             let whole = reports.len() == asked.len();
@@ -758,7 +865,7 @@ fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, Sta
             start.abort(&error.to_string());
             StartError::of(error)
         })?;
-        reported.extend(asked.into_iter().cloned().zip(did));
+        reported.extend(asked.into_iter().map(|routed| routed.asks.clone()).zip(did));
     }
 
     start.finish(until).map_err(StartError::of)?;
@@ -768,7 +875,7 @@ fn finished(start: Begun, asks: &[Asks], until: Instant) -> Result<Reported, Sta
 /// What a provider counted that other hosts were asked for, `C`, and what these report once the start has ended in order.
 pub struct LedCounts<C> {
     provider: C,
-    asks: Vec<Asks>,
+    asks: Vec<Routed>,
     served: Arc<OnceLock<Reported>>,
 }
 
@@ -795,7 +902,7 @@ impl<B: Backend, R: Reports<B>, C: Control> Reports<B> for Led<R, C> {
 /// `report`, of what was counted of the devices that `asks` names, with who shares a link, and what each service says that it did, `served`.
 fn with_served(
     mut report: Map<String, Value>,
-    asks: &[Asks],
+    asks: &[Routed],
     served: &[(Asks, Value)],
 ) -> Map<String, Value> {
     let mut say = |device: &str, name: &str, value: Value| {
@@ -805,10 +912,30 @@ fn with_served(
         }
     };
 
-    for (_, asked) in by_host(asks) {
+    // The devices on any of the links that a device's services go over, itself among them, each once.
+    let links = by_link(asks);
+    let sharing = |device: &RemoteDevice| {
+        let name = |routed: &&Routed| routed.asks.device.to_string();
+        let is_own = |routed: &&Routed| named(&routed.asks.device) == named(device);
+        let mut names = Vec::new();
+        for (_, on_it) in &links {
+            if !on_it.iter().any(is_own) {
+                continue;
+            }
+            for name in on_it.iter().map(name) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    };
+
+    for (_, asked) in grouped(asks, |routed| routed.asks.device.host()) {
         // Each with the services that it is asked for, and what these did that say so.
         let mut devices = Vec::<(&RemoteDevice, usize, Map<_, _>)>::new();
-        for Asks { device, service } in asked {
+        for Routed { asks, .. } in asked {
+            let Asks { device, service } = asks;
             let known = devices
                 .iter()
                 .position(|(own, ..)| own.name() == device.name());
@@ -828,12 +955,11 @@ fn with_served(
             );
         }
 
-        let names: Vec<_> = (devices.iter())
-            .map(|(device, ..)| device.to_string())
-            .collect();
-        for ((_, services, did), device) in devices.into_iter().zip(&names) {
-            if names.len() > 1 {
-                say(device, "link_shared_by", json!(names));
+        for (device, services, did) in devices {
+            let shared_by = sharing(device);
+            let device = &device.to_string();
+            if shared_by.len() > 1 {
+                say(device, "link_shared_by", json!(shared_by));
             }
             if services > 1 && !did.is_empty() {
                 say(device, "served", Value::Object(did));
@@ -869,9 +995,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let join = Join::to(listener.local_addr().unwrap().to_string());
         let described = |name: &str| Host::local(name).description().unwrap();
-        let asks = others.map(|(name, _)| Asks {
-            device: Host::remote(name).device("gpu"),
-            service: "experts",
+        let asks = others.map(|(name, _)| Routed {
+            asks: Asks {
+                device: Host::remote(name).device("gpu"),
+                service: "experts",
+            },
+            network: "cable".into(),
         });
 
         thread::scope(|scope| {
@@ -884,7 +1013,7 @@ mod tests {
                     part(start)
                 })
             });
-            let hosts = asks.iter().map(|asked| asked.device.host());
+            let hosts = asks.iter().map(|asked| asked.asks.device.host());
             let gathered = Listen::on(listener).gather(described("desk"), hosts, soon());
             let start = gathered.unwrap().start;
             // One that hears it first may be gone before another does.
@@ -955,10 +1084,14 @@ mod tests {
             tower.device("cores"),
             shelf.device("gpu"),
         );
-        let asked = |device: &RemoteDevice, service| Asks {
-            device: device.clone(),
-            service,
+        let over = |device: &RemoteDevice, service, network: &str| Routed {
+            asks: Asks {
+                device: device.clone(),
+                service,
+            },
+            network: network.to_owned(),
         };
+        let asked = |device: &RemoteDevice, service| over(device, service, "cable");
         let asks = [
             asked(&gpu, "experts"),
             asked(&other, "experts"),
@@ -966,7 +1099,11 @@ mod tests {
             asked(&gpu, "drafts"),
         ];
         let did = [json!(1), json!(2), Value::Null, json!(4)];
-        let served: Vec<_> = asks.iter().cloned().zip(did).collect();
+        let served: Vec<_> = asks
+            .iter()
+            .map(|asked| asked.asks.clone())
+            .zip(did)
+            .collect();
 
         let counted = Map::from_iter([("tower.gpu".to_owned(), json!({"requests": 7}))]);
         let shared = json!(["tower.gpu", "tower.cores"]);
@@ -983,9 +1120,37 @@ mod tests {
         assert_eq!(report["tower.gpu"], json!({"link_shared_by": shared}));
         assert!(!report.contains_key("shelf.gpu"));
         // One that has nothing to say doesn't hide whose the other's is.
-        let served = [(asks[0].clone(), Value::Null), (asks[3].clone(), json!(4))];
+        let served = [
+            (asks[0].asks.clone(), Value::Null),
+            (asks[3].asks.clone(), json!(4)),
+        ];
         let report = with_served(Map::new(), &asks, &served);
         assert_eq!(report["tower.gpu"]["served"], json!({"drafts": 4}));
+
+        // Services over two networks, each shared with another device; and one device on a link of its own.
+        let (npu, card) = (tower.device("npu"), tower.device("card"));
+        let asks = [
+            over(&gpu, "experts", "left"),
+            over(&cores, "experts", "left"),
+            over(&npu, "experts", "right"),
+            over(&gpu, "drafts", "right"),
+            over(&card, "experts", "third"),
+        ];
+        let report = with_served(Map::new(), &asks, &[]);
+        let shared_by = |device: &str| report.get(device).map(|own| own["link_shared_by"].clone());
+        assert_eq!(
+            shared_by("tower.gpu"),
+            Some(json!(["tower.gpu", "tower.cores", "tower.npu"]))
+        );
+        assert_eq!(
+            shared_by("tower.cores"),
+            Some(json!(["tower.gpu", "tower.cores"]))
+        );
+        assert_eq!(
+            shared_by("tower.npu"),
+            Some(json!(["tower.npu", "tower.gpu"]))
+        );
+        assert_eq!(shared_by("tower.card"), None);
     }
 
     #[test]

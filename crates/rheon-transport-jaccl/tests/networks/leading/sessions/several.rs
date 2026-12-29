@@ -405,12 +405,23 @@ fn a_service_that_fails_or_panics_ends_the_session_for_all() {
     }
 }
 
-/// A [`CopiedPair`] whose serving end breaks as it takes the request `break`: it panics, or else fails, though the link isn't lost.
-#[derive(Clone)]
-struct Breaks(CopiedPair, bool);
+/// How the serving end of a link breaks, though the link isn't lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// It fails as it takes the request `break`.
+    Fails,
+    /// It panics as it takes that.
+    Panics,
+    /// It fails as it closes, on the network of this name.
+    Closes(&'static str),
+}
 
-/// The end of its link.
-struct Breaking(<CopiedPair as ConnectsOn<Backend>>::Link, bool);
+/// A [`CopiedPair`] whose serving end breaks.
+#[derive(Clone)]
+struct Breaks(CopiedPair, How);
+
+/// The end of its link, and whether that closes.
+struct Breaking(<CopiedPair as ConnectsOn<Backend>>::Link, How, bool);
 
 impl NetworkKind for Breaks {
     const NAME: &'static str = CopiedPair::NAME;
@@ -444,7 +455,8 @@ impl ConnectsOn<Backend> for Breaks {
         backend: &Arc<Backend>,
     ) -> Result<Vec<Breaking>> {
         let links = self.0.connect(member, control, backend)?.into_iter();
-        Ok(links.map(|link| Breaking(link, self.1)).collect())
+        let closes = !matches!(self.1, How::Closes(name) if name == member.wiring().name);
+        Ok(links.map(|link| Breaking(link, self.1, closes)).collect())
     }
 }
 
@@ -454,7 +466,7 @@ impl Answers for Breaking {
     fn next(&self, until: Option<Instant>) -> Result<Option<Self::Request>> {
         let next = self.0.next(until)?;
         if next.as_ref().is_some_and(|next| next.bytes() == b"break") {
-            assert!(!self.1, "out of paper");
+            assert!(self.1 != How::Panics, "out of paper");
             return Err(rheon::Error::contract(io::Error::other("out of paper")));
         }
         Ok(next)
@@ -485,20 +497,25 @@ impl ServingLink<Backend> for Breaking {
     }
 
     fn close(self, until: Option<Instant>) -> Result<()> {
-        ServingLink::<Backend>::close(self.0, until)
+        ServingLink::<Backend>::close(self.0, until)?;
+        if self.2 {
+            return Ok(());
+        }
+        Err(rheon::Error::contract(io::Error::other("out of glue")))
     }
 }
 
 /// It is nobody's of the services, which wait for requests as it does and have some: every host hears what it was.
 #[test]
 fn a_link_that_no_more_can_be_taken_from_ends_the_session() {
-    for panics in [false, true] {
+    for how in [How::Fails, How::Panics] {
+        let panics = how == How::Panics;
         let cluster = Cluster::of(&["desk", "tower"], &[("copied", "desk", "tower")]);
         let devices = ["gpu", "cores"].map(|name| cluster.device("tower", name));
         let (hears, ended) = hears();
         let copied = CopiedPair::on(&cluster.fabric, JacclPairCopied::new());
         let handle = Worker::on(cluster.host("tower"))
-            .connecting(Breaks(copied, panics))
+            .connecting(Breaks(copied, how))
             .serving(&devices[0], Echo::<0>::default())
             .serving(&devices[1], Echo::<1>::default())
             .on_session_ended(hears)
@@ -595,7 +612,7 @@ fn a_device_that_opened_beside_one_that_did_not_is_let_go_of() {
     let begins = Begins {
         networks: cluster.wired("left"),
         rows: 1,
-        asks: asks_the_tower(&[("gpu", "one"), ("cores", "two")]),
+        asks: asks_the_tower("left", &[("gpu", "one"), ("cores", "two")]),
     };
     tell(&start, &begins).unwrap();
     let why = "device tower.cores: two: asleep";
@@ -812,7 +829,7 @@ fn services_that_cannot_be_told_apart_or_found_are_refused() {
         let begins = Begins {
             networks: cluster.wired("left"),
             rows: 1,
-            asks: asks_the_tower(&asked),
+            asks: asks_the_tower("left", &asked),
         };
         tell(&start, &begins).unwrap();
         let lost = tower.lost();
@@ -821,3 +838,5 @@ fn services_that_cannot_be_told_apart_or_found_are_refused() {
     }
     tower.stop().0.unwrap();
 }
+
+mod ports;
