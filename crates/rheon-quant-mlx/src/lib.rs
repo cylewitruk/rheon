@@ -30,7 +30,7 @@ use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, Files,
     FromFiles, HostMatrix, Layout, Numbers, PLAIN, QuantFormat, Result, TensorDesc, TensorSource,
     TensorView,
-    arithmetic::{TOGETHER, dot_each, dots_of},
+    arithmetic::{TOGETHER, dot_each, dots_into},
     escape, escaped, has_parts, part_of, unknown_encoding,
 };
 
@@ -1674,13 +1674,51 @@ pub struct GroupedInputs<'a> {
     group_size: usize,
 }
 
-/// A quantized weight matrix borrowed from its tensors, with scales and biases decoded to `f32`.
+/// A value per group of a matrix, row-major: its scales or its biases.
+#[derive(Clone, Debug)]
+enum Groups<'a> {
+    /// In a float type, `[rows, groups]`. Decoded when they are read.
+    Stored(TensorView<'a>),
+    Decoded(Vec<f32>),
+}
+
+impl<'a> Groups<'a> {
+    /// The values of `tensor`. Fails if they aren't floats.
+    fn stored(tensor: &TensorView<'a>) -> Result<Self> {
+        // Decoding no rows checks the type.
+        tensor.slice(0..0)?.to_f32s()?;
+        Ok(Self::Stored(tensor.clone()))
+    }
+
+    /// The values of `rows`, with `per_row` in each.
+    fn rows(&self, rows: Range<usize>, per_row: usize) -> Cow<'_, [f32]> {
+        match self {
+            Self::Stored(tensor) => {
+                let rows = tensor.slice(rows).and_then(|rows| rows.to_f32s());
+                Cow::Owned(rows.expect("checked when made"))
+            }
+            Self::Decoded(values) => {
+                Cow::Borrowed(&values[rows.start * per_row..rows.end * per_row])
+            }
+        }
+    }
+
+    fn into_owned(self) -> Groups<'static> {
+        Groups::Decoded(match self {
+            Self::Stored(tensor) => tensor.to_f32s().expect("checked when made"),
+            Self::Decoded(values) => values,
+        })
+    }
+}
+
+/// A quantized weight matrix. One made from tensors reads them where they are, and decodes a row's scales and biases when it uses
+/// the row. An [owned](Self::into_owned) one has them decoded.
 #[derive(Clone, Debug)]
 pub struct AffineWeight<'a> {
     packed: Cow<'a, [u8]>,
     scale_dtype: DType,
-    scales: Vec<f32>,
-    biases: Vec<f32>,
+    scales: Groups<'a>,
+    biases: Groups<'a>,
     rows: usize,
     cols: usize,
     params: AffineParams,
@@ -1690,16 +1728,16 @@ impl<'a> AffineWeight<'a> {
     /// Checks the three tensors of one matrix against each other and `params`.
     pub fn new(
         weight: &TensorView<'a>,
-        scales: &TensorView<'_>,
-        biases: &TensorView<'_>,
+        scales: &TensorView<'a>,
+        biases: &TensorView<'a>,
         params: AffineParams,
     ) -> Result<Self> {
         let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
         Ok(Self {
             packed: Cow::Borrowed(weight.bytes()),
             scale_dtype: scales.desc().dtype,
-            scales: scales.to_f32s()?,
-            biases: biases.to_f32s()?,
+            scales: Groups::stored(scales)?,
+            biases: Groups::stored(biases)?,
             rows,
             cols,
             params,
@@ -1731,28 +1769,36 @@ impl<'a> AffineWeight<'a> {
             .decoded()?
             .ok_or_else(|| Error::mismatch(LayoutError::Paletted))?;
         let [scales, biases] = decoded.groups()?;
-        Self::new(weight, &scales, &biases, params)
+        let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
+        Ok(Self {
+            packed: Cow::Borrowed(weight.bytes()),
+            scale_dtype: scales.desc().dtype,
+            scales: Groups::stored(&scales)?.into_owned(),
+            biases: Groups::stored(&biases)?.into_owned(),
+            rows,
+            cols,
+            params,
+        })
     }
 
-    /// The same matrix, owning its packed values.
+    /// The same matrix, owning its packed values and its decoded scales and biases.
     pub fn into_owned(self) -> AffineWeight<'static> {
         AffineWeight {
             packed: Cow::Owned(self.packed.into_owned()),
             scale_dtype: self.scale_dtype,
-            scales: self.scales,
-            biases: self.biases,
+            scales: self.scales.into_owned(),
+            biases: self.biases.into_owned(),
             rows: self.rows,
             cols: self.cols,
             params: self.params,
         }
     }
 
-    /// Matrix `expert` of a stack: all three tensors carry a leading `[experts]` dimension. Only that expert's
-    /// scales and biases are decoded.
+    /// Matrix `expert` of a stack: all three tensors carry a leading `[experts]` dimension.
     pub fn expert(
         weight: &TensorView<'a>,
-        scales: &TensorView<'_>,
-        biases: &TensorView<'_>,
+        scales: &TensorView<'a>,
+        biases: &TensorView<'a>,
         params: AffineParams,
         expert: usize,
     ) -> Result<Self> {
@@ -1823,12 +1869,14 @@ impl<'a> AffineWeight<'a> {
 
     /// The scale and bias of each group of row `row`, in order.
     fn groups(&self, row: usize) -> impl Iterator<Item = (f32, f32)> {
-        let n = self.cols / self.params.group_size;
-        let range = row * n..(row + 1) * n;
-        self.scales[range.clone()]
-            .iter()
-            .copied()
-            .zip(self.biases[range].iter().copied())
+        let [scales, biases] = self.rows_groups(row..row + 1);
+        (0..scales.len()).map(move |group| (scales[group], biases[group]))
+    }
+
+    /// The scales and the biases of `rows`, each row's groups in order.
+    fn rows_groups(&self, rows: Range<usize>) -> [Cow<'_, [f32]>; 2] {
+        let per_row = self.cols / self.params.group_size;
+        [&self.scales, &self.biases].map(|groups| groups.rows(rows.clone(), per_row))
     }
 
     /// Row `row`, dequantized as an embedding: each element is an `f32` fused multiply-add of scale, value and bias,
@@ -1906,7 +1954,7 @@ impl<'a> AffineWeight<'a> {
     /// `W · x`, factored per group as MLX's quantized matrix-vector kernel does: `scale × Σ q·x + bias × Σ x`.
     /// Summation order within a group isn't MLX's, so results match the GPU within tolerance, not bitwise.
     pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
-        Ok(self.outputs(&self.inputs(x)?, 0..self.rows))
+        Ok(self.outputs(&[&self.inputs(x)?], 0..self.rows))
     }
 
     /// Prepares `x` for [`outputs`](Self::outputs).
@@ -1920,50 +1968,63 @@ impl<'a> AffineWeight<'a> {
         })
     }
 
-    /// The outputs `rows` of [`matvec`](Self::matvec).
+    /// The outputs `rows` of [`matvec`](Self::matvec) for each of `inputs`, one after another. Each row is unpacked once for all of
+    /// them.
     ///
     /// # Panics
     ///
     /// If the matrix doesn't have those rows, or `inputs` were prepared for a matrix of another width or group size.
-    pub fn outputs(&self, inputs: &GroupedInputs<'_>, rows: Range<usize>) -> Vec<f32> {
-        let width = inputs.groups.len() * inputs.group_size;
-        assert_eq!(
-            (width, inputs.group_size),
-            (self.cols, self.params.group_size),
-            "inputs prepared for another matrix"
-        );
+    pub fn outputs(&self, inputs: &[&GroupedInputs<'_>], rows: Range<usize>) -> Vec<f32> {
+        for inputs in inputs {
+            let width = inputs.groups.len() * inputs.group_size;
+            assert_eq!(
+                (width, inputs.group_size),
+                (self.cols, self.params.group_size),
+                "inputs prepared for another matrix"
+            );
+        }
 
-        let (mut out, mut values) = (Vec::with_capacity(rows.len()), Vec::new());
-        let whole = rows.end - rows.len() % TOGETHER;
-        for first in (rows.start..whole).step_by(TOGETHER) {
-            out.extend(self.products::<TOGETHER>(first, &inputs.groups, &mut values));
+        let mut outputs = vec![Vec::with_capacity(rows.len()); inputs.len()];
+        let [scales, biases] = self.rows_groups(rows.clone());
+        let per_row = self.cols / self.params.group_size;
+        let mut values = Vec::new();
+        for first in rows.clone().step_by(TOGETHER) {
+            let part = first..(first + TOGETHER).min(rows.end);
+            values.clear();
+            for row in part.clone() {
+                self.unpack(row, &mut values);
+            }
+            let groups = [&scales, &biases].map(|all| &all[(first - rows.start) * per_row..]);
+
+            for (inputs, outputs) in inputs.iter().zip(&mut outputs) {
+                if part.len() == TOGETHER {
+                    outputs.extend(self.products::<TOGETHER>(0, &values, groups, inputs));
+                } else {
+                    let products = |row| self.products::<1>(row, &values, groups, inputs);
+                    outputs.extend((0..part.len()).flat_map(products));
+                }
+            }
         }
-        for row in whole..rows.end {
-            out.extend(self.products::<1>(row, &inputs.groups, &mut values));
-        }
-        out
+        outputs.concat()
     }
 
-    /// [`matvec`](Self::matvec) for `N` rows, starting at row `first`. `inputs` has each group's inputs and their sum. `values` is a
-    /// scratch buffer for the unpacked rows.
+    /// The products of `inputs` with `N` rows, starting at row `first` of those in `values`, unpacked, and `groups`, their scales
+    /// and biases.
     fn products<const N: usize>(
         &self,
         first: usize,
-        inputs: &[(&[f32], f32)],
-        values: &mut Vec<f32>,
+        values: &[f32],
+        [scales, biases]: [&[f32]; 2],
+        inputs: &GroupedInputs<'_>,
     ) -> [f32; N] {
-        values.clear();
-        for row in first..first + N {
-            self.unpack(row, values);
-        }
-
         let mut sums = [-0.0_f32; N];
-        for (group, &(xs, total)) in inputs.iter().enumerate() {
+        for (group, &(xs, total)) in inputs.groups.iter().enumerate() {
             let at = group * self.params.group_size;
-            let rows: [&[f32]; N] = array::from_fn(|r| &values[r * self.cols + at..][..xs.len()]);
+            let rows: [&[f32]; N] =
+                array::from_fn(|r| &values[(first + r) * self.cols + at..][..xs.len()]);
             for (r, (sum, product)) in sums.iter_mut().zip(dot_each(rows, xs)).enumerate() {
-                let pair = (first + r) * inputs.len() + group;
-                *sum += self.scales[pair] * product + self.biases[pair] * total;
+                let pair = (first + r) * inputs.groups.len() + group;
+                *sum += scales[pair] * product + biases[pair] * total;
             }
         }
         sums
@@ -1979,19 +2040,30 @@ impl<'a> AffineWeight<'a> {
         self.check_inputs(x)?;
         self.check_rounded()?;
         let x: Vec<f32> = x.iter().map(|x| x.to_f32()).collect();
-        Ok(self.outputs_rounded(&x, 0..self.rows))
+        Ok(self.outputs_rounded(&[&x], 0..self.rows))
     }
 
-    /// The outputs `rows` of [`matvec_rounded`](Self::matvec_rounded), for an `x` of `bf16` values and a matrix that
-    /// [`rounds`](Self::rounds).
+    /// The outputs `rows` of [`matvec_rounded`](Self::matvec_rounded) for each of `inputs`, one after another. They hold `bf16`
+    /// values, and the matrix [`rounds`](Self::rounds). Each row is decoded once for all of them.
     ///
     /// # Panics
     ///
-    /// If the matrix doesn't have those rows, doesn't round, or has another width than `x`.
-    pub fn outputs_rounded(&self, x: &[f32], rows: Range<usize>) -> Vec<f32> {
+    /// If the matrix doesn't have those rows, doesn't round, or has another width than an input.
+    pub fn outputs_rounded(&self, inputs: &[&[f32]], rows: Range<usize>) -> Vec<f32> {
         assert!(self.rounds(), "a matrix whose scales are `bf16`");
-        assert_eq!(x.len(), self.cols, "a row as wide as the matrix");
-        dots_of(rows.len(), |row| self.embedding(rows.start + row), x)
+        for x in inputs {
+            assert_eq!(x.len(), self.cols, "a row as wide as the matrix");
+        }
+
+        let mut outputs = vec![Vec::with_capacity(rows.len()); inputs.len()];
+        for first in rows.clone().step_by(TOGETHER) {
+            let part = first..(first + TOGETHER).min(rows.end);
+            let part: Vec<_> = part.map(|row| self.embedding(row)).collect();
+            for (x, outputs) in inputs.iter().zip(&mut outputs) {
+                dots_into(part.iter().map(Vec::as_slice), x, outputs);
+            }
+        }
+        outputs.concat()
     }
 
     /// Whether the rounded products read this matrix: its scales are `bf16`.

@@ -20,7 +20,7 @@ pub mod testing;
 
 pub use table::{ScaledGather, ScaledRows, TableError};
 
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 use rheon_core::{
     BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Error, Files, FromFiles,
@@ -818,7 +818,11 @@ impl HostMatrix for BlockTensors<'_> {
         if split.cols == 0 {
             return Ok(Vec::new());
         }
-        Ok((0..self.shape[0]).flat_map(|row| split.row(row)).collect())
+        let mut values = Vec::with_capacity(split.elements.len());
+        for row in 0..self.shape[0] {
+            split.extend_row(row, &mut values);
+        }
+        Ok(values)
     }
 }
 
@@ -842,16 +846,19 @@ impl Split {
     ///
     /// If there is no such row.
     pub fn row(&self, row: usize) -> Vec<f32> {
+        let mut values = Vec::with_capacity(self.cols);
+        self.extend_row(row, &mut values);
+        values
+    }
+
+    /// Appends the values of [`row`](Self::row) to `values`.
+    fn extend_row(&self, row: usize, values: &mut Vec<f32>) {
         let elements = &self.elements[row * self.cols..][..self.cols];
         let scales = &self.scales[row * (self.cols / self.block)..];
-        let scales = scales
-            .iter()
-            .flat_map(|&scale| std::iter::repeat_n(scale, self.block));
-        elements
-            .iter()
-            .zip(scales)
-            .map(|(element, scale)| element * scale)
-            .collect()
+
+        for (elements, scale) in elements.chunks(self.block).zip(scales) {
+            values.extend(elements.iter().map(|element| element * scale));
+        }
     }
 }
 
@@ -871,13 +878,17 @@ impl BlockTensors<'_> {
             });
         }
         let scales = (scaling.row_scales(self.parts[1].bytes(), rows, cols))
-            .map(|code| Minifloat::E8M0.decode(code))
+            .map(|code| decoded(Minifloat::E8M0)[usize::from(code)])
             .collect();
-        let values: Vec<f32> = (0..=u8::MAX).map(|code| element.decode(code)).collect();
-        let elements = (element.codes(self.parts[0].bytes()))
-            .take(rows * cols)
-            .map(|code| values[usize::from(code)])
-            .collect();
+        let values = decoded(element);
+        let packed = self.parts[0].bytes().iter();
+        let elements = match element.bits() {
+            // Two codes to a byte, the first in the low bits.
+            4 => packed
+                .flat_map(|byte| [byte & 0xf, byte >> 4].map(|code| values[usize::from(code)]))
+                .collect(),
+            _ => packed.map(|&code| values[usize::from(code)]).collect(),
+        };
         Some(Split {
             elements,
             scales,
@@ -885,6 +896,23 @@ impl BlockTensors<'_> {
             cols,
         })
     }
+}
+
+/// The value of every byte as a code of `element`.
+fn decoded(element: Minifloat) -> &'static [f32; 256] {
+    static VALUES: [OnceLock<[f32; 256]>; 3] = [const { OnceLock::new() }; 3];
+    let at = match element {
+        Minifloat::E4M3 => 0,
+        Minifloat::E2M1 => 1,
+        Minifloat::E8M0 => 2,
+    };
+    VALUES[at].get_or_init(|| {
+        let mut values = [0.0; 256];
+        for (code, value) in (0..=u8::MAX).zip(&mut values) {
+            *value = element.decode(code);
+        }
+        values
+    })
 }
 
 /// Escaped matrices are the dense format's: block-scaled checkpoints don't hold them.

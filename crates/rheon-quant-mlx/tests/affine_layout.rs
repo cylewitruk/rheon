@@ -115,6 +115,7 @@ fn stacks_of_different_sizes_are_rejected_for_every_expert() {
             params(4, 64),
             0,
         )
+        .map(AffineWeight::into_owned)
     };
     expert(&two, &two).unwrap();
     assert_matches!(expert(&one, &two), Err(Error::Mismatch(_)));

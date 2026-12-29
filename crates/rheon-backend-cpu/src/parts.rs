@@ -105,7 +105,8 @@ impl Op {
                     let width = matrix.shape()[1];
                     let (own, after) = rest.split_at(rows * width);
                     rest = after;
-                    let matrix = matrix.load(&record.lock())?;
+                    let record = record.lock();
+                    let matrix = matrix.load(&record)?;
                     values.extend(matrix.rows_products(arithmetic, own));
                 }
                 t.write(&out, &values)
@@ -117,7 +118,8 @@ impl Op {
                     let width = vector.shape()[0];
                     let (own, after) = rest.split_at(rows * width);
                     rest = after;
-                    let vector = vector.load(&record.lock())?;
+                    let record = record.lock();
+                    let vector = vector.load(&record)?;
                     let vector = vector.product(Element::F32, WeightArithmetic::Stored, &[1.0]);
                     for x in own.chunks_exact(width) {
                         values.extend(x.iter().zip(&vector).map(|(x, v)| x + v));
