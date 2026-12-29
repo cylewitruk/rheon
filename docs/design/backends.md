@@ -77,7 +77,8 @@ once and kept with the matrix (`checked`), so plain products pay nothing for it
 ([measured](../benchmarks/backends/palettes-decoded.md#plain-products)). The format's decode on the host is the reference for
 every device's.
 
-- **The CPU** decodes a matrix when it loads it.
+- **The CPU** decodes a matrix when it loads it, but reads an expert's plain matrices from its record
+  ([below](#cpu-backend)).
 - **Metal** reads palettes in place in fused products (forward, and of picks) and in embeddings. For every other product a call
   decodes each paletted matrix it reads once, however many rows pick its expert, all in one launch, into scratch that the layer's
   experts bound; a route on the device of more than 64 picks takes one launch more, which lists the experts picked. A launch mixes
@@ -104,10 +105,16 @@ the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread o
 are `bf16` or `f32`, rows may start at any byte, and every family that a GPU backend has, it has too.
 
 - **Work is shared between cores.** All queues in a process share one pool of threads, which starts with the first command large enough
-  to need it. A product is divided into tiles of 64 outputs, so a single row also uses several cores. Experts use the same function
+  to need it. A product is divided into tiles of up to 64 outputs, so a single row also uses several cores. Experts use the same function
   for their gate, up and down projections. Attention's reads, transposed products and the streams' mixes are divided by rows. One
   thread computes each output or row, so the number of cores doesn't affect the results. A worker polls for 50 µs after it finishes,
   so that the next command doesn't wait for it to wake up ([measured](../benchmarks/backends/cpu-one-row-on-several-cores.md)).
+- **Experts are read where they are stored.** An expert's matrices borrow their values from its record. A tile decodes eight rows at a
+  time, just before it multiplies them, so the decoded rows stay in the cache. Up to 16 rows of inputs that use the same matrix share a
+  tile and its decoded rows. The command keeps the record locked for reading until its products are done. Escaped matrices, backward
+  passes and matrices loaded for the whole run decode every row once, in advance. Affine matrices stay packed even then, and only their
+  scales and biases are decoded in advance
+  ([measured](../benchmarks/backends/cpu-expert-loading.md)).
 - **The order of additions is fixed.** Each output adds its terms one after another. Kernels in other backends reproduce this order
   where they promise the same bytes as the CPU, so a sum must not be split into partial sums to make it faster. To use vector
   instructions anyway, a product computes eight outputs at a time (`rheon_core::arithmetic::dots`), and each output still adds its

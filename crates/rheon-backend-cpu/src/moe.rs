@@ -22,7 +22,7 @@ use rheon_layers::{
 
 use crate::{
     Backend, Batch, Buffer, Command, Pinning, Uses,
-    base::{self, Loader, Matrix, Stored as _},
+    base::{self, Loader, Matrix, Stored as _, Weights},
     cores,
     element::Element,
     math::{dots, sigmoid, swiglu},
@@ -224,8 +224,8 @@ impl Stored {
         self.shape
     }
 
-    /// The matrix in the bytes of a record.
-    pub fn load(&self, record: &[u8]) -> Result<Matrix> {
+    /// The matrix in the bytes of a record, read there.
+    pub fn load<'a>(&self, record: &'a [u8]) -> Result<Weights<'a>> {
         let parts = self
             .parts
             .iter()
@@ -269,16 +269,15 @@ impl Experts {
         let rows: Vec<_> = rows.chunks_exact(self.params.hidden).collect();
         let mut out = Vec::new();
         for (record, matrices, picks, weights) in &self.served {
-            let [gate, up, down] = {
-                let record = record.lock();
-                let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
-                [gate?, up?, down?]
-            };
+            // The matrices read the record, so its lock lasts as long as they do.
+            let record = record.lock();
+            let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
+            let matrices = [&gate?, &up?, &down?];
             let weights = weights.iter().copied().chain(iter::repeat(1.0));
             let picks: Vec<_> = (picks.iter().zip(weights))
                 .map(|(pick, weight)| (rows[pick.row], weight))
                 .collect();
-            out.extend(outputs(t, &self.params, a, [&gate, &up, &down], &picks));
+            out.extend(outputs(t, &self.params, a, matrices, &picks));
         }
         t.write(&self.out, &out)
     }
@@ -290,35 +289,41 @@ fn outputs(
     t: Element,
     params: &SwigluParams,
     arithmetic: SwigluWeights<WeightArithmetic>,
-    [gate, up, down]: [&Matrix; 3],
+    [gate, up, down]: [&Weights<'_>; 3],
     picks: &[(&[f32], f32)],
 ) -> Vec<f32> {
-    let both: Vec<_> = (picks.iter())
-        .flat_map(|&(x, _)| [(gate, arithmetic.gate, x), (up, arithmetic.up, x)])
-        .collect();
-    let projected = base::products(&both);
+    let rows = || picks.iter().map(|&(x, _)| x);
+    let gates = rows().map(|x| (gate, arithmetic.gate, x));
+    let ups = rows().map(|x| (up, arithmetic.up, x));
+    let projected = base::products(&gates.chain(ups).collect::<Vec<_>>());
 
-    // Each pick's gate, then its up.
     let width = gate.rows();
-    let projected: Vec<_> = (projected.chunks_exact(2 * width).zip(picks)).collect();
-    let acts = cores::flat_map(&projected, width * ACTIVATION, |(both, &(_, weight))| {
-        let weight = match params.arithmetic.weight {
-            PickWeight::Output => 1.0,
-            PickWeight::Activation => weight,
-        };
-        let (gate, up) = both.split_at(width);
-        gate.iter().zip(up).map(move |(&gate, &up)| {
-            let (gate, up) = (t.round(gate), t.round(up));
-            swiglu(
-                t,
-                gate,
-                up,
-                params.clamp,
-                params.arithmetic.rounding,
-                weight,
-            )
-        })
-    });
+    let (gates, ups) = projected.split_at(picks.len() * width);
+    let projected: Vec<_> = (gates.chunks_exact(width))
+        .zip(ups.chunks_exact(width))
+        .zip(picks)
+        .collect();
+    let acts = cores::flat_map(
+        &projected,
+        width * ACTIVATION,
+        |((gate, up), &(_, weight))| {
+            let weight = match params.arithmetic.weight {
+                PickWeight::Output => 1.0,
+                PickWeight::Activation => weight,
+            };
+            gate.iter().zip(up).map(move |(&gate, &up)| {
+                let (gate, up) = (t.round(gate), t.round(up));
+                swiglu(
+                    t,
+                    gate,
+                    up,
+                    params.clamp,
+                    params.arithmetic.rounding,
+                    weight,
+                )
+            })
+        },
+    );
 
     down.rows_products(arithmetic.down, &acts)
 }
@@ -376,10 +381,9 @@ impl Routed {
         let ([Some((_, matrices))], Some(Some(lease))) = (places, self.list.leases.get(id)) else {
             return Ok(None);
         };
-        let [gate, up, down] = {
-            let record = lease.buffer().lock();
-            matrices.each_ref().map(|m| m.load(&record))
-        };
+        // The matrices read the record, so its lock lasts as long as they do.
+        let record = lease.buffer().lock();
+        let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
         let matrices = [&gate?, &up?, &down?];
         let outputs = outputs(
             self.t,

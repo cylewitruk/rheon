@@ -121,5 +121,5 @@ fn inputs_prepared_for_a_narrower_matrix_are_refused() {
 
     let x = [0.0; 32];
     let inputs = matrix(32).inputs(&x).unwrap();
-    matrix(64).outputs(&inputs, 0..1);
+    matrix(64).outputs(&[&inputs], 0..1);
 }

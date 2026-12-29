@@ -510,7 +510,8 @@ impl Experts {
         for (record, matrices, picks, weights) in self.served {
             let [gate, up, down] = {
                 let record = record.lock();
-                let [g, u, d] = matrices.each_ref().map(|m| m.load(&record));
+                // Each pick uses every matrix up to twice, so decoding them once is cheaper.
+                let [g, u, d] = matrices.each_ref().map(|m| m.load(&record)?.into_owned());
                 [g?, u?, d?]
             };
             let a = self.arithmetic;

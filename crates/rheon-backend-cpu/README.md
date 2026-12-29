@@ -79,4 +79,5 @@ queue.commit(batch).wait_host()?;
 - **The number of cores doesn't affect results.** Large products are divided into tiles of outputs, which a pool of threads computes.
   Attention and hyper-connections are divided by rows. One thread computes each output or row.
 - **Refused** when the command is encoded: `Rounded` weights, but for affine matrices with `bf16` scales and `bf16` rows.
-- Rows may start at any byte (`row_align` is 1). A paletted or escaped matrix is decoded to its plain layout when it is loaded.
+- Rows may start at any byte (`row_align` is 1). A matrix with a palette gets its scales and biases decoded when it is
+  loaded, and an escaped matrix gets all its values decoded. Experts' other matrices are read where they are stored.

@@ -188,14 +188,20 @@ impl<'a> TensorView<'a> {
 
     /// The values of an `f32`, `f16` or `bf16` tensor, exactly.
     pub fn to_f32s(&self) -> Result<Vec<f32>> {
-        Ok(match self.desc.dtype {
-            DType::F32 => decode(self.bytes, f32::from_le_bytes),
-            DType::F16 => decode(self.bytes, |b| f16::from_le_bytes(b).to_f32()),
-            DType::BF16 => decode(self.bytes, |b| bf16::from_le_bytes(b).to_f32()),
-            dtype => {
-                return Err(Error::mismatch(TensorError::NotFloat { dtype }));
-            }
-        })
+        let mut values = Vec::new();
+        self.extend_f32s(&mut values)?;
+        Ok(values)
+    }
+
+    /// Appends the values that [`to_f32s`](Self::to_f32s) returns to `values`.
+    pub fn extend_f32s(&self, values: &mut Vec<f32>) -> Result<()> {
+        match self.desc.dtype {
+            DType::F32 => decode(self.bytes, f32::from_le_bytes, values),
+            DType::F16 => decode(self.bytes, |b| f16::from_le_bytes(b).to_f32(), values),
+            DType::BF16 => decode(self.bytes, |b| bf16::from_le_bytes(b).to_f32(), values),
+            dtype => return Err(Error::mismatch(TensorError::NotFloat { dtype })),
+        }
+        Ok(())
     }
 
     /// Entries `range` along the first dimension, without copying.
@@ -553,8 +559,8 @@ impl TensorSource for Described {
 }
 
 /// Decodes each `N`-byte element.
-fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32) -> Vec<f32> {
-    bytes.as_chunks().0.iter().map(|&b| element(b)).collect()
+fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32, to: &mut Vec<f32>) {
+    to.extend(bytes.as_chunks().0.iter().map(|&b| element(b)));
 }
 
 #[cfg(test)]

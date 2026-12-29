@@ -7,7 +7,7 @@ use std::{assert_matches, slice};
 
 use common::{bits, buffer, empty, read, run};
 use half::bf16;
-use rheon_backend_cpu::{Backend, Buffer, Matrix, Stored as _};
+use rheon_backend_cpu::{Backend, Buffer, Matrix, Stored as _, Weights};
 use rheon_core::{
     BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Minifloat, QuantFormat as _,
     ScaleRule, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
@@ -140,6 +140,7 @@ fn products_round_their_inputs_as_the_reference_does() {
         let loaded = tensors
             .layout()
             .matrix([rows, cols], tensors.parts())
+            .and_then(Weights::into_owned)
             .unwrap();
         assert_eq!(
             bits(&got),
@@ -297,7 +298,8 @@ fn rows_and_shards_of_block_matrices_load_as_those_rows() {
             .unwrap()
             .rows(range.clone())
             .unwrap();
-        let rebuilt = part.layout().matrix(part.shape(), part.parts()).unwrap();
+        let rebuilt = part.layout().matrix(part.shape(), part.parts());
+        let rebuilt = rebuilt.and_then(Weights::into_owned).unwrap();
         assert_eq!(values(&rebuilt), want, "{range:?}");
     }
     assert_matches!(

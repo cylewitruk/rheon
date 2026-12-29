@@ -68,7 +68,7 @@ mod term;
 pub mod testing;
 
 pub use back::{Fold, GradientError};
-pub use base::{Matrix, MatrixError, RowsError, StorageError, Stored};
+pub use base::{Matrix, MatrixError, RowsError, StorageError, Stored, Weights};
 pub use driver::Cpu;
 pub use moe::ExpertError;
 pub use parts::RecordProductError;
