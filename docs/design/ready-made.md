@@ -20,7 +20,7 @@ row, and is as good as the others.
 7. **A choice is ready** when it is tested alone against public code or its definition, and in one model. Its promises come from
    tests of the composition ([Numbers](numbers.md)).
 
-*Built* means on the CPU, Metal and CUDA unless the row names backends. CUDA is tested on the CPU's terms only, not yet on a GPU.
+*Built* means on the CPU, Metal and CUDA unless the row names backends. See [GPU correctness](../status.md#gpu-correctness) for device coverage.
 
 ## What a model is
 
@@ -195,7 +195,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 
 | Slot | Choices |
 | ---- | ---- |
-| **Picking a token** | The best, on the device or the host. Sampled, with temperature, top-k, top-p, min-p and penalties (`rheon-sample`'s `Chooser`): on the host, and on the device on Metal and CUDA (CUDA's not run on a GPU). Limits of a pick, for tool choice. Grammars: not built. One's own |
+| **Picking a token** | The best, on the device or the host. Sampled, with temperature, top-k, top-p, min-p and penalties (`rheon-sample`'s `Chooser`): on the host, and on the device on Metal and CUDA. Limits of a pick, for tool choice. Grammars: not built. One's own |
 | **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
 | **Weight encoding** | Unquantized; MLX's affine at 1 to 6 or 8 bits, groups of 32, 64 or 128, set per matrix; FP8 and FP4 in blocks with their scales (`rheon-quant-fp`). GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
 | **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |

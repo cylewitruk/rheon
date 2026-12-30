@@ -195,7 +195,8 @@ The [forward checks](../rheon-backend-vulkan/README.md) run before loading weigh
 The run report and the server's startup event on stderr identify the adapter in
 `device`. The listening address can appear before the engine is ready. The GPU can
 select greedy tokens. Sampled or penalized choices stay on the host even with
-`engine.choose_on_device`. The report records this in `device.sampled_tokens`. Hardware qualification is pending.
+`engine.choose_on_device`. The report records this in `device.sampled_tokens`. The standalone generation and
+chat tests [ran on Intel Arc](../../docs/status.md#gpu-correctness).
 
 A Vulkan rank can run alone or serve experts. Use another backend for a lead.
 In a `--config` host file, assign Vulkan devices to expert serving. Use the standalone

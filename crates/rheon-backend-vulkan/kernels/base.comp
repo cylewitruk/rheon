@@ -47,7 +47,7 @@ void normalizeRow(uint64_t row) {
         precise float x = activation(1,first+k) - mean;
         sum += x*x;
     }
-    precise float inv = 1.0 / sqrt(sum / float(width) + uintBitsToFloat(pc.arg[2]));
+    precise float inv = inverseRootMean(sum, width, uintBitsToFloat(pc.arg[2]));
     uint64_t offset = (row%pc.arg[3])*width;
     for (uint k = 0; k < width; ++k) {
         precise float y = (activation(1,first+k) - mean)*inv;

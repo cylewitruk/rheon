@@ -45,7 +45,7 @@ void normBack(uint64_t i) {
         square += v*v;
         inner += g*v;
     }
-    precise float inv = 1.0/sqrt(square/float(width)+scalar(4));
+    precise float inv = inverseRootMean(square, width, scalar(4));
     precise float cubed = inv*inv*inv, mean = inner/float(width);
     for (uint j=0; j<width; ++j) {
         precise float g = f32(2,row+j);

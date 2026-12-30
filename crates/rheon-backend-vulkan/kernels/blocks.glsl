@@ -46,7 +46,7 @@ float scaleFor(uint64_t start,uint count,uint fmt,float floorValue,out uint code
     }
     uint kind=(fmt>>8)&255;
     float limit=largest(fmt&255);
-    precise float scale=peak/limit;
+    precise float scale=quotient(peak,limit);
     if ((fmt>>16)==0) {
         precise float scaled=peak*(1.0/limit);
         uint bits=floatBitsToUint(scaled);
@@ -57,7 +57,7 @@ float scaleFor(uint64_t start,uint count,uint fmt,float floorValue,out uint code
 }
 
 uint inputCode(uint kind,float x,float scale) {
-    precise float v=x/scale;
+    precise float v=quotient(x,scale);
     float limit=largest(kind);
     return encodeMini(kind,isnan(v)?-limit:clamp(v,-limit,limit));
 }
@@ -73,7 +73,7 @@ void packBlock(uint64_t i) {
         uint bits=inputCode(kind,activation(1,j),scale);
         if (pc.op==4) {
             precise float result=decodeMini(kind,bits)*scale;
-            outputValue(j,result);
+            outputValue(j,isnan(result) ? uintBitsToFloat(0x7fc00000u) : result);
         } else if (kind==1) {
             bits|=inputCode(kind,activation(1,j+1),scale)<<4;
             Encoded(pc.ptr[0]+j/2).value=uint8_t(bits);

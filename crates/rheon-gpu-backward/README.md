@@ -31,10 +31,10 @@ Vulkan binds the same calls to [GLSL](../rheon-backend-vulkan/kernels/training.c
   and [long-context sizing](../../docs/benchmarks/training/metal-long-attention.md).
 - Frozen resident SwiGLU experts replay the forward's projections, and the router pulls back score and weight gradients
   over the recorded picks. [Routed decoder fixtures](../rheon-arch-llama/tests/train/resident_moe.rs) exercise both expert
-  weighting points, fused, parted and packed routes, and dense and MLX affine records. They pass on CPU, Metal and
-  software Vulkan. Qualification on physical CUDA and Vulkan devices is pending.
+  weighting points, fused, parted and packed routes, and dense and MLX affine records. They pass on CPU, Metal,
+  CUDA and Vulkan. See [device coverage](../../docs/status.md#gpu-correctness).
 - The [shared fixtures](../rheon-testing/src/ops/backward.rs) and [affine cases](../rheon-quant-mlx/src/testing/affine.rs)
-  have run against the CPU on Metal and software Vulkan. The [Llama fixture](../rheon-arch-llama/tests/train/device.rs) checks a
+  have run against the CPU on Metal, CUDA and Vulkan. The [Llama fixture](../rheon-arch-llama/tests/train/device.rs) checks a
   chunked update and checkpoint resume.
 
 Run the device tests from the workspace root on the corresponding hardware.
@@ -47,4 +47,4 @@ cargo nextest run -p rheon-backend-cuda -p rheon-arch-llama --all-features --run
 See the [Vulkan checks](../rheon-backend-vulkan/README.md#check-inference-and-training) for hardware and software runs.
 
 The [CUDA host checks](../rheon-backend-cuda/README.md#compile-the-kernels-off-device) exercise gradient kernel
-bodies and the warp RMS inverse on the CPU, and compile the full translation unit to PTX. Hardware execution is still outstanding for CUDA.
+bodies and the warp RMS inverse on the CPU, and compile the full translation unit to PTX.

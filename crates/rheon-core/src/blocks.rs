@@ -324,13 +324,19 @@ impl BlockEncoding {
     }
 
     /// Rounds `row` in place: each value as packing and unpacking it gives it, but in a block with an infinity, whose scale is
-    /// infinite under [`ScaleRule::PowerUp`] and stored as the scale type's largest. Fails unless the row is whole blocks.
+    /// infinite under [`ScaleRule::PowerUp`] and stored as the scale type's largest. Zero times this scale gives
+    /// the canonical quiet NaN. Fails unless the row is whole blocks.
     pub fn round(&self, row: &mut [f32]) -> Result<()> {
         self.blocks(row.len())?;
         for block in row.chunks_exact_mut(self.block) {
             let (_, scale) = self.scale_of(block);
             for value in block {
-                *value = self.element.decode(self.code(*value, scale)) * scale;
+                let product = self.element.decode(self.code(*value, scale)) * scale;
+                *value = if product.is_nan() {
+                    f32::from_bits(0x7fc0_0000)
+                } else {
+                    product
+                };
             }
         }
         Ok(())
@@ -667,7 +673,7 @@ mod tests {
             encoding.round(&mut row).unwrap();
             // inf / inf isn't a number, so it clamps to the least; the rest are zeros times infinity.
             assert_eq!(row[0], f32::NEG_INFINITY);
-            assert!(row[1..].iter().all(|v| v.is_nan()));
+            assert!(row[1..].iter().all(|v| v.to_bits() == 0x7fc0_0000));
         }
         let mut row = vec![1.0_f32; 16];
         row[0] = f32::INFINITY;

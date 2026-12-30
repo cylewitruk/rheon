@@ -45,7 +45,7 @@ G_INLINE float grad_log(float x) {
     return logf(x);
 }
 G_INLINE float grad_tanh(float x) {
-    return tanhf(x);
+    return rounded_tanh(x);
 }
 G_INLINE float grad_round(float x, grad_size kind) {
     return kind ? round_bf16(x) : x;
@@ -186,7 +186,7 @@ G_INLINE float grad_sigmoid(float x) {
     float y = 1.0f / (1.0f + grad_exp(abs(x)));
     return x < 0 ? y : 1.0f - y;
 #else
-    return 1.0f / (1.0f + grad_exp(-x));
+    return sigmoid(x);
 #endif
 }
 G_INLINE float grad_silu(float v) {

@@ -34,7 +34,8 @@ and batch pins stay alive indefinitely. Other queues can implement `worker::Part
 
 ## State
 
-- Metal, CUDA and Vulkan use the queue infrastructure. Unit tests run on the host.
+- **Built.** Metal, CUDA and Vulkan use the queue infrastructure. Unit tests run on the host.
+  The [device suites](../../docs/status.md#gpu-correctness) exercise CUDA and Vulkan on Linux.
   Dropping an idle in-order queue joins its worker and completer. Wait for pending batches before exiting.
 - **Measured:** looking only at the uses around a new one, beginning and ending a layer's 256 reads of a memory beside 15,360
   standing ones takes 28 µs, against 1.6 ms when every use was looked at, on an Apple M4 Max (64 GB) (the ignored test

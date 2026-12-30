@@ -45,6 +45,27 @@ void outputValue(uint64_t i, float x) {
     storeValue(pc.ptr[0], i, x, pc.arg[0]);
 }
 
+// Correct the quotient with the remainder left by the device division.
+// Keep native exceptional results where a residual would introduce a NaN.
+float quotient(float x, float y) {
+    precise float q = x / y;
+    if (isinf(q) || isinf(y) || y == 0.0 || q == 0.0) return q;
+    precise float residual = fma(-q, y, x);
+    precise float result = q + residual / y;
+    return result;
+}
+
+// Match the separate mean, square root and reciprocal rounding in the host norm.
+float inverseRootMean(float sum, uint64_t width, float eps) {
+    precise float x = quotient(sum, float(width)) + eps;
+    precise float root = sqrt(x);
+    if (x > 0.0 && !isinf(x)) {
+        precise float residual = fma(-root, root, x);
+        root += residual / (2.0 * root);
+    }
+    return quotient(1.0, root);
+}
+
 // High and residual parts of 2^(j/32), rounded separately to f32.
 // Adding the small polynomial correction to the low part first keeps the
 // last bit of sigmoid and softmax inputs through cancellation in a mix.
