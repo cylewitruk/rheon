@@ -2,7 +2,8 @@
 
 Expert parallelism: a model's experts split over ranks, each run by the rank that a `Placement` names, the routing rank asking the
 others for theirs over links and combining the replies in the route's order. Use it when a model's experts don't fit on one host,
-or another host's disks and GPU should share the work; the split changes no byte of the output.
+or another host's disks and GPU should share the work. Tests find the bytes of one rank alone where all ranks run the same kernels; other
+ranks' results differ within the [limits](../../docs/design/numbers.md#promises).
 
 ## Where it fits
 

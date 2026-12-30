@@ -65,7 +65,7 @@ Open: loading what the guesses name sooner ([#159](https://github.com/cylewitruk
 
 ## To know
 
-- **A guess changes no answer.** A `Gate` sums in its own order, so it can part from the device's route where scores are close;
+- **A guess never changes a route.** A `Gate` sums in its own order, so it can part from the device's route where scores are close;
   that costs a load.
 - A layer without a router, or routed by token (`Pick::TOKENS`), isn't guessed; those after it still are.
 - A rank whose experts all stay gets no guesser from the builder, nor does one when `guesses.ahead` is empty.

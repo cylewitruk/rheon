@@ -290,7 +290,7 @@ validation errors still propagate. A kernel or command failure cannot select the
 ### Which kernel
 
 The declared arithmetic picks a kernel, never the number of rows or the GPU. The number of rows may only pick between kernels of the
-same arithmetic. Today's give each row the same bytes, which a new kernel doesn't have to.
+same arithmetic. Most of today's give each row the same bytes (Metal's `Rounded` products don't), which a new kernel doesn't have to.
 
 | Product | Kernel |
 | ---- | ---- |

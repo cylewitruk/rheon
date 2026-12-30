@@ -64,7 +64,7 @@ Open: a replay clock that reacts
 
 ## To know
 
-- **A rule changes reads, never an answer.** It names what to drop among what nothing uses; the store calls it under its lock.
+- **A rule changes reads, never which experts a row uses.** It names what to drop among what nothing uses; the store calls it under its lock.
 - **Two `OnDemand`s.** This crate's is the store; the builder's `rheon::builder::store::OnDemand` is the strategy that has one load by threads.
 - **A failed read fails its load, not the request:** every lease of it sees the failure, and the slot serves no one until
   reloaded.

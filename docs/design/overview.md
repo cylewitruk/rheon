@@ -68,8 +68,8 @@
    records in host memory in front of another reader.
 5. **Control plane and data plane are separate.** Setup, config and serving may allocate and block. The per-token path
    is monomorphized code on dedicated threads, waiting on GPU completions.
-6. **The same every time, by default.** Kernels are repeatable, and built so that a row doesn't depend on its
-   neighbours ([Numbers](numbers.md)). What is claimed is what tests have shown, for named paths and hardware.
+6. **Accurate, and tested.** Each operation has a limit on how far it may be from the reference, and repeated runs are compared byte for
+   byte ([Numbers](numbers.md)). What is claimed is what tests have shown, for named paths and hardware.
 7. **Capabilities, not configurations.** A feature is a type that states what it needs from the rest of the engine. The
    compiler checks a composition; runtime configuration only sizes it.
 8. **Hardware is data.** Ranks, expert ownership (`Placement`), memory budgets, storage devices and links are given at runtime. No

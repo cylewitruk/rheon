@@ -18,7 +18,7 @@ description: Design, run, profile or report a Rheon performance comparison, from
    Explain differences. For a capability, change only that capability on the same hardware.
 2. Establish correctness before comparing times. Give both arms the same tokens, as arms that may differ in the last
    digits can write different text and load different experts. Require identical ids only where an arm just moves data or
-   work. Check arithmetic changes separately against the reference.
+   work between devices with the same kernels. Check arithmetic changes separately against the reference.
 3. Reserve the hosts and links. Confirm an idle GPU and keep compilation and unrelated work off the machines.
    Pilot each arm. Verify the actual path early with counters or traces of reads, launches and landings.
    Stop on a wrong path.

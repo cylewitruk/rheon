@@ -35,10 +35,10 @@ Rules:
   chunk length and the number of saved points come from configuration, validated when the engine is made.
 - **A capability keeps results accurate.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), a capability that
   doesn't change the model's arithmetic (streaming, keep policies, prediction, links, expert parallelism, batching, checkpointing) keeps
-  each sequence's results within the [limits](numbers.md#testing-and-conformance) of its solo run on the plain engine (one host, one
-  sequence, resident or on-demand experts). Where it only moves or stores data or work, tests compare the bytes. Guessing ahead with greedy
-  acceptance is held to the same limits, after a rejection, after an end token and after full acceptance. A masked engine is compared with
-  the plain engine under the same mask.
+  each operation, on the same inputs, within its [limit](numbers.md#testing-and-conformance) of the plain engine (one host, one
+  sequence, resident or on-demand experts). A whole sequence has no limit: a near tie may change a pick or a token, and everything after
+  it. How often that happens is [to be recorded](https://github.com/cylewitruk/rheon/issues/656). Where a capability only moves or stores data or work, tests compare the bytes of whole
+  sequences. A masked engine is compared with the plain engine under the same mask.
 
 ## Dispatch boundaries
 

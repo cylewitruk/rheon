@@ -25,7 +25,7 @@
 
 - **A plan pass.** `ExpertParallel` rewrites each `Moe` whose experts span targets into `Dispatch` → `MoeLocal` ∥
   `Exchange` per target → `Combine` in the route's order, so model crates know nothing of it. A layer whose experts are
-  all local stays one block. Where the targets run the same kernels, the split plan gives the bytes of the single-rank plan. A target
+  all local stays one block. Where the targets run the same kernels, tests find the bytes of the single-rank plan. A target
   is what experts can be given to: 0 is the model's own device, and another rank is one each. The rest of this section is of those.
 - **Per exchange.** The routing rank sends a request once its route lands on the host. A serving rank (`serve`)
   computes on arrival and replies; one it can't answer gets a failure reply, so the requester never waits into its

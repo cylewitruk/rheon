@@ -173,11 +173,11 @@ inside GLM-5's index.
 
 ## How it is run
 
-Replacing one keeps the answers, or says that it doesn't.
+Replacing one keeps each operation within its [limit](numbers.md#promises), or says that it doesn't.
 
 ### Guessing ahead
 
-With greedy picks, and for widths and arithmetic that are proven, a guess changes only the speed.
+With greedy picks, a guess is there for speed. Tested paths gave the same text as without guessing; a near tie may change a token.
 
 | Guesser | What | Status |
 | ---- | ---- | ---- |

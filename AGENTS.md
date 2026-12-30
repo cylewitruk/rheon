@@ -34,7 +34,7 @@ truth; read the relevant ones before changing the design or the code.
   invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
   checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.
 - Full static dispatch: no `dyn` in core, backend or tier traits.
-- Every capability keeps results within the published limits ([numbers](docs/design/numbers.md)). Where it only moves or stores data or
+- Every capability keeps each operation within its published limit ([numbers](docs/design/numbers.md)). Where it only moves or stores data or
   work, a test compares the bytes, if that is cheap.
 
 ## Reuse and structure

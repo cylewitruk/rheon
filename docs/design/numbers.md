@@ -30,8 +30,8 @@ bytes are tested where the table says so, not promised.
 - **The same run** means the same input, steps, seed, settings, version and hardware, and the same split of work between devices. A
   difference is investigated, as it can reveal a race or memory that was never set. It is accepted if a kernel changed on purpose, and the
   test then compares within limits, or runs without that kernel.
-- **Moved work** is compared between devices that run the same kernels. A Linux and a macOS CPU count as different devices, as their `exp`
-  differs in the last digits.
+- **Moved work** is compared between devices that run the same kernels. A Linux and a macOS CPU count as different devices, as their
+  results [differ in the last digits](../benchmarks/routed-hosts/every-byte-on-four-hosts.md).
 - **Replay** finds the first difference quickly and keeps the measured quality of the run it replays. It never decides what is
   right.
 - A new default needs its own quality test; Replay's measured quality doesn't carry over to it.
@@ -43,7 +43,7 @@ These rules are exact, whatever is promised. The code is wrong without them, and
 1. **A decision is made once and shared.** One rank picks experts and their weights, blocks and tokens, and sends them to the others.
    Ranks that each keep a copy of a shared sum add its parts in rank order, as [`Group`](cluster.md) does, so that their copies agree.
 2. **A training step's backward pass uses the numbers of its own forward pass.** It keeps them, or computes them again to the same bytes.
-   The owners of experts compare the weights of picks by their bits, and refuse a mismatch.
+   Where experts are trained, their owners compare the weights of picks by their bits, and refuse a mismatch.
 3. **Stored bytes come back unchanged:** experts read from disk or from another copy, saved states, term files and saved training runs.
 4. **After a rejected guess, the check's decision stands,** including the token that replaces the guess. If the state has to be rebuilt
    from the accepted tokens, its last digits may differ, and later tokens follow the rebuilt state.
