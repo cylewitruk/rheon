@@ -43,6 +43,11 @@ impl<P> Order<P> {
         })))
     }
 
+    /// Whether every batch has left the pending list for publication.
+    pub fn idle(&self) -> bool {
+        self.lock().entries.is_empty()
+    }
+
     /// Adds a batch, and passes its owner to `send` before another can be added. Returns what `send` returns, which
     /// may hold the owner. If `send` drops the owner, or unwinds, the batch finishes once the order is unlocked.
     pub fn add<R>(

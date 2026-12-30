@@ -165,7 +165,7 @@ order and grants, and its `Access` for their memory:
   it resolves; the worker tells each part its place in the batch, which a failure of the part reports.
 - **Order.** Batches resolve in commit order, each with its own first error; an earlier batch's error isn't inherited, and an empty
   batch never resolves before the work committed before it. A batch normally releases its leases just before it resolves.
-- **In-order streams.** A backend supplies commands, a stream and completion events to `rheon_queue::device`. CUDA uses
+- **In-order streams.** A backend supplies commands, a stream and completion events to `rheon_queue::device`. CUDA and Vulkan use
   this path. The worker sleeps on an empty queue. Before submitting any of a part it checks each kernel and every
   allocation against the stream's device, merging borrowed buffer uses by id. Both threads bind before the queue
   accepts work. Each drops its startup sender immediately after reporting, so a panic cannot strand the other.
@@ -177,6 +177,10 @@ order and grants, and its `Access` for their memory:
   further submissions before ending access claims and waking waiters. The batch still resolves in order, but the
   queue retains its pins, the affected commands and their allocations indefinitely. Even dropping an event or
   stream must leave any driver resources still in use alive.
+  Dropping an idle queue closes its worker channel and joins both threads before returning. A queue with unfinished batches remains
+  asynchronous on drop because its worker may be waiting for external work.
+  An idle queue's drop may wait for the last batch's completion callbacks and pin drops. Callers release locks needed by those
+  callbacks before dropping the queue.
 - **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
   the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
   per allocation for its strongest use, those of a memory at once and memories in order of their ids, so queues can't deadlock. The device's completion ends them, without the
@@ -573,7 +577,7 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
   (`shaderFmaFloat32`). Use `OpFmaKHR` for fused operations and prevent contraction elsewhere.
   Validate SPIR-V at build time. Create pipelines once per device.
 - **Records.** Suballocate aligned slots from mapped buffers within the device’s allocation and size limits.
-  Prefer host-cached coherent memory for replies. Check device health after acquiring host access.
+  Small pooled allocations occupy separate 64-byte cache lines. Prefer host-cached coherent memory for replies. Check device health after acquiring host access.
   Give the backend its own `Reads::key`. A task supplies the device address of its leased slot,
   each matrix's part offsets, group size and palette width, the input row, the pick weight
   and the output position. A single call can mix stored and paletted scales and biases. Validate each
