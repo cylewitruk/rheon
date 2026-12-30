@@ -17,17 +17,24 @@ See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA
 
 ## What is right
 
-What training promises of gradients and updates, beside [the forward's](numbers.md#promises):
+Training promises accurate gradients and updates, beside [accurate forward passes](numbers.md#promises). The rest is tested, not promised:
 
-| Promise | For gradients and updates |
+| | For gradients and updates |
 | ---- | ---- |
-| **Right** | Within limits set per family, against the authors' public code differentiated by its own framework on tiny made-up models (`f32`, per stage and whole), and against numerical gradients on the CPU in `f32` |
-| **Repeatable** | Every byte, for the same data, settings, chunk length, version and hardware |
-| **Independent** | Every byte, on qualified paths and for a fixed chunk length, whatever the values backward reads are kept, recomputed or spilled; whatever stores hold weights and parameters (resident, on demand, read from disk) and whatever they keep; in either order of work (by sequence or by layer, on qualified kernels); and for any number of ranks and any placement |
-| **Not independent of the chunk length** | Another length sums a parameter's gradient in another grouping |
-| **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes. For a term that reads the base output, and for a zero bias given to a product that had none, only where a test shows it, per layout and profile ([terms](#terms); biases in [trainable base weights](https://github.com/cylewitruk/rheon/issues/336)) |
+| **Promised: right** | Within limits set per family, against the authors' public code differentiated by its own framework on tiny made-up models (`f32`, per stage and whole), and against numerical gradients on the CPU in `f32` |
+| **Tested: repeatable** | Every byte, for the same data, settings, chunk length, version and hardware. A run that goes on from a save is compared so with one that never stopped |
+| **Tested: moved work** | Every byte, for a fixed chunk length and the same kernels, whatever the values backward reads are kept, recomputed or spilled; whatever stores hold weights and parameters (resident, on demand, read from disk) and whatever they keep; in either order of work (by sequence or by layer); and for any number of ranks and any placement |
+| **Tested: forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes. For a term that reads the base output, and for a zero bias given to a product that had none, only where a test shows it, per layout and profile ([terms](#terms); biases in [trainable base weights](https://github.com/cylewitruk/rheon/issues/336)) |
 
-*Native* and *Replay* are qualified apart, per backend. A forward `Exact` claim says nothing of a backward's sums, which claim their
+Another chunk length sums a parameter's gradient in another grouping, and so gives other last digits.
+
+Three rules are exact, as training is wrong without them:
+
+- **A backward pass uses the numbers of its own forward pass.** It keeps them, or computes them again to the same bytes.
+- **A term at its identity adds exactly nothing** ([terms](#terms)).
+- **A save holds everything that a run needs to go on,** and gives it back unchanged.
+
+*Native* and *Replay* are tested apart, per backend. A forward `Exact` claim says nothing of a backward's sums, which claim their
 own.
 
 ## Pruned models

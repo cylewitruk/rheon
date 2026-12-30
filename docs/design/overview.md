@@ -30,8 +30,8 @@
   described as data; architectures are crates. Models of any family are the goal ([Model families](families.md)).
 - **Full static dispatch.** The engine is monomorphized from its parts down to the kernel launch. Dynamic dispatch, if
   wanted, is an adapter over the object-safe `EngineApi` ([Composition](composition.md#dispatch-boundaries)).
-- **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
-  paths, how a prompt is cut, who shares a step and which host computes a part changes no byte ([Numbers](numbers.md)).
+- **Accurate.** Close to the model's public reference code, within published limits, however a prompt is cut, whoever shares a step and
+  whichever host computes a part. Equal bytes are tested where work only moves, not promised ([Numbers](numbers.md)).
 - **Memory safety.** `unsafe` lives in the backends, in FFI calls and aligned buffers (such as `rheon-experts-ssd` turning
   off the system cache for a file), and where memory is given to a link, each block with its invariant written down. Mapping
   a weights file is an `unsafe fn` whose caller promises the file won't change; reading the file instead is safe. Every crate

@@ -16,9 +16,9 @@ description: Design, run, profile or report a Rheon performance comparison, from
 1. Recover the best known settings and matching baseline from [measurement records](../../../docs/benchmarks/README.md)
    or the family crate's docs. Match workload, revisions, checkpoint, arithmetic, cache state and timing window.
    Explain differences. For a capability, change only that capability on the same hardware.
-2. Establish correctness before comparing times. Under identical inputs, settings and arithmetic on qualified
-   paths require identical token ids. Compare logits or state directly if claiming their bytes match. Qualify
-   arithmetic changes separately against the reference.
+2. Establish correctness before comparing times. Give both arms the same tokens, as arms that may differ in the last
+   digits can write different text and load different experts. Require identical ids only where an arm just moves data or
+   work. Check arithmetic changes separately against the reference.
 3. Reserve the hosts and links. Confirm an idle GPU and keep compilation and unrelated work off the machines.
    Pilot each arm. Verify the actual path early with counters or traces of reads, launches and landings.
    Stop on a wrong path.

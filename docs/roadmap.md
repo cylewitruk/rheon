@@ -12,8 +12,8 @@ order here, and nothing in the design. So:
 
 1. **Nothing works without it.** A real model has to run, and be measured, before anything is made faster.
 2. **Waiting that a person notices** comes first: reading a long prompt, and the time per token.
-3. **Safe before risky.** What can't change answers comes before what can. The rest needs a quality test first, and is off unless
-   asked for.
+3. **Safe before risky.** What keeps results within the [limits](design/numbers.md) comes before what doesn't. The rest needs a quality
+   test first, and is off unless asked for.
 4. **Measured before guessed.** An idea whose gain depends on a number we don't have waits for that number. Two ideas that compete
    are compared as time saved per session.
 
@@ -21,7 +21,7 @@ order here, and nothing in the design. So:
 
 | Step | What it settles | State | Ideas |
 | ---- | ---- | ---- | ---- |
-| 0 | **[Numbers and speed](https://github.com/cylewitruk/rheon/issues/270):** what is right, what stays the same, what is measured | In part: the native profile and checks against public code. Open work includes [real checkpoints over long contexts](https://github.com/cylewitruk/rheon/issues/271), the scoreboard, portability and accuracy limits | 26 |
+| 0 | **[Numbers and speed](https://github.com/cylewitruk/rheon/issues/270):** what is right, what is tested, what is measured | In part: the native profile and checks against public code. Open work includes [real checkpoints over long contexts](https://github.com/cylewitruk/rheon/issues/271), the scoreboard and accuracy limits; [accurate results instead of identical bytes](https://github.com/cylewitruk/rheon/issues/652), of which the documents are done | 26 |
 | 1 | **[Baseline and checks](https://github.com/cylewitruk/rheon/issues/276):** the reference runs, prompts and cache states everything is compared with; how time is measured | In part: the benchmark harness and its first case. Missing: recorded runs, marks, workloads. Claims about whole models and the quality test wait for the maintainer's decisions | |
 | 1b | **[Composable models](https://github.com/cylewitruk/rheon/issues/300):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders; adapters as terms on products (LoRA, [backward passes](https://github.com/cylewitruk/rheon/issues/322)). Missing: composed kernels on Metal, the rest of the slots, hooks, several versions of an expert | |
 | 2 | **[Plain engine and memory](https://github.com/cylewitruk/rheon/issues/282):** token ids to prompt, choice, end and continuation, on one host; memory sized to a budget | In part: `rheon-sched-single` with saved points and checked drafts, and the [builder](design/composition.md#builder). Missing: memory budgets, [waves](https://github.com/cylewitruk/rheon/issues/286) (a step whose experts are more than the slots fails) | 21 |
@@ -70,7 +70,7 @@ The other items await plans except where noted.
 | Area | Work |
 | ---- | ---- |
 | Engine | Plans reused per shape; observability and captures ([step 1](https://github.com/cylewitruk/rheon/issues/276)); Python bindings; a dynamic-dispatch adapter; an observer as a step of the builder; how a family's experts are routed and run as one, where each family's code fixes it today (a choice, but it changes a loader's bounds); quantizing in `rheon migrate`, for every family, in place of `qwen4-quantize` |
-| Numbers | All in step 0: whether Portable becomes a profile, its probes and a versioned arithmetic contract; qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
+| Numbers | All in step 0: how far backends differ, and a versioned arithmetic contract; qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
 | Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
 | Experts | More cache rules and predictors; hints from the routing rank to every rank (it alone sees every row of a step, so it would guess once for each route and send each serving rank its own experts with the next request; today each rank guesses from the rows it gets); mapped files against direct reads, measured; a locked slot pool; GGUF and NVFP4 formats |
 | Several hosts | (Placement and routes chosen over a [cluster](design/cluster.md#hosts-and-networks) are [#484](https://github.com/cylewitruk/rheon/issues/484); placement read from a file and a group-wide failure domain are in [#156](https://github.com/cylewitruk/rheon/issues/156), placement from measured rates in [#162](https://github.com/cylewitruk/rheon/issues/162).) Data, pipeline and tensor parallelism (the last over [`Group`](design/cluster.md), with large dense products first: an exchange of an 8 KiB request and a 36 KiB reply between two Apple hosts takes 14.5 µs [without copies](benchmarks/two-hosts/an-exchange.md#messages-alone), and reading one of GLM-5.3-Flash's experts in 4 bits should take some 30 µs, an estimate from an Apple M4 Max's memory bandwidth, of which a second host could save half); gathers that land where a device reads them, as `Lands` does for replies; a rank that routes and serves; a TCP transport; a remote expert tier |

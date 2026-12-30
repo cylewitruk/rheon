@@ -66,8 +66,7 @@ queue.commit(batch).wait_host()?;
 - **Measured:** products and a layer of routed experts when [computing eight outputs at a time](../../docs/benchmarks/backends/cpu-outputs-together.md);
   gradients and updates ([training records](../../docs/benchmarks/training/README.md)); against the authors' code in
   each family's records ([benchmarks](../../docs/benchmarks/README.md)).
-- **Open:** whether *Portable*, the CPU's bytes on every tested GPU, becomes a profile
-  ([the arithmetic contract](https://github.com/cylewitruk/rheon/issues/274)).
+- **Open:** a version for [the arithmetic contract](https://github.com/cylewitruk/rheon/issues/274).
 
 ## To know
 

@@ -33,13 +33,12 @@ Rules:
   of a model composed in code that the backend lacks.
 - **Sizes and counts are runtime data.** The number of ranks, expert ownership, pool and cache sizes, storage devices,
   chunk length and the number of saved points come from configuration, validated when the engine is made.
-- **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), on paths and hosts
-  qualified for it, a capability that doesn't change the model's arithmetic (streaming, keep policies, prediction,
-  links, expert parallelism, batching, checkpointing) leaves every committed output unchanged: each sequence's emitted
-  ids and target logits equal its solo run on the plain engine (one host, one sequence, resident or on-demand
-  experts). Guessing ahead with greedy acceptance is held to the same rule, including the correction token and the
-  state it continues from after a rejection, after an end token and after full acceptance. A masked engine is compared
-  with the plain engine under the same mask.
+- **A capability keeps results accurate.** Under a fixed model, expert mask and [arithmetic profile](numbers.md), a capability that
+  doesn't change the model's arithmetic (streaming, keep policies, prediction, links, expert parallelism, batching, checkpointing) keeps
+  each sequence's results within the [limits](numbers.md#testing-and-conformance) of its solo run on the plain engine (one host, one
+  sequence, resident or on-demand experts). Where it only moves or stores data or work, tests compare the bytes. Guessing ahead with greedy
+  acceptance is held to the same limits, after a rejection, after an end token and after full acceptance. A masked engine is compared with
+  the plain engine under the same mask.
 
 ## Dispatch boundaries
 
