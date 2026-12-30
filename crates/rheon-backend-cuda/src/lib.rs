@@ -54,6 +54,7 @@ use rheon_core::{
     BatchId, Blocks, CacheRows, Error, Frozen, Result, TensorDesc, TensorView, backend,
     records::COPY_BLOCK,
 };
+use rheon_devices::GpuChoice;
 use rheon_queue::freed::Freed;
 use serde::{Deserialize, Serialize};
 
@@ -118,10 +119,11 @@ impl Backend {
         Self::on(0)
     }
 
-    /// Opens device `ordinal`. Fails if there is no driver or no such device.
-    pub fn on(ordinal: usize) -> Result<Self> {
+    /// Opens `gpu`, by its number or as another [`GpuChoice`] names it. CUDA
+    /// supports numbers and UUIDs, but no kinds. Fails if there is no driver or no such device.
+    pub fn on(gpu: impl Into<GpuChoice>) -> Result<Self> {
         let backend = Self {
-            device: Device::new(ordinal)?,
+            device: Device::new(gpu.into())?,
             freed: Arc::default(),
             kernels: Arc::default(),
             candidate: Candidate::Control,

@@ -20,7 +20,8 @@ use std::{
 use rheon::{
     Backend, Dense, Engine, Error, ExpertKey, Experts, Resource, Result, Sequence,
     builder::{
-        BuildError, ExpertPool, LinkedExperts, LocalExperts, Ready, ServedExperts,
+        BuildError, DevicesError, ExpertPool, GpuChoice, GpuInfo, GpuKind, LinkedExperts,
+        LocalExperts, Opens, Purpose, Ready, ServedExperts,
         guesser::{Lookahead, NoGuesses},
         placement::{ByUse, CannotRun, HelperShare, PlacementError, Who},
         provider::{OwnDevice, ProviderError},
@@ -29,7 +30,7 @@ use rheon::{
             OnDemand,
         },
     },
-    cluster::{Device, Host, InMemory, Local, gib},
+    cluster::{Device, Driver, Host, InMemory, Local, gib},
     cpu::Cpu,
     experts_ssd as ssd,
     experts_store::{self as experts, Keep, Reader, Recent, Room},
@@ -38,7 +39,6 @@ use rheon::{
     testing::{Config, MadeUpRouted, Written, picks, slots, worker},
     transport::inproc,
 };
-use rheon_devices::DevicesError;
 use rheon_testing::{cause, steps::step_passed};
 use serde_json::{Value, json};
 
@@ -439,6 +439,77 @@ fn pools_that_cannot_work_are_refused() {
     });
     let left = left.map(drop).unwrap_err();
     assert_matches!(cause(&left), PlacementError::Unassigned { .. });
+}
+
+/// Runs on the cores, once its choice is one of the GPUs that it lists.
+#[derive(Clone)]
+struct Lists(GpuChoice, Vec<GpuInfo>);
+
+impl Driver for Lists {
+    const NAME: &'static str = "lists";
+}
+
+impl Opens for Lists {
+    type Backend = <Cpu as Opens>::Backend;
+    type Hold = <Cpu as Opens>::Hold;
+
+    fn open(&self, purpose: Purpose) -> Result<(Arc<Self::Backend>, Self::Hold)> {
+        let chosen = self.0.among(self.1.clone());
+        chosen.map_err(Error::request)?;
+        Cpu.open(purpose)
+    }
+}
+
+/// A caller matches the error, and has the GPUs that are there, whatever the device was to run.
+#[test]
+fn a_gpu_that_isnt_the_only_match_is_told_with_those_that_are_there() {
+    let made = MadeUpRouted::folder();
+    let dir = &made.0;
+    let desk = Host::local("desk");
+    let [cores] = of(&desk, ["cores"]);
+    let found = [GpuKind::Integrated, GpuKind::Discrete, GpuKind::Discrete];
+    let found: Vec<_> = (found.into_iter().enumerate())
+        .map(|(ordinal, kind)| GpuInfo {
+            ordinal,
+            name: format!("GPU {ordinal}"),
+            kind: Some(kind),
+            uuid: None,
+            driver: "made up".to_owned(),
+        })
+        .collect();
+    let lists = |name: &str, choice| {
+        let driver = Lists(choice, found.clone());
+        desk.device(driver).named(name).host_memory()
+    };
+
+    // The model's device.
+    let gone = lists("gone", 3.into());
+    let refused = built!(dir, &gone, slots(EVERY), |experts| experts).map(drop);
+    assert_matches!(refused, Err(BuildError::Device(DevicesError::NotFound {
+        device, choice: GpuChoice::Ordinal(3), found: listed,
+    })) if device == "gone" && listed == found);
+
+    // One beside it, which runs experts.
+    let either = lists("either", GpuChoice::Kind(GpuKind::Discrete));
+    let refused = built!(dir, &cores, slots(EVERY), |experts| {
+        let beside = LocalExperts::on(&either).cached_in(slots(EVERY));
+        experts.provided_by(ExpertPool::over(OwnDevice).and(beside))
+    });
+    assert_matches!(refused.map(drop), Err(BuildError::Device(DevicesError::Ambiguous {
+        device, matching, ..
+    })) if device == "either" && matching == found[1..]);
+
+    // A worker's.
+    let tensors = Checkpoint::read(dir).unwrap();
+    let tensors = Tensors::new(dir, tensors).stored_as::<Dense>();
+    let experts = ServedExperts::of_model::<MadeUpRouted>(tensors).cached_in(slots(EVERY));
+    let (_, answers) = inproc::link();
+    let served = worker(&gone, experts).run_over(answers).map(drop);
+    assert_matches!(served, Err(BuildError::Device(DevicesError::NotFound { device, .. })) if device == "gone");
+
+    // The only one of its kind is opened.
+    let arc = lists("arc", GpuChoice::Kind(GpuKind::Integrated));
+    built!(dir, &arc, slots(EVERY), |experts| experts).unwrap();
 }
 
 /// Each device of a pool needs a slot for every expert of a layer that it runs, as one step may ask for them all. A model's device without

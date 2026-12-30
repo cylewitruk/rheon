@@ -185,7 +185,10 @@ use rheon_core::{
 };
 use rheon_decoder::spec::{Choices, ExpertsChoice, RoutedKind, Spec};
 use rheon_devices::Devices;
-pub use rheon_devices::{Hold, Opens, Purpose, VisitDevices, Works};
+pub use rheon_devices::{
+    DevicesError, GpuChoice, GpuChoiceError, GpuError, GpuInfo, GpuKind, GpuUuid, GpuUuidError,
+    Hold, Opens, Purpose, VisitDevices, Works,
+};
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
 use rheon_layers::{

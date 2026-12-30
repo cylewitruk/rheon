@@ -46,6 +46,33 @@ devices.finish()?;
 # Ok::<_, Box<dyn std::error::Error>>(())
 ```
 
+### Choosing a GPU
+
+A driver of GPUs keeps a `GpuChoice`: a number in the driver's list, a kind, or a UUID, if the driver returns UUIDs. As it opens the
+device, it lists the GPUs that are there and has the choice find one:
+
+```rust
+use rheon_devices::{GpuChoice, GpuError, GpuInfo, GpuKind};
+use std::assert_matches;
+
+let found = vec![GpuInfo {
+    ordinal: 0,
+    name: "Arc".to_owned(),
+    kind: Some(GpuKind::Integrated),
+    uuid: None,
+    driver: "made up".to_owned(),
+}];
+
+let gpu = GpuChoice::Kind(GpuKind::Integrated).among(found.clone())?;
+assert_eq!(gpu.ordinal, 0);
+
+let missing = GpuChoice::Kind(GpuKind::Discrete).among(found);
+assert_matches!(missing, Err(GpuError::NotFound { .. }));
+# Ok::<_, GpuError>(())
+```
+
+If the driver fails with that error as the cause of an `Error::Request`, `Devices` adds the device's name (`DevicesError`).
+
 ## State
 
 Used by the builder for the model's device, and for others of the host that run experts or a token mixer. What works on them for others, such

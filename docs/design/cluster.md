@@ -336,13 +336,17 @@ host's devices ([the builder](composition.md#builder)). Hosts [join a leader](#j
   in a plan for hosts nobody has. Another host is only named. In code things are values: devices and ports are made from their host and
   belong to it, and a port leads to one thing. A host read from a file is a value too (`Host::described`), whose devices are had by what drives
   them (`driven`), which has to be what the file means.
-- **Hardware provides its own names in code.** A device is named after its driver, and its number if the driver can drive several: `metal`, `cuda0`
-  (`Driver::label`). A port is named after its first interface: `rdma_en5` (`NetworkInterface::label`). A disk is named after its mount point.
+- **Hardware provides its own names in code.** A device is named after its driver, and its GPU if the driver can drive several: `metal`, `cuda0`,
+  `vulkan-integrated` (`Driver::label`). A port is named after its first interface: `rdma_en5` (`NetworkInterface::label`). A disk is named after its mount point.
   `named` replaces the name. The types only allow it before a device's memory is chosen and before a port leads anywhere, so a name can't
   change once something uses it. In a file, the names are the keys.
 - **Names matter beyond reports.** Another host's program refers to a device by its name, profiles and placement settings refer to hardware by
-  name, and hosts and networks are ordered by the names of ports. Two devices of one host with the same name are an error, as are two of its ports or disks. The same GPU under two names isn't
-  noticed ([#637](https://github.com/cylewitruk/rheon/issues/637)).
+  name, and hosts and networks are ordered by the names of ports. Two devices of one host with the same name are an error, as are two of its ports or disks. One GPU can be two devices, for
+  example to use it through two backends. Each then has its own memory budget.
+- **A GPU is chosen by its number, its kind or its UUID** (`GpuChoice` in `rheon-devices`): `Cuda::ordinal(0)`, `Vulkan::integrated()`,
+  `Cuda::uuid(uuid)`. Numbers are the driver's own and can change. The UUID is the same in CUDA and Vulkan. The GPU is found when the device is
+  opened. If no GPU matches, or several do, that fails with `DevicesError::NotFound` or `DevicesError::Ambiguous`, which contain the GPUs that
+  were found. An engine's or a worker's builder returns it as `BuildError::Device`.
 - **A cable is two ends that agree.** Ends that name a port (`to = { host = "tower", port = "left" }`) are matched first, and one is
   enough. Then those that name only a host, where one such port is left on each side. All else is refused, naming both: several cables of
   which nothing says which is which, no way back, ends that disagree.

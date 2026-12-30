@@ -15,6 +15,11 @@ impl Cause {
     pub fn new(source: impl error::Error + Send + Sync + 'static) -> Self {
         Self(Box::new(source))
     }
+
+    /// Returns the original error if it is an `E`, and this unchanged otherwise.
+    pub fn downcast<E: error::Error + 'static>(self) -> std::result::Result<E, Self> {
+        self.0.downcast().map(|error| *error).map_err(Self)
+    }
 }
 
 /// The first operation failure and a distinct failure that prevents reuse.

@@ -566,6 +566,11 @@ fn vulkan_serves_chat() {
     let mut devices = events.iter().filter_map(|event| event.get("device"));
     let gpu = devices.next().unwrap();
     assert_eq!(gpu["index"], 0);
+    let uuid = gpu["uuid"].as_str().unwrap();
+    assert_eq!(
+        uuid.parse::<rheon::builder::GpuUuid>().unwrap().to_string(),
+        uuid
+    );
     assert_eq!(gpu["sampled_tokens"], "host");
     assert!(devices.next().is_none());
 }
@@ -1100,6 +1105,13 @@ fn vulkan_runs_a_dense_family_alone() {
     assert_eq!(gpu["device"]["index"], 0);
     assert!(gpu["device"]["name"].is_string());
     assert_eq!(gpu["device"]["sampled_tokens"], "host");
+
+    // The UUID in the report chooses the same GPU.
+    let uuid = gpu["device"]["uuid"].as_str().unwrap();
+    let selection = ["--backend", "vulkan", "--vulkan-device", uuid];
+    let (actual, chosen) = run("uuid.tok", &selection);
+    assert_eq!(actual, expected);
+    assert_eq!(chosen["device"]["uuid"], uuid);
 }
 
 /// The program itself, off macOS: a dense family's ids alone, on the CPU.

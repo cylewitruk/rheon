@@ -19,6 +19,7 @@ use cudarc::driver::{
     sys::{self, CUresult as Code},
 };
 use rheon_core::{Error, Result};
+use rheon_devices::{GpuChoice, GpuInfo};
 use rheon_queue::{device::Health, freed::Freed};
 
 /// The CUDA device or its bindings are unavailable.
@@ -27,12 +28,6 @@ pub enum DeviceError {
     /// The driver library could not be loaded.
     #[error("no CUDA driver")]
     Driver,
-    /// The ordinal cannot be represented.
-    #[error("CUDA device ordinal {ordinal} exceeds the driver range")]
-    Ordinal {
-        /// Requested device ordinal.
-        ordinal: usize,
-    },
     /// The driver predates the required bindings.
     #[error("CUDA driver {version} is older than {DRIVER}")]
     Version {
@@ -55,6 +50,8 @@ pub enum DeviceError {
 pub enum DriverOperation {
     /// Query the driver version.
     Version,
+    /// List the devices.
+    List,
     /// Open the primary context.
     Open {
         /// Requested device ordinal.
@@ -170,6 +167,69 @@ const DRIVER: i32 = 12080;
 /// The devices open in this process, by ordinal. Backends opened on one device share its state, as they share its context.
 static OPEN: Mutex<BTreeMap<usize, Weak<Device>>> = Mutex::new(BTreeMap::new());
 
+/// The ordinal of the device that `choice` names. Fails if there is none, or if the driver is older than [`DRIVER`].
+fn find(choice: GpuChoice) -> Result<usize> {
+    let mut version = 0;
+    // SAFETY: it writes one integer, which is there.
+    unsafe { sys::cuDriverGetVersion(&raw mut version) }
+        .result()
+        .map_err(|e| failed(DriverOperation::Version, e))?;
+    if version < DRIVER {
+        return Err(Error::capability(DeviceError::Version { version }));
+    }
+
+    let count = match result::init().and_then(|()| result::device::get_count()) {
+        Err(DriverError(Code::CUDA_ERROR_NO_DEVICE)) => 0,
+        count => count.map_err(|e| failed(DriverOperation::List, e))?,
+    };
+    resolve(choice, count, |number| {
+        let device = answered(result::device::get(number))?;
+        let name = device.map(|device| answered(result::device::get_name(device)));
+        let name = name.transpose()?.flatten();
+        let uuid = device.map(|device| answered(uuid_of(device)));
+        let uuid = uuid.transpose()?.flatten();
+        Ok(GpuInfo {
+            ordinal: number.unsigned_abs() as usize,
+            name: name.unwrap_or_else(|| "unknown".to_owned()),
+            kind: None,
+            uuid: uuid.map(Into::into),
+            driver: format!("CUDA {}.{}", version / 1000, version % 1000 / 10),
+        })
+    })
+}
+
+/// What the driver returned about a device, or none if it couldn't. Fails if the failure leaves this process unable to use CUDA.
+fn answered<T>(answer: Result<T, DriverError>) -> Result<Option<T>> {
+    match answer.map_err(|e| failed(DriverOperation::List, e)) {
+        Err(error) if error.fault().is_none() => Ok(None),
+        answer => answer.map(Some),
+    }
+}
+
+/// The ordinal, of `count` devices, that `choice` names. Only a choice that isn't one of these ordinals has `info` describe the devices, so that one that
+/// doesn't answer keeps nobody from another.
+fn resolve(choice: GpuChoice, count: i32, info: impl Fn(i32) -> Result<GpuInfo>) -> Result<usize> {
+    match choice {
+        GpuChoice::Ordinal(ordinal) if i32::try_from(ordinal).is_ok_and(|it| it < count) => {
+            Ok(ordinal)
+        }
+        _ => {
+            let listed = (0..count).map(info).collect::<Result<_>>()?;
+            let chosen = choice.among(listed);
+            Ok(chosen.map_err(Error::request)?.ordinal)
+        }
+    }
+}
+
+/// The UUID of `device`. The bindings' own function returns that of the whole GPU for an instance of one.
+fn uuid_of(device: sys::CUdevice) -> Result<[u8; 16], DriverError> {
+    let mut uuid = sys::CUuuid { bytes: [0; 16] };
+    // SAFETY: the driver listed the device, and writes a UUID, which is there.
+    unsafe { sys::cuDeviceGetUuid_v2(&raw mut uuid, device) }.result()?;
+    // Its bytes are C's `char`, which is signed on some targets.
+    Ok(uuid.bytes.map(|byte| byte.to_ne_bytes()[0]))
+}
+
 /// A context on one device, and the pinned host memory kept for copies to it.
 #[derive(Debug)]
 pub struct Device {
@@ -202,17 +262,15 @@ pub struct Traffic {
 }
 
 impl Device {
-    /// Opens device `ordinal`, or gives the one already open. Fails, rather than panicking, if there is no driver, an older one, or
-    /// no such device.
-    pub fn new(ordinal: usize) -> Result<Arc<Self>> {
+    /// Opens the device that `choice` names, or gives the one already open. Fails, rather than panicking, if there is no driver, an older
+    /// one, or no such device.
+    pub fn new(choice: GpuChoice) -> Result<Arc<Self>> {
         // SAFETY: it only tries to load the driver's library.
         if !unsafe { sys::is_culib_present() } {
             return Err(Error::capability(DeviceError::Driver));
         }
-        // The driver numbers devices with an `i32`; a larger ordinal would name another device.
-        if i32::try_from(ordinal).is_err() {
-            return Err(Error::request(DeviceError::Ordinal { ordinal }));
-        }
+        let ordinal = contained(|| find(choice))?;
+
         let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(device) = open.get(&ordinal).and_then(Weak::upgrade) {
             return Ok(device);
@@ -223,14 +281,6 @@ impl Device {
     }
 
     fn open(ordinal: usize) -> Result<Arc<Self>> {
-        let mut version = 0;
-        // SAFETY: it writes one integer, which is there.
-        unsafe { sys::cuDriverGetVersion(&raw mut version) }
-            .result()
-            .map_err(|e| failed(DriverOperation::Version, e))?;
-        if version < DRIVER {
-            return Err(Error::capability(DeviceError::Version { version }));
-        }
         let context =
             CudaContext::new(ordinal).map_err(|e| failed(DriverOperation::Open { ordinal }, e))?;
         let max_grid = context
@@ -589,6 +639,80 @@ impl Drop for Event {
         if self.device.bind_thread().is_ok() {
             // SAFETY: the event is alive and dropped once.
             let _ = unsafe { result::event::destroy(self.raw) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use rheon_devices::{GpuError, GpuUuid};
+    use rheon_testing::cause;
+
+    use super::*;
+
+    /// A device with a number needs no answer from any other. The rest are asked for a UUID, and to say what is there.
+    #[test]
+    fn a_device_is_found_beside_one_that_doesnt_answer() {
+        let silent = |_| panic!("no device is to be described");
+        for ordinal in [0, 1] {
+            assert_eq!(resolve(ordinal.into(), 2, silent).unwrap(), ordinal);
+        }
+
+        let uuid = GpuUuid::from([7; 16]);
+        let info = |number: i32| {
+            Ok(GpuInfo {
+                ordinal: number.unsigned_abs() as usize,
+                name: "made up".to_owned(),
+                kind: None,
+                uuid: (number == 1).then_some(uuid),
+                driver: "CUDA 12.8".to_owned(),
+            })
+        };
+        assert_eq!(resolve(GpuChoice::Uuid(uuid), 2, info).unwrap(), 1);
+
+        for (choice, count) in [
+            (GpuChoice::Ordinal(2), 2),
+            (GpuChoice::Ordinal(usize::MAX), 2),
+            (GpuChoice::Uuid(GpuUuid::from([8; 16])), 2),
+            (GpuChoice::Ordinal(0), 0),
+        ] {
+            let error = resolve(choice, count, info).unwrap_err();
+            let listed = usize::try_from(count).unwrap();
+            assert_matches!(cause(&error), GpuError::NotFound { found, .. } if found.len() == listed);
+        }
+    }
+
+    /// A device that can't be asked is listed without an answer. A driver that can't go on is no missing device.
+    #[test]
+    fn a_driver_that_fails_for_good_is_told_as_that() {
+        assert_eq!(answered(Ok(7)).unwrap(), Some(7));
+        let invalid = DriverError(Code::CUDA_ERROR_INVALID_DEVICE);
+        assert_eq!(answered::<i32>(Err(invalid)).unwrap(), None);
+
+        let gone = || answered::<GpuInfo>(Err(DriverError(Code::CUDA_ERROR_DEINITIALIZED)));
+        assert_matches!(gone(), Err(Error::DeviceLost(_)));
+        let info = |_| gone().map(Option::unwrap);
+        let uuid = GpuChoice::Uuid(GpuUuid::from([7; 16]));
+        assert_matches!(resolve(uuid, 1, info), Err(Error::DeviceLost(_)));
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn each_real_gpu_is_opened_by_its_uuid() {
+        // A number that no GPU has returns the driver's list.
+        let error = Device::new(usize::MAX.into()).unwrap_err();
+        let GpuError::NotFound { found, .. } = cause(&error) else {
+            panic!("{error}");
+        };
+        assert_ne!(found.as_slice(), []);
+
+        for gpu in found {
+            let uuid = gpu.uuid.expect("a UUID");
+            let by_ordinal = Device::new(gpu.ordinal.into()).unwrap();
+            let by_uuid = Device::new(GpuChoice::Uuid(uuid)).unwrap();
+            assert!(Arc::ptr_eq(&by_ordinal, &by_uuid), "{gpu}");
         }
     }
 }

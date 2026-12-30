@@ -948,15 +948,31 @@ fn a_gpu_is_refused_for_what_its_file_says() {
     let cluster = Cluster::new();
     let refused = |over: &str, says: &str| cluster.refuses(over, "", says);
     for backend in ["cuda", "vulkan"] {
-        let device = |ordinal: &str| {
+        let device = |choice: &str| {
             format!(
-                "devices.card = {{ backend = \"{backend}\", own_memory_gib = 1, ordinal = {ordinal} }}\n\
+                "devices.card = {{ backend = \"{backend}\", own_memory_gib = 1, {choice} }}\n\
                  experts.over = [\"cores\", \"card\"]"
             )
         };
-        refused(&device("-1"), "device \"card\" has ordinal = -1");
-        refused(&device("\"a\""), "device \"card\" has ordinal = \"a\"");
+        for wrong in [
+            "ordinal = -1",
+            "ordinal = \"a\"",
+            "kind = \"external\"",
+            "uuid = \"GPU-1\"",
+        ] {
+            refused(&device(wrong), &format!("device \"card\" has {wrong}"));
+        }
+
+        // One choice is enough.
+        let two = device("ordinal = 0, kind = \"integrated\"");
+        refused(&two, "device \"card\" has kind = \"integrated\"");
     }
+
+    // CUDA has no kinds.
+    refused(
+        "devices.card = { backend = \"cuda\", own_memory_gib = 1, kind = \"discrete\" }\nexperts.over = [\"cores\", \"card\"]",
+        "device \"card\" has kind = \"discrete\"",
+    );
     refused(
         "devices.card = { backend = \"vulkan\", memory = \"host\" }\nexperts.over = [\"cores\", \"card\"]",
         "which runs affine experts only",

@@ -2,7 +2,8 @@
 
 Linux Vulkan inference, LoRA training and expert serving. Use the [CLI](../rheon-cli/README.md#linux-vulkan)
 to run or serve a standalone model, or to serve experts for a routing rank. In the
-builder, select `rheon::vulkan::Vulkan::ordinal(0).inference()` for full preflight.
+builder, select `rheon::vulkan::Vulkan::integrated().inference()`, or `discrete()`, `uuid(…)` or
+`ordinal(…)`, for full preflight.
 The backend also opens directly for Native inference.
 
 ```rust
@@ -11,8 +12,9 @@ use rheon_backend_vulkan::{Backend, Projection};
 let device = Backend::inference(0)?.with_projection(Projection::Scalar);
 ```
 
-`Backend::inference(index)` checks every forward pipeline before loading weights. The
-index counts hardware GPUs in Vulkan enumeration order. `Backend::on(index)` opens an
+`Backend::inference(gpu)` checks every forward pipeline before loading weights. A number
+counts hardware GPUs in Vulkan enumeration order. A `GpuChoice` can also name a GPU by its
+kind or UUID. `Backend::on(gpu)` opens an
 expert device and creates forward pipelines on demand. Grouped expert products and
 the i915 hint are opt-in through the `Vulkan` driver. Enable `quant-fp` for small-float weights.
 

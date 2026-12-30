@@ -309,15 +309,16 @@ none is lost. The options override the conversation's file, which overrides the 
   routed set. The program detects the model and its format as for any rank. The serving rank needs only
   [affine expert operations](backends.md#vulkan-expert-serving). The lead combines replies and chooses tokens.
   The builder opens the selected device once, using the same logical device for settings
-  and execution. The Vulkan driver counts only integrated and discrete GPUs in enumeration
-  order, before checking their capabilities. The CLI declares host memory for coherent
+  and execution. The Vulkan driver chooses among integrated and discrete GPUs,
+  before checking their capabilities. The CLI declares host memory for coherent
   mapped buffers. The driver checks all expert pipelines at open. Use
-  `--vulkan-device 1` for the second GPU. The default is zero. Check the adapter that
+  `--vulkan-device integrated` for the GPU that is built into the processor. It also accepts `discrete`, a UUID or a
+  number. The default is number zero. Check the adapter that
   opened in `rank.device` in the helper report.
 - **Standalone Vulkan.** On Linux, `run` and `serve` with `--backend vulkan` and role
   `alone` use the ordinary model and format visitors. A helper still uses its expert-only
-  visitor. A lead requires a different backend. `--vulkan-device` selects a zero-based
-  hardware ordinal, defaulting to zero. Use the same ordinal for preflight and execution.
+  visitor. A lead requires a different backend. `--vulkan-device` selects the GPU, as for
+  a helper.
   Opening belongs to the builder, after reading settings. The driver records the
   selected adapter for the command report when it opens. Standalone inference requires
   the forward pipelines. Expert serving retains its smaller feature set.

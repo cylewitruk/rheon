@@ -2145,6 +2145,7 @@ dependencies = [
  "rheon-cluster",
  "rheon-core",
  "rheon-testing",
+ "serde",
  "thiserror",
 ]
 

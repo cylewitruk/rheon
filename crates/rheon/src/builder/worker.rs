@@ -37,7 +37,7 @@
 //! ```ignore
 //! let tower = Host::local("tower").memory_gib(24);
 //! let nvidia = tower.device(Cuda::ordinal(0)).own_memory_gib(7);
-//! let arc = tower.device(Vulkan::ordinal(0)).host_memory();
+//! let arc = tower.device(Vulkan::integrated()).host_memory();
 //!
 //! let worker = Worker::on(&tower)
 //!     .connecting(JacclRouted::new())

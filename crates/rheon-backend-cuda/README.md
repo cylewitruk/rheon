@@ -33,6 +33,9 @@ let mut ready = Engine::for_model::<Glm5>()
     .build()?;
 ```
 
+On a host with several GPUs, `Cuda::uuid(uuid)` chooses one by the UUID that `nvidia-smi -L` prints, also for a Multi-Instance GPU (MIG)
+instance. CUDA's numbers can change when a GPU is added.
+
 ## State
 
 - **Forward paths** for GLM-5, Llama, Qwen3.5, Qwen4 and DeepSeek-V4.1. Dense weights,
@@ -279,7 +282,7 @@ paletted throughput or whole-model speed.
 
 - **Features:** `quant-mlx` (`rheon-quant-mlx`'s `Affine`) and `quant-fp` (`rheon-quant-fp`'s `BlockFloat`). Without them it has
   `Dense` alone.
-- **Loaded at run time.** The driver is loaded dynamically, so no toolkit is needed to build. `Backend::new` (or `on(ordinal)`)
+- **Loaded at run time.** The driver is loaded dynamically, so no toolkit is needed to build. `Backend::new` (or `on(gpu)`)
   fails without a driver or device, and compiles every kernel at once with NVRTC: no fast math, no flushing to zero, no
   contraction.
 - **Memory is the device's.** The host reads and writes it only by copies, and uploads are synchronous. `keep_ready` does nothing;
