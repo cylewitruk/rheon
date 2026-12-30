@@ -1,7 +1,7 @@
 # rheon-sample
 
 Choosing a reply's tokens from a model's scores, greedy or sampled, with penalties, limits and log probabilities, by one fixed
-arithmetic so that a seed gives the same ids for the same scores, on every host. It also defines `TokenEngine`, what a conversation runner asks of an
+arithmetic. A seed gives the same ids on every host for the same scores, settings, history and position. It also defines `TokenEngine`, what a conversation runner asks of an
 engine.
 
 ## Where it fits
