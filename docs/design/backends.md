@@ -763,6 +763,9 @@ Build the production SPIR-V twice and compare validated modules. CPU stand-ins e
 fixtures. Software Vulkan checks dispatch and data movement in a separate build when
 the driver cannot run the production shaders. Record every difference in arithmetic and
 device selection. Only the isolated diagnostic source copy admits a software adapter.
-Keep its patched shader build and binaries in a separate target directory.
+Keep its patched shader build and binaries in a separate target directory. Software shaders use
+`GLSL.std.450 Fma`, which can split the multiply and add. Keep `DenormPreserve` when the CPU adapter
+advertises `shaderDenormPreserveFloat32`. Otherwise report the tests that require it as unsupported.
+Ordinary cases retain their exact comparisons. Hardware always runs both sets.
 Check the unmodified modules on the selected physical device before
 claiming a driver, precision or speed result.

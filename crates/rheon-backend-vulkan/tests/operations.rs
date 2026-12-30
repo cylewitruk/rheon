@@ -180,12 +180,33 @@ fn paired_projections_fold_in_order() {
     }
 }
 
-/// With unit incoming gradients, dUp is the forward SiLU factor for every BF16 bit pattern.
+/// Unit incoming gradients expose the forward SiLU factor for ordinary BF16 cases.
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn swiglu_up_gradient_uses_forward_table() {
+    check_up_gradient(false);
+}
+
+/// Check the remaining BF16 gates, including normal gates whose SiLU is subnormal.
+#[test]
+#[ignore = "needs a Vulkan device with f32 denormal preservation"]
+fn subnormal_swiglu_up_gradient() {
+    check_up_gradient(true);
+}
+
+/// Partition all BF16 patterns before comparing both rounding modes exactly.
+fn check_up_gradient(subnormal: bool) {
     let backend = Backend::new().unwrap();
-    let bits: Vec<_> = (0..=u16::MAX).map(u16::to_le_bytes).collect();
+    let (bits, factors): (Vec<_>, Vec<_>) = (0..=u16::MAX)
+        .filter_map(|bits| {
+            let gate = bf16::from_bits(bits).to_f32();
+            let factor = scalar::silu(gate);
+            let needs_preservation = gate.is_subnormal() || factor.is_subnormal();
+            (needs_preservation == subnormal).then_some((bits.to_le_bytes(), factor))
+        })
+        .unzip();
+    assert_ne!(bits.len(), 0, "empty BF16 gate partition");
+
     let gates = upload_bytes(&backend, bits.as_flattened());
     let up = upload(&backend, DType::BF16, &vec![1.; bits.len()]);
     let dy = upload(&backend, DType::F32, &vec![1.; bits.len()]);
@@ -218,13 +239,11 @@ fn swiglu_up_gradient_uses_forward_table() {
         })
         .unwrap();
 
-        let expected: Vec<_> = (0..=u16::MAX)
-            .map(|bits| {
-                let s = scalar::silu(bf16::from_bits(bits).to_f32());
-                match rounding {
-                    SwigluRounding::Once => s,
-                    SwigluRounding::Twice => bf16::from_f32(s).to_f32(),
-                }
+        let expected: Vec<_> = factors
+            .iter()
+            .map(|&s| match rounding {
+                SwigluRounding::Once => s,
+                SwigluRounding::Twice => bf16::from_f32(s).to_f32(),
             })
             .collect();
         values::within_steps(

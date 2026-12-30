@@ -66,25 +66,36 @@ experts. See [device coverage](../../docs/status.md#gpu-correctness) for the pro
 The two i915 DMA-BUF checks and expert timings are separate. See
 [forward inference](../../docs/design/backends.md#vulkan-forward-inference) for coverage.
 
-For a diagnostic with Mesa lavapipe, select its ICD and run the following instead.
+For a diagnostic with Mesa lavapipe, select the software ICD with `VK_DRIVER_FILES` and install
+`vulkaninfo`. If lavapipe defaults to four lanes, set `LP_NATIVE_VECTOR_WIDTH=256` for eight lanes.
 
 ```sh
 python3 crates/rheon-backend-vulkan/tools/software.py
 ```
 
-The script copies the sources and uses a separate target directory. Only the copy
-admits a CPU adapter, drops f32 denormal preservation and replaces `OpFmaKHR` with
-`GLSL.std.450 Fma`. It validates each module and verifies that reversing the changes
-restores the production bytes. The driver can flush small values and split multiply-adds.
-The strict affine embedding comparison can differ by one ULP on this path and remains
-in the hardware suite, as does adapter addition with nonzero subnormal terms. Software results establish neither GPU accuracy nor speed.
+The script reads the CPU adapter's Vulkan profile, copies the sources and builds in a separate target directory.
+Only the copy admits a CPU adapter and replaces `OpFmaKHR` with `GLSL.std.450 Fma`, which can split a multiply
+and add. It validates each module and verifies that reversing the changes restores the production bytes.
 
-On Mesa 26.2.4, the lavapipe diagnostic also differed from the CPU on block maxima, masked picks and
-the SwiGLU up gradient with subnormal inputs. The same three checks failed with identical values on
-`7f23243a` and the [qualified sources](../../docs/status.md#gpu-correctness). All three passed on Intel Arc.
+Drivers that advertise `shaderDenormPreserveFloat32` keep `DenormPreserve` and run the strict cases.
+In the `operations` binary, reserve the `subnormal_` prefix for tests that require this capability.
+On other drivers the summary lists four unsupported cases for adapter addition, masked picks, block maxima
+and the SwiGLU up gradient. A successful exit means that all selected checks passed. Unsupported cases
+are outside that count. The ordinary cases still compare exactly. Across the two gradient cases,
+every BF16 gate is checked for both rounding modes. The affine embedding test remains hardware-only
+because the software FMA can differ by one ULP. Software results establish neither GPU accuracy nor speed.
 
-Use `--prepare NEW_DIRECTORY` to cross-compile the diagnostic separately. If lavapipe defaults to
-four lanes, set `LP_NATIVE_VECTOR_WIDTH=256` for eight lanes and confirm with `vulkaninfo`.
+Use `--prepare NEW_DIRECTORY` to cross-compile without querying a local device. It prepares a diagnostic
+without denormal preservation by default. To match a specific target, run
+`vulkaninfo --json=0 -o profile.json` with its software ICD and pass `--profile profile.json` with
+`--prepare`. Run the diagnostic from the prepared copy with a separate build directory.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" bash crates/rheon-backend-vulkan/tools/check.sh software
+```
+
+At startup the diagnostic checks the prepared mode against the actual adapter. If they differ, prepare
+a new copy with the target's current profile.
 
 ## Measure the dense projection
 
