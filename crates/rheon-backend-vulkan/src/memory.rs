@@ -50,7 +50,7 @@ fn export_error(error: vk::Result) -> Error {
 /// Bytes that a thread clears at a time: fewer aren't worth another thread.
 const CLEARED: usize = 64 << 20;
 
-// Keep independently granted host and device writes on separate cache lines.
+/// Keep independently granted host and device writes on separate cache lines.
 const COHERENT_SLOT_ALIGN: usize = 64;
 
 /// Fill `memory` with zeros on up to `threads` threads, or as many as can be started. Every page is touched, so that first

@@ -403,7 +403,7 @@ impl<C, K, P> Commits<C, K, P> {
         )
     }
 
-    /// Retain both device workers until an idle queue has finished tearing them down.
+    /// Attach the two device threads once, before returning the queue to its caller.
     pub fn join_when_idle(&mut self, worker: JoinHandle<()>, completer: JoinHandle<()>) {
         debug_assert!(self.threads.is_none());
         self.threads = Some((worker, completer));
@@ -529,6 +529,29 @@ mod tests {
         drop(commits);
 
         finished.try_recv().unwrap();
+    }
+
+    /// The last owner may be released on either queue thread during cleanup.
+    #[test]
+    fn neither_queue_thread_joins_itself() {
+        for on_worker in [true, false] {
+            let (mut commits, jobs) = Commits::<i32, Infallible, ()>::new();
+            let (send, receive) = mpsc::channel();
+            let (returned, done) = mpsc::channel();
+            let owner = thread::spawn(move || {
+                drop(receive.recv().unwrap());
+                returned.send(()).unwrap();
+            });
+            let other = thread::spawn(move || for _ in jobs {});
+
+            if on_worker {
+                commits.join_when_idle(owner, other);
+            } else {
+                commits.join_when_idle(other, owner);
+            }
+            send.send(commits).unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
     }
 
     /// A resolved batch is idle even before its publisher clears its bookkeeping flag.
