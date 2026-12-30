@@ -11,6 +11,8 @@ use clap::{
     builder::{OsStringValueParser, TypedValueParser as _},
 };
 
+use rheon::builder::GpuChoice;
+
 use crate::{
     CommandError, Failure,
     settings::{Layers, Settings, said::Said},
@@ -206,9 +208,9 @@ pub struct Run {
     /// Override the platform backend.
     #[arg(long, value_enum, conflicts_with = "config")]
     pub backend: Option<Chosen>,
-    /// Vulkan GPU index, counting integrated and discrete GPUs from zero.
-    #[arg(long, value_name = "INDEX", conflicts_with = "config")]
-    pub vulkan_device: Option<usize>,
+    /// Vulkan GPU: `integrated`, `discrete`, a UUID, or a number, counting integrated and discrete GPUs from zero.
+    #[arg(long, value_name = "GPU", conflicts_with = "config")]
+    pub vulkan_device: Option<GpuChoice>,
 }
 
 impl Run {
@@ -238,8 +240,8 @@ pub enum Chosen {
 }
 
 impl Command {
-    /// An explicit hardware ordinal, including when the user chose zero.
-    pub const fn vulkan_device(&self) -> Option<usize> {
+    /// The Vulkan GPU, if the user chose one, also if that is the default.
+    pub const fn vulkan_device(&self) -> Option<GpuChoice> {
         match self {
             Self::Run(run) => run.vulkan_device,
             Self::Serve(serve) => serve.vulkan_device,
@@ -305,9 +307,9 @@ pub struct Serve {
     /// Override the platform backend.
     #[arg(long, value_enum, conflicts_with = "config")]
     pub backend: Option<Chosen>,
-    /// Vulkan GPU index, counting integrated and discrete GPUs from zero.
-    #[arg(long, value_name = "INDEX", conflicts_with = "config")]
-    pub vulkan_device: Option<usize>,
+    /// Vulkan GPU: `integrated`, `discrete`, a UUID, or a number, counting integrated and discrete GPUs from zero.
+    #[arg(long, value_name = "GPU", conflicts_with = "config")]
+    pub vulkan_device: Option<GpuChoice>,
     /// The model.
     #[command(flatten)]
     pub model: Model,
@@ -553,7 +555,7 @@ mod tests {
         let Command::Run(run) = parse(&args).unwrap() else {
             panic!()
         };
-        assert_eq!(run.vulkan_device, Some(1));
+        assert_eq!(run.vulkan_device, Some(1.into()));
         for verb in ["migrate", "verify"] {
             assert!(parse(&[verb, "--model", ".", "--vulkan-device", "0"]).is_err());
         }
@@ -570,8 +572,15 @@ mod tests {
                 "1",
             ])
             .unwrap();
-            assert_eq!(command.vulkan_device(), Some(1));
+            assert_eq!(command.vulkan_device(), Some(1.into()));
             command.check_backend().unwrap();
+        }
+
+        let uuid = "8680a07d-0000-0002-0000-000000000000";
+        for gpu in ["integrated", "discrete", uuid] {
+            let args = ["run", "--model", ".", "--backend", "vulkan"];
+            let command = parse(&[&args[..], &["--vulkan-device", gpu]].concat()).unwrap();
+            assert_eq!(command.vulkan_device(), Some(gpu.parse().unwrap()));
         }
 
         for backend in ["cuda", "vulkan"] {

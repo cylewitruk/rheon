@@ -9,7 +9,9 @@
 #[doc = include_str!("../README.md")]
 struct Readme;
 
+mod gpu;
 mod hold;
+pub use gpu::{GpuChoice, GpuChoiceError, GpuError, GpuInfo, GpuKind, GpuUuid, GpuUuidError};
 pub use hold::Hold;
 
 use std::{
@@ -56,7 +58,7 @@ pub trait Opens: Driver + Clone + Send + Sync + 'static {
     /// gives, as it may end only once nobody has one.
     type Hold: Hold + Send + 'static;
 
-    /// Opens the device for `purpose`. Fails if it isn't there.
+    /// Opens the device for `purpose`. Fails if it isn't there: a driver of GPUs with a [`GpuError`] as the cause of an [`Error::Request`].
     fn open(&self, purpose: Purpose) -> Result<(Arc<Self::Backend>, Self::Hold)>;
 }
 
@@ -96,6 +98,32 @@ pub enum DevicesError {
         /// The host of the devices that are open.
         here: String,
     },
+    /// No GPU matches the device's choice.
+    #[error(
+        "device {device}: no GPU matches {choice}. Found: {}",
+        gpu::Listed(found)
+    )]
+    NotFound {
+        /// The device's name.
+        device: String,
+        /// Its choice.
+        choice: GpuChoice,
+        /// Every GPU that its driver lists.
+        found: Vec<GpuInfo>,
+    },
+    /// Several GPUs match the device's choice.
+    #[error(
+        "device {device}: several GPUs match {choice}: {}",
+        gpu::Listed(matching)
+    )]
+    Ambiguous {
+        /// The device's name.
+        device: String,
+        /// Its choice.
+        choice: GpuChoice,
+        /// The GPUs that match.
+        matching: Vec<GpuInfo>,
+    },
     /// It was opened by a driver with another backend.
     #[error("device {0} is open on another backend")]
     Backend(String),
@@ -111,6 +139,29 @@ pub enum DevicesError {
     /// What its backend kept panicked as it ended.
     #[error("what device {0} kept panicked as it ended")]
     Panicked(String),
+}
+
+impl DevicesError {
+    /// `error`, which `device` failed to open with. A [`GpuError`] gets the device's name.
+    fn opening(device: &DeviceId, error: Error) -> Error {
+        let Error::Request(cause) = error else {
+            return error;
+        };
+        let device = device.name();
+        match cause.downcast() {
+            Ok(GpuError::NotFound { choice, found }) => Error::request(Self::NotFound {
+                device,
+                choice,
+                found,
+            }),
+            Ok(GpuError::Ambiguous { choice, matching }) => Error::request(Self::Ambiguous {
+                device,
+                choice,
+                matching,
+            }),
+            Err(cause) => Error::Request(cause),
+        }
+    }
 }
 
 /// The open devices of one host. What a backend keeps while it runs is here, not with who runs on it: it ends with these, the device
@@ -277,7 +328,8 @@ impl Devices {
         }
 
         id.described().map_err(Error::request)?;
-        let (backend, hold) = device.driver().open(purpose)?;
+        let opened = device.driver().open(purpose);
+        let (backend, hold) = opened.map_err(|error| DevicesError::opening(id, error))?;
         self.open.push(Open::new(id, Arc::clone(&backend), hold));
         Ok(backend)
     }
@@ -483,6 +535,68 @@ mod tests {
             assert_eq!(bad.opened.load(Ordering::Relaxed), tries);
         }
         assert_eq!(format!("{devices:?}"), r#"[Device("desk.good")]"#);
+    }
+
+    /// Finds no GPU, or several.
+    #[derive(Clone)]
+    struct Choosing(GpuChoice, Vec<GpuInfo>);
+
+    impl Driver for Choosing {
+        const NAME: &'static str = "choosing";
+    }
+
+    impl Opens for Choosing {
+        type Backend = Backend;
+        type Hold = ();
+
+        fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
+            let gpu = self.0.among(self.1.clone());
+            gpu.map_err(Error::request)?;
+            Ok((Arc::new(Backend::new()), ()))
+        }
+    }
+
+    #[test]
+    fn a_choice_that_isnt_one_gpu_is_refused_with_the_devices_name() {
+        let gpu = |ordinal| GpuInfo {
+            ordinal,
+            name: "Arc".to_owned(),
+            kind: Some(GpuKind::Integrated),
+            uuid: None,
+            driver: "made up".to_owned(),
+        };
+        let refused = |choice, found: &[GpuInfo]| {
+            let driver = Choosing(choice, found.to_vec());
+            let device = Host::local("desk")
+                .device(driver)
+                .named("arc")
+                .host_memory();
+            let opened = Devices::new().open(&device.reference(), Purpose::Model);
+            let error = opened.unwrap_err();
+            assert_matches!(&error, Error::Request(_));
+            cause::<DevicesError>(&error).clone()
+        };
+
+        let discrete = GpuChoice::Kind(GpuKind::Discrete);
+        assert_eq!(
+            refused(discrete, &[gpu(0)]),
+            DevicesError::NotFound {
+                device: "arc".to_owned(),
+                choice: discrete,
+                found: vec![gpu(0)],
+            }
+        );
+
+        let integrated = GpuChoice::Kind(GpuKind::Integrated);
+        let both = [gpu(0), gpu(1)];
+        assert_eq!(
+            refused(integrated, &both),
+            DevicesError::Ambiguous {
+                device: "arc".to_owned(),
+                choice: integrated,
+                matching: both.to_vec(),
+            }
+        );
     }
 
     /// Tells when it ends, and how that goes: well, with a failure, or a panic.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rheon_cluster::{Driver, Map, Value};
 use rheon_core::Result;
-use rheon_devices::{Opens, Purpose};
+use rheon_devices::{GpuChoice, GpuKind, GpuUuid, Opens, Purpose};
 use serde::{Deserialize, Serialize};
 
 use crate::{Backend, moe};
@@ -49,10 +49,10 @@ impl From<TilePicks> for usize {
     }
 }
 
-/// A Vulkan hardware GPU, counted before checking its capabilities.
+/// A Vulkan hardware GPU, chosen before checking its capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vulkan {
-    ordinal: usize,
+    choice: GpuChoice,
     /// Check forward pipelines when opening this device.
     preflight: bool,
     i915_wait: bool,
@@ -61,10 +61,31 @@ pub struct Vulkan {
 }
 
 impl Vulkan {
-    /// The device `ordinal`, as Vulkan counts those of a host, tuned in no way.
+    /// The GPU `ordinal`, as Vulkan counts those of a host, tuned in no way. The order can change, so prefer another choice on a host with
+    /// several.
     pub const fn ordinal(ordinal: usize) -> Self {
+        Self::chosen(GpuChoice::Ordinal(ordinal))
+    }
+
+    /// The host's only GPU that is built into the processor, tuned in no way.
+    pub const fn integrated() -> Self {
+        Self::chosen(GpuChoice::Kind(GpuKind::Integrated))
+    }
+
+    /// The host's only GPU with memory of its own, tuned in no way.
+    pub const fn discrete() -> Self {
+        Self::chosen(GpuChoice::Kind(GpuKind::Discrete))
+    }
+
+    /// The GPU whose UUID is `uuid`, tuned in no way. `vulkaninfo` prints them.
+    pub const fn uuid(uuid: GpuUuid) -> Self {
+        Self::chosen(GpuChoice::Uuid(uuid))
+    }
+
+    /// The GPU that `choice` names, tuned in no way.
+    pub const fn chosen(choice: GpuChoice) -> Self {
         Self {
-            ordinal,
+            choice,
             preflight: false,
             i915_wait: false,
             min_picks_per_tile: None,
@@ -107,9 +128,9 @@ impl Vulkan {
         self
     }
 
-    /// Which device it is, as Vulkan counts those of a host.
-    pub const fn number(&self) -> usize {
-        self.ordinal
+    /// Which GPU it is.
+    pub const fn choice(&self) -> GpuChoice {
+        self.choice
     }
 
     /// Whether the i915 driver is asked for a wait.
@@ -134,13 +155,13 @@ impl Vulkan {
 impl Driver for Vulkan {
     const NAME: &'static str = "vulkan";
 
-    /// By its number: `vulkan0`.
+    /// By its choice: `vulkan0`, `vulkan-integrated`, or `vulkan-` and a UUID.
     fn label(&self) -> String {
-        format!("{}{}", Self::NAME, self.ordinal)
+        self.choice.label(Self::NAME)
     }
 
     fn options(&self) -> Map<String, Value> {
-        Map::from_iter([("ordinal".to_owned(), self.ordinal.into())])
+        self.choice.options()
     }
 }
 
@@ -150,9 +171,9 @@ impl Opens for Vulkan {
 
     fn open(&self, purpose: Purpose) -> Result<(Arc<Backend>, ())> {
         let mut backend = if self.preflight() {
-            Backend::inference(self.ordinal)?
+            Backend::inference(self.choice)?
         } else {
-            Backend::on(self.ordinal)?
+            Backend::on(self.choice)?
         };
         if let Some(picks) = self.min_picks_per_tile {
             backend = backend.with_min_picks_per_tile(picks);
@@ -184,6 +205,20 @@ mod tests {
             inference.freed_kept(Purpose::Experts),
             plain.freed_kept(Purpose::Experts)
         );
+    }
+
+    #[test]
+    fn a_gpu_is_chosen_by_its_kind_or_uuid() {
+        let uuid = "5f3c1a2b-0d4e-4c6f-8a9b-1c2d3e4f5a6b";
+        for (gpu, chosen) in [
+            (Vulkan::integrated(), "integrated"),
+            (Vulkan::discrete(), "discrete"),
+            (Vulkan::uuid(uuid.parse().unwrap()), uuid),
+        ] {
+            assert_eq!(gpu.label(), format!("vulkan-{chosen}"));
+            assert_eq!(gpu.choice(), chosen.parse().unwrap());
+            assert_eq!(gpu.with_i915_wait().options(), gpu.options());
+        }
     }
 
     /// The original path is the default, and an occupancy counts live picks within a tile.

@@ -3,14 +3,14 @@
 use std::sync::{Arc, OnceLock};
 
 use rheon::{
-    builder::{Opens, Purpose, Unlinked},
+    builder::{GpuChoice, Opens, Purpose, Unlinked},
     cluster::{Device, Driver, InMemory},
     vulkan::{Backend, Vulkan},
 };
 use rheon_transport_jaccl::builder::OpensRdma;
 use serde_json::{Map, Value, json};
 
-use super::{Copied, Platform, copied, ordinal, this_host};
+use super::{Copied, Platform, copied, this_host};
 use crate::{
     Command, Failure,
     args::Role,
@@ -70,7 +70,7 @@ impl Platform for Backend {
     ) -> Result<Selected, Failure> {
         let tuning = settings.section::<Tuning>()?;
         Ok(Selected {
-            gpu: tuning.driver(ordinal(options)),
+            gpu: tuning.driver(GpuChoice::described(options)),
             adapter: Arc::clone(adapter),
         })
     }
@@ -84,9 +84,8 @@ impl Platform for Backend {
         settings: &mut Settings,
         adapter: &Arc<OnceLock<Value>>,
     ) -> Result<Device<Selected, InMemory>, Failure> {
-        let index = Value::from(command.vulkan_device().unwrap_or_default());
-        let options = Map::from_iter([("ordinal".to_owned(), index)]);
-        let mut driver = Self::driver(&options, settings, adapter)?;
+        let choice = command.vulkan_device().unwrap_or_default();
+        let mut driver = Self::driver(&choice.options(), settings, adapter)?;
         if !matches!(command, Command::Run(run) if run.role == Role::Helper) {
             driver.gpu = driver.gpu.inference();
         }

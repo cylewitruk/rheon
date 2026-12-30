@@ -1,6 +1,9 @@
 //! `[vulkan]`, which tunes [`Vulkan`].
 
-use rheon::vulkan::{TilePicks, Vulkan};
+use rheon::{
+    builder::GpuChoice,
+    vulkan::{TilePicks, Vulkan},
+};
 use rheon_settings::Section;
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +38,9 @@ impl Section for Tuning {
 }
 
 impl Tuning {
-    /// The driver of the device `ordinal`, tuned so.
-    pub fn driver(self, ordinal: usize) -> Vulkan {
-        let mut gpu = Vulkan::ordinal(ordinal);
+    /// The driver of the GPU that `choice` names, tuned so.
+    pub fn driver(self, choice: GpuChoice) -> Vulkan {
+        let mut gpu = Vulkan::chosen(choice);
         if self.i915_wait {
             gpu = gpu.with_i915_wait();
         }
@@ -62,7 +65,7 @@ mod tests {
     fn read(changes: &[&str]) -> Result<(Vulkan, Vec<String>)> {
         let layers = (changes.iter()).try_fold(Layers::new(), |layers, c| layers.change(c))?;
         let mut settings = layers.settings()?;
-        let gpu = settings.section::<Tuning>()?.driver(3);
+        let gpu = settings.section::<Tuning>()?.driver(3.into());
         Ok((gpu, settings.unread()))
     }
 

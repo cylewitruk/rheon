@@ -864,6 +864,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-cluster",
  "rheon-core",
+ "serde",
  "thiserror",
 ]
 

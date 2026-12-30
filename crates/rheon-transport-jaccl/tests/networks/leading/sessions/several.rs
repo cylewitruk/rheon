@@ -5,7 +5,7 @@ use std::io;
 
 use rheon::{
     builder::{
-        Hold, Requesting,
+        GpuChoice, Hold, Requesting,
         joined::told::{Did, heard_from},
         network::{Among, Limited, Networks},
         worker::{Serves, ServiceDid},
@@ -558,6 +558,25 @@ struct Once {
     opens_again: bool,
 }
 
+/// Finds no GPU.
+#[derive(Clone)]
+struct NoGpu;
+
+impl Driver for NoGpu {
+    const NAME: &'static str = "no-gpu";
+}
+
+impl Opens for NoGpu {
+    type Backend = Backend;
+    type Hold = ();
+
+    fn open(&self, _: Purpose) -> Result<(Arc<Backend>, ())> {
+        let chosen = GpuChoice::default().among(Vec::new());
+        chosen.map_err(rheon::Error::request)?;
+        Ok((Arc::new(Backend::new()), ()))
+    }
+}
+
 /// What it keeps, which may fail as it ends.
 struct Keeps(bool);
 
@@ -816,6 +835,14 @@ fn services_that_cannot_be_told_apart_or_found_are_refused() {
         refused.starts_with("device tower.broken: one: "),
         "{refused}"
     );
+
+    // A caller can match this as it can for a worker with one service.
+    let gone = cluster.host("tower").device(NoGpu).named("gone");
+    let gone = worker()
+        .serving(&gpu, Echo::<0>::default())
+        .serving(&gone.host_memory(), Echo::<0>::default());
+    let refused = gone.start(cluster.join()).map(drop);
+    assert_matches!(refused, Err(BuildError::Device(DevicesError::NotFound { device, .. })) if device == "gone");
 
     let tower = serves!(cluster, "tower", |worker| {
         let worker = worker.serving(&gpu, Echo::<0>::default());

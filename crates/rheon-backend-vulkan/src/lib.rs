@@ -34,6 +34,7 @@ use std::{ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_core::{Blocks, Error, Result, TensorDesc, TensorView, backend};
+use rheon_devices::GpuChoice;
 use rheon_layers::ffn::scalar;
 use rheon_queue::batches;
 
@@ -84,19 +85,19 @@ impl Backend {
         Self::on(0)
     }
 
-    /// Open GPU `index`, checking shader support and coherent mapped storage.
-    pub fn on(index: usize) -> Result<Self> {
-        Self::with_device(Device::new(index)?)
+    /// Open `gpu`, by its number or as another [`GpuChoice`] names it, checking shader support and coherent mapped storage.
+    pub fn on(gpu: impl Into<GpuChoice>) -> Result<Self> {
+        Self::with_device(Device::new(gpu)?)
     }
 
-    /// Open GPU `index` and check the full forward kernel set before loading weights.
+    /// Open `gpu` as [`Self::on`] does and check the full forward kernel set before loading weights.
     /// Expert-only ranks can use [`Self::on`] to compile just what they serve.
     ///
     /// # Errors
     ///
     /// Returns the first missing device capability or pipeline creation error.
-    pub fn inference(index: usize) -> Result<Self> {
-        let backend = Self::on(index)?;
+    pub fn inference(gpu: impl Into<GpuChoice>) -> Result<Self> {
+        let backend = Self::on(gpu)?;
         for kernel in dispatch::Kernel::ALL {
             if matches!(
                 kernel,

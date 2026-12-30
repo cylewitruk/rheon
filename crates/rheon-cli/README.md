@@ -27,12 +27,12 @@ go to standard error and exit with 2. A failed command exits with 1. With no inp
 reads standard input. Repeated `--set` and `--alias` values keep their order.
 
 ```text
-rheon run     (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon run     (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead|helper] [--backend cuda|vulkan] [--vulkan-device GPU] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead] [--backend cuda|vulkan] [--vulkan-device INDEX] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+rheon serve   (--model DIR | --config HOST.toml [--model DIR]) [--family NAME] [--role alone|lead] [--backend cuda|vulkan] [--vulkan-device GPU] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
@@ -133,7 +133,15 @@ devices.cores.store.gib = 32
 ```
 
 The first part of a file is the host's [description](../rheon-cluster/README.md#how-it-is-used): its devices, and what its ports lead to. A
-device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; `ordinal` says which of several GPUs it is. The rest:
+device's `backend` is `metal`, `cuda`, `vulkan` or `cpu`; one of three keys chooses a GPU. Without one, it is the driver's first:
+
+| Key | Backend | GPU |
+| ---- | ---- | ---- |
+| `ordinal = 1` | `cuda`, `vulkan` | The driver's number for it, from zero. It can change |
+| `kind = "integrated"` | `vulkan` | The only one that is built into the processor. `"discrete"` is the only one with memory of its own |
+| `uuid = "GPU-5f3c1a2b-0d4e-4c6f-8a9b-1c2d3e4f5a6b"` | `cuda`, `vulkan` | The one with this UUID, as `nvidia-smi -L` or `vulkaninfo` prints it. It is the same for both |
+
+The other keys:
 
 | Key | Of | Says |
 | ---- | ---- | ---- |
@@ -188,7 +196,7 @@ arithmetic. The HTTP server needs a model with chat support.
 
 ```sh
 target/release/rheon run --backend vulkan --model "$MODEL" --settings "$SETTINGS" --input-tokens prompt.tok --greedy --report run.json
-target/release/rheon serve --backend vulkan --model "$MODEL" --settings "$SETTINGS" --vulkan-device 0
+target/release/rheon serve --backend vulkan --model "$MODEL" --settings "$SETTINGS" --vulkan-device integrated
 ```
 
 The [forward checks](../rheon-backend-vulkan/README.md) run before loading weights.
@@ -204,12 +212,12 @@ On a helper of a routed set (`JACCL_RS_ROUTED`), set `MODEL` to the checkpoint f
 `SETTINGS` to a settings file with the helper's `store.gib` budget. Then run
 
 ```sh
-target/release/rheon run --model "$MODEL" --role helper --backend vulkan --vulkan-device 0 --settings "$SETTINGS"
+target/release/rheon run --model "$MODEL" --role helper --backend vulkan --vulkan-device integrated --settings "$SETTINGS"
 ```
 
-The index counts integrated and discrete GPUs in Vulkan enumeration order, starting at zero.
-Omitting the option selects zero. A missing index or an incompatible GPU fails the run.
-Enumeration order can change. Check `rank.device` for the index, device UUID, name,
+`--vulkan-device` accepts `integrated`, `discrete`, a UUID or a number, which counts integrated and discrete
+GPUs in Vulkan enumeration order from zero. Omitting the option selects zero. If no GPU matches, or several do,
+the run fails and lists the GPUs. It also fails on an incompatible GPU. Enumeration order can change. Check `rank.device` for the index, device UUID, name,
 type, vendor and device IDs, driver name and raw API and driver versions. The report
 also includes `settings.vulkan` with the requested tuning. The lead routes and combines. Use compatible affine experts with BF16 rows, fused 4-bit products
 and hidden and intermediate widths divisible by 256. See [device requirements and settings](../../docs/design/backends.md#vulkan-expert-serving).

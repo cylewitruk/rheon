@@ -4,6 +4,7 @@ use std::{io, path::PathBuf};
 
 use crate::ranks::RoutingError;
 use rheon_core::{Error, error::Cause};
+use rheon_devices::DevicesError;
 
 use super::{network::StartError, parts::ExpertError, placement::PlacementError};
 
@@ -34,6 +35,9 @@ pub enum BuildError {
     /// The chosen expert implementation could not run the model.
     #[error("{0}")]
     Expert(#[from] ExpertError),
+    /// A device couldn't be used as it was described, such as one whose GPU isn't there.
+    #[error("{0}")]
+    Device(#[from] DevicesError),
     /// An exchange during setup failed with its peer context.
     #[error("{0}")]
     Rank(#[source] Error),
@@ -71,6 +75,10 @@ impl From<Error> for BuildError {
     fn from(source: Error) -> Self {
         match source {
             Error::Rank { .. } => Self::Rank(source),
+            Error::Request(cause) => match cause.downcast() {
+                Ok(device) => Self::Device(device),
+                Err(cause) => Self::Component(Error::Request(cause)),
+            },
             _ => Self::Component(source),
         }
     }
@@ -80,6 +88,7 @@ impl From<Error> for BuildError {
 pub fn serving_failure(error: BuildError) -> Error {
     match error {
         BuildError::Component(source) | BuildError::Rank(source) => source,
+        BuildError::Device(source) => Error::request(source),
         other => Error::request(other),
     }
 }

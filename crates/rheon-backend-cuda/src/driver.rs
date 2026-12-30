@@ -4,24 +4,33 @@ use std::sync::Arc;
 
 use rheon_cluster::{Driver, Map, Value};
 use rheon_core::Result;
-use rheon_devices::{Opens, Purpose};
+use rheon_devices::{GpuChoice, GpuUuid, Opens, Purpose};
 
 use crate::{Backend, Candidate};
 
 /// An NVIDIA GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cuda {
-    ordinal: u32,
+    choice: GpuChoice,
     candidate: Candidate,
     packed_scratch: Option<usize>,
     freed_kept: Option<usize>,
 }
 
 impl Cuda {
-    /// The device `ordinal`, as CUDA counts those of a host, tuned in no way.
-    pub const fn ordinal(ordinal: u32) -> Self {
+    /// The GPU `ordinal`, as CUDA counts those of a host, tuned in no way.
+    pub const fn ordinal(ordinal: usize) -> Self {
+        Self::new(GpuChoice::Ordinal(ordinal))
+    }
+
+    /// The GPU, or the instance of one, whose UUID is `uuid`, tuned in no way. `nvidia-smi -L` prints them.
+    pub const fn uuid(uuid: GpuUuid) -> Self {
+        Self::new(GpuChoice::Uuid(uuid))
+    }
+
+    const fn new(choice: GpuChoice) -> Self {
         Self {
-            ordinal,
+            choice,
             candidate: Candidate::Control,
             packed_scratch: None,
             freed_kept: None,
@@ -50,9 +59,9 @@ impl Cuda {
         self
     }
 
-    /// Which device it is, as CUDA counts those of a host.
-    pub const fn number(&self) -> u32 {
-        self.ordinal
+    /// Which GPU it is.
+    pub const fn choice(&self) -> GpuChoice {
+        self.choice
     }
 
     /// The kernels that it runs.
@@ -77,13 +86,13 @@ impl Cuda {
 impl Driver for Cuda {
     const NAME: &'static str = "cuda";
 
-    /// By its number: `cuda0`.
+    /// By its choice: `cuda0`, or `cuda-` and a UUID.
     fn label(&self) -> String {
-        format!("{}{}", Self::NAME, self.ordinal)
+        self.choice.label(Self::NAME)
     }
 
     fn options(&self) -> Map<String, Value> {
-        Map::from_iter([("ordinal".to_owned(), self.ordinal.into())])
+        self.choice.options()
     }
 }
 
@@ -92,7 +101,7 @@ impl Opens for Cuda {
     type Hold = ();
 
     fn open(&self, purpose: Purpose) -> Result<(Arc<Backend>, ())> {
-        let mut backend = Backend::on(self.ordinal as usize)?.with_candidate(self.candidate);
+        let mut backend = Backend::on(self.choice)?.with_candidate(self.candidate);
         if let Some(bytes) = self.packed_scratch {
             backend = backend.with_packed_scratch(bytes);
         }
@@ -118,6 +127,11 @@ mod tests {
         assert_eq!(tuned.options(), Cuda::ordinal(1).options());
         assert_eq!(tuned.label(), "cuda1");
         assert_eq!(Value::Object(tuned.options()), json!({"ordinal": 1}));
+
+        let uuid = "5f3c1a2b-0d4e-4c6f-8a9b-1c2d3e4f5a6b";
+        let card = Cuda::uuid(uuid.parse().unwrap());
+        assert_eq!(card.label(), format!("cuda-{uuid}"));
+        assert_eq!(Value::Object(card.options()), json!({ "uuid": uuid }));
     }
 
     #[test]

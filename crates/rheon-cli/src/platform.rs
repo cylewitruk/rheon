@@ -49,18 +49,6 @@ pub fn copied<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {
     )
 }
 
-/// The number that `options` of a device say it has among its driver's: the first unless they say one. A device whose options say something else is
-/// refused once it is [driven](Host::driven).
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "backend-cuda", feature = "backend-vulkan")
-))]
-fn ordinal<N: TryFrom<u64> + Default>(options: &Map<String, Value>) -> N {
-    let said = options.get("ordinal").and_then(Value::as_u64);
-    said.and_then(|said| said.try_into().ok())
-        .unwrap_or_default()
-}
-
 /// A backend the program runs on.
 pub trait Platform: Backend {
     /// What makes the link its ranks connect by, at either end.

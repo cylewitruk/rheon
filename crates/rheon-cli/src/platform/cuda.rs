@@ -3,14 +3,14 @@
 use std::sync::{Arc, OnceLock};
 
 use rheon::{
-    builder::Purpose,
+    builder::{GpuChoice, Purpose},
     cluster::{Device, InMemory},
     cuda::{Backend, Cuda},
 };
 use rheon_transport_jaccl::builder::{CopiedRdma, OpensRdma};
 use serde_json::{Map, Value};
 
-use super::{Copied, Platform, copied, ordinal, this_host};
+use super::{Copied, Platform, copied, this_host};
 use crate::{
     Command, Failure,
     hosts::{Beside, Others},
@@ -28,7 +28,12 @@ impl Platform for Backend {
         _: &Arc<OnceLock<Value>>,
     ) -> Result<Cuda, Failure> {
         let tuning = settings.section::<Tuning>()?;
-        Ok(tuning.driver(ordinal(options)))
+        Ok(tuning.driver(match GpuChoice::described(options) {
+            GpuChoice::Ordinal(ordinal) => Cuda::ordinal(ordinal),
+            GpuChoice::Uuid(uuid) => Cuda::uuid(uuid),
+            // CUDA has none. The device is refused for it once it is driven.
+            GpuChoice::Kind(_) => Cuda::ordinal(0),
+        }))
     }
 
     fn kinds<O: OpensRdma>(link: &link::Tuning, opens: O) -> Copied<O> {

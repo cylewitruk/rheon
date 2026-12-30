@@ -76,9 +76,9 @@ impl Listed {
         }
     }
 
-    /// `error`, which it failed with, by its name; that a link was lost is nobody's own.
+    /// `error`, which it failed with, by its name; that a link was lost is nobody's own, and a device's error has the device's name already.
     fn named(&self, error: BuildError) -> BuildError {
-        if error.is_lost() {
+        if error.is_lost() || matches!(error, BuildError::Device(_)) {
             return error;
         }
         Error::request(ServiceError {

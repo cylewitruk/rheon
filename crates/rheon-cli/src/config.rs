@@ -6,7 +6,10 @@ use std::{
     slice,
 };
 
-use rheon::cluster::{Host, RemoteDevice, description};
+use rheon::{
+    builder::GpuUuid,
+    cluster::{Host, RemoteDevice, description},
+};
 use rheon_settings::{Layers, strictly};
 use serde::{
     Deserialize, Deserializer,
@@ -172,6 +175,16 @@ impl Does for Works {
     const KEYS: &'static [&'static str] = &["leader", "serves"];
 }
 
+/// Changes the UUID that `options` of a device have, if they do, to the text that its driver has for it. One that isn't valid stays, and is refused with
+/// the device.
+fn normalize_uuid(options: &mut Map<String, Value>) {
+    if let Some(Value::String(text)) = options.get_mut("uuid")
+        && let Ok(uuid) = text.parse::<GpuUuid>()
+    {
+        *text = uuid.to_string();
+    }
+}
+
 impl<D: Does> File<D> {
     /// Reads `path`, TOML or JSON by its extension. Fails if it has a key that nobody reads.
     pub fn read(path: &Path) -> Result<Self, Failure> {
@@ -188,10 +201,14 @@ impl<D: Does> File<D> {
 
         let at = |error| Failure::at(path, Failure::Settings(error));
         let does = strictly::<D>(&taken(D::KEYS).into()).map_err(at)?;
-        let host = strictly::<description::Host>(&host.into()).map_err(at)?;
+        let mut host = strictly::<description::Host>(&host.into()).map_err(at)?;
         let unread = [does.unread, host.unread].concat();
         if !unread.is_empty() {
             return Err(Failure::at(path, ConfigError::Unread(unread)));
+        }
+
+        for device in host.settings.devices.values_mut() {
+            normalize_uuid(&mut device.options);
         }
         Ok(Self {
             path: path.to_owned(),
@@ -354,6 +371,24 @@ mod tests {
 
         let worker = read::<Works>("name = \"relay\"\nleader = \"desk:7000\"").unwrap();
         assert!(worker.does.serves.is_empty() && worker.settings.is_empty());
+    }
+
+    /// A driver has one text for a UUID, and a file may have another. What isn't one stays as it is, to be refused with its device.
+    #[test]
+    fn a_files_uuid_is_read_however_it_is_written() {
+        let uuid = "5f3c1a2b-0d4e-4c6f-8a9b-1c2d3e4f5a6b";
+        for (written, read_as) in [
+            (format!("GPU-{}", uuid.to_uppercase()), uuid),
+            (uuid.to_owned(), uuid),
+            ("GPU-1".to_owned(), "GPU-1"),
+        ] {
+            let file = read::<Works>(&format!(
+                "name = \"tower\"\nleader = \"desk:7000\"\n\
+                 devices.ada = {{ backend = \"cuda\", memory = \"own\", uuid = \"{written}\" }}"
+            ));
+            let options = &file.unwrap().host.devices["ada"].options;
+            assert_eq!(options["uuid"], read_as);
+        }
     }
 
     /// The readme's files are as it says.

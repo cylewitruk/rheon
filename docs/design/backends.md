@@ -391,7 +391,7 @@ An invalid launch can fail one batch. Loss of the context, or failure to prove s
 retired, faults the engine and leaves its first cause available for inspection.
 
 - **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
-  on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles
+  on any host, macOS included, without a toolkit. `Backend::new` (or `on(gpu)`) fails without a driver or device, and compiles
   every kernel at once, so a missing compiler fails at start.
 - **Profiles.** Recurrent and once-rounded latent reads support Native. The index and block reads also cover Replay. Rounded
   weights are supported where scales and activations are `bf16`.
@@ -562,8 +562,9 @@ shared affine task layout and the in-order stream queue. Its worker blocks on an
 Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs Python 3,
 `glslangValidator` and SPIRV-Tools with `SPV_KHR_fma` support.
 
-- **Selection.** Count integrated and discrete GPUs from zero in Vulkan enumeration order.
-  Select before testing features. A missing index or an unsupported device fails that request.
+- **Selection.** Choose a GPU by its kind, its UUID or its number. Numbers count integrated and discrete GPUs from zero in Vulkan enumeration order.
+  Select before testing features. A choice that no GPU or several GPUs match fails with a list of them. So does an
+  unsupported device, with what it lacks.
   Keep the selected GPU's index, UUID, name, type, vendor and device IDs, driver name and
   API and driver versions with the open device. Ordinals can change between runs. Report versions as raw Vulkan integers.
 - **Device.** Load Vulkan at runtime. Check buffer device addresses, a compute queue, coherent host-visible

@@ -10,7 +10,11 @@ fn starting_never_panics() {
     if let Err(error) = Backend::new() {
         assert_matches!(
             error.primary(),
-            Error::Operation(_) | Error::Capability(_) | Error::DeviceLost(_)
+            Error::Operation(_)
+                | Error::Capability(_)
+                | Error::DeviceLost(_)
+                // The driver lists no device.
+                | Error::Request(_)
         );
     }
 }
