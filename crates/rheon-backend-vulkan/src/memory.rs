@@ -50,6 +50,9 @@ fn export_error(error: vk::Result) -> Error {
 /// Bytes that a thread clears at a time: fewer aren't worth another thread.
 const CLEARED: usize = 64 << 20;
 
+/// Keep independently granted host and device writes on separate cache lines.
+const COHERENT_SLOT_ALIGN: usize = 64;
+
 /// Fill `memory` with zeros on up to `threads` threads, or as many as can be started. Every page is touched, so that first
 /// loads don't wait for them.
 fn clear(memory: &mut [MaybeUninit<u8>], threads: usize) {
@@ -491,7 +494,11 @@ impl Pool {
         let target = (device.limits.buffer / 128).min(32 << 20);
         let target = target / RECORD_ALIGN * RECORD_ALIGN;
         let large = len > target / 8;
-        let alignment = if large { COPY_BLOCK } else { RECORD_ALIGN };
+        let alignment = if large {
+            COPY_BLOCK
+        } else {
+            COHERENT_SLOT_ALIGN
+        };
         let size = len
             .max(1)
             .checked_next_multiple_of(alignment)

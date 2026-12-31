@@ -34,8 +34,8 @@ and batch pins stay alive indefinitely. Other queues can implement `worker::Part
 
 ## State
 
-- **Built,** and used by both GPU backends. Its unit tests run anywhere; it serves Metal's queues on Apple silicon hosts and CI's
-  hosted Macs, and CUDA's on no device yet.
+- Metal, CUDA and Vulkan use the queue infrastructure. Unit tests run on the host.
+  Dropping an idle in-order queue joins its worker and completer. Wait for pending batches before exiting.
 - **Measured:** looking only at the uses around a new one, beginning and ending a layer's 256 reads of a memory beside 15,360
   standing ones takes 28 µs, against 1.6 ms when every use was looked at, on an Apple M4 Max (64 GB) (the ignored test
   `uses_beside_a_large_stores_reads`; recorded in [Backends](../../docs/design/backends.md#gpu-queues-rheon-queue)).

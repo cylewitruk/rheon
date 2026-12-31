@@ -215,6 +215,27 @@ fn receive<T>(rx: &mpsc::Receiver<T>) -> T {
         .expect("queue stalled")
 }
 
+/// Both device threads must release their stream before an idle queue returns from drop.
+#[test]
+fn idle_queue_releases_its_driver() {
+    let (driver, gate, waits) = Driver::new(Fault::None);
+    let stream = Arc::downgrade(&driver);
+    let queue = driver.open().unwrap();
+    let done = queue.commit(
+        BatchId::unique(),
+        vec![Step::Run(Write(byte(&driver)))],
+        Arc::default(),
+    );
+    drop(driver);
+
+    assert_eq!(receive(&waits), "event");
+    gate.resolve(Ok(()));
+    done.wait_host().unwrap();
+    drop(queue);
+
+    assert!(stream.upgrade().is_none());
+}
+
 /// Neither a panic nor driver loss while binding may strand the other thread.
 #[test]
 fn failed_binding_cannot_strand_the_other_thread() {

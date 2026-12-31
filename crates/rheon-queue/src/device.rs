@@ -420,7 +420,7 @@ where
     P: Send + 'static,
 {
     let user = User::Queue(access::unique_id());
-    let (commits, jobs) = Commits::new();
+    let (mut commits, jobs) = Commits::new();
     let (finished, finishing) = mpsc::channel::<Submitted<S, C, P>>();
     let (started, starting) = mpsc::channel::<Result<()>>();
 
@@ -428,7 +428,7 @@ where
     let told = started.clone();
     // Each thread drops its startup sender immediately. If the other panics during binding,
     // the caller sees a disconnected channel even when this thread is waiting for work.
-    thread::Builder::new()
+    let completer = thread::Builder::new()
         .name(completer.into())
         .spawn(move || {
             let bound = done.bind().map_err(|error| done.health().observe(error));
@@ -441,7 +441,7 @@ where
                 }
             }
         })?;
-    thread::Builder::new().name(worker.into()).spawn(move || {
+    let worker = thread::Builder::new().name(worker.into()).spawn(move || {
         let bound = stream
             .bind()
             .map_err(|error| stream.health().observe(error));
@@ -460,7 +460,15 @@ where
             };
             run_batch(steps, &mut parts, &owner);
         }
-    })?;
+    });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            let _ = completer.join();
+            return Err(error.into());
+        }
+    };
+    commits.join_when_idle(worker, completer);
     for _ in 0..2 {
         starting
             .recv()
