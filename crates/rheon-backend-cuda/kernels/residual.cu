@@ -53,8 +53,8 @@ MERGE(bf16)
                 for (u64 j = 0; j < width; ++j) dot += mix[m * width + j] * (load_##T(streams, at + j) * inverse);                \
             }                                                                                                                     \
             float v = dot * scale[m / s < 2 ? m / s : 2] + base[m];                                                               \
-            if (m < s) pre[r * s + m] = sigmoid(v) + mix_eps;                                                                     \
-            else if (m < 2 * s) post[r * s + m - s] = 2.0f * sigmoid(v);                                                          \
+            if (m < s) pre[r * s + m] = rounded_sigmoid(v) + mix_eps;                                                             \
+            else if (m < 2 * s) post[r * s + m - s] = 2.0f * rounded_sigmoid(v);                                                  \
             else own[m - 2 * s] = v;                                                                                              \
         }                                                                                                                         \
         for (u64 i = 0; i < s; ++i) {                                                                                             \
@@ -63,7 +63,7 @@ MERGE(bf16)
             for (u64 j = 0; j < s; ++j) top = fmaxf(top, row[j]);                                                                 \
             float total = -0.0f;                                                                                                  \
             for (u64 j = 0; j < s; ++j) {                                                                                         \
-                row[j] = expf(row[j] - top);                                                                                      \
+                row[j] = rounded_exp(row[j] - top);                                                                               \
                 total += row[j];                                                                                                  \
             }                                                                                                                     \
             for (u64 j = 0; j < s; ++j) row[j] = row[j] / total + mix_eps;                                                        \

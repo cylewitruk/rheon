@@ -493,7 +493,8 @@ that crate depends on `rheon`. The builder takes any backend that a device's dri
 in its backend's crate: the CPU's, Metal's and CUDA's, each under its feature of `rheon`, as one from another crate would), and a model loads on any that has the ops it is bounded by, written once for all of them: `rheon`'s tests compile
 its made-up family's models (`rheon::testing`), dense and with routed experts, through the builder on all three, and each family's
 crate its own on those whose ops they ask for (GLM-5's and Llama's on all three, Qwen4's on the CPU's and Metal's, and a rank serving
-its experts on CUDA's too, Qwen3.5's on the CPU's), which for CUDA's is all that is checked, as its kernels have run on no device. Engines are still made directly too (`rheon_sched_single::Engine::new`);
+its experts on CUDA's too, Qwen3.5's on the CPU's). The [CUDA family tests](../status.md#gpu-correctness)
+run the models on a GPU. Engines are still made directly too (`rheon_sched_single::Engine::new`);
 `rheon::ranks::{routing, serving}` put a rank together for any architecture, backend, store, provider and link, and the builder over
 them.
 What a driver keeps while an engine runs (`Opens::Hold`, a `Hold`: nothing on the CPU and CUDA, on Metal the hold that keeps the

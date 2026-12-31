@@ -13,10 +13,20 @@ case "${1:-}" in
             -E 'not (test(=time_calls) or test(requests_boost) or test(short_part))'
         ;;
     software)
-        test -d crates/rheon-backend-vulkan/kernels/diagnostic
-        # The diagnostic relaxes FMA and denormal preservation.
-        "${run[@]}" -p rheon-backend-vulkan --all-features \
-            -E 'binary(=forward) or (binary(=operations) and not test(=subnormal_adapter_addition)) or binary(=routes) or test(decay_keeps)'
+        modules=crates/rheon-backend-vulkan/kernels/diagnostic
+        mode=$(cat "$modules/denorm-mode")
+        filter='binary(=forward) or binary(=operations) or binary(=routes) or test(decay_keeps)'
+        if [[ $mode == relaxed ]]; then
+            # Derive both the exclusion and the report from the same test inventory.
+            strict='binary(=operations) and test(/^subnormal_/)'
+            unsupported=$(cargo nextest list --locked --run-ignored only -p rheon-backend-vulkan --all-features -E "$strict")
+            filter="($filter) and not ($strict)"
+            report_unsupported() {
+                printf 'Software Vulkan without FP32 DenormPreserve. Unsupported cases\n%s\n' "$unsupported"
+            }
+            trap report_unsupported EXIT
+        fi
+        "${run[@]}" -p rheon-backend-vulkan --all-features -E "$filter"
         ;;
     *)
         echo "usage: bash $tools/check.sh {device|software}" >&2

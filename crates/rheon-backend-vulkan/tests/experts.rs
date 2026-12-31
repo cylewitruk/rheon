@@ -1,7 +1,6 @@
-//! Fused expert checks against the CPU, and a serving latency measurement.
+//! Fused expert checks against the scalar order, and a serving latency measurement.
 #![cfg(target_os = "linux")]
 
-use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_vulkan::{Backend as Gpu, TilePicks, Vulkan};
 use rheon_devices::{Opens as _, Purpose};
 use rheon_quant_mlx::testing::experts;
@@ -9,20 +8,19 @@ use std::{env, sync::Arc};
 
 #[test]
 #[ignore = "needs a Vulkan device"]
-fn real_shapes_are_the_cpus() {
-    let cpu = Arc::new(Cpu::new());
+fn real_shapes_match_the_fused_order() {
     let gpu = Gpu::new().unwrap();
-    experts::real_shapes_on(&Arc::new(gpu.clone()), &cpu);
+    experts::real_shapes_on(&Arc::new(gpu.clone()));
 
     gpu.keep_freed(Purpose::Experts.freed_kept());
     let grouped = gpu.with_min_picks_per_tile(TilePicks::new(1).unwrap());
-    experts::real_shapes_on(&Arc::new(grouped), &cpu);
+    experts::real_shapes_on(&Arc::new(grouped));
 }
 
 #[test]
 #[ignore = "needs a Vulkan device"]
-fn experts_are_the_cpus() {
-    experts::experts_on(&Arc::new(Gpu::new().unwrap()), &Arc::new(Cpu::new()));
+fn experts_match_the_fused_order() {
+    experts::experts_on(&Arc::new(Gpu::new().unwrap()));
 }
 
 /// Measure with the default freed-memory cache. Set `MIN_PICKS_PER_TILE` to exercise grouping.

@@ -39,8 +39,8 @@ Built: greedy and sampled picks (top-k, top-p, min-p), presence and frequency pe
 allowed, forced), log probabilities, Philox 4×32-10 draws keyed by seed, position and choice, and a portable `exp`.
 
 Tested on the CPU, in CI: fixed rows through every step and edge, Philox's published vectors, and `exp` within one ulp over the
-range a softmax uses. The CPU backend chooses by this crate, and Metal's kernel gives its picks on Apple silicon; CUDA's test is
-written the same way and waits for a GPU, as its kernel has run on none. Choosing on the device against on the host is
+range a softmax uses. The CPU backend uses this crate to choose tokens. Metal and [CUDA](../../docs/status.md#gpu-correctness)
+match its picks in the device tests. Choosing on the device against on the host is
 [measured](../../docs/benchmarks/text/sampled-picks.md) on Qwen4 on Metal: faster, the same ids.
 
 ## To know

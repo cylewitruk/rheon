@@ -226,7 +226,27 @@ where
     D: ReadBack + RoundBlocks,
     C: ReadBack + RoundBlocks,
 {
-    of_encodings(pair, &model_encodings(), &[around_rows(), patterned_rows()]);
+    let encodings = model_encodings();
+    of_encodings(pair, &encodings, &[around_rows(), patterned_rows()]);
+
+    // At scale 15/64 the exact quotients are halfway between E2M1 codes.
+    // Multiplying by an approximate reciprocal can break ties in either direction.
+    let ties = [6.0, 3.5, 2.5, 1.75, 1.25, 0.75, 0.25, 5.0];
+    let row = ties
+        .into_iter()
+        .flat_map(|v| [v, -v])
+        .map(|v| v * (15.0 / 64.0))
+        .collect();
+    let nearest = encodings
+        .into_iter()
+        .find(|encoding| {
+            encoding.element() == Minifloat::E2M1
+                && encoding.block() == ties.len() * 2
+                && encoding.scale() == Minifloat::E4M3
+                && encoding.rule() == ScaleRule::Nearest
+        })
+        .expect("the tie fixture requires 16 E2M1 values with a nearest E4M3 scale");
+    of_encodings(pair, &[nearest], &[row]);
 }
 
 /// Encodings beside a model's, of rows of values of every size and of the edges.

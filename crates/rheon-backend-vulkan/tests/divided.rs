@@ -50,6 +50,37 @@ fn a_block_starts_where_a_copy_may() {
     }
 }
 
+/// Small pooled buffers occupy separate cache lines even after a slot is reused.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn small_pooled_slots_have_separate_cache_lines() {
+    let backend = Backend::new().unwrap();
+    let allocate = |len| {
+        let mut buffer = backend.alloc(&TensorDesc::new(DType::U8, [len])).unwrap();
+        let mut address = 0;
+        buffer
+            .writer()
+            .write_with(0, len, |bytes| {
+                address = bytes.as_ptr().addr();
+                assert!(address.is_multiple_of(64), "{len}");
+                Ok(())
+            })
+            .unwrap();
+        (buffer, address)
+    };
+
+    // Leave both neighbors live so the first fit must reuse the interior slot.
+    let mut buffers = [1, 16, 32, 48, 63, 65, 100]
+        .into_iter()
+        .map(allocate)
+        .collect::<Vec<_>>();
+    let (middle, address) = buffers.remove(1);
+    drop(middle);
+
+    let (_reused, next) = allocate(1);
+    assert_eq!(next, address);
+}
+
 /// The largest block there can be is one that the device's limits allow.
 #[test]
 #[ignore = "needs a Vulkan device"]

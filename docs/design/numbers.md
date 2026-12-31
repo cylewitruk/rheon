@@ -77,7 +77,10 @@ Ties are decided by the lower number: the lower expert id among equal router sco
 - A model composed in code chooses its products' weights in its descriptions, which its family's spec builder makes of the profile
   ([composition](composition.md#models-composed-in-code)). Qwen3.5's, Qwen4's, Llama's and DeepSeek-V4.1's keep them stored in
   both profiles.
-- A backend may support one profile only: the CUDA backend answers `Unsupported` for replays.
+- Profile support depends on the operation. CUDA supports both profiles for DeepSeek-V4.1 but requires
+  `Native` for recurrence and once-rounded latent reads.
+- When rounding a block produces a NaN, the CPU and device kernels write the canonical quiet NaN
+  (`0x7fc00000` in `f32`). This keeps zero times an infinite scale independent of the host CPU.
 - *Constraint, not built:* profiles carry no version yet. Saved state and measurements that outlive a process must name the
   arithmetic, and the hardware profile, they were made with.
 
@@ -90,7 +93,7 @@ Where a row's bytes don't depend on its batch or on how its prompt is cut, the c
   call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear` (biased products too), `ExactFeedForward`,
   `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only
   records it. Experts run by parts are exact where their formula takes the same steps for every call (`ExactFormula`) and the
-  backend's steps are (`ExactExpertSteps`): the CPU claims them; CUDA has the steps and claims nothing of them until a device shows it.
+  backend's steps are (`ExactExpertSteps`): the CPU claims them; CUDA implements the steps without claiming the trait.
 - **A piece claims it too** (`ExactPiece`, `rheon-decoder`): under fixed arithmetic and the same history, the rows it writes and the
   states it updates don't depend on the rows beside it nor on how a prompt is cut, where the backend's families it runs claim theirs. A
   model composed in code is exact (`ExactModel`) where each piece it chose claims it, and its decoder (`ExactOn`) where its experts'
@@ -99,8 +102,8 @@ Where a row's bytes don't depend on its batch or on how its prompt is cut, the c
   in `Native` only, per path and host.
 - **Where it is claimed:** a type's claim isn't a device's qualification; tests that compare bytes are. On the CPU, `ExactOn` holds for
   Llama, Qwen3.5 and Qwen4, dense and with experts, each with cut tests that compare bytes, and for GLM-5 by its own claim. CUDA's families claim exact
-  forms too, and GLM-5 is `ExactOn` there by a type check, but those are claims of code that compiles, not qualified on a device;
-  dense Qwen4 isn't `ExactOn` CUDA, whose gated streams claim nothing. On Metal, `ExactOn` holds for models of dense weights, gated
+  forms too. GLM-5 is `ExactOn` there by a type check. [Device tests](../status.md#gpu-correctness) cover specific paths.
+  Dense Qwen4 isn't `ExactOn` CUDA, whose gated streams claim nothing. On Metal, `ExactOn` holds for models of dense weights, gated
   feeds included: Llama, Qwen3.5 and Qwen4, dense and with experts, routed on the host or by the preset's packed route, each with cut
   tests that compare bytes, and GLM-5 by a type check, its cut tests running the same products on unquantized matrices read as
   `Affine`. Not in `Affine`: a rounded product's parts depend on the number of rows, so Metal claims no `ExactLinear<Affine>`. A

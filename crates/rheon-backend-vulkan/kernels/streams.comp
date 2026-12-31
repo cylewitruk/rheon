@@ -5,7 +5,11 @@
 layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer Long { uint64_t value; };
 uint64_t param(uint64_t i) { return Long(pc.ptr[4]+i*8).value; }
 float scalar(uint slot,uint64_t i) { return loadValue(pc.ptr[slot],i,0); }
-float gate(float x) { return unaryValue(2,x,0,0,0,0); }
+float gate(float x) {
+    if (isnan(x)) return x;
+    precise float d = 1.0 + portableExp(-x);
+    return quotient(1.0, d);
+}
 
 // The known suffix of the kept history precedes this sequence's step.
 uint history(uint64_t p) {
@@ -91,7 +95,7 @@ void normalizeLine(uint64_t base,uint64_t stride,uint64_t n,float eps) {
     precise float sum=-0.0;
     for (uint64_t j=0;j<n;++j) sum+=scalar(0,base+j*stride);
     for (uint64_t j=0;j<n;++j) {
-        precise float v=scalar(0,base+j*stride)/(sum+eps);
+        precise float v=quotient(scalar(0,base+j*stride),sum+eps);
         storeValue(pc.ptr[0],base+j*stride,v,0);
     }
 }
@@ -104,7 +108,7 @@ void splitMix(uint64_t r) {
         float x=activation(1,r*width+j);
         sum+=x*x;
     }
-    precise float inv=1.0/sqrt(sum/float(width)+uintBitsToFloat(pc.arg[3]));
+    precise float inv=inverseRootMean(sum, width, uintBitsToFloat(pc.arg[3]));
     bool raw=pc.arg[6]!=0;
     for (uint64_t m=0;m<n*(n+2);++m) {
         precise float dotProduct=-0.0;
@@ -132,7 +136,7 @@ void splitMix(uint64_t r) {
             storeValue(pc.ptr[0],a+j,v,0);
         }
         for (uint64_t j=0;j<n;++j) {
-            precise float v=scalar(0,a+j)/total+eps;
+            precise float v=quotient(scalar(0,a+j),total)+eps;
             storeValue(pc.ptr[0],a+j,v,0);
         }
     }

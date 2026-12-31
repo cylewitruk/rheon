@@ -7,6 +7,7 @@ use std::{
     iter::Peekable,
     mem,
     sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
     vec,
 };
 
@@ -382,8 +383,9 @@ pub struct Job<C, K, P> {
 /// A queue's committing side: sends batches to its worker, and resolves them in the order they were committed, each holding `P` until
 /// then.
 pub struct Commits<C, K, P> {
-    submit: mpsc::Sender<Job<C, K, P>>,
+    submit: Option<mpsc::Sender<Job<C, K, P>>>,
     order: Arc<Order<P>>,
+    threads: Option<(JoinHandle<()>, JoinHandle<()>)>,
 }
 
 impl<C, K, P> Commits<C, K, P> {
@@ -391,20 +393,54 @@ impl<C, K, P> Commits<C, K, P> {
     pub fn new() -> (Self, mpsc::Receiver<Job<C, K, P>>) {
         let (submit, jobs) = mpsc::channel();
         let order = Order::new();
-        (Self { submit, order }, jobs)
+        (
+            Self {
+                submit: Some(submit),
+                order,
+                threads: None,
+            },
+            jobs,
+        )
+    }
+
+    /// Attach the two device threads once, before returning the queue to its caller.
+    pub fn join_when_idle(&mut self, worker: JoinHandle<()>, completer: JoinHandle<()>) {
+        debug_assert!(self.threads.is_none());
+        self.threads = Some((worker, completer));
     }
 
     /// Commits batch `id`, of `steps`, which holds `pinned` until it resolves, and returns its completion.
     pub fn commit(&self, id: BatchId, steps: Vec<Step<C, K>>, pinned: P) -> Completion {
         let (signal, done) = Signal::new();
         let sent = self.order.add(signal, pinned, |owner| {
-            self.submit.send(Job { id, steps, owner })
+            let job = Job { id, steps, owner };
+            match &self.submit {
+                Some(submit) => submit.send(job),
+                None => Err(mpsc::SendError(job)),
+            }
         });
         // Only a disconnected receiver proves the worker was lost.
         if let Err(mpsc::SendError(job)) = sent {
             job.owner.fail_at(0, Arc::new(Error::WorkerLost));
         }
         done
+    }
+}
+
+impl<C, K, P> Drop for Commits<C, K, P> {
+    fn drop(&mut self) {
+        let idle = self.order.idle();
+        let threads = self.threads.take();
+        drop(self.submit.take());
+
+        if let Some((worker, completer)) = threads
+            && idle
+            && thread::current().id() != worker.thread().id()
+            && thread::current().id() != completer.thread().id()
+        {
+            let _ = worker.join();
+            let _ = completer.join();
+        }
     }
 }
 
@@ -472,6 +508,129 @@ mod tests {
 
     /// Steps of numbered commands, without checks.
     type Step = super::Step<i32>;
+
+    /// Dropping an idle queue waits for both driver threads to finish cleanup.
+    #[test]
+    fn idle_queue_joins_its_threads() {
+        let (mut commits, jobs) = Commits::<i32, Infallible, ()>::new();
+        let (worker_done, worker_finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in jobs {}
+            worker_done.send(()).unwrap();
+        });
+        let (done, finished) = mpsc::channel();
+        let completer = thread::spawn(move || {
+            worker_finished.recv().unwrap();
+            thread::sleep(Duration::from_millis(20));
+            done.send(()).unwrap();
+        });
+        commits.join_when_idle(worker, completer);
+
+        drop(commits);
+
+        finished.try_recv().unwrap();
+    }
+
+    /// The last owner may be released on either queue thread during cleanup.
+    #[test]
+    fn neither_queue_thread_joins_itself() {
+        for on_worker in [true, false] {
+            let (mut commits, jobs) = Commits::<i32, Infallible, ()>::new();
+            let (send, receive) = mpsc::channel();
+            let (returned, done) = mpsc::channel();
+            let owner = thread::spawn(move || {
+                drop(receive.recv().unwrap());
+                returned.send(()).unwrap();
+            });
+            let other = thread::spawn(move || for _ in jobs {});
+
+            if on_worker {
+                commits.join_when_idle(owner, other);
+            } else {
+                commits.join_when_idle(other, owner);
+            }
+            send.send(commits).unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+
+    /// A resolved batch is idle even before its publisher clears its bookkeeping flag.
+    #[test]
+    fn queue_joins_while_last_outcome_is_publishing() {
+        /// Keep publication open after the last pending entry is removed.
+        struct BlockingPin {
+            /// Announces that publication has reached this pin.
+            started: mpsc::Sender<()>,
+            /// Lets publication finish after the queue has closed.
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Drop for BlockingPin {
+            fn drop(&mut self) {
+                self.started.send(()).unwrap();
+                self.release.recv().unwrap();
+            }
+        }
+
+        let (mut commits, jobs) = Commits::<i32, Infallible, BlockingPin>::new();
+        let (started, publishing) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (signal, _) = Signal::new();
+        let owner = commits.order.add(
+            signal,
+            BlockingPin {
+                started,
+                release: blocked,
+            },
+            |owner| owner,
+        );
+        let publisher = thread::spawn(move || drop(owner));
+        publishing.recv().unwrap();
+
+        let (worker_done, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in jobs {}
+            thread::sleep(Duration::from_millis(20));
+            worker_done.send(()).unwrap();
+        });
+        let completer = thread::spawn(|| {});
+        commits.join_when_idle(worker, completer);
+
+        drop(commits);
+        finished.try_recv().unwrap();
+
+        release.send(()).unwrap();
+        publisher.join().unwrap();
+    }
+
+    /// Dropping a queue with unfinished work leaves its threads free to finish later.
+    #[test]
+    fn unfinished_queue_does_not_wait_on_external_work() {
+        let (mut commits, jobs) = Commits::<i32, Infallible, ()>::new();
+        let (release, waiting) = Signal::new();
+        let done = commits.commit(BatchId::unique(), vec![Step::Wait(waiting)], ());
+        let (worker_done, finished) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for job in jobs {
+                let mut parts = |_: Vec<i32>| Ok(resolved(Ok(())));
+                run_batch(job.steps, &mut parts, &job.owner);
+            }
+            worker_done.send(()).unwrap();
+        });
+        let completer = thread::spawn(|| {});
+        commits.join_when_idle(worker, completer);
+
+        let (dropped, returned) = mpsc::channel();
+        thread::spawn(move || {
+            drop(commits);
+            dropped.send(()).unwrap();
+        });
+        returned.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        release.resolve(Ok(()));
+        assert!(done.wait_outcome().is_ok());
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
 
     /// Runs `steps` with `parts`, counting its parts from the first.
     fn run(steps: Vec<Step>, parts: &mut impl Parts<i32>) -> Outcome {

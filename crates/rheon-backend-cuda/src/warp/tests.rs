@@ -22,15 +22,12 @@ use rheon_layers::{
 };
 use rheon_quant_mlx::{
     Affine, AffineLayout, AffineParams,
-    fused::{
-        self,
-        task::{packing, word},
-    },
-    testing::experts::record,
+    fused::task::{packing, word},
+    testing::experts::{record, reference},
 };
 use rheon_testing::{
     device::{upload, upload_bytes},
-    values::{bytes, floats, pattern, rounded},
+    values::{bytes, pattern, rounded},
 };
 
 use super::{Backend, Schedule, WarpExperts, activation, silu_values};
@@ -96,60 +93,7 @@ impl Case {
 
     /// Read plain scales and biases for an independent check of the palette path.
     fn reference(&self) -> Vec<u8> {
-        let p = &self.params;
-        let mut outputs = Vec::new();
-        let (mut capped_gate, mut capped_up) = (false, false);
-        for id in 0..2 {
-            let plain = FORMATS.map(|(group, _, pairs)| (group, false, pairs));
-            let (layout, data) = record(p, id, plain);
-            let project = |at: usize, x: &[f32]| {
-                let m = &layout.matrices()[at];
-                let part = |i: usize| &data[m.parts[i].range.clone()];
-                let scales = floats(p.dtype, part(1));
-                let biases = floats(p.dtype, part(2));
-                let pair = |i: usize| (scales[i], biases[i]);
-                let shape = (m.cols, FORMATS[at].0, true);
-                (0..m.rows)
-                    .map(|o| p.dtype.round(fused::output(part(0), shape, pair, x, o)))
-                    .collect::<Vec<_>>()
-            };
-            for (row, x) in self.route.rows.iter().zip(self.x.chunks_exact(p.hidden)) {
-                let Some(at) = row.ids.iter().position(|&e| e == id) else {
-                    continue;
-                };
-                let weight = if p.arithmetic.weighs() {
-                    row.weights[at]
-                } else {
-                    1.0
-                };
-                let act = project(0, x)
-                    .into_iter()
-                    .zip(project(1, x))
-                    .map(|(g, u)| {
-                        if let Some(limit) = p.clamp.map(|v| p.dtype.round(v)) {
-                            capped_gate |= g > limit;
-                            capped_up |= u.abs() > limit;
-                        }
-                        scalar::swiglu(
-                            |v| p.dtype.round(v),
-                            g,
-                            u,
-                            p.clamp,
-                            p.arithmetic.rounding,
-                            weight,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                outputs.extend(project(2, &act));
-            }
-        }
-        if p.clamp.is_some() {
-            assert!(
-                capped_gate && capped_up,
-                "fixture must exercise both clamps"
-            );
-        }
-        bytes(p.dtype, &outputs)
+        reference(&self.params, FORMATS, &self.x, &self.route)
     }
 
     /// Load both records through the ordinary demand store.

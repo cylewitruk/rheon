@@ -53,6 +53,6 @@ for grouped, stage in product((False, True), ("prep", "input", "act", "down")):
                    stage in ("input", "down"))
 
 for name in ("copy", "base", "streams", "index", "ssm", "attn", "route", "training", "attention_back"):
-    compile_module(name + ".comp", name, [], False)
+    compile_module(name + ".comp", name, [], name in ("base", "streams", "training"))
 
 compile_module("matrix.comp", "matrix", [], True)

@@ -18,7 +18,7 @@ the i915 hint are opt-in through the `Vulkan` driver. Enable `quant-fp` for smal
 
 The [device requirements](../../docs/design/backends.md#vulkan-expert-serving) include
 Vulkan 1.3, coherent mapped buffers, full eight-lane subgroups and `VK_KHR_shader_fma`.
-Full inference also needs 8-bit and 16-bit buffer storage. Hardware qualification is open.
+Full inference also needs 8-bit and 16-bit buffer storage. See [hardware coverage](../../docs/status.md#gpu-correctness).
 
 ## LoRA
 
@@ -31,7 +31,7 @@ projections when requested for backward.
 
 Attention saves two `f32` values per query head and reconstructs each probability during backward.
 Training pipelines compile on first use and need 16-bit buffer storage. Packed products also need 8-bit storage.
-Only the lavapipe diagnostic has run these tests, with relaxed denormal and FMA requirements.
+The Intel Arc tests use the production shaders with denormal preservation and explicit FMA.
 
 ## Reproduce the shaders
 
@@ -62,24 +62,40 @@ bash crates/rheon-backend-vulkan/tools/check.sh device
 This checks the production modules, layer contracts, affine bytes, all five families and standalone CLI generation and chat.
 It also runs the shared CPU comparisons for gradients, the Llama update and checkpoint resume, and the
 [resident MoE training cases](../rheon-arch-llama/tests/train/resident_moe.rs) for a routed update, fixed picks and affine
-experts. The resident cases pass on lavapipe. Qualification on a physical Vulkan device is pending.
+experts. See [device coverage](../../docs/status.md#gpu-correctness) for the production run on Intel Arc.
 The two i915 DMA-BUF checks and expert timings are separate. See
 [forward inference](../../docs/design/backends.md#vulkan-forward-inference) for coverage.
 
-For a diagnostic with Mesa lavapipe, select its ICD and run the following instead.
+For a diagnostic with Mesa lavapipe, select the software ICD with `VK_DRIVER_FILES` and install
+`vulkaninfo`. If lavapipe defaults to four lanes, set `LP_NATIVE_VECTOR_WIDTH=256` for eight lanes.
 
 ```sh
 python3 crates/rheon-backend-vulkan/tools/software.py
 ```
 
-The script copies the sources and uses a separate target directory. Only the copy
-admits a CPU adapter, drops f32 denormal preservation and replaces `OpFmaKHR` with
-`GLSL.std.450 Fma`. It validates each module and verifies that reversing the changes
-restores the production bytes. The driver can flush small values and split multiply-adds.
-The strict affine embedding comparison can differ by one ULP on this path and remains
-in the hardware suite, as does adapter addition with nonzero subnormal terms. Software results establish neither GPU accuracy nor speed.
-Use `--prepare NEW_DIRECTORY` to cross-compile the diagnostic separately. If lavapipe defaults to
-four lanes, set `LP_NATIVE_VECTOR_WIDTH=256` for eight lanes and confirm with `vulkaninfo`.
+The script reads the CPU adapter's Vulkan profile, copies the sources and builds in a separate target directory.
+Only the copy admits a CPU adapter and replaces `OpFmaKHR` with `GLSL.std.450 Fma`, which can split a multiply
+and add. It validates each module and verifies that reversing the changes restores the production bytes.
+
+Drivers that advertise `shaderDenormPreserveFloat32` keep `DenormPreserve` and run the strict cases.
+In the `operations` binary, reserve the `subnormal_` prefix for tests that require this capability.
+On other drivers the summary lists four unsupported cases for adapter addition, masked picks, block maxima
+and the SwiGLU up gradient. A successful exit means that all selected checks passed. Unsupported cases
+are outside that count. The ordinary cases still compare exactly. Across the two gradient cases,
+every BF16 gate is checked for both rounding modes. The affine embedding test remains hardware-only
+because the software FMA can differ by one ULP. Software results establish neither GPU accuracy nor speed.
+
+Use `--prepare NEW_DIRECTORY` to cross-compile without querying a local device. It prepares a diagnostic
+without denormal preservation by default. To match a specific target, run
+`vulkaninfo --json=0 -o profile.json` with its software ICD and pass `--profile profile.json` with
+`--prepare`. Run the diagnostic from the prepared copy with a separate build directory.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" bash crates/rheon-backend-vulkan/tools/check.sh software
+```
+
+At startup the diagnostic checks the prepared mode against the actual adapter. If they differ, prepare
+a new copy with the target's current profile.
 
 ## Measure the dense projection
 
