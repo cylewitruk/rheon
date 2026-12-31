@@ -144,7 +144,8 @@ __device__ __forceinline__ u32 packed_code(const unsigned char* codes, u64 k, u3
         u64 first = b * block;                                                                                                    \
         BlockScale s = block_scale_##T(x, first, e);                                                                              \
         for (u64 k = first; k < first + block; ++k) {                                                                             \
-            store_##T(out, k, mini_decode(element, block_code(element, load_##T(x, k), s.value)) * s.value);                      \
+            float value = mini_decode(element, block_code(element, load_##T(x, k), s.value)) * s.value;                           \
+            store_##T(out, k, isnan(value) ? MINI_NAN : value);                                                                  \
         }                                                                                                                         \
     }                                                                                                                             \
     /* `rows` rows of `cols` values, row r from value `r * stride` of `x` on, packed: each block's codes into `values`, two */    \

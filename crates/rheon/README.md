@@ -160,8 +160,8 @@ let mut ready = Engine::composed(spec)
   model's; a spec's router that picks by a bias gives a guesser gates that rank by it as the route does. On Metal (Apple
   silicon): the arena store on two ranks. The engine's suites (`tests/engine.rs`) run over the
   made-up models made by hand: the scheduler's, ranks over in-process links and JACCL's links in one
-  process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` only compiles each
-  made-up model's builder: `rheon-backend-cuda`'s kernels have run on no GPU.
+  process (copied and landing), backwards on ranks, and the guesser's own over a routed model of four layers. On CUDA, `tests/backends.rs` compiles each
+  made-up model's builder. The [backend and family suites](../../docs/status.md#gpu-correctness) execute the kernels.
 - **Real checkpoints:** of those rheon has run, only Qwen4-35B-A3B's folder has been opened by today's builder; GLM-5.3-Flash's,
   DeepSeek-V4.1's and two hosts over RDMA wait ([#130](https://github.com/cylewitruk/rheon/issues/130)).
 - **Measured:** the builder's engines against the trial program they replaced

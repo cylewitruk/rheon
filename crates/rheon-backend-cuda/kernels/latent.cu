@@ -56,7 +56,7 @@ POOL(bf16)
         }                                                                                                                         \
         float total = -0.0f;                                                                                                      \
         for (u64 j = 0; j < count; ++j) {                                                                                         \
-            own[j] = expf(own[j] - top);                                                                                          \
+            own[j] = rounded_exp(own[j] - top);                                                                                   \
             total += own[j];                                                                                                      \
         }                                                                                                                         \
         for (u64 j = 0; j < count; ++j) own[j] = own[j] / total;                                                                  \

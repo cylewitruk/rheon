@@ -1,10 +1,10 @@
 # rheon-backend-cuda
 
-**Awaiting NVIDIA device qualification.** CPU stand-ins check device test fixtures.
+The [device tests](../../docs/status.md#gpu-correctness) cover an NVIDIA Ada GPU. CPU stand-ins check the fixtures.
 Host simulations also execute selected CUDA source bodies with simulated lane exchanges.
 
 It is rheon's backend for a GPU with memory of its own, there to show which backend contracts hold off shared memory, and then to
-be a second place to measure speed. Use it to build for NVIDIA GPUs; don't rely on its answers until its tests have passed on one.
+be a second place to measure speed. Check the device suite on each target GPU.
 
 ## Where it fits
 
@@ -45,12 +45,9 @@ let mut ready = Engine::for_model::<Glm5>()
   completion. Failed batches have unspecified outputs. Partial lists use the existing host
   path in the builder. Early routing and pinned in-place combines are absent.
 - **Training** includes [backward families](../rheon-gpu-backward/README.md) for dense and MLX affine weights, LoRA
-  and Adam. Host checks exercise the gradient kernels on small inputs. Gradient and Llama update tests await hardware.
-- **Qualification** uses host simulations and CPU stand-ins. The five families declare
-  device tests. None has run on NVIDIA hardware.
-- **Measured:** nothing.
-- **Open:** its device tests on a GPU, then what memory of its own changes, a real model, its profiles and a comparison
-  ([#170](https://github.com/cylewitruk/rheon/issues/170)).
+  and Adam. Host checks exercise the gradient kernels on small inputs. Device tests cover gradients and a Llama update.
+- **Qualification** includes host simulations, CPU stand-ins and device tests for five model families.
+  A real checkpoint and performance comparisons remain open ([#170](https://github.com/cylewitruk/rheon/issues/170)).
 
 ## Compile the kernels off device
 
@@ -214,7 +211,7 @@ bash crates/rheon-backend-cuda/tools/device-tests.sh
 Use `list` to inventory the same selection without a device. The script runs the backend and five families' ignored CUDA
 tests serially and reports the revision, toolchain, device, driver API and NVRTC versions. Run separately from benchmarks.
 The [resident MoE training cases](../rheon-arch-llama/tests/train/resident_moe.rs) cover a routed update, fixed picks and
-affine experts. Host checks and PTX compilation pass. Qualification on a physical CUDA device is pending.
+affine experts. The runner also checks the GLM-5 routing oracle and the Llama update and resume tests.
 
 With two devices, also run:
 

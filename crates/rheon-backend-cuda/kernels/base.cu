@@ -1,7 +1,7 @@
 // Matrices, embeddings, norms and functions of each value, in rheon's arithmetic.
 //
 // Each output is computed by one thread, in the order the CPU backend uses, with contraction to fused multiply-adds off: products,
-// sums, norms and functions of two values equal the CPU's bytes. `exp` and `tanh` are the device's own, within their limits.
+// sums, norms and functions of two values equal the CPU's bytes. Transcendentals have per-operation accuracy bounds.
 // `T` is `f32` or `bf16`; values are computed in `f32` and rounded to `T` where the family says.
 
 typedef unsigned int u32;
@@ -65,6 +65,12 @@ __device__ __forceinline__ float load_kind(const void* p, u64 i, u32 kind) {
 // The CPU's `maximum` and `minimum`: NaN if the first is.
 __device__ __forceinline__ float maximum(float x, float y) { return (isnan(x) || x > y) ? x : y; }
 __device__ __forceinline__ float minimum(float x, float y) { return (isnan(x) || x < y) ? x : y; }
+
+// Round a wide exponential to f32 before sigmoid and softmax arithmetic.
+// The host also evaluates sigmoid when a route lands in parts.
+__device__ __forceinline__ float rounded_exp(float x) { return (float)exp((double)x); }
+__device__ __forceinline__ float rounded_tanh(float x) { return (float)tanh((double)x); }
+__device__ __forceinline__ float rounded_sigmoid(float v) { return 1.0f / (1.0f + rounded_exp(-v)); }
 __device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
 
 // Which function of one value.
@@ -90,7 +96,7 @@ __device__ __forceinline__ float unary(u32 op, float v, float by, float low, flo
         case UNARY_SIGMOID: return sigmoid(v);
         case UNARY_RELU: return maximum(v, 0.0f);
         case UNARY_SQUARE: return v * v;
-        case UNARY_TANH: return tanhf(v);
+        case UNARY_TANH: return rounded_tanh(v);
         case UNARY_SCALE: return v * by;
         case UNARY_OFFSET: return v + by;
         case UNARY_CLAMP:
@@ -211,7 +217,7 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
         u64 r = i / experts, e = i % experts;                                                                                     \
         float sum = -0.0f;                                                                                                        \
         for (u64 k = 0; k < hidden; ++k) sum += matrix[e * hidden + k] * load_##T(x, r * hidden + k);                             \
-        scores[i] = sigmoid(sum);                                                                                                 \
+        scores[i] = rounded_sigmoid(sum);                                                                                         \
     }                                                                                                                             \
     extern "C" __global__ void binary_##T(u32 op, const void* a, const void* b, void* out, u64 n) {                               \
         u64 i = index();                                                                                                          \

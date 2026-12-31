@@ -1,4 +1,4 @@
-//! Routed SwiGLU experts of 4-bit affine records, stored or paletted, against the CPU backend's bytes: every rounding, clamp and pick
+//! Routed SwiGLU experts of 4-bit affine records, stored or paletted, against the fused scalar order: every rounding, clamp and pick
 //! weight, several picks of one expert, in one call.
 
 use std::{
@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    Affine, AffineLayout, AffineParams, AffineTensors,
+    Affine, AffineLayout, AffineParams, AffineTensors, fused,
     palette::{self, Palette},
 };
 use rheon_core::{
@@ -18,12 +18,12 @@ use rheon_core::{
 };
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers::{
-    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, scalar},
     moe::{MoeExperts, Swiglu, request, swiglu_shapes},
 };
 use rheon_testing::{
     device::upload,
-    values::{bytes, pattern},
+    values::{bytes, floats, pattern, rounded},
 };
 
 /// What the test asks of a backend.
@@ -165,27 +165,95 @@ pub fn store<B: Experts>(
     )
 }
 
-/// The experts' outputs for a route of three rows, of which expert 1 and 3 serve two picks each, as one call.
-fn experts<B: Experts>(
-    backend: &Arc<B>,
-    params: &SwigluParams,
-    record: (usize, bool, usize),
+/// Scalar fused projections in expert order, reading plain pairs even for paletted tests.
+///
+/// # Panics
+///
+/// If the fixture has invalid shapes, rows or picks, or a clamp goes untested.
+pub fn reference(
+    p: &SwigluParams,
+    formats: [(usize, bool, usize); 3],
+    x: &[f32],
+    route: &Routing,
 ) -> Vec<u8> {
-    let (store, records) = store(backend, params, 4, record);
+    let mut outputs = Vec::new();
+    let (mut capped_gate, mut capped_up) = (false, false);
+    for (id, picks) in Picks::all(route).by_expert_weighted() {
+        let plain = formats.map(|(group, _, pairs)| (group, false, pairs));
+        let (layout, data) = record(p, id, plain);
+        let project = |at: usize, x: &[f32]| {
+            let m = &layout.matrices()[at];
+            let part = |i: usize| &data[m.parts[i].range.clone()];
+            let scales = floats(p.dtype, part(1));
+            let biases = floats(p.dtype, part(2));
+            let pair = |i: usize| (scales[i], biases[i]);
+            let shape = (m.cols, formats[at].0, fused::tiled(m.rows, m.cols));
+            (0..m.rows)
+                .map(|o| p.dtype.round(fused::output(part(0), shape, pair, x, o)))
+                .collect::<Vec<_>>()
+        };
+        for (pick, weight) in picks {
+            let start = pick.row * p.hidden;
+            let x = &x[start..start + p.hidden];
+            let weight = if p.arithmetic.weighs() { weight } else { 1.0 };
+            let act = project(0, x)
+                .into_iter()
+                .zip(project(1, x))
+                .map(|(g, u)| {
+                    if let Some(limit) = p.clamp.map(|v| p.dtype.round(v)) {
+                        capped_gate |= g > limit;
+                        capped_up |= u.abs() > limit;
+                    }
+                    scalar::swiglu(
+                        |v| p.dtype.round(v),
+                        g,
+                        u,
+                        p.clamp,
+                        p.arithmetic.rounding,
+                        weight,
+                    )
+                })
+                .collect::<Vec<_>>();
+            outputs.extend(project(2, &act));
+        }
+    }
+    if p.clamp.is_some() {
+        assert!(
+            capped_gate && capped_up,
+            "fixture must exercise both clamps"
+        );
+    }
+    bytes(p.dtype, &outputs)
+}
+
+/// Three input rows, with two picks each for experts 1 and 3.
+fn routing() -> Routing {
     let row = |ids: &[u16], weights: &[f32]| RouteRow {
         ids: ids.to_vec(),
         weights: weights.to_vec(),
     };
-    let route = Routing {
+    Routing {
         rows: vec![
             row(&[1, 2], &[0.75, 0.25]),
             row(&[3], &[1.0]),
             row(&[0, 3, 1], &[0.5, 0.3125, 0.1875]),
         ],
         order: CombineOrder::ExpertId,
-    };
+    }
+}
+
+/// Check each pick against the shared fused order, independent of the CPU backend's reduction.
+fn check_experts<B: Experts>(
+    backend: &Arc<B>,
+    params: &SwigluParams,
+    record: (usize, bool, usize),
+) {
+    let (store, records) = store(backend, params, 4, record);
+    let route = routing();
+    let inputs = rounded(params.dtype, &pattern(3 * params.hidden, 17));
+    let want = reference(params, [record; 3], &inputs, &route);
     let picks = Picks::all(&route);
-    let x = upload(&**backend, params.dtype, &pattern(3 * params.hidden, 17));
+    let x = upload(&**backend, params.dtype, &inputs);
     let mut out = backend.alloc(&params.rows(6)).unwrap();
     let experts = request(&store, 0, &picks, Priority::Demand).unwrap();
     let queue = backend.new_queue().unwrap();
@@ -196,15 +264,16 @@ fn experts<B: Experts>(
     )
     .unwrap();
     queue.commit(batch).wait_host().unwrap();
-    backend.read_back(&out).unwrap()
+    let got = backend.read_back(&out).unwrap();
+    assert_eq!(got, want, "{params:?}, {record:?}");
 }
 
-/// `backend`'s experts give the CPU's bytes in every arithmetic the kernels take.
+/// `backend`'s experts match the fused scalar reference in every arithmetic the kernels take.
 ///
 /// # Panics
 ///
 /// If a call fails or the per-pick bytes differ.
-pub fn experts_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
+pub fn experts_on<B: Experts>(backend: &Arc<B>) {
     for clamp in [None, Some(0.5)] {
         for rounding in [SwigluRounding::Twice, SwigluRounding::Once] {
             for weight in [PickWeight::Output, PickWeight::Activation] {
@@ -227,15 +296,7 @@ pub fn experts_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
                     (64, true, 200),
                     (32, true, 3000),
                 ] {
-                    let (want, got) = (
-                        experts(cpu, &params, record),
-                        experts(backend, &params, record),
-                    );
-                    assert_eq!(
-                        got, want,
-                        "{clamp:?}, {rounding:?}, {weight:?}, groups of {}, paletted {}, of {} pairs",
-                        record.0, record.1, record.2
-                    );
+                    check_experts(backend, &params, record);
                 }
             }
         }
@@ -247,7 +308,7 @@ pub fn experts_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
 /// # Panics
 ///
 /// If a call fails or the per-pick bytes differ.
-pub fn real_shapes_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
+pub fn real_shapes_on<B: Experts>(backend: &Arc<B>) {
     let params = SwigluParams {
         dtype: DType::BF16,
         hidden: 4096,
@@ -256,11 +317,7 @@ pub fn real_shapes_on<B: Experts>(backend: &Arc<B>, cpu: &Arc<impl Experts>) {
         stacked: false,
         arithmetic: SwigluArithmetic::DEFAULT,
     };
-    let (want, got) = (
-        experts(cpu, &params, (64, true, 300)),
-        experts(backend, &params, (64, true, 300)),
-    );
-    assert_eq!(got, want);
+    check_experts(backend, &params, (64, true, 300));
 }
 
 /// Time three changing experts per call, sequentially and back to back.

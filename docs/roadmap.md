@@ -37,7 +37,7 @@ order here, and nothing in the design. So:
 | 11 | **[More from several hosts](https://github.com/cylewitruk/rheon/issues/162):** better shares, copies of popular experts, several links, more ranks | Not started | 15, 17, 18, 19, 20 |
 | 12 | **Guessing ahead in batches ([guessing together](https://github.com/cylewitruk/rheon/issues/356)), and other guessers ([#159](https://github.com/cylewitruk/rheon/issues/159))** | Not started | 1, 5, 6, 7 |
 | 13 | **[What may change answers](https://github.com/cylewitruk/rheon/issues/163):** after the quality test, one at a time, off by default | Parked: which ideas may be tried isn't decided | 31, 33, 34, 35, 37 |
-| 14 | **[Training](https://github.com/cylewitruk/rheon/issues/322):** adapters, one layer alone, then more | In part: backward plans, the CPU's backwards that LoRA on a Llama needs, LoRA on the CPU and Metal (CUDA's with the CPU in the device's place), and a trainer for LoRA on a made-up Llama on the CPU | 40 |
+| 14 | **[Training](https://github.com/cylewitruk/rheon/issues/322):** adapters, one layer alone, then more | In part: backward plans, the CPU's backwards that LoRA on a Llama needs, LoRA on CPU, Metal, CUDA and Vulkan, and a trainer for LoRA on a made-up Llama on the CPU | 40 |
 
 **Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be
 built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
@@ -47,7 +47,7 @@ Beside the order, more models and backends:
 | Plan | State |
 | ---- | ---- |
 | [Qwen3.5 with experts](https://github.com/cylewitruk/rheon/issues/165) | Made-up on the CPU and Metal; next a family for the builder, the real 35B, and the comparison with MLX |
-| [CUDA](https://github.com/cylewitruk/rheon/issues/170) | Written; waits for a GPU: its device tests, then a real model |
+| [CUDA](https://github.com/cylewitruk/rheon/issues/170) | [Single-GPU tests](status.md#gpu-correctness) cover five families. Profiling and a real checkpoint remain open. |
 | [Qwen3.8-Flash-Next](https://github.com/cylewitruk/rheon/issues/306) | Planned. Its layers are Qwen4's, which are built; its checkpoint is not read yet |
 | [Qwen4](https://github.com/cylewitruk/rheon/issues/313) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
 | [DeepSeek-V4.1](https://github.com/cylewitruk/rheon/issues/338) | Runs its real checkpoint by token ids on one host, its speed on that host measured through its test, and a cut of it as the authors' code does; next its chat format and serving, then its reads and speed through `rheon` |

@@ -1,6 +1,6 @@
 # Pruning and training
 
-rheon trains LoRA terms on made-up dense and routed decoders on the CPU, Metal and software Vulkan. CUDA has off-device checks.
+rheon trains LoRA terms on made-up dense and routed decoders on CPU, Metal, CUDA and Vulkan. See [device coverage](../status.md#gpu-correctness).
 Routed training walks through frozen resident experts and routers, with experts on one rank or split among peers. Owners
 can also train projection terms on their resident experts. Training the base expert and router weights, recurrent layers and other residuals,
 gradients of recurrent states between chunks, replayed or spilled values, pruned models and direct training are planned:
@@ -9,8 +9,8 @@ gradients of recurrent states between chunks, replayed or spilled values, pruned
 | | Built | Where |
 | ---- | ---- | ---- |
 | [Backward plans](#backward-plans) | Derived from forward ones, for the blocks of GLM-5, Qwen4, Qwen3.5 and Llama, not yet DeepSeek-V4.1's; expert parallelism declares its blocks' | `rheon_core::ir` |
-| [Terms](#terms) on products | LoRA on CPU, Metal and software Vulkan (lavapipe), with a CPU stand-in for CUDA | `rheon_layers::base` |
-| [Backward families](#backward-families) | Dense and resident routed LoRA on CPU, Metal and software Vulkan, with CUDA checked off-device | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
+| [Terms](#terms) on products | LoRA on CPU, Metal, CUDA and Vulkan | `rheon_layers::base` |
+| [Backward families](#backward-families) | Dense and resident routed LoRA on CPU, Metal, CUDA and Vulkan | `rheon_layers`, `rheon-mixers`, `rheon-decoder` |
 | [The trainer](#the-trainer), and [saved runs](#saved-runs) | Cross-entropy and Adam, one sequence at a time, whole or in chunks, one manifest for the trainer and its owners | `rheon-train` |
 
 See the [gradient comparisons](../benchmarks/training/README.md) and [Metal LoRA update timings](../benchmarks/training/metal-lora-step.md).
@@ -145,7 +145,7 @@ pick-weight cotangents when requested. These are application-frame bytes. Transp
 
 The [distributed trainer fixture](../../crates/rheon-arch-llama/tests/train/resident_moe/distributed.rs) compares two and three
 in-process ranks to one, with uneven placement, reversed replies, failure and retry. Same-backend cases assert bitwise agreement
-at fixed chunk length. Mixed CPU–Metal and CPU–software Vulkan cases compare numerically. A
+at fixed chunk length. Mixed CPU–Metal, CPU–CUDA and CPU–Vulkan cases compare numerically. A
 [loopback TCP test](../../crates/rheon/tests/tcp.rs) exercises framed expert requests with a native owner.
 Physical peer-fabric training, cross-device bitwise agreement, paging and training the base expert and router weights remain open.
 
@@ -289,7 +289,7 @@ once.
 
 **Terms on one input, together.** `Stacked<T>` is term kind `T` whose terms of products that read the same rows (queries, keys and
 values; gate and up) run as one product of their `A`s through `LowRankStacked`. The shared tests compare stacked
-and single terms on CPU, Metal and software Vulkan. CUDA awaits hardware. Stacking takes terms added
+and single terms on CPU, Metal, CUDA and Vulkan. Stacking takes terms added
 after the rounding of unbiased products and gives the bytes they give one by one. A training forward can keep each `x · Aᵀ` for the
 backward, which made an update 1.9% faster on the CPU; stacking alone made no difference there
 ([measured](../benchmarks/training/stacked-terms.md)).
@@ -334,7 +334,7 @@ Each forward family that trains has a backward trait beside it, whose rustdoc st
   that hold one block's scores at a time, where products and terms give each row alone. Both give the same bytes, gradients included.
   `Decoder::with_head` sets the block and a budget, and the path is chosen before the step.
 
-| Backward tested on CPU, Metal and software Vulkan | No backward yet |
+| Backward tested on CPU, Metal, CUDA and Vulkan | No backward yet |
 | ---- | ---- |
 | Products plain and biased (the bias frozen), both RMS norms, elementwise functions, SwiGLU and the gated feed-forward layer | The scaled feed |
 | Resident SwiGLU experts in dense and MLX affine records, with frozen routers | Expert and router parameters, on-demand expert training |
@@ -348,10 +348,11 @@ maxima and sums in `f32`, CUDA in `f64`. Query, key and value gradients each hav
 The [shared tests](../../crates/rheon-testing/src/ops/backward.rs) compare with CPU results. A
 [chunked Llama update](../../crates/rheon-arch-llama/tests/train/device.rs) checks gradients against the CPU, factors
 against the PyTorch fixture and the next update after resume against an uninterrupted run on the same backend.
-These backward tests have run on the CPU, Metal and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
-The software Vulkan diagnostic relaxes denormal and FMA requirements. CUDA has compilation and host checks only.
+These backward tests have run on CPU, Metal, CUDA, Intel Arc and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
+The software Vulkan diagnostic relaxes denormal and FMA requirements.
 Vulkan reuses the forward BF16 SiLU table and reduces the log of a softmax denominator to a power of two
-and a mantissa in `[1, 2)`. Division and square root in gradients and Adam use native device arithmetic.
+and a mantissa in `[1, 2)`. The RMS gradient recomputes the inverse with the [forward function](backends.md#vulkan-forward-inference).
+Other gradient divisions and square roots and Adam use native device arithmetic.
 
 ## The trainer
 

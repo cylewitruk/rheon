@@ -313,7 +313,6 @@ impl backend::BufferWriter for Writer {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use rheon_backend_cpu::Backend as Cpu;
     use rheon_devices::Purpose;
     use rheon_quant_mlx::testing::experts;
 
@@ -329,7 +328,7 @@ mod tests {
         backend.keep_freed(Purpose::Experts.freed_kept());
         let prepared = Arc::new(backend.with_i915_wait().unwrap());
         assert!(prepared.hint.is_none());
-        experts::experts_on(&prepared, &Arc::new(Cpu::new()));
+        experts::experts_on(&prepared);
     }
 
     /// A two-row window triggers a real wait. The original backend still shares only its normal table.
@@ -344,7 +343,7 @@ mod tests {
         let hint = prepared.hint.as_ref().expect("i915 table");
         assert!(backend.hint.is_none());
         assert_ne!(hint.table.address(), backend.silu.address());
-        experts::experts_on(&prepared, &Arc::new(Cpu::new()));
+        experts::experts_on(&prepared);
         assert!(hint.attempted.load(Ordering::Relaxed));
     }
 
@@ -356,10 +355,9 @@ mod tests {
             let mut device = Device::new(0).unwrap();
             Arc::get_mut(&mut device).unwrap().limits.groups[1] = capacity;
             let mut backend = Backend::with_device(device).unwrap();
-            let cpu = Arc::new(Cpu::new());
             for minimum in [None, Some(TilePicks::new(1).unwrap())] {
                 backend.min_picks_per_tile = minimum;
-                experts::experts_on(&Arc::new(backend.clone()), &cpu);
+                experts::experts_on(&Arc::new(backend.clone()));
             }
         }
     }

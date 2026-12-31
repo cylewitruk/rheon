@@ -404,6 +404,11 @@ retired, faults the engine and leaves its first cause available for inspection.
   say it. A product's order doesn't depend on its rows, so `ExactLinear` and `ExactGroupedLinear` are claimed for every format.
   Affine values are read from their row's bit stream, as on the CPU, at every width the format reads. A single-rounding RMS
   norm takes a shared weight row or one per group. Gated delta applies SiLU or sigmoid to the output gate.
+  The sigmoid router, hyper-connection gates and softmax, and default latent attention softmax evaluate exp
+  in double precision and round to single precision before the next operation. Unary tanh uses the same rounding
+  strategy. This costs extra arithmetic where a small error can change routing or BF16 rounding. SwiGLU,
+  ordinary sigmoid and resident softmax routing keep single-precision exp. Backward reuses the forward
+  sigmoid and tanh functions. Agreement with the host math library is specific to the tested inputs.
   [Offline PTX builds](../../crates/rheon-backend-cuda/README.md#compile-the-kernels-off-device) use the same sources. Clang PTX checks compilation only.
 - **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
   device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
@@ -413,7 +418,7 @@ retired, faults the engine and leaves its first cause available for inspection.
   is put on it, and the part's memory is never freed or reused.
 - **DeepSeek-V4.1's pieces** (products of small floats, rounding in blocks, rotations, pools, the index, hyper-connections, mapped n-gram
   ids and gates) use the original kernels by default. These aim for the CPU's bytes except where a value goes
-  through the device's `exp`, `sin` or `cos`. Device qualification is pending.
+  through the device's `exp`, `sin` or `cos`.
 - **Picks are checked on the host.** `AttendPicked` records a host check after the work that writes the picks; the check fails the batch
   on a wrong one, and writes the tables that the kernels read. Wide reads use F64 accumulation.
   Block reads keep logical slots across sources, rescale the running numerator and denominator
@@ -440,15 +445,14 @@ retired, faults the engine and leaves its first cause available for inspection.
   rented GPU of a stated public class, the same for every run of a comparison, with its driver and versions recorded.
 - **Not in scope:** several GPUs on one host and a transport between them, tensor parallelism, NVFP4, Windows, other vendors' GPUs.
 
-None of its device tests has run on a GPU yet; what waits for one is in
-[an issue of its own](https://github.com/cylewitruk/rheon/issues/170) ([status](../status.md)).
+See [device coverage](../status.md#gpu-correctness) and [profiling work](https://github.com/cylewitruk/rheon/issues/170).
 
 ### CUDA expert experiments
 
 With `quant-mlx`, `WarpExperts<GROUPED, FUSE>` plugs into `RunsExperts` in place of `Own`.
 It takes BF16 SwiGLU rows, three `Fused` 4-bit affine matrices with BF16 pairs, plain or paletted,
 and whole 256-input tiles. The default stays `Own`. A candidate rejects incompatible inputs so a
-measurement never silently changes implementation. It claims no hardware qualification.
+measurement never silently changes implementation. The device suite compares these variants against the scalar fused order.
 
 - Prepare the scaled inputs and pairwise sums of each row once. Eight warps per block compute eight outputs from leased records.
   Each lane takes eight weights per tile in [the shared order](../../crates/rheon-quant-mlx/src/fused.rs)
@@ -522,7 +526,9 @@ In *Replay*, a model can choose weight arithmetic based on the shape of a logica
 
 `rheon-quant-mlx::fused` defines the reference reduction order for fused 4-bit affine products.
 In a whole tile, each of 32 lanes takes eight weights and nine input terms. Lanes add neighbors first.
-The CPU's ordinary product keeps its existing order.
+The CPU's ordinary product keeps its existing order. The Vulkan expert tests and the CUDA warp tests
+compare every output byte with the scalar fused reduction, using plain scales and biases as the reference
+for both plain and paletted records.
 
 `rheon-quant-mlx::fused::task` defines the word layout of each indirect task. It identifies the record,
 its three projections, the input row, pick weight and destination.
@@ -629,7 +635,7 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
   handle. Missing support falls back to ordinary Vulkan. Device loss during export, allocation or
   submission closes every queue sharing the device. The wait is advisory, may cost power and provides
   no synchronization guarantee. Only the Vulkan fence establishes completion. No shader or arithmetic changes.
-- **Qualification.** Compare per-pick bytes with the CPU for changing routes, mixed layouts, tail tiles and
+- **Qualification.** Compare per-pick bytes with the scalar fused order for changing routes, mixed layouts, tail tiles and
   recycled slots. Exercise failed loads, in-flight reuse and separate queues. Check that recording or fence
   failures cannot cause a later part to submit discarded work or reuse live resources.
 
@@ -637,7 +643,7 @@ Build with `cargo build --release -p rheon-backend-vulkan`. The build host needs
 
 The Linux serving device can also run a decoder. Forward work uses the existing
 `rheon-layers` traits, weight layouts, cache rows and arithmetic profiles. The backend
-has no model-specific entry points. These paths await device qualification.
+has no model-specific entry points. See [the hardware checks](../status.md#gpu-correctness) for tested paths.
 
 ### Recording and execution
 
@@ -692,10 +698,17 @@ Use the CPU rule for coefficients, f64 sine and cosine rounded to f32. Use the s
 table where applicable. For f32 exponential and derived functions use explicit range
 reduction, check exceptional values separately and compare with the host on held-out
 inputs. Target relative error at most 2e-6 for normal exp results and absolute error
-at most 2e-6 for bounded sigmoid and tanh. Keep the existing layer and family bounds. Division and square root in norms,
-attention and routing use the device's native arithmetic. Treat CPU agreement as
-bounded on these operations and verify each byte-sensitive fixture on hardware
-before claiming invariance.
+at most 2e-6 for bounded sigmoid and tanh. Keep the existing layer and family bounds. The following operations
+use an FMA remainder to correct native division.
+
+- Row RMS and layer normalization, the RMS gradient and the hyper-connection split correct the mean
+  square, the square root and its reciprocal separately. Layer normalization still uses native division for the mean.
+- Hyper-connection mixing corrects softmax and normalization ratios. Stream gates correct the sigmoid reciprocal.
+- Block quantization corrects the scale for `Nearest` and the input codes for both scale rules. `PowerUp`
+  keeps its multiplication by a reciprocal. These rounding points matter at ties.
+
+Attention, routing and the dot product and key normalization in stream gates still use native division.
+CPU agreement is specific to the tested operations and fixtures.
 
 - Dense products accept stored weight types independently of activation precision. Keep
   accumulators wide through any bias and round at the declared output. Validate matrix shapes and record the three projections and activation
