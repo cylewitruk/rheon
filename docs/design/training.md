@@ -349,7 +349,8 @@ The [shared tests](../../crates/rheon-testing/src/ops/backward.rs) compare with 
 [chunked Llama update](../../crates/rheon-arch-llama/tests/train/device.rs) checks gradients against the CPU, factors
 against the PyTorch fixture and the next update after resume against an uninterrupted run on the same backend.
 These backward tests have run on CPU, Metal, CUDA, Intel Arc and [Mesa lavapipe](../../crates/rheon-backend-vulkan/README.md#check-inference-and-training).
-The software Vulkan diagnostic relaxes denormal and FMA requirements.
+The software Vulkan diagnostic permits an unfused multiply and add. It checks subnormal arithmetic
+when the driver supports FP32 denormal preservation.
 Vulkan reuses the forward BF16 SiLU table and reduces the log of a softmax denominator to a power of two
 and a mantissa in `[1, 2)`. The RMS gradient recomputes the inverse with the [forward function](backends.md#vulkan-forward-inference).
 Other gradient divisions and square roots and Adam use native device arithmetic.

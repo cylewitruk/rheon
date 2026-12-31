@@ -73,6 +73,22 @@ Khronos validation layer enabled.
 The results apply to these fixtures and hardware classes. They do not establish agreement across GPUs,
 real checkpoint accuracy, physical peer transfers or throughput.
 
+### Vulkan subnormal coverage
+
+The subnormal suite runs the production shaders on Arc and builds diagnostic variants from them for lavapipe. Its source snapshot
+is based on `7f23243a` with manifest SHA-256
+`558e4415a8e6e1636e965fe0e717d974e450f0ddf3c3e8325447a08fd2e8da29`.
+The full hardware runs above and this suite have different test inventories.
+
+| Device and runtime | Checks |
+| ---- | ---- |
+| Mesa 26.2.4 lavapipe | The [software diagnostic](../crates/rheon-backend-vulkan/README.md#check-inference-and-training) passed 82 backend, 49 model and two CLI tests. The adapter lacks FP32 denormal preservation. Four unsupported cases are excluded from the 133 passes. |
+| Intel Arc, Mesa 26.2.4 | All 161 checks passed, including the four strict cases. The suite covers 107 backend tests, 49 model tests, two CLI tests, two i915 tests and one shader manifest check. |
+| NVIDIA Ada with CUDA (driver 620.70.10) and Apple M4 Max with Metal (macOS 27.2.1) | Each passed four shared tests for masked picks and block maxima with normal and subnormal inputs. |
+
+A simulated capability profile covered preparation and validation of all 18 modules for a software
+driver that preserves subnormals. Execution on such a driver remains unverified.
+
 ## Latest numbers
 
 Greedy decoding on Apple silicon: an Apple M4 Max (64 GB) and an Apple M4 Pro (48 GB), alone or linked by Thunderbolt. Each row

@@ -28,9 +28,11 @@ macro_rules! index_ops {
             scores_are_the_cpus,
             rows_of_fewer_places_than_keys_are_the_cpus,
             masked_picks_are_the_cpus,
+            subnormal_masked_picks,
             the_best_of_a_million_places_are_the_cpus,
             the_best_of_each_rows_count_are_the_cpus,
             block_maxima_are_the_cpus,
+            subnormal_block_maxima,
             masks_of_blocks_are_the_cpus,
             blocks_expand_to_the_cpus_places,
         }
@@ -519,6 +521,11 @@ pub struct PickCase {
 /// across the block's tiles at the cut, counts under and over, none and fewer eligible than kept, NaN, -∞ and subnormals beside zeros;
 /// rows of one ranked chunk and of several, keeping fewer than a chunk, more, and more than they have.
 pub fn pick_cases() -> Vec<PickCase> {
+    pick_cases_with(f32::from_bits(1))
+}
+
+/// Put both signs of a small magnitude beside signed zeros.
+fn pick_cases_with(tiny: f32) -> Vec<PickCase> {
     let pattern = [
         3.0,
         1.0,
@@ -529,8 +536,8 @@ pub fn pick_cases() -> Vec<PickCase> {
         3.0,
         -0.0,
         f32::NEG_INFINITY,
-        f32::from_bits(1),
-        -f32::from_bits(1),
+        tiny,
+        -tiny,
     ];
     let mut cases = Vec::new();
     for (places, keep) in [
@@ -621,13 +628,31 @@ fn best<B: PickBest + ReadBack>(backend: &B, case: &PickCase) -> Vec<u32> {
     })
 }
 
-/// Picks of [`pick_cases`] are the CPU's.
+/// Check masks, counts and ordering down to the smallest normal magnitude.
 pub fn masked_picks_are_the_cpus<D, C>(pair: &Pair<D, C>)
 where
     D: PickBest + ReadBack,
     C: PickBest + ReadBack,
 {
-    for case in pick_cases() {
+    check_picks(pair, pick_cases_with(f32::MIN_POSITIVE));
+}
+
+/// Scores one subnormal step above and below zero must not tie with zero.
+pub fn subnormal_masked_picks<D, C>(pair: &Pair<D, C>)
+where
+    D: PickBest + ReadBack,
+    C: PickBest + ReadBack,
+{
+    check_picks(pair, pick_cases());
+}
+
+/// Compare exact pick indices, including their order at the cutoff.
+fn check_picks<D, C>(pair: &Pair<D, C>, cases: Vec<PickCase>)
+where
+    D: PickBest + ReadBack,
+    C: PickBest + ReadBack,
+{
+    for case in cases {
         let want = best(&pair.cpu, &case);
         assert!(want.iter().any(|&p| p != 0));
         let got = best(&pair.device, &case);
@@ -729,8 +754,26 @@ where
 }
 
 /// Block maxima: a partial last block, both orders of `±0`, all `-0`, NaN of another payload and of either sign, infinities and
-/// subnormals beside zeros: the CPU's bytes.
+/// the smallest normal magnitude beside zeros.
 pub fn block_maxima_are_the_cpus<D, C>(pair: &Pair<D, C>)
+where
+    D: RowBlockMax + ReadBack,
+    C: RowBlockMax + ReadBack,
+{
+    check_block_maxima(pair, f32::MIN_POSITIVE);
+}
+
+/// A positive subnormal beats zero and a negative subnormal loses to negative zero.
+pub fn subnormal_block_maxima<D, C>(pair: &Pair<D, C>)
+where
+    D: RowBlockMax + ReadBack,
+    C: RowBlockMax + ReadBack,
+{
+    check_block_maxima(pair, f32::from_bits(1));
+}
+
+/// Compare the full rows and pin the expected bits of the special blocks.
+fn check_block_maxima<D, C>(pair: &Pair<D, C>, tiny: f32)
 where
     D: RowBlockMax + ReadBack,
     C: RowBlockMax + ReadBack,
@@ -747,7 +790,6 @@ where
         x[width..width + 8].copy_from_slice(&[f32::NEG_INFINITY; 8]);
         x[width + 8] = f32::INFINITY;
         x[2 * width + 36] = nan;
-        let tiny = f32::from_bits(1);
         x[2 * width..2 * width + 8].copy_from_slice(&[0.0, tiny, -0.0, 0.0, -1.0, 0.0, -0.0, 0.0]);
         x[2 * width + 8..2 * width + 16]
             .copy_from_slice(&[-0.0, -tiny, -0.0, -0.0, -1.0, -0.0, -0.0, -0.0]);
@@ -774,7 +816,10 @@ where
             floats(&want)[at].iter().map(|v| v.to_bits()).collect()
         };
         assert_eq!(bits(0..4), [0, 0, (-0.0_f32).to_bits(), f32::NAN.to_bits()]);
-        assert_eq!(bits(2 * blocks..2 * blocks + 2), [1, (-0.0_f32).to_bits()]);
+        assert_eq!(
+            bits(2 * blocks..2 * blocks + 2),
+            [tiny.to_bits(), (-0.0_f32).to_bits()]
+        );
         assert_eq!(bits(3 * blocks - 1..3 * blocks), [f32::NAN.to_bits()]);
     }
 }

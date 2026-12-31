@@ -103,7 +103,15 @@
 -            .push_next(&mut fp)
              .push_next(&mut f11)
              .push_next(&mut f12)
-@@ -420,6 +381,4 @@
+@@ -415,2 +376,7 @@
+         let compute = vk::ShaderStageFlags::COMPUTE;
++        let preserve = include_str!("../kernels/diagnostic/denorm-mode") == "preserve";
++        if preserve != (v12.shader_denorm_preserve_float32 == vk::TRUE) {
++            eprintln!("FP32 denormal support differs from the prepared diagnostic. Check the target profile.");
++            return Err(Error::capability(VulkanError::Shader));
++        }
+         if [
+@@ -420,6 +386,4 @@
              f13.subgroup_size_control,
              f13.compute_full_subgroups,
 -            fp.single,
