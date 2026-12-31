@@ -6,8 +6,9 @@ description: Implement, port, optimize or debug a Rheon Metal or CUDA kernel for
 # Device kernels
 
 Trace the public `rheon-layers` op from its caller to the CPU implementation. Identify the selected profile,
-weight arithmetic, rounding points and reduction order. State which outputs must match the CPU byte for byte,
-which have error bounds and which must stay identical across cuts on the device.
+weight arithmetic, rounding points and reduction order. Set each output's error bound against the CPU before measuring. State which
+outputs [must be exact](../../../docs/design/numbers.md#what-correctness-needs), such as picks shared between ranks or values that a
+backward pass computes again.
 
 Read the relevant backend before choosing a kernel or copying compiler flags.
 
@@ -38,7 +39,8 @@ Read the relevant backend before choosing a kernel or copying compiler flags.
   [device contracts](../../../crates/rheon-testing/src/contract.rs). Cover unsupported modes, rollback, dtypes,
   misalignment, empty and partial tiles, both sides of dispatch thresholds, ties, ±0, infinities, NaNs and subnormals.
   Check NaNs by class unless canonical bits are required.
-- On independent paths compare output and state bytes alone, batched, at different offsets and across cuts.
+- Compare output and state alone, batched, at different offsets and across cuts, within the bound. Compare bytes for a repeated run,
+  and where the kernel is meant to give each row alone.
   Use different fills to catch unwritten outputs. For order-sensitive reductions verify that reversing a sum changes
   fixture bytes in `f32`, as in [feeds](../../../crates/rheon-testing/src/contract/feeds.rs).
   At the state owner test forks, rejected checks and failed publication.

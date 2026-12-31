@@ -28,10 +28,10 @@ bytes. Name the piece for its behavior. Keep model-specific constants and orders
    each documented invalid combination. Run `cargo test --doc` separately.
 3. Validate model sizes, placement, checkpoint formats and hardware-dependent constraints at build time.
    Test meaningful failures. Keep cold validation and parsing outside generic implementations where practical.
-4. Test the contract against the CPU. With fixed model, expert mask, settings and arithmetic, compare each
-   sequence's committed ids and logits with its solo run on the plain engine. Toggle the capability, vary
-   emulated ranks and budgets for placement, and qualify shipping hardware. Keep changes to arithmetic opt-in
-   and [check against the reference](../reference-fixtures/SKILL.md).
+4. Test the contract against the CPU. With fixed model, expert mask, settings and arithmetic, compare
+   with the plain engine: whole sequences by bytes where the capability only moves data or work between devices with
+   the same kernels, else each operation on the same inputs within its limit, and record how often whole sequences differ. Toggle the capability, vary emulated
+   ranks and budgets for placement, and run on shipping hardware. Keep changes to the model's arithmetic opt-in and [check against the reference](../reference-fixtures/SKILL.md).
 5. Re-export engine pieces from `rheon`, gating backends and formats by their features. Crates implementing
    builder contracts depend on `rheon` and sit beside it. Check target gating throughout the dependency chain.
 6. For optimizations, [measure the effect](../bench-protocol/SKILL.md). Review composition, gating and wasted work

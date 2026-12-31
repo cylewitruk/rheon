@@ -81,7 +81,7 @@ any experts of a layer whatever their sizes, each in one piece:
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
 | `Ways` | Every way in which a folder may keep a model's experts: each on its own or in a family's stacks, under any of its prefixes. A folder's is the one in which the most experts are whole, every part of every matrix there; a folder with parts of some and none whole is refused. Reading, writing and verifying go by it. Other weights are what isn't an expert's in any way, and a copy's own experts are those in its experts' shards |
 
-Rules of what to keep (`Keep`) change how often experts are read, never an answer. A rule hears each request with the step's rows and
+Rules of what to keep (`Keep`) change how often experts are read, never which experts a row uses. A rule hears each request with the step's rows and
 how many of them use each expert, and names what to drop among what nothing uses: `Recent` (least recently used), `Faded` (uses that
 fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its memory optionally kept ready for the
 GPU). For a rule that doesn't rank by worth (below), a full store chooses all of a request's victims in one scan of its slots where
@@ -223,7 +223,7 @@ A cache names what the rank holds, makes the store for what the rank runs, and t
   router's rows by what they are ([composition](composition.md#builder)); a gate it would score on rows of another width is refused
   when the engine is built.
   - Each router (`Gate`) rounds, scores and picks as the model's route does. Its sums may be added in another order than the
-    device's, so a guess can part from the route where scores are close, which costs a load and changes no answer.
+    device's, so a guess can part from the route where scores are close, which costs a load and never changes the route.
   - A layer without a router, or routed by token, is passed over; those after it are still guessed. A step of so many rows
     (`Lookahead::with_all_from`) or more, a prompt's, asks for all that the rank runs of the nearest later layer with a router.
   - If guesses pin room that is needed, they are let go of, and none are asked for until the next layer asks.

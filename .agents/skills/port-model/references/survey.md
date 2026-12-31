@@ -28,7 +28,8 @@ Use the tracker for shared decisions and each step's issue for its design and pr
 step stands alone. Skip irrelevant stages.
 
 1. Prove new CPU pieces and a small complete model per variant against the authors' code.
-2. Exercise optional execution paths on and off and check invariance for earlier families.
-3. Measure device alternatives, then compare each backend with the CPU and check independence on device.
+2. Exercise optional execution paths on and off, for earlier families too. Compare bytes where work only moves
+   between devices with the same kernels, else each operation within its limit.
+3. Measure device alternatives, then compare each backend with the CPU, and other cuts and batches on device, within the limits.
 4. Verify disk-backed paths preserve bytes. Measure whether computation hides reads.
 5. Run the real checkpoint on each agreed topology and compare greedy picks with the authors' code where it fits.

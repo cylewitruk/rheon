@@ -100,9 +100,8 @@ An unlisted expert in a device route reports the row and expert through the batc
 A failed allocation records the requested byte count and the allocator error when available.
 These failures leave the queue usable.
 
-`backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
-the others. Each queue runs its batches on `rheon-queue`'s worker, on a thread of its own; commands are a closed `enum`. Activations
-are `bf16` or `f32`, rows may start at any byte, and every family that a GPU backend has, it has too.
+`backend-cpu` is the accuracy reference for the other backends. Each queue runs its batches on `rheon-queue`'s worker, on a thread of
+its own; commands are a closed `enum`. Activations are `bf16` or `f32`, rows may start at any byte, and every family that a GPU backend has, it has too.
 
 - **Work is shared between cores.** All queues in a process share one pool of threads, which starts with the first command large enough
   to need it. A product is divided into tiles of up to 64 outputs, so a single row also uses several cores. Experts use the same function
@@ -115,8 +114,9 @@ are `bf16` or `f32`, rows may start at any byte, and every family that a GPU bac
   passes and matrices loaded for the whole run decode every row once, in advance. Affine matrices stay packed even then, and only their
   scales and biases are decoded in advance
   ([measured](../benchmarks/backends/cpu-expert-loading.md)).
-- **The order of additions is fixed.** Each output adds its terms one after another. Kernels in other backends reproduce this order
-  where they promise the same bytes as the CPU, so a sum must not be split into partial sums to make it faster. To use vector
+- **The order of additions is fixed.** Each output adds its terms one after another, and the CPU's sums aren't split into partial
+  sums to make them faster: its tight comparison with the authors' code depends on this order. Other backends may add in another order,
+  within their limits. Some of their tests still compare the CPU's bytes. To use vector
   instructions anyway, a product computes eight outputs at a time (`rheon_core::arithmetic::dots`), and each output still adds its
   own terms in order. The results are bitwise identical to computing one output at a time, except for NaN payloads, which Rust
   doesn't specify ([measured](../benchmarks/backends/cpu-outputs-together.md)).
@@ -294,7 +294,8 @@ validation errors still propagate. A kernel or command failure cannot select the
 ### Which kernel
 
 The declared arithmetic picks a kernel, never the number of rows or the GPU. The number of rows may only pick between kernels of the
-same arithmetic, which give each row the same bytes.
+same arithmetic. Most current Metal kernels give each row the same bytes across batch sizes (`Rounded` products don't). A new kernel
+doesn't have to.
 
 | Product | Kernel |
 | ---- | ---- |
@@ -435,10 +436,10 @@ retired, faults the engine and leaves its first cause available for inspection.
 
 - **What is right there.** The model's public code, through the same fixtures and bounds as every backend; agreement with the CPU
   alone doesn't show it, and equal tokens can hide other logits or recurrent state, so device tests compare logits and state too.
-  Equality with the CPU's bytes is claimed per operation and device, only where a test shows it: kernels don't contract to fused
+  Some operations give the CPU's bytes, which a test shows per operation and device: kernels don't contract to fused
   multiply-adds, which doesn't settle `exp` and other functions, and where a CPU path fuses on purpose (the affine embedding's
-  `mul_add`), a Portable operation or one with a rounding contract of its own follows the CPU. Native products may contract wherever
-  they pass their accuracy and independence tests. A row's arithmetic doesn't depend on how many rows share a call, as on Metal.
+  `mul_add`), an operation with a rounding contract of its own follows the CPU. Native products may contract wherever
+  they pass their accuracy tests. A row's arithmetic doesn't depend on how many rows share a call today, as on Metal.
 - **Where it runs.** Development, and everything but the device tests, anywhere. GitHub's hosted GPU runners (one Tesla T4, compute
   capability 7.5, for organizations on paid plans) have no `bf16` tensor cores, so they show correctness, not speed; a self-hosted
   runner on a rented GPU in a public repository runs only trusted pushes, never pull requests from forks. Speed is measured on a

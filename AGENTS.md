@@ -34,8 +34,8 @@ truth; read the relevant ones before changing the design or the code.
   invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
   checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.
 - Full static dispatch: no `dyn` in core, backend or tier traits.
-- Under a fixed model, expert mask, settings and arithmetic, on qualified paths, every capability must leave outputs
-  bitwise equal to the plain engine (composition invariance).
+- Every capability keeps each operation within its published limit ([numbers](docs/design/numbers.md)). Where it only moves or stores data or
+  work, a test compares the bytes, if that is cheap.
 
 ## Reuse and structure
 
@@ -70,7 +70,7 @@ truth; read the relevant ones before changing the design or the code.
 ## Reference implementations are evidence, not specs
 
 A model's public reference code decides what is right. Other engines and prototypes inform rheon in three ways: which
-capabilities are worth building (from measured effects), outputs to replay, and performance to beat.
+capabilities are worth building (from measured effects), outputs to compare with, and performance to beat.
 
 - **Don't couple to them.** No ported structure, no shared wire protocols, file or checkpoint formats, and no
   interfaces shaped after another engine's quirks or hardware.
@@ -79,16 +79,19 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   revision.
 - **Translate into generic terms.** "Host A waits for host B" becomes "the routing rank waits for the owning peer";
   "host B's cache is N GiB" becomes "expert-cache budgets are unequal". Keep the finding, drop the shape.
-- **Keep what pays.** A capability stays if its effect is measured in rheon and it changes no answer, or is off unless
-  asked for. Training is checked against numerical gradients ([training](docs/design/training.md)).
+- **Keep what pays.** A capability stays if its effect is measured in rheon and its results stay within the limits, or is off
+  unless asked for. Training is checked against numerical gradients ([training](docs/design/training.md)).
 - **Keep private details out of this repository.** It is public: don't name private projects, machines, paths,
   run names or workloads in code, docs or commit messages.
 
 ## Numbers
 
-- *Right:* close to the model's public reference code, within published limits.
-- *Independent:* cuts, batches, hosts and memory change no byte, on paths and hosts that tests have qualified.
-- Bytes of other engines are a test tool (*Replay*), never the goal. See [numbers](docs/design/numbers.md).
+- *Accurate* is the only promise: close to the model's public reference code, within published limits.
+- *Equal bytes are tested, not promised,* for the same run repeated and for work that only moves. Cuts, batches, hosts, backends and new
+  kernels may change the last digits, and so a chosen token.
+- *A few rules are exact,* as the code is wrong without them: decisions made once and shared, a backward pass that uses its own forward's
+  numbers, stored bytes, and rows that never read another conversation. See [numbers](docs/design/numbers.md#what-correctness-needs).
+- Bytes of other engines are never the goal.
 
 ## Working in this repo
 

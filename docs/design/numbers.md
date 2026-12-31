@@ -13,25 +13,44 @@ engine's choices.
 
 ## Promises
 
-For supported models and settings. What anyone plugs in has the promises its tests show.
+rheon promises accurate results, for supported models and settings. What anyone plugs in has the accuracy that its tests show. Equal
+bytes are tested where the table says so, not promised.
 
-| Promise | Compared with | How closely | When |
-| ---- | ---- | ---- | ---- |
-| **Right** | The authors' public code, at a fixed version | Within limits set per operation | Always |
-| **Repeatable** | The same input, settings, version and hardware | Every byte | Always |
-| **Independent** | The same conversation in rheon, read one token at a time, on one host | Every byte | The goal for normal use, claimed per path and host once its tests pass |
-| **Portable** | rheon's CPU | Every byte | Per path and backend, where tests show it |
-| **Replay** | A recorded run of MLX or the reference prototype | Every byte, on the GPU it was recorded on | A test tool |
+| | Compared with | How closely |
+| ---- | ---- | ---- |
+| **Promised: accurate** | The authors' public code, at a fixed version | Within limits set per operation |
+| **Tested: repeatable** | The same run on the same hardware | Every byte by default; within limits where a kernel changed on purpose |
+| **Tested: moved work** | The same steps with data or work elsewhere, on a device that runs the same kernels | Every byte by default, as above |
+| **Tested: consistent** | Other cuts, batches, hosts or backends | Within limits per operation; whole models are recorded |
+| **Replay** | A recorded run of MLX or the reference prototype | Every byte, on the GPU it was recorded on. A test tool |
 
-- **Independent** means that how a prompt is cut, who shares a step, what is in memory and which qualified host computes a
-  part change no byte. So only the tokens matter, not how they were read: guessing ahead, prompt windows, reused prompts and
-  several hosts need no record of cuts for the numbers' sake. It is what composition invariance
-  ([Composition](composition.md)) rests on.
-- **Portable** is a claim about paths, not a mode. Metal and the CPU give the same bytes for functions that round alike, and
-  not for those that use `exp` or `tanh`; those are checked for accuracy instead.
+- **What may change a result.** How a prompt is cut, who shares a step, guessing ahead, the host or backend that computes a part, and a
+  new kernel may change the last digits, and so a chosen token. This is most likely where two tokens, or two experts or blocks inside the
+  model, score almost the same.
+- **The same run** means the same input, steps, seed, settings, version and hardware, and the same split of work between devices. A
+  difference is investigated, as it can reveal a race or memory that was never set. It is accepted if a kernel changed on purpose, and the
+  test then compares within limits, or runs without that kernel.
+- **Moved work** is compared between devices that run the same kernels. A Linux and a macOS CPU count as different devices, as their
+  results [differ in the last digits](../benchmarks/routed-hosts/every-byte-on-four-hosts.md).
 - **Replay** finds the first difference quickly and keeps the measured quality of the run it replays. It never decides what is
   right.
 - A new default needs its own quality test; Replay's measured quality doesn't carry over to it.
+
+## What correctness needs
+
+These rules are exact, whatever is promised. The code is wrong without them, and no limit replaces them.
+
+1. **A decision is made once and shared.** One rank picks experts and their weights, blocks and tokens, and sends them to the others.
+   Ranks that each keep a copy of a shared sum add its parts in rank order, as [`Group`](cluster.md) does, so that their copies agree.
+2. **A training step's backward pass uses the numbers of its own forward pass.** It keeps them, or computes them again to the same bytes.
+   Where experts are trained, their owners compare the weights of picks by their bits, and refuse a mismatch.
+3. **Stored bytes come back unchanged:** experts read from disk or from another copy, saved states, term files and saved training runs.
+4. **After a rejected guess, the check's decision stands,** including the token that replaces the guess. If the state has to be rebuilt
+   from the accepted tokens, its last digits may differ, and later tokens follow the rebuilt state.
+5. **Values of other conversations, and later tokens, never enter a row's sums.** Other conversations may change which kernel runs, and so
+   the last digits.
+
+Ties are decided by the lower number: the lower expert id among equal router scores, the lower position among equal block scores.
 
 ## Arithmetic
 
@@ -67,6 +86,9 @@ For supported models and settings. What anyone plugs in has the promises its tes
 
 ## Qualification
 
+Where a row's bytes don't depend on its batch or on how its prompt is cut, the code records it. This describes the kernels of today. It is
+[not a promise](#promises), and a new kernel doesn't have to keep it.
+
 - **Exact traits** record that a family's kernels give a row the same result whatever other rows, or how many, share the
   call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear` (biased products too), `ExactFeedForward`,
   `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the claim; the trait only
@@ -76,8 +98,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
   states it updates don't depend on the rows beside it nor on how a prompt is cut, where the backend's families it runs claim theirs. A
   model composed in code is exact (`ExactModel`) where each piece it chose claims it, and its decoder (`ExactOn`) where its experts'
   part, residuals and terms do too, dense or routed. A model made by hand claims `ExactModel` itself. Arithmetic chosen by a step's
-  shape isn't part of any claim: GLM-5's latent attention claims it, yet its replays round by a step's rows (below), so Independent
-  stays a `Native` claim, qualified per path and host.
+  shape isn't part of any claim: GLM-5's latent attention claims it, yet its replays round by a step's rows, so what it claims holds
+  in `Native` only, per path and host.
 - **Where it is claimed:** a type's claim isn't a device's qualification; tests that compare bytes are. On the CPU, `ExactOn` holds for
   Llama, Qwen3.5 and Qwen4, dense and with experts, each with cut tests that compare bytes, and for GLM-5 by its own claim. CUDA's families claim exact
   forms too. GLM-5 is `ExactOn` there by a type check. [Device tests](../status.md#gpu-correctness) cover specific paths.
@@ -91,10 +113,8 @@ For supported models and settings. What anyone plugs in has the promises its tes
 - **Shared tests of the claims:** `rheon-testing`'s contract checks a backend's norms (`norms_contract!`) and feed-forward layers
   (`feeds_contract!`) row by row, byte for byte, in every kernel the backend picks; in `f32` its values give other bytes when a
   layer's sums are reversed along either width, in every shape and layout tested.
-- **Tests decide where it is qualified:** which shapes, widths and hosts. A host is qualified for an operation if it gives
-  the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified
-  for experts doesn't allow moving a whole conversation there. Work goes where it is placed either way; qualification is
-  measured and reported.
+- **Tests show where bytes are equal:** for which shapes, widths and hosts. Two kinds of GPU may give the same bytes for experts and not
+  for attention. Work goes where it is placed either way; what is equal is measured and reported.
 - **Native on made-up GLM-5 models:** on the CPU and Metal a prompt gives the same bytes whole, cut around the 16 rows that replays
   tell apart (at 16 and at 17), checked as a draft, or decoded (`rheon-arch-glm5`'s `tests/model.rs` and `tests/devices.rs`).
 - **A model in a format new to it** compiles where a backend has the layers. It counts as running once a made-up folder of it has
@@ -104,15 +124,12 @@ For supported models and settings. What anyone plugs in has the promises its tes
   read as `Affine` leaves that rounding out and keeps those of its own code, so right is there the authors' code on the same
   weights, unpacked, without that rounding.
 
-### What independence needs
+### How rows stay independent today
 
-- Expert outputs kept per pick and combined in the architecture's order, rounded at fixed points (GLM-5:
+- Expert outputs are kept per pick and combined in the architecture's order, rounded at fixed points (GLM-5:
   `CombineOrder::ExpertId`, ascending id, the shared expert added last).
-- Ties decided by the lower number: the lower expert id among equal router scores, the lower position among equal block scores.
-- No reduction split across hosts.
-- A row's arithmetic chosen by its own keys and sizes, never by how many rows share a call. `Replay` breaks this on purpose:
-  GLM-5's replays round prompt chunks of more than 16 rows `Staged` and short ones by row, as the replayed engine does. So
-  Independent is a `Native` claim.
+- A row's arithmetic is chosen by its own keys and sizes, not by how many rows share a call. `Replay` breaks this on purpose:
+  GLM-5's replays round prompt chunks of more than 16 rows `Staged` and short ones by row, as the replayed engine does.
 
 ## Differences from the authors' code
 
@@ -193,18 +210,30 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
 
 ## Testing and conformance
 
-| Promise | What is compared | Where |
+| | What is compared | Where |
 | ---- | ---- | ---- |
-| Right | Every stage of made-up models against the authors' public code, in `f32` and `bf16`; compressed weights against their code on the same unpacked weights; each operation against a more exact answer; chosen experts and blocks | CPU, and the GPUs in CI |
-| Right, long | Recurrent states after thousands of rows, scores on fixed texts, a quality test before a new default | By hand, recorded |
-| Independent | Every schedule against the same conversation read one token at a time: a prompt whole, in pieces around kernel and rounding boundaries, and decoded | CPU with emulated ranks, and the hardware that ships it |
-| Portable | Each backend against the CPU | Every backend passes the same suite |
+| Accurate | Every stage of made-up models against the authors' public code, in `f32` and `bf16`; compressed weights against their code on the same unpacked weights; each operation against a more exact answer; chosen experts and blocks | CPU, and the GPUs in CI |
+| Accurate, long | Recurrent states after thousands of rows, scores on fixed texts, a quality test before a new default | By hand, recorded |
+| Repeatable | The same run twice | Today one whole-model test and the choice of tokens. [The others](https://github.com/cylewitruk/rheon/issues/656) aren't written yet |
+| Moved work | Stores, saved states, and experts or parts on another device or rank, against the same steps without them | CPU with emulated ranks, and the hardware that ships it |
+| Consistent | Schedules against the same conversation read one token at a time: a prompt whole, in pieces around kernel and rounding boundaries, and decoded; each backend against the CPU | CPU with emulated ranks, and every backend. Many of these tests compare bytes today |
 | Replay | Golden fixtures and captured runs, byte for byte | Only on the GPU they come from. Required on another kind of GPU, not yet established by the tests: skip only the byte assertion and report it as skipped, and still check the same inputs for accuracy, repeatability and split against whole (today the fixture helper skips the byte assertion and says so on standard error, and the other checks are each test's own) |
 
+- **Four checks of accuracy:**
+
+  | Check | Passes when |
+  | ---- | ---- |
+  | The CPU against the authors' code, stage by stage | The family's limits hold |
+  | A device, or a sum split across hosts, against the CPU, operation by operation | The operation's limit holds. Another expert or block may be picked only where two scores are closer than their allowed errors added together |
+  | A device against the authors' code | Its own limit holds. The two checks above don't add up to this one |
+  | Whole models | [Recorded](https://github.com/cylewitruk/rheon/issues/656), without a limit |
+
+- **A test that compares bytes is loosened only once its operation has a limit,** set before the operation is measured. It can stay until a
+  kernel needs the freedom. The rules of [what correctness needs](#what-correctness-needs) are never loosened.
 - **Limits** are set per operation before it is measured, and checked on inputs not used to set them. A sum of products is
   judged relative to `Σ|x·w|`, so that cancelling terms don't make it impossible, with a small absolute limit near zero.
   Against the authors' code, another pick is allowed only among candidates closer to the cut-off than the scores' allowed
-  error. Within rheon, picks must be the same, even at an exact tie.
+  error. Equal scores give the same picks everywhere in rheon.
 - **GLM-5's limits** (`rheon-arch-glm5/tests/reference.rs`): each stage within `2^-15` of the row's largest value in `f32`;
   latent attention in `bf16` on average at most 1.15 times as far from the exact answer as theirs, no row further than twice
   theirs plus `2^-6`, near-tie rows left out; the same experts; a whole `f32` run with logits within `2^-12`.
@@ -220,8 +249,9 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
 - Fixtures are made by `generate*.py` scripts beside each crate's tests, which import the authors' code and copy none. A
   capture is used once two captures of the same run are bitwise equal. Captured tensors of real models stay out of this
   repository.
-- The CPU backend is the byte reference where a path is portable, and an accuracy reference elsewhere.
-- Composition invariance is tested per capability: on the CPU with emulated ranks for every supported combination, and on
+- The CPU backend is the accuracy reference for the others. It adds in a [fixed order](backends.md#cpu-backend), which the tight
+  comparison with the authors' code depends on.
+- Each capability is tested on and off: on the CPU with emulated ranks for every supported combination, and on
   hardware for the combinations that ship.
 - Tests run with `cargo nextest`. Device tests follow [AGENTS.md](../../AGENTS.md).
 - Hardware benchmarks need exclusive use of the hosts and links under test. Every run verifies its live path early and aborts
@@ -240,8 +270,7 @@ checkpoint](../../crates/rheon-arch-deepseek4/docs/a-cut-of-the-checkpoint.md), 
   bytes ÷ disk speed, messages ÷ link speed). A comparison that can't run is marked as such.
 - A kernel result counts only at real sizes, with weights larger than the GPU's caches, and at the clock that real decoding
   has.
-- Nothing ships that makes a row worse beyond noise, unless another gains more and that is written down. If Independent costs
-  speed somewhere, the cost is measured, shown and decided there.
+- Nothing ships that makes a row worse beyond noise, unless another gains more and that is written down.
 - A model that fits in memory must pay nothing for streaming: without experts, no catalog, store, slots or router stops; with
   all experts resident, no loading, slots or waits for them.
 

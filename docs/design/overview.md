@@ -30,8 +30,8 @@
   described as data; architectures are crates. Models of any family are the goal ([Model families](families.md)).
 - **Full static dispatch.** The engine is monomorphized from its parts down to the kernel launch. Dynamic dispatch, if
   wanted, is an adapter over the object-safe `EngineApi` ([Composition](composition.md#dispatch-boundaries)).
-- **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
-  paths, how a prompt is cut, who shares a step and which host computes a part changes no byte ([Numbers](numbers.md)).
+- **Accurate.** Close to the model's public reference code, within published limits, however a prompt is cut, whoever shares a step and
+  whichever host computes a part. Equal bytes are tested where work only moves, not promised ([Numbers](numbers.md)).
 - **Memory safety.** `unsafe` lives in the backends, in FFI calls and aligned buffers (such as `rheon-experts-ssd` turning
   off the system cache for a file), and where memory is given to a link, each block with its invariant written down. Mapping
   a weights file is an `unsafe fn` whose caller promises the file won't change; reading the file instead is safe. Every crate
@@ -68,8 +68,8 @@
    records in host memory in front of another reader.
 5. **Control plane and data plane are separate.** Setup, config and serving may allocate and block. The per-token path
    is monomorphized code on dedicated threads, waiting on GPU completions.
-6. **The same every time, by default.** Kernels are repeatable, and built so that a row doesn't depend on its
-   neighbours ([Numbers](numbers.md)). What is claimed is what tests have shown, for named paths and hardware.
+6. **Accurate, and tested.** Each operation has a limit on how far it may be from the reference, and repeated runs are compared byte for
+   byte ([Numbers](numbers.md)). What is claimed is what tests have shown, for named paths and hardware.
 7. **Capabilities, not configurations.** A feature is a type that states what it needs from the rest of the engine. The
    compiler checks a composition; runtime configuration only sizes it.
 8. **Hardware is data.** Ranks, expert ownership (`Placement`), memory budgets, storage devices and links are given at runtime. No

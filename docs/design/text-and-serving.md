@@ -96,7 +96,7 @@ row of scores if the host has it and no state is bound to the pick, or by readin
 last token. `Read::again` counts the ids read again.
 
 **Guessing tokens ahead is for plain greedy replies only:** no sampling, penalties or log probabilities, and no tool choice that
-sets limits, for the whole reply. Guessing *experts* ahead goes on, as it changes no token.
+sets limits, for the whole reply. Guessing *experts* ahead goes on, as it only loads them and never changes a route.
 
 **The arithmetic** (`rheon_sample::choose`) is fixed, in `f32` and in this order, so a seed gives the same ids wherever the scores
 are the same bytes:
